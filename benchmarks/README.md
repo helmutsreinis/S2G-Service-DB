@@ -1,6 +1,6 @@
 # Measurements
 
-See [varied keys, storage limits and online cleanup](limits.md) for the latest trials. Earlier results cover [temporary space, index recovery and concurrent builds](runs.md), [lookup latency, cache use, index builds and joins](lookups.md), [disk indexes, history limits and incremental checkpoints](indexes.md), [paged recovery and memory limits](paging.md), [concurrent checkpoints](checkpoints.md) and [durable writes](writes.md). The measurements below describe the first release.
+See [cleanup under load, external payloads and sparse directory memory](sweep.md) for the latest trials. Earlier results cover [varied keys, storage limits and online cleanup](limits.md), [temporary space, index recovery and concurrent builds](runs.md), [lookup latency, cache use, index builds and joins](lookups.md), [disk indexes, history limits and incremental checkpoints](indexes.md), [paged recovery and memory limits](paging.md), [concurrent checkpoints](checkpoints.md) and [durable writes](writes.md). The measurements below describe the first release.
 
 These are short synthetic smoke runs, not capacity estimates. The development host ran Windows x64 build 26300 on an AMD Ryzen 5 3600 with six cores, twelve hardware threads and about 32 GiB of RAM. Both client and server used the same host. Rust 1.100.1, optimized release binaries, temporary local files, sync before reply and loopback TLS were used. The Ubuntu 24.04 WSL run shares this hardware. Disk caches were not flushed between tests.
 

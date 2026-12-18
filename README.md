@@ -8,7 +8,9 @@ PulseDB is a single-node Rust database prototype for relational records and JSON
 
 Set `PULSE_TEMP_BYTES` to cap active row spills and index runs per store. Set `PULSE_METADATA_BYTES` to cap accounted overlay keys and page directories. Both are optional. The **Writes** panel shows live use, peaks and refused allocations. Leave room for the next checkpoint and for readers holding old versions. These controls cover only part of process memory and disk usage.
 
-Administrators can preview [online checkpoint cleanup](docs/operations.md#online-checkpoint-cleanup) in **Writes** or send `{"op":"reclaim"}` in the CLI. Applying cleanup is a separate action. The engine keeps two recovery generations, their dependencies and files pinned by readers. A [reproducible test](examples/storage_limits.rs) runs with a 2 MiB metadata budget and an 8 MiB temporary disk budget.
+Administrators can preview [online checkpoint cleanup](docs/operations.md#online-checkpoint-cleanup) in **Writes** or send `{"op":"reclaim"}` in the CLI. Applying cleanup is a separate action. The engine keeps two recovery generations, their dependencies and files pinned by readers. **Include unused blobs** adds external payloads to the check. **Pace checks** targets 128 MiB/s and limits new retirements to eight. Both choices are off by default. See the [operator guide](docs/operations.md#remove-unused-external-values) before deleting files.
+
+In [scheduled read and update trials](benchmarks/sweep.md), median cleanup time fell from 146.17 to 59.40 ms. A separate workload cut accounted directory memory for repetitive wide keys by 79% with a 7% increase in index build time. The checkpoint and recovery cache formats remain compatible with the previous release.
 
 ### Index creation and recovery
 

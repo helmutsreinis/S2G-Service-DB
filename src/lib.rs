@@ -13,6 +13,7 @@ pub use pool::PageOptions;
 mod relations;
 mod snapshots;
 mod storage;
+pub use storage::ReclaimOptions;
 mod streams;
 #[cfg(feature = "network")]
 pub use events::{dispatch_fixture, verify_signature};

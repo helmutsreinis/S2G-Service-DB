@@ -22,30 +22,34 @@ const TARGET: usize = 64 << 10;
 const HEADER: usize = 14;
 #[path = "alphabet.rs"]
 mod alphabet;
+#[path = "high_key.rs"]
+mod high_key;
+use high_key::HighKey;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(remote = "Self")]
 pub(crate) struct Page {
     #[serde(skip)]
-    charge: Option<Arc<crate::budget::Lease>>,
+    charge: Option<crate::budget::Lease>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     packed: bool,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file: Option<Arc<str>>,
     offset: u64,
     length: u32,
     count: u32,
-    last: String,
+    last: HighKey,
     crc: u32,
 }
 impl Page {
-    // Include a generation stem even for local pages, so binding a staged
-    // layout never needs more space than writing it reserved.
-    fn reserve(pool: &Pool, last: &str) -> Result<Option<Arc<crate::budget::Lease>>> {
-        Ok(Some(pool.metadata.metadata(Self::cost(last))?))
+    fn reserve(pool: &Pool, last: &HighKey) -> Result<Option<crate::budget::Lease>> {
+        Ok(Some(pool.metadata.lease(Self::cost(last))?))
     }
-    fn cost(last: &str) -> usize {
-        size_of::<Page>() + 48 + last.len()
+    fn cost(last: &HighKey) -> usize {
+        size_of::<Page>() + last.stored()
+    }
+    fn stem(&self) -> &str {
+        self.file.as_deref().unwrap_or_default()
     }
 }
 
@@ -88,7 +92,7 @@ impl<'de> Deserialize<'de> for Page {
             let scope = slot
                 .as_mut()
                 .ok_or_else(|| serde::de::Error::custom("unscoped page directory"))?;
-            page.charge = Some(scope.budget.metadata(Page::cost(&page.last)).map_err(|e| {
+            page.charge = Some(scope.budget.lease(Page::cost(&page.last)).map_err(|e| {
                 scope.denied = true;
                 serde::de::Error::custom(e)
             })?);
@@ -179,7 +183,7 @@ impl Block {
             offsets.push(pos as u32);
             pos += header + k + n;
         }
-        if previous != Some(page.last.as_str()) || offsets.len() != page.count as usize {
+        if previous != Some(page.last.text().as_ref()) || offsets.len() != page.count as usize {
             fail!("page directory mismatch")
         }
         Ok(Self {
@@ -219,7 +223,7 @@ impl Block {
 impl Base {
     fn load(&self, i: usize, scan: bool) -> Result<Arc<Block>> {
         let page = &self.pages[i];
-        let s = &self.files[&page.file];
+        let s = &self.files[page.stem()];
         s.pool.block((s.id, page.offset), self.index, scan, || {
             // Only private runs can have compressed pages. Directory lengths
             // and page CRCs always describe the uncompressed frames.
@@ -252,14 +256,16 @@ impl Base {
             Block::parse(
                 data,
                 page,
-                i.checked_sub(1).map(|p| self.pages[p].last.as_str()),
+                i.checked_sub(1)
+                    .map(|p| self.pages[p].last.text())
+                    .as_deref(),
                 s.seq,
                 self.index,
             )
         })
     }
     fn find(&self, key: &str) -> Result<Option<(Arc<Block>, usize)>> {
-        let i = self.pages.partition_point(|p| p.last.as_str() < key);
+        let i = self.pages.partition_point(|p| p.last.before(key));
         if i == self.pages.len() {
             return Ok(None);
         }
@@ -432,8 +438,8 @@ impl Rows {
         let low = format!("{value}\0");
         let high = format!("{value}\x01");
         let (start, end) = self.base.as_ref().map_or((0, 0), |b| {
-            let start = b.pages.partition_point(|p| p.last < low);
-            let stop = b.pages.partition_point(|p| p.last < high);
+            let start = b.pages.partition_point(|p| p.last.before(&low));
+            let stop = b.pages.partition_point(|p| p.last.before(&high));
             (start, (stop + 1).min(b.pages.len()))
         });
         let skip = low.len();
@@ -601,7 +607,17 @@ mod tests {
         let mut data = Vec::new();
         let plan = write_pages(&state, &mut data, false)?;
         assert_eq!(hex::encode(&data), "03000000310037");
-        let mut page = plan.layout.indexes["d.t"]["x"][0].clone();
+        let mut page = plan
+            .layout
+            .indexes
+            .into_values()
+            .next()
+            .unwrap()
+            .into_values()
+            .next()
+            .unwrap()
+            .pop()
+            .unwrap();
         assert_eq!(
             Block::parse(data.clone(), &page, None, 1, true)?.frame(0).0,
             "1\x007"

@@ -72,10 +72,17 @@ try {
     await page.getByText(/builds waited for a slot/).waitFor();
     await page.getByText(/pages written,/).waitFor();
     await page.getByText("Storage limits", { exact: true }).waitFor();
+    await page.getByLabel("Include unused blobs").check();
+    await page.getByLabel(/Pace checks/).check();
     await page.getByRole("button", { name: "Preview reclamation" }).click();
     await page.getByText(/Eligible for cleanup/).waitFor();
+    await page.getByText(/Blobs examined/).waitFor();
+    await page.getByText(/duplicate segment checks/).waitFor();
     const apply = page.getByRole("button", { name: /Retire old checkpoints/ });
     if (width === 390) {
+      await page.getByLabel("Include unused blobs").uncheck();
+      assert.equal(await apply.count(), 0);
+      await page.getByLabel("Include unused blobs").check();
       await apply.click();
       await page.getByText(/Removed [\d,]+ bytes/).waitFor();
       await page.getByRole("button", { name: "Preview reclamation" }).click();

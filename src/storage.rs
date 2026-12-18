@@ -3,7 +3,8 @@ mod checkpoint;
 #[path = "reclaim.rs"]
 mod reclaim;
 pub(crate) use checkpoint::{CHUNK, Checkpoint, CheckpointStats};
-pub(crate) use reclaim::Reclaim;
+pub use reclaim::ReclaimOptions;
+pub(crate) use reclaim::{BlobWriter, Blobs, Reclaim};
 
 use crate::{
     Error, Result,

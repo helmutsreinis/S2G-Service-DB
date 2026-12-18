@@ -79,6 +79,7 @@ pub struct Session {
     agent: bool,
 }
 pub(crate) struct Txn {
+    blob_writer: Option<BlobWriter>,
     pin: Option<crate::snapshots::Pin>,
     apply_ns: u64,
     pub base: Arc<State>,
@@ -262,6 +263,7 @@ impl Database {
     pub(crate) fn begin(&self, actor: String, db: String, agent: bool) -> Txn {
         let base = self.snapshot();
         Txn {
+            blob_writer: None,
             pin: None,
             actor,
             db,
@@ -453,6 +455,7 @@ impl Database {
             return Err(Error::Denied);
         }
         let mut tx = Txn {
+            blob_writer: None,
             pin: None,
             actor: w.actor.clone(),
             db: w.db.clone(),
@@ -541,9 +544,16 @@ impl Session {
     }
     /// Inspect or retire superseded checkpoints while reads and writes continue.
     pub fn reclaim(&self, apply: bool) -> Result<V> {
+        self.reclaim_with_options(ReclaimOptions {
+            apply,
+            ..Default::default()
+        })
+    }
+    /// Limit cleanup work, pace verification or include external payloads.
+    pub fn reclaim_with_options(&self, options: ReclaimOptions) -> Result<V> {
         let state = self.authorized_admin()?;
         let inner = &self.db.0;
-        if apply && inner.readonly {
+        if options.apply && inner.readonly {
             fail!("read-only inspection")
         }
         let _guard = inner
@@ -552,13 +562,12 @@ impl Session {
             .map_err(|_| invalid("checkpoint busy"))?;
         let plan = {
             let log = inner.log.lock().map_err(|_| Error::Unknown)?;
-            Reclaim::capture(&log)?
+            Reclaim::capture(&log, &state.pool.blobs, options)?
         };
         let pinned = state.pool.pinned()?;
         plan.run(
             &inner.dir,
             &pinned,
-            apply,
             || {
                 self.authorized_admin()?;
                 if inner.log.lock().map_err(|_| Error::Unknown)?.poisoned {
@@ -662,8 +671,10 @@ impl Session {
             return Err(Error::Unknown);
         }
         pages::advance(&mut stage.view, &carried, &latest_view)?;
+        stage.view.blob_epoch = Arc::new(());
         let view = Arc::new(std::mem::take(&mut stage.view));
         stage.install(&mut log, latest)?;
+        latest_view.pool.blobs.rotate(&latest_view.blob_epoch);
         // Readers may continue on the previous, logically identical view
         // throughout the manifest sync. The writer gate remains held.
         *inner.current.write().map_err(|_| {
@@ -737,7 +748,7 @@ impl Session {
             if blob
                 || name == "pulse.wal"
                 || name.starts_with("gen-")
-                    && [".wal", ".seg", ".active"]
+                    && [".wal", ".seg", ".active", ".retired"]
                         .iter()
                         .any(|suffix| name.ends_with(suffix))
             {
@@ -888,6 +899,7 @@ impl Session {
             fail!("operation requires autocommit")
         }
         let make = || Txn {
+            blob_writer: None,
             pin: None,
             base: current.clone(),
             s: current.clone(),
@@ -938,12 +950,17 @@ impl Session {
                 self.db.0.snapshots.inspect(&current)
             }
             "checkpoint" => Ok(json!({"seq": self.checkpoint()?})),
-            "reclaim" => self.reclaim(match q.get("apply") {
-                None => false,
-                Some(v) => v
-                    .as_bool()
-                    .ok_or_else(|| invalid("apply must be boolean"))?,
-            }),
+            "reclaim" => {
+                let mut options = q.clone();
+                options
+                    .as_object_mut()
+                    .ok_or_else(|| invalid("invalid reclaim request"))?
+                    .remove("op");
+                self.reclaim_with_options(
+                    serde_json::from_value(options)
+                        .map_err(|_| invalid("invalid reclaim options"))?,
+                )
+            }
             "write_stats" if u.admin && !self.agent => self.db.write_stats(),
             _ => {
                 let open = self.tx.is_some();
@@ -1459,7 +1476,7 @@ impl Txn {
                     fail!("foreign key")
                 }
             }
-            *v = external(&self.dir, v)?;
+            *v = external(&self.dir, v, &self.s.pool, &mut self.blob_writer)?;
             if schema.unique.contains(c) {
                 for other in tab.lookup(c, v)? {
                     if other? != k {

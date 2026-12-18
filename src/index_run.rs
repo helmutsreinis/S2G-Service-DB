@@ -187,10 +187,11 @@ pub(super) fn write(
         }
         let dictionary =
             compressed == 0 && raw.len() <= 2 * TARGET && alphabet::pack(&raw, &mut packed);
+        let key = HighKey::new(key);
         pages.push(Page {
             charge: Page::reserve(pool, &key)?,
             packed: dictionary,
-            file: String::new(),
+            file: None,
             offset: out.usage.bytes,
             length,
             count,
@@ -250,7 +251,7 @@ pub(super) fn write(
     bind(segment, pages, run)
 }
 
-fn bind(segment: Arc<Segment>, pages: Vec<Page>, run: Run) -> Result<Rows> {
+fn bind(segment: Arc<Segment>, mut pages: Vec<Page>, run: Run) -> Result<Rows> {
     let mut len = 0usize;
     for (i, p) in pages.iter().enumerate() {
         let end = run.end(&pages, i, segment.end);
@@ -259,16 +260,16 @@ fn bind(segment: Arc<Segment>, pages: Vec<Page>, run: Run) -> Result<Rows> {
         } else {
             i == 0
         };
-        if !p.file.is_empty()
+        if p.file.is_some()
             || (first && p.offset != 0)
             || end <= p.offset
             || end - p.offset > p.length as u64
             || p.length as usize > MAX_INDEX + TARGET + 4
             || p.count == 0
             || p.count > p.length / 7
-            || p.last.is_empty()
+            || p.last.len() == 0
             || p.last.len() > MAX_INDEX
-            || i > 0 && pages[i - 1].last >= p.last
+            || i > 0 && !pages[i - 1].last.before(&p.last.text())
         {
             fail!("invalid run directory")
         }
@@ -279,6 +280,7 @@ fn bind(segment: Arc<Segment>, pages: Vec<Page>, run: Run) -> Result<Rows> {
     if pages.is_empty() {
         fail!("empty index run")
     }
+    pages.shrink_to_fit();
     let base = Base {
         files: Arc::new(Files::from([(String::new(), segment)])),
         scratch: Some(run),
@@ -373,7 +375,7 @@ impl Rows {
                 if let Some(run) = &mut base.scratch
                     && run.backwards
                     && run.usage.bytes.saturating_sub(page.offset) >= 256 << 10
-                    && let Ok(file) = base.files[&page.file].file.lock()
+                    && let Ok(file) = base.files[page.stem()].file.lock()
                     && file.set_len(page.offset).is_ok()
                 {
                     run.usage.trim(page.offset);

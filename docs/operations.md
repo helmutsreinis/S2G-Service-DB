@@ -104,7 +104,7 @@ Set byte counts as unsigned decimal integers before opening a store. These limit
 
 Temporary accounting uses file lengths. Row spill chunks can retain discarded versions until their last reader exits. Failed writes can conservatively keep a reservation until close. The budget excludes orphan files, filesystem overhead, WAL, durable payloads, checkpoints including staging files, and backup destinations. Check both volumes for free space.
 
-Metadata accounting charges a retained key and version header per overlay entry and a high key, directory header and generation allowance per page. Shared versions keep their charge until their last reference is gone. Checkpoint construction needs space for both directories at once. Allow headroom before importing and checkpointing. Catalog decoding, sort buffers, tree nodes, allocator overhead, cached rows, events, pending work, requests and results have separate costs. Monitor RSS as well. If a checkpoint exceeds the limit, release old transactions or reopen with more headroom.
+Metadata accounting charges a retained key and version header per overlay entry and the stored boundary key and directory descriptor per page. Repetitive long keys may be compressed in RAM. The per-layout set of shared generation names is outside the charge. Shared versions keep their charge until their last reference is gone. Checkpoint construction needs space for both directories at once. Allow headroom before importing and checkpointing. Catalog decoding, sort buffers, tree nodes, allocator overhead, cached rows, events, pending work, requests and results have separate costs. Monitor RSS as well. If a checkpoint exceeds the limit, release old transactions or reopen with more headroom.
 
 Embedded Rust callers can pass `PageOptions { cache_bytes, dirty_bytes }` to `Database::create_with_pages`, `open_with_pages` or `inspect_with_pages`. These settings do not change WAL sync or the on-disk format. To exercise a small budget, run the [embedded example](../examples/paged.rs) using the [Linux limit command](../benchmarks/paging.md).
 
@@ -200,7 +200,35 @@ Foreground writes can commit while the snapshot is serialized. They are copied i
 
 Ordinary reads and writes can continue. Checkpoint rotation and a second cleanup are excluded during verification and deletion. Full segment hashes and WAL checks can cause substantial I/O. Both retained roots must be PC04 when there are two or more checkpoints. Older stores may need two new checkpoints at distinct sequences. A failed or interrupted pass can leave retired markers for a later pass. Investigate checksum errors and verify a backup before retrying. There is no automatic fallback to an earlier log.
 
-The initial `pulse.wal`, external payloads and stray files without a valid retirement manifest stay in place. Use offline compaction to discard historical payloads in a new directory. Cleanup provides no secure erasure or power-loss guarantee. See [the recovery rules](architecture.md#online-reclamation).
+The initial `pulse.wal` and unmatched generation files stay in place. The normal cleanup command leaves external values untouched. Cleanup provides no secure erasure or power-loss guarantee. See [the recovery rules](architecture.md#online-reclamation).
+
+#### Limit I/O during cleanup
+
+Use **Writes → Pace checks** for a target of 128 MiB/s and at most eight new retirements. The native client accepts one JSON object per line. Preview and apply use the same options.
+
+```json
+{"op":"reclaim","max_generations":8,"io_mib_per_sec":128}
+{"op":"reclaim","max_generations":8,"io_mib_per_sec":128,"apply":true}
+```
+
+`max_generations` accepts 1–64 and defaults to 64. `io_mib_per_sec` accepts 1–4096 and defaults to unpaced. The rate applies to cumulative verified bytes per pass. It can extend the time before another checkpoint can start. It does not cap filesystem read-ahead, metadata operations, sync time, CPU or the total bytes in one pass. Each pass still verifies the retained recovery files when there is work. Smaller batches can repeat those reads.
+
+The response reports `io.verified_bytes`, `io.segment_checks`, `io.shared_checks_skipped`, `io.directory_barriers` and `io.throttle_us`. Barrier counts reflect calls to the directory sync abstraction. On Windows only file flushes are available here. See [scheduled load measurements](../benchmarks/sweep.md).
+
+#### Remove unused external values
+
+Choose **Include unused blobs** before previewing. The equivalent native requests are
+
+```json
+{"op":"reclaim","blobs":true,"max_blobs":128}
+{"op":"reclaim","blobs":true,"max_blobs":128,"apply":true}
+```
+
+This is an explicit request to clean both generations and payloads. Embedded callers can pass `ReclaimOptions` to `Session::reclaim_with_options`. The previous `Session::reclaim(apply)` remains generation-only. Keep unrelated files out of the store. A 64-character lowercase hex name is reserved for a content-addressed payload.
+
+The nested `blobs` report lists names examined, references found, eligible files, eligible bytes and bytes removed. The top-level byte and file totals already include them. The default batch covers 128 names and `max_blobs` accepts 1–1024. If `blobs.next_after` contains a string, pass it as `after_blob` for the next preview and corresponding apply, or use **Preview next blob batch**. This cursor is a filename boundary, not a snapshot. Later runs should start again at the beginning to pick up additions and released references.
+
+If `blobs.deferred` is set, finish the outstanding generations, wait for an old reader or staged blob write to end, or retry after competing payload writes stop. At least two valid PC04 recovery points are required. A value present only in an old page of a retained parent or an overwritten log entry can stay until later rotations. `historical_blobs` in the integrity report means absent from current rows. That count can include protected files. For an independent copy containing only live payloads use offline compaction.
 
 ### Inspect snapshot memory
 

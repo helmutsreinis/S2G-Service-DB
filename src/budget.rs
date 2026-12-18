@@ -49,11 +49,14 @@ impl Budget {
         self.used.fetch_sub(n, Relaxed);
     }
     pub fn metadata(self: &Arc<Self>, n: usize) -> Result<Arc<Lease>> {
+        self.lease(n).map(Arc::new)
+    }
+    pub fn lease(self: &Arc<Self>, n: usize) -> Result<Lease> {
         self.reserve(n as u64, Error::MetadataLimit)?;
-        Ok(Arc::new(Lease {
+        Ok(Lease {
             budget: self.clone(),
             bytes: n as u64,
-        }))
+        })
     }
     pub fn stats(&self) -> Value {
         json!({"limit_bytes":self.limit,"used_bytes":self.used.load(Relaxed),

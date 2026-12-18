@@ -75,13 +75,21 @@ pub fn expand(dir: &Path, v: &V) -> Result<V> {
         Ok(v.clone())
     }
 }
-pub fn external(dir: &Path, v: &V) -> Result<V> {
+pub fn external(
+    dir: &Path,
+    v: &V,
+    pool: &crate::pool::Pool,
+    writer: &mut Option<BlobWriter>,
+) -> Result<V> {
     if v.get("$pulse").is_some() {
         fail!("reserved field")
     }
     if v.is_object() || v.is_array() || v.as_str().is_some_and(|s| s.len() > 32768) {
         let b = serde_json::to_vec(v)?;
         if b.len() > 32768 {
+            if writer.is_none() {
+                *writer = Some(pool.blobs.writer()?);
+            }
             return Ok(json!({"$pulse":save_blob(dir,&b)?,"bytes":b.len()}));
         }
     }
@@ -370,6 +378,8 @@ pub(crate) struct RowEvent {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct State {
+    #[serde(skip)]
+    pub blob_epoch: Arc<()>,
     #[serde(skip)]
     pub pool: Arc<crate::pool::Pool>,
     #[serde(skip)]

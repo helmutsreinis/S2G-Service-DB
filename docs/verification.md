@@ -1,17 +1,17 @@
 # Native release verification
 
-Tested 19 December 2026 with synthetic stores. Ten additional tests exercise the dictionary codec, projected JSON keys, quota failures, network errors, snapshot lifetimes and online cleanup. Counts describe distinct passing tests on each platform. The embedded run exercises shared tests again without the six protocol cases or the standalone load driver's scheduling test.
+Tested 19 December 2026 with synthetic stores. Nine new tests exercise compressed key ordering, bounded directories, paced cleanup, blob retention, writers reusing payloads and process termination during a sweep. Counts describe distinct passing tests on each platform. The embedded run exercises shared tests again without the six protocol cases or the standalone load driver's scheduling test.
 
 | Check | Windows x64 | Ubuntu 24.04 x86-64 on WSL |
 | --- | --- | --- |
 | Rust 1.100.1, formatting and Clippy with warnings denied | Passed | Passed |
 | TypeScript check and production bundle with locked dependencies | Node 22.15.1, npm 11 | Node 22.22.2, npm 10 |
 | Native server, CLI and benchmark executable | Passed | Passed |
-| Console build suite and separate packaged protocol checks | 75 passed, 0 failed | 75 passed, 0 failed |
-| Tests with default features disabled | 68 passed, 0 failed | 68 passed, 0 failed |
+| Console build suite and separate packaged protocol checks | 84 passed, 0 failed | 84 passed, 0 failed |
+| Tests with default features disabled | 77 passed, 0 failed | 77 passed, 0 failed |
 | Embedded example with default features disabled | Passed | Passed |
 | Standalone stdio and Streamable HTTP MCP clients | Passed | Passed |
-| Browser sign-in, browse, SQL, write timing, checkpoint creation, page reuse, cache allocation, temporary index counters, sorter waits, recovery counts, storage limits, cleanup preview and apply, retention, snapshot inspection, users, sign-out | Chrome at 1340 and 390 px | Browser unverified |
+| Browser sign-in, browse, SQL, write timing, checkpoint creation, page reuse, cache allocation, temporary index counters, sorter waits, recovery counts, storage limits, blob selection, pacing, cleanup preview and apply, retention, snapshot inspection, users, sign-out | Chrome at 1340 and 390 px | Browser unverified |
 | Offline init, seed, checkpoint, backup, restore, check with empty PATH | Passed | Passed |
 | Opt-in log benchmark, ignored by ordinary test runs | Ran separately | Ran separately |
 
@@ -36,7 +36,9 @@ PULSE_TEST_SERVER="$PWD/target/package/pulsedb" cargo test --locked --workspace 
 
 The native protocol test checks that ordinary users and administrators in explicit transactions cannot trigger a checkpoint. It then uses an administrator to publish a checkpoint, writes another row over TLS, terminates the child and verifies the recovered sequence. The scheduled driver checks the full event count and changed keys after each run. Its unit test covers scheduling arithmetic and percentile ranks.
 
-A two-way Windows compatibility check paired this release with [4a167b4](https://github.com/helmutsreinis/S2G-Service-DB/commit/4a167b40fa7832d7eb6da6efdcaf6ae776071294). Both directions used 100 deterministic varied labels of about 1,800 bytes, a checkpoint, index creation and a later update. The older server rebuilt the PR02 file from the WAL. The current reader reused PR01. Each checked the updated row through the native client. Both verified restored stores and the previous release verified the final PC04 checkpoint without the cache. Child processes had an empty PATH. Separate standalone trials on Windows and Ubuntu set both row and cache budgets to zero, temporary space to 8 MiB and metadata to 2 MiB. Both verified all 16 seed records after checkpoint, backup and restore.
+The Windows compatibility check paired this release with [f768b15](https://github.com/helmutsreinis/S2G-Service-DB/commit/f768b15a02f1a522336ecdab0b00eb947657f35e). Each server created 100 mixed repetitive and varied labels of about 1,800 bytes, checkpointed, built an index and updated a row. The other server reopened that WAL over TLS, reused PR02 without a rebuild and checked the changed label. Both executables verified the restored backup. The new server created another generation and applied cleanup. The previous binary then found the changed key through its index and verified all 100 records. Both platforms also initialized, seeded, checkpointed, backed up, restored and checked 16 records with empty PATH, zero row and cache budgets, 8 MiB temporary space and 2 MiB metadata limits.
+
+An earlier Windows compatibility check paired the first PR02 release with [4a167b4](https://github.com/helmutsreinis/S2G-Service-DB/commit/4a167b40fa7832d7eb6da6efdcaf6ae776071294). Both directions used 100 deterministic varied labels of about 1,800 bytes, a checkpoint, index creation and a later update. The older server rebuilt the PR02 file from the WAL. The current reader reused PR01. Each checked the updated row through the native client. Both verified restored stores and the previous release verified the final PC04 checkpoint without the cache. Child processes had an empty PATH. Separate standalone trials on Windows and Ubuntu set both row and cache budgets to zero, temporary space to 8 MiB and metadata to 2 MiB. Both verified all 16 seed records after checkpoint, backup and restore.
 
 An earlier Windows compatibility check paired the PR01 release with [4595800](https://github.com/helmutsreinis/S2G-Service-DB/commit/45958009536130f9eb3bf82b1486d487b09c8d5a). In each direction the first server committed 100 rows, checkpointed, built an index over 1,800-byte labels and changed a label over TLS. The second server reopened the uncheckpointed index and returned the changed row. The previous binary ignored the additional audit fields. The current reader reported a rebuild on the older WAL. Backup and restore made independent PC04 generations without PR01 files. Both executables verified each restored fixture. The test disabled the row and page budgets and cleared PATH in child processes.
 
@@ -51,6 +53,10 @@ The coordinator tests hold the writer lock and queue jobs deterministically. The
 ## Quotas and online checkpoint cleanup
 
 The [storage tests](../tests/storage_limits.rs) verify that denied writes leave sequence, rows and events unchanged, private builds share one quota, rollback releases files and a tighter restart budget preserves an existing PR02 cache. They also exercise corruption recovery, an old reader across rotations, read-only and agent restrictions, a damaged retained manifest, WAL and segment, and two passes over 68 checkpoints. The protocol case checks both quota errors and a denied cleanup request through TLS.
+
+The [new reclamation suite](../tests/reclamation.rs) holds an old reader before the first checkpoint, shares one blob between rows, rolls back private writes, verifies both retained WALs and checks independent backups. It tests limits on the number of files per pass, cursors, invalid options, damage and repeated shared parent references. A 40 KiB metadata limit permits reopening and rotating a 1,536-row Unicode index whose complete high keys alone exceed that budget. Lookup results agree across a page rewrite and reopen.
+
+One deterministic race commits a new row using the exact hash selected for deletion between verification and unlink. Cleanup must defer. A separate child process exits after one of two eligible blobs is gone. The next open checks all six events and three pending deliveries, finishes collection, verifies the live blob and checks pending work on another restart. [The measurements](../benchmarks/sweep.md) report both elapsed cleanup time and scheduled latency.
 
 A fault test commits another write and injects an error after retirement markers are published. Reopening must preserve the write, finish cleanup and report zero bytes on the next pass. The [online cleanup experiment](../benchmarks/limits.md) verifies a current reader and an old reader during reclamation, file length changes, quota peaks and restart integrity.
 
@@ -80,7 +86,8 @@ Run the focused checks from the workspace root.
 cargo test --locked --lib engine::faults
 cargo test --locked --test checkpoints
 cargo test --locked --test pages --test incremental --test history --test index_access
-cargo test --locked --test run_recovery --test storage_limits
+cargo test --locked --test run_recovery --test storage_limits --test reclamation
+cargo test --locked --lib blob
 cargo test --locked --lib index_build
 cargo test --locked --lib checkpoint_retires
 cargo test --locked --lib storage::checkpoint

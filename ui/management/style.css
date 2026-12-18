@@ -397,6 +397,24 @@ b {
 .writes h3 {
   margin: 26px 0 14px;
 }
+.cleanup-options {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.cleanup-options label {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+.cleanup-options input {
+  width: auto;
+  accent-color: var(--green);
+}
+.writes button {
+  max-width: 100%;
+  white-space: normal;
+}
 .stage {
   display: grid;
   grid-template-columns: 220px 1fr 100px;

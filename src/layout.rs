@@ -45,26 +45,33 @@ impl Segment {
 
 struct Binder<'a> {
     files: Arc<Files>,
+    names: BTreeMap<String, Arc<str>>,
     current: &'a str,
     offset: u64,
 }
 impl Binder<'_> {
     fn bind(&mut self, mut pages: Vec<Page>, index: bool) -> Result<Rows> {
         let mut len = 0usize;
-        let mut previous = None;
+        let mut previous: Option<&HighKey> = None;
         for page in &mut pages {
-            let local = page.file.is_empty();
+            let local = page.file.is_none();
             if local {
                 if page.offset != self.offset {
                     fail!("invalid page offset")
                 }
-                page.file = self.current.into();
-            } else if page.file == self.current {
+            } else if page.stem() == self.current {
                 fail!("circular page reference")
             }
+            let name = if local { self.current } else { page.stem() };
+            page.file = Some(
+                self.names
+                    .get(name)
+                    .ok_or_else(|| invalid("unknown page source"))?
+                    .clone(),
+            );
             let source = self
                 .files
-                .get(&page.file)
+                .get(page.stem())
                 .ok_or_else(|| invalid("unknown page source"))?;
             let min = if index { 7 } else { (HEADER + 3) as u32 };
             if page.charge.is_none() {
@@ -74,9 +81,9 @@ impl Binder<'_> {
                 || page.length as usize > MAX_INDEX + TARGET + HEADER
                 || page.count == 0
                 || page.count > page.length / min
-                || page.last.is_empty()
+                || page.last.len() == 0
                 || page.last.len() > if index { MAX_INDEX } else { 1024 }
-                || previous.is_some_and(|k| k >= &page.last)
+                || previous.is_some_and(|k| !k.before(&page.last.text()))
             {
                 fail!("invalid page directory")
             }
@@ -93,6 +100,7 @@ impl Binder<'_> {
                 .ok_or_else(|| invalid("row count overflow"))?;
             previous = Some(&page.last);
         }
+        pages.shrink_to_fit();
         Ok(Rows {
             base: Some(Arc::new(Base {
                 files: self.files.clone(),
@@ -115,6 +123,10 @@ pub(crate) fn attach(
     let end = files[current].end;
     s.pool.track(&files)?;
     let mut binder = Binder {
+        names: files
+            .keys()
+            .map(|name| (name.clone(), Arc::from(name.as_str())))
+            .collect(),
         files: Arc::new(files),
         current,
         offset: 0,
@@ -191,11 +203,13 @@ struct Builder<'a, W> {
 }
 impl<W: Write> Builder<'_, W> {
     fn reuse(&mut self, base: &Base, page: &Page) {
-        let source = &base.files[&page.file];
-        if !self.plan.files.contains_key(&page.file) {
-            self.plan.files.insert(page.file.clone(), source.clone());
+        let source = &base.files[page.stem()];
+        if !self.plan.files.contains_key(page.stem()) {
+            self.plan
+                .files
+                .insert(page.stem().to_owned(), source.clone());
             self.plan.layout.parents.insert(
-                page.file.clone(),
+                page.stem().to_owned(),
                 Parent {
                     digest: source.digest.clone(),
                     end: source.end,
@@ -216,10 +230,11 @@ impl<W: Write> Builder<'_, W> {
             return Ok(());
         }
         let length = u32::try_from(self.buf.len()).map_err(|_| invalid("page too large"))?;
+        let last = HighKey::new(last);
         pages.push(Page {
             charge: Page::reserve(self.pool, &last)?,
             packed: false,
-            file: String::new(),
+            file: None,
             offset: self.plan.offset,
             length,
             count,
@@ -293,7 +308,8 @@ impl<W: Write> Builder<'_, W> {
         {
             let mut low = Unbounded;
             for (i, page) in base.pages.iter().enumerate() {
-                let high = Included(page.last.clone());
+                let last = page.last.text().into_owned();
+                let high = Included(last.clone());
                 let dirty = rows
                     .delta
                     .range::<_, String>((low.clone(), high.clone()))
@@ -305,10 +321,16 @@ impl<W: Write> Builder<'_, W> {
                     self.reuse(base, page);
                     pages.push(Page {
                         charge: Page::reserve(self.pool, &page.last)?,
-                        ..page.clone()
+                        file: page.file.clone(),
+                        packed: page.packed,
+                        last: page.last.clone(),
+                        offset: page.offset,
+                        length: page.length,
+                        count: page.count,
+                        crc: page.crc,
                     });
                 }
-                low = Excluded(page.last.clone());
+                low = Excluded(last);
             }
             self.write_range(&mut pages, rows.range(low, Unbounded, 0..0, true), index)?;
         } else {

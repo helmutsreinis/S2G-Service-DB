@@ -32,10 +32,16 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect }: {
   report: Data;
   busy: boolean;
   checkpoint: () => void;
-  reclaim: (apply: boolean) => void;
+  reclaim: (request: Data) => void;
   inspect: () => void;
 }) {
-  const { options, writes: w, halted, checkpoint: cp, snapshots, memory, pages, reclamation } = report;
+  const { options, writes: w, halted, checkpoint: cp, snapshots, memory, pages } = report;
+  const [blobs, includeBlobs] = useState(false);
+  const [paced, pace] = useState(false);
+  const cleanup = { blobs, io_mib_per_sec: paced ? 128 : null, max_generations: paced ? 8 : 64 };
+  const reclamation = report.cleanup?.blobs === blobs &&
+    report.cleanup?.io_mib_per_sec === cleanup.io_mib_per_sec ? report.reclamation : null;
+  const cleanupBusy = busy || halted || snapshots.checkpoints > 0;
   const avg = (n: number, count: number) =>
     count
       ? (n / count).toLocaleString(undefined, { maximumFractionDigits: 2 })
@@ -131,8 +137,14 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect }: {
       <h3>Checkpoint cleanup</h3>
       <p>Keep the newest two checkpoints, all pages they need and files held by readers.
         {" "}Cleanup checks the files again before deleting eligible generations.</p>
-      <button disabled={busy || halted || snapshots.checkpoints > 0}
-        onClick={() => reclaim(false)}>Preview reclamation</button>
+      <div className="cleanup-options">
+        <label><input type="checkbox" checked={blobs} disabled={busy}
+          onChange={event => includeBlobs(event.target.checked)} /> Include unused blobs</label>
+        <label><input type="checkbox" checked={paced} disabled={busy}
+          onChange={event => pace(event.target.checked)} /> Pace checks at 128 MiB/s and retire up to 8 checkpoints</label>
+      </div>
+      <button disabled={cleanupBusy}
+        onClick={() => reclaim(cleanup)}>Preview reclamation</button>
       {reclamation && <>
         <p role="status">{reclamation.applied
           ? `Removed ${reclamation.removed_bytes.toLocaleString()} bytes.`
@@ -140,9 +152,22 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect }: {
           {" "}Readers hold {reclamation.pinned_bytes.toLocaleString()} bytes.
           {" "}Older dependencies use {reclamation.dependency_bytes.toLocaleString()} bytes.
           {reclamation.more && " More generations remain for a later pass."}</p>
+        <p>Verified {reclamation.io.verified_bytes.toLocaleString()} bytes.
+          {" "}Skipped {reclamation.io.shared_checks_skipped} duplicate segment checks.
+          {" "}Pacing delay {avg(reclamation.io.throttle_us, 1000)} ms.</p>
+        {blobs && <p>Blobs examined · {reclamation.blobs.examined.toLocaleString()}.
+          {" "}{reclamation.blobs.referenced.toLocaleString()} referenced.
+          {" "}{reclamation.blobs.eligible_bytes.toLocaleString()} bytes {reclamation.applied ? "removed" : "eligible"}.
+          {reclamation.blobs.deferred && ` Cleanup deferred due to ${reclamation.blobs.deferred}.`}</p>}
         {!reclamation.applied && reclamation.retiring + reclamation.eligible_files > 0 &&
-          <button disabled={busy || halted || snapshots.checkpoints > 0}
-            onClick={() => reclaim(true)}>Retire old checkpoints and delete eligible files</button>}
+          <button disabled={cleanupBusy}
+            onClick={() => reclaim({ ...report.cleanup, apply: true })}>
+            Retire old checkpoints and delete eligible files{blobs ? " including unused blobs" : ""}
+          </button>}
+        {reclamation.blobs.next_after &&
+          <button disabled={cleanupBusy} onClick={() => reclaim({ ...cleanup, after_blob: reclamation.blobs.next_after })}>
+            Preview next blob batch
+          </button>}
       </>}
       <h3>Storage limits</h3>
       <p>Temporary disk covers row spill files and index runs.
@@ -602,9 +627,9 @@ function App() {
             {page === "Writes" && result && (
               <WriteReport report={result} busy={busy}
                 checkpoint={() => action({ op: "checkpoint" })}
-                reclaim={apply => work(async () => {
-                  const reclamation = await api({ op: "reclaim", apply });
-                  set({ ...(await api({ op: "write_stats" })), reclamation });
+                reclaim={cleanup => work(async () => {
+                  const reclamation = await api({ op: "reclaim", ...cleanup });
+                  set({ ...(await api({ op: "write_stats" })), reclamation, cleanup });
                 })}
                 inspect={() => work(async () => {
                   const memory = await api({ op: "memory_stats" });

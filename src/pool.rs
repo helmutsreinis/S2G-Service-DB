@@ -119,6 +119,7 @@ impl Cache {
 
 #[derive(Default)]
 pub(crate) struct Pool {
+    pub blobs: Arc<crate::storage::Blobs>,
     segments: Mutex<BTreeMap<String, Weak<crate::pages::Segment>>>,
     pub metadata: Arc<crate::budget::Budget>,
     pub temp: crate::budget::Budget,

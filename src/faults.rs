@@ -26,14 +26,20 @@ fn interrupted_retirement_resumes_after_reopen() -> Result<()> {
         s.checkpoint()?;
     }
     let path = dir.path().join("store");
-    let plan = Reclaim::capture(&db.0.log.lock().unwrap())?;
+    let plan = Reclaim::capture(
+        &db.0.log.lock().unwrap(),
+        &db.snapshot().pool.blobs,
+        ReclaimOptions {
+            apply: true,
+            ..Default::default()
+        },
+    )?;
     let pinned = db.snapshot().pool.pinned()?;
     let bytes = s.reclaim(false)?["eligible_bytes"].as_u64().unwrap();
     assert!(bytes > 0);
     let result = plan.run(
         &path,
         &pinned,
-        true,
         || Ok(()),
         || {
             s.run(insert(13, "later"))?;
@@ -47,6 +53,131 @@ fn interrupted_retirement_resumes_after_reopen() -> Result<()> {
     assert_eq!(s.reclaim(true)?["removed_bytes"], bytes);
     assert_eq!(s.reclaim(true)?["removed_bytes"], 0);
     assert_eq!(s.integrity()?["rows"], 13);
+    Ok(())
+}
+#[test]
+fn blob_writer_reuses_a_candidate_between_mark_and_unlink() -> Result<()> {
+    let (dir, db, mut s) = store(Default::default())?;
+    for id in 1..=3 {
+        s.run(insert(id, &format!("value{id}")))?;
+        s.checkpoint()?;
+    }
+    let body = "x".repeat(102400);
+    let mut cmd = insert(4, "new");
+    cmd["row"]["body"] = json!(body);
+    cmd.as_object_mut().unwrap().remove("operation_id");
+    s.sql("begin", V::Null)?;
+    s.run(cmd.clone())?;
+    s.sql("rollback", V::Null)?;
+    let path = dir.path().join("store");
+    let plan = Reclaim::capture(
+        &db.0.log.lock().unwrap(),
+        &db.snapshot().pool.blobs,
+        ReclaimOptions {
+            apply: true,
+            blobs: true,
+            ..Default::default()
+        },
+    )?;
+    let pinned = db.snapshot().pool.pinned()?;
+    let report = plan.run(
+        &path,
+        &pinned,
+        || Ok(()),
+        || {
+            s.run(cmd)?;
+            Ok(())
+        },
+    )?;
+    assert_eq!(report["blobs"]["deferred"], "concurrent blob write");
+    assert_eq!(report["blobs"]["removed_bytes"], 0);
+    drop((s, db));
+    let db = Database::open(&path)?;
+    let mut s = db.login("admin", PW)?;
+    assert_eq!(
+        s.run(json!({"op":"get","table":"test.items","id":4}))?["body"],
+        body
+    );
+    Ok(())
+}
+#[test]
+fn subprocess_blob_cleanup_resumes_without_losing_outbox() -> Result<()> {
+    const CHILD: &str = "PULSE_TEST_PARTIAL_BLOB_CLEANUP";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let path = std::path::PathBuf::from(path);
+        let db = Database::create(&path, PW)?;
+        let mut s = db.login("admin", PW)?;
+        s.sql("create database test", V::Null)?;
+        s.sql(
+            "create table test.items (id int primary key,label text,body text)",
+            V::Null,
+        )?;
+        s.run(json!({"op":"hook","name":"orders","table":"test.items","destination":"fixture"}))?;
+        for id in 1..=3 {
+            let mut cmd = insert(id, &format!("row{id}"));
+            cmd["row"]["body"] = json!(format!("{id}{}", "v".repeat(65536)));
+            s.run(cmd)?;
+        }
+        s.checkpoint()?;
+        s.sql("delete from test.items where id=2", V::Null)?;
+        s.sql("delete from test.items where id=3", V::Null)?;
+        s.checkpoint()?;
+        s.sql("update test.items set label='latest' where id=1", V::Null)?;
+        s.checkpoint()?;
+        let plan = Reclaim::capture(
+            &db.0.log.lock().unwrap(),
+            &db.snapshot().pool.blobs,
+            ReclaimOptions {
+                apply: true,
+                blobs: true,
+                ..Default::default()
+            },
+        )?;
+        let pinned = db.snapshot().pool.pinned()?;
+        plan.run(
+            &path,
+            &pinned,
+            || {
+                let remaining = std::fs::read_dir(&path)?
+                    .filter(|e| e.as_ref().is_ok_and(|f| f.file_name().len() == 64))
+                    .count();
+                if remaining == 2 {
+                    std::process::exit(89)
+                }
+                Ok(())
+            },
+            || Ok(()),
+        )?;
+        panic!("missing cleanup interruption");
+    }
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("store");
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "engine::faults::subprocess_blob_cleanup_resumes_without_losing_outbox",
+        ])
+        .env(CHILD, &path)
+        .output()?;
+    assert_eq!(
+        status.status.code(),
+        Some(89),
+        "{}",
+        String::from_utf8_lossy(&status.stdout)
+    );
+    let db = Database::open(&path)?;
+    let mut s = db.login("admin", PW)?;
+    assert_eq!(db.stats()?["pending"], 3);
+    assert_eq!(db.stats()?["events"], 6);
+    assert_eq!(
+        s.run(json!({"op":"reclaim","apply":true,"blobs":true}))?["blobs"]["eligible_files"],
+        1
+    );
+    assert_eq!(s.integrity()?["live_blobs"], 1);
+    drop((db, s));
+    let db = Database::open(path)?;
+    assert_eq!(db.stats()?["pending"], 3);
+    assert_eq!(db.login("admin", PW)?.integrity()?["rows"], 1);
     Ok(())
 }
 #[test]
@@ -445,6 +576,7 @@ fn history_retains_pending_and_bounds_terminal_bytes_on_replay() -> Result<()> {
         "accept_expiry":true,"expire_dead_letters":true,"expire_slow":true});
     let put = |id: &str, status: &str, n: usize| -> Result<()> {
         let mut tx = Txn {
+            blob_writer: None,
             pin: None,
             apply_ns: 0,
             base: db.snapshot(),

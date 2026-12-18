@@ -1,4 +1,4 @@
-//! Online retirement operates only on files named by generated manifests.
+//! Online retirement of checkpoint generations and optional external values.
 //! Rotation is excluded for the pass. Ordinary commits can extend the head
 //! log after we capture its immutable prefix.
 use super::*;
@@ -10,8 +10,150 @@ use std::{
     io::BufReader,
 };
 
+#[path = "blob_sweep.rs"]
+mod blob_sweep;
+use blob_sweep::Sweep;
+pub(crate) use blob_sweep::{BlobWriter, Blobs};
+use std::{sync::Arc, time::Duration};
+
 const BATCH: usize = 64;
 
+/// A pass always verifies retained files before unlinking anything.
+/// By default it previews checkpoint cleanup only.
+#[derive(Deserialize, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReclaimOptions {
+    pub apply: bool,
+    pub blobs: bool,
+    /// Last examined blob name from the preceding pass.
+    pub after_blob: Option<String>,
+    /// Maximum number of additional active manifests to retire per pass.
+    pub max_generations: usize,
+    /// Maximum number of hash names considered in one pass.
+    pub max_blobs: usize,
+    /// Average verification throughput target in MiB/s. None is unpaced.
+    pub io_mib_per_sec: Option<u32>,
+}
+impl Default for ReclaimOptions {
+    fn default() -> Self {
+        Self {
+            apply: false,
+            blobs: false,
+            after_blob: None,
+            max_generations: BATCH,
+            max_blobs: 128,
+            io_mib_per_sec: None,
+        }
+    }
+}
+impl ReclaimOptions {
+    fn validate(&self) -> Result<()> {
+        if !(1..=BATCH).contains(&self.max_generations)
+            || !(1..=1024).contains(&self.max_blobs)
+            || self
+                .after_blob
+                .as_ref()
+                .is_some_and(|s| !self.blobs || !blob_sweep::valid_id(s))
+            || self
+                .io_mib_per_sec
+                .is_some_and(|r| !(1..=4096).contains(&r))
+        {
+            fail!("invalid reclamation limits")
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default, Serialize)]
+struct IoStats {
+    verified_bytes: u64,
+    segment_checks: u64,
+    shared_checks_skipped: u64,
+    directory_barriers: u64,
+    throttle_us: u64,
+}
+struct Verify {
+    stats: IoStats,
+    started: Instant,
+    rate: Option<u32>,
+    buf: Vec<u8>,
+}
+impl Verify {
+    fn new(rate: Option<u32>) -> Self {
+        Self {
+            stats: IoStats::default(),
+            started: Instant::now(),
+            rate,
+            buf: vec![0; checkpoint::CHUNK],
+        }
+    }
+    fn account(&mut self, n: usize) {
+        self.stats.verified_bytes += n as u64;
+        if let Some(rate) = self.rate {
+            let target = Duration::from_secs_f64(
+                self.stats.verified_bytes as f64 / (u64::from(rate) << 20) as f64,
+            );
+            let delay = target.saturating_sub(self.started.elapsed());
+            if delay >= Duration::from_millis(1) {
+                let t = Instant::now();
+                std::thread::sleep(delay);
+                self.stats.throttle_us += t.elapsed().as_micros() as u64;
+            }
+        }
+    }
+    fn sync(&mut self, dir: &Path) -> Result<()> {
+        sync_dir(dir)?;
+        self.stats.directory_barriers += 1;
+        Ok(())
+    }
+    fn checked_file(
+        &mut self,
+        path: &Path,
+        digest: &str,
+        mut sweep: Option<&mut Sweep>,
+    ) -> Result<File> {
+        let mut f = File::open(path)?;
+        if let Some(b) = sweep.as_mut() {
+            b.boundary();
+        }
+        let mut hash = Sha256::new();
+        loop {
+            let n = f.read(&mut self.buf)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&self.buf[..n]);
+            if let Some(b) = sweep.as_mut() {
+                b.mark(&self.buf[..n]);
+            }
+            self.account(n);
+        }
+        if hex::encode(hash.finalize()) != digest {
+            fail!("file checksum mismatch during cleanup")
+        }
+        Ok(f)
+    }
+    fn retained(
+        &mut self,
+        path: &Path,
+        name: &str,
+        digest: &str,
+        keep: &mut BTreeMap<String, String>,
+        sweep: &mut Sweep,
+    ) -> Result<File> {
+        if let Some(known) = keep.get(name) {
+            if known != digest {
+                fail!("conflicting retained digests")
+            }
+            self.stats.shared_checks_skipped += 1;
+            return Ok(File::open(path)?);
+        }
+        let file = self.checked_file(path, digest, Some(sweep))?;
+        self.stats.segment_checks += 1;
+        keep.insert(name.to_owned(), digest.to_owned());
+        Ok(file)
+    }
+}
 struct Marker {
     seq: u64,
     stem: String,
@@ -79,11 +221,16 @@ struct Parent {
 
 // Parse only the generation identity and direct dependency map. Avoid
 // constructing duplicate row directories, change histories or indexes.
-fn protect(dir: &Path, m: &Marker, keep: &mut BTreeSet<String>) -> Result<()> {
+fn protect(
+    dir: &Path,
+    m: &Marker,
+    keep: &mut BTreeMap<String, String>,
+    io: &mut Verify,
+    sweep: &mut Sweep,
+) -> Result<()> {
     let path = dir.join(format!("{}.seg", m.stem));
     let bytes = regular(&path)?.ok_or_else(|| invalid("missing retained segment"))?;
-    let mut f = checkpoint::checked_file(&path, &m.digest)?;
-    keep.insert(m.stem.clone());
+    let mut f = io.retained(&path, &m.stem, &m.digest, keep, sweep)?;
     if m.format != "PC04" {
         fail!("reclamation requires two PC04 checkpoints")
     }
@@ -115,15 +262,21 @@ fn protect(dir: &Path, m: &Marker, keep: &mut BTreeSet<String>) -> Result<()> {
         if regular(&path)?.is_none_or(|n| n < parent.end) {
             fail!("missing retained dependency")
         }
-        checkpoint::checked_file(&path, &parent.digest)?;
-        keep.insert(stem);
+        io.retained(&path, &stem, &parent.digest, keep, sweep)?;
     }
     Ok(())
 }
 
 // The active WAL can grow during verification. Read exactly the captured
 // prefix. Verify the prior generation up to its own recorded file length.
-fn verify_log(dir: &Path, m: &Marker, head: Option<(u64, u64)>, cut: u64) -> Result<()> {
+fn verify_log(
+    dir: &Path,
+    m: &Marker,
+    head: Option<(u64, u64)>,
+    cut: u64,
+    io: &mut Verify,
+    sweep: &mut Sweep,
+) -> Result<()> {
     let path = dir.join(format!("{}.wal", m.stem));
     let len = regular(&path)?.ok_or_else(|| invalid("missing retained WAL"))?;
     let limit = head.map_or(len, |h| h.0);
@@ -138,7 +291,7 @@ fn verify_log(dir: &Path, m: &Marker, head: Option<(u64, u64)>, cut: u64) -> Res
     }
     let mut remaining = limit - 8;
     let mut seq = m.seq;
-    let mut buf = vec![0; checkpoint::CHUNK];
+    io.account(8);
     while remaining > 0 {
         let mut h = [0; 20];
         reader.read_exact(&mut h)?;
@@ -154,12 +307,16 @@ fn verify_log(dir: &Path, m: &Marker, head: Option<(u64, u64)>, cut: u64) -> Res
         {
             fail!("invalid retained WAL frame")
         }
+        sweep.boundary();
+        io.account(28);
         let mut left = size;
         let mut crc = crc32fast::Hasher::new();
         while left > 0 {
-            let n = left.min(buf.len());
-            reader.read_exact(&mut buf[..n])?;
-            crc.update(&buf[..n]);
+            let n = left.min(io.buf.len());
+            reader.read_exact(&mut io.buf[..n])?;
+            crc.update(&io.buf[..n]);
+            sweep.mark(&io.buf[..n]);
+            io.account(n);
             left -= n;
         }
         let mut tail = [0; 8];
@@ -179,33 +336,44 @@ pub(crate) struct Reclaim {
     head: Option<String>,
     bytes: u64,
     seq: u64,
+    options: ReclaimOptions,
+    sweep: Sweep,
 }
 impl Reclaim {
-    pub fn capture(log: &Log) -> Result<Self> {
+    pub fn capture(log: &Log, blobs: &Arc<Blobs>, options: ReclaimOptions) -> Result<Self> {
         if log.poisoned {
             return Err(Error::Unknown);
         }
+        options.validate()?;
         Ok(Self {
             head: log.head.clone(),
             bytes: log.bytes,
             seq: log.seq,
+            sweep: Sweep::begin(blobs, options.blobs)?,
+            options,
         })
     }
     pub fn run(
-        self,
+        mut self,
         dir: &Path,
         pinned: &BTreeSet<String>,
-        apply: bool,
         authorize: impl Fn() -> Result<()>,
         after_mark: impl FnOnce() -> Result<()>,
     ) -> Result<Value> {
-        // Bound planning memory. Remaining active manifests have lower
-        // sequences and therefore cannot depend on the selected newer files.
+        let sweep = &mut self.sweep;
+        let mut io = Verify::new(self.options.io_mib_per_sec);
+        let limit = self.options.max_generations;
+        let apply = self.options.apply;
         let mut roots = BTreeSet::new();
         let mut more = false;
+        let mut retired = false;
         for entry in fs::read_dir(dir)? {
             let name = entry?.file_name();
             let Some(name) = name.to_str() else { continue };
+            sweep.candidate(name, &self.options);
+            if name.starts_with("gen-") && name.ends_with(".retired") {
+                retired = true;
+            }
             let Some(id) = name
                 .strip_prefix("gen-")
                 .and_then(|v| v.strip_suffix(".active"))
@@ -219,7 +387,7 @@ impl Reclaim {
                 id.parse::<u64>()
                     .map_err(|_| invalid("manifest sequence"))?,
             );
-            if roots.len() > BATCH + 2 {
+            if roots.len() > limit + 2 {
                 roots.pop_first();
                 more = true;
             }
@@ -228,7 +396,8 @@ impl Reclaim {
             if self.head.is_some() {
                 fail!("active manifest missing")
             }
-            return Ok(empty(apply));
+            sweep.defer("two checkpoints required");
+            return Ok(empty(apply, sweep));
         };
         let expected = self
             .head
@@ -236,117 +405,149 @@ impl Reclaim {
             .ok_or_else(|| invalid("unexpected active manifest"))?;
         let current = marker(dir, latest, false, Some(expected))?;
         let Some(previous) = roots.pop_last() else {
-            return Ok(empty(apply));
+            sweep.defer("two checkpoints required");
+            return Ok(empty(apply, sweep));
         };
+        if more {
+            sweep.defer("older recovery points");
+        }
+        if roots.is_empty() && !retired && !sweep.pending() {
+            return Ok(empty(apply, sweep));
+        }
         let prior = marker(dir, previous, false, None)?;
-        let mut keep = BTreeSet::new();
-        protect(dir, &current, &mut keep)?;
-        protect(dir, &prior, &mut keep)?;
-        verify_log(dir, &current, Some((self.bytes, self.seq)), latest)?;
-        verify_log(dir, &prior, None, latest)?;
+        let mut keep = BTreeMap::new();
+        protect(dir, &current, &mut keep, &mut io, sweep)?;
+        protect(dir, &prior, &mut keep, &mut io, sweep)?;
+        verify_log(
+            dir,
+            &current,
+            Some((self.bytes, self.seq)),
+            latest,
+            &mut io,
+            sweep,
+        )?;
+        verify_log(dir, &prior, None, latest, &mut io, sweep)?;
+
+        // Older active roots cannot depend on newer segments. Defer lower
+        // retired files and all blob deletion while those roots remain.
         let floor = if more {
             *roots.first().ok_or(Error::Unknown)?
         } else {
             0
         };
-        let mut old = Vec::new();
-        for seq in roots {
+        let mut plan = Removal::default();
+        for &seq in &roots {
             let m = marker(dir, seq, false, None)?;
             if regular(&marker_path(dir, seq, true))?.is_some() {
                 fail!("ambiguous retired generation")
             }
-            if regular(&dir.join(format!("{}.seg", m.stem)))?.is_none()
-                || regular(&dir.join(format!("{}.wal", m.stem)))?.is_none()
-            {
-                fail!("incomplete generation")
-            }
-            old.push(m);
+            plan.consider(dir, &m, true, &keep, pinned, &mut io)?;
         }
-        // First remove recovery visibility. No data file can be removed
-        // before publication of the two newer generations and this barrier.
-        if apply {
+        if retired {
+            for entry in fs::read_dir(dir)? {
+                let name = entry?.file_name();
+                let Some(id) = name
+                    .to_str()
+                    .and_then(|s| s.strip_prefix("gen-"))
+                    .and_then(|s| s.strip_suffix(".retired"))
+                else {
+                    continue;
+                };
+                if id.len() != 20 || !id.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let seq = id
+                    .parse::<u64>()
+                    .map_err(|_| invalid("retirement sequence"))?;
+                if seq < floor || seq >= previous {
+                    continue;
+                }
+                if regular(&marker_path(dir, seq, false))?.is_some() {
+                    fail!("generation remains active")
+                }
+                let m = marker(dir, seq, true, None)?;
+                if plan.markers.len() >= limit
+                    && !keep.contains_key(&m.stem)
+                    && !pinned.contains(&m.stem)
+                {
+                    more = true;
+                    continue;
+                }
+                plan.consider(dir, &m, false, &keep, pinned, &mut io)?;
+            }
+        }
+        // Preflight the entire batch before changing visibility.
+        // On interruption all removed pairs still have a retirement record
+        // until their unlinks have crossed a directory barrier.
+        let payloads = sweep.preflight(dir, &mut io)?;
+        if apply && (!roots.is_empty() || !plan.markers.is_empty() || !payloads.is_empty()) {
             authorize()?;
-            for m in &old {
-                fs::rename(
-                    marker_path(dir, m.seq, false),
-                    marker_path(dir, m.seq, true),
-                )?;
+            for &seq in &roots {
+                fs::rename(marker_path(dir, seq, false), marker_path(dir, seq, true))?;
             }
-            sync_dir(dir)?;
+            io.sync(dir)?;
             after_mark()?;
-        }
-        let mut count = Counts::default();
-        if !apply {
-            for m in &old {
-                count.visit(dir, m, &keep, pinned, false)?;
-            }
-        }
-        // Resume interrupted passes. A retired marker stays until both
-        // associated files have gone. Unknown or orphan names are untouched.
-        for entry in fs::read_dir(dir)? {
-            let name = entry?.file_name();
-            let Some(id) = name
-                .to_str()
-                .and_then(|s| s.strip_prefix("gen-"))
-                .and_then(|s| s.strip_suffix(".retired"))
-            else {
-                continue;
-            };
-            if id.len() != 20 || !id.bytes().all(|b| b.is_ascii_digit()) {
-                continue;
-            }
-            let seq = id
-                .parse::<u64>()
-                .map_err(|_| invalid("retirement sequence"))?;
-            if seq < floor || seq >= previous {
-                continue;
-            }
-            if regular(&marker_path(dir, seq, false))?.is_some() {
-                fail!("generation remains active")
-            }
-            let m = marker(dir, seq, true, None)?;
-            if apply {
+            for path in &plan.data {
                 authorize()?;
+                fs::remove_file(path)?;
             }
-            count.visit(dir, &m, &keep, pinned, apply)?;
+            if !plan.markers.is_empty() {
+                io.sync(dir)?;
+                for path in &plan.markers {
+                    authorize()?;
+                    fs::remove_file(path)?;
+                }
+            }
         }
-        if apply {
-            sync_dir(dir)?;
+        sweep.finish(payloads, apply, &authorize)?;
+        if apply && (!plan.markers.is_empty() || sweep.report.removed_bytes > 0) {
+            io.sync(dir)?;
         }
+        let eligible = plan.bytes + sweep.report.eligible_bytes;
         Ok(
             json!({"applied":apply,"latest":latest,"previous":previous,"more":more,
-            "retiring":old.len(),"eligible_bytes":count.bytes,"eligible_files":count.files,
-            "removed_bytes":if apply{count.bytes}else{0},
-            "pinned_bytes":count.pinned,"dependency_bytes":count.dependencies}),
+            "retiring":roots.len(),"eligible_bytes":eligible,
+            "eligible_files":plan.data.len()+plan.markers.len()+sweep.report.eligible_files as usize,
+            "removed_bytes":if apply{eligible}else{0},
+            "pinned_bytes":plan.pinned,"dependency_bytes":plan.dependencies,
+            "blobs":sweep.report,"io":io.stats,"elapsed_us":io.started.elapsed().as_micros()}),
         )
     }
 }
-
-fn empty(apply: bool) -> Value {
-    json!({"applied":apply,"more":false,"retiring":0,"eligible_bytes":0,"eligible_files":0,"removed_bytes":0,"pinned_bytes":0,"dependency_bytes":0})
+fn empty(apply: bool, sweep: &Sweep) -> Value {
+    json!({"applied":apply,"more":false,"retiring":0,"eligible_bytes":0,"eligible_files":0,"removed_bytes":0,"pinned_bytes":0,"dependency_bytes":0,"blobs":sweep.report,"io":IoStats::default()})
 }
+
 #[derive(Default)]
-struct Counts {
+struct Removal {
     bytes: u64,
-    files: u64,
     pinned: u64,
     dependencies: u64,
+    data: Vec<PathBuf>,
+    markers: Vec<PathBuf>,
 }
-impl Counts {
-    fn visit(
+impl Removal {
+    fn consider(
         &mut self,
         dir: &Path,
         m: &Marker,
-        keep: &BTreeSet<String>,
+        active: bool,
+        keep: &BTreeMap<String, String>,
         pinned: &BTreeSet<String>,
-        apply: bool,
+        io: &mut Verify,
     ) -> Result<()> {
         let seg = dir.join(format!("{}.seg", m.stem));
         let wal = dir.join(format!("{}.wal", m.stem));
         let s = regular(&seg)?;
         let w = regular(&wal)?;
+        if active && (s.is_none() || w.is_none()) {
+            fail!("incomplete generation")
+        }
         let total = m.bytes + s.unwrap_or(0) + w.unwrap_or(0);
-        if keep.contains(&m.stem) {
+        if let Some(digest) = keep.get(&m.stem) {
+            if *digest != m.digest {
+                fail!("inconsistent dependency digest")
+            }
             self.dependencies += total;
             return Ok(());
         }
@@ -355,7 +556,9 @@ impl Counts {
             return Ok(());
         }
         if s.is_some() {
-            checkpoint::checked_file(&seg, &m.digest)?;
+            io.checked_file(&seg, &m.digest, None)?;
+            io.stats.segment_checks += 1;
+            self.data.push(seg);
         }
         if w.is_some() {
             let mut magic = [0; 8];
@@ -363,19 +566,11 @@ impl Counts {
             if &magic != MAGIC {
                 fail!("invalid retired WAL")
             }
+            io.account(8);
+            self.data.push(wal);
         }
         self.bytes += total;
-        self.files += 1 + u64::from(w.is_some()) + u64::from(s.is_some());
-        if apply {
-            if w.is_some() {
-                fs::remove_file(wal)?;
-            }
-            if s.is_some() {
-                fs::remove_file(seg)?;
-            }
-            sync_dir(dir)?;
-            fs::remove_file(marker_path(dir, m.seq, true))?;
-        }
+        self.markers.push(marker_path(dir, m.seq, true));
         Ok(())
     }
 }
