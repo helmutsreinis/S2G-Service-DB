@@ -1,16 +1,17 @@
 # Native release verification
 
-Tested 18 December 2026 against the engine in [26da01e](https://github.com/helmutsreinis/S2G-Service-DB/commit/26da01ed60bfbe5a0ca07dba9c11ea0b4a694f6c). Later assertions extend coverage without changing the engine. All tests use synthetic stores.
+Tested 18 December 2026. All tests use synthetic stores. The latest pass extends the original 16 tests with four coordinator and storage fault cases, two transaction cases, two consumer and retention cases, offline compaction, and one native protocol case. Counts describe distinct passing tests on each platform. The embedded run exercises the shared tests again without the four network cases.
 
 | Check | Windows x64 | Ubuntu 24.04 x86-64 on WSL |
 | --- | --- | --- |
 | Rust 1.100.1, formatting and Clippy with warnings denied | Passed | Passed |
 | Locked npm install, TypeScript check, production bundle | Node 22.15.1, npm 11 | Node 22.22.2, npm 10 |
 | Release scripts, native server, CLI and benchmark executable | Passed | Passed |
-| Final suite including bundled console route and packaged server | 16 passed, 0 failed | 16 passed, 0 failed |
+| Final suite including bundled console route and packaged server | 26 passed, 0 failed | 26 passed, 0 failed |
+| Tests with default features disabled | 22 passed, 0 failed | 22 passed, 0 failed |
 | Embedded example with default features disabled | Passed | Passed |
 | Standalone stdio and Streamable HTTP MCP clients | Passed | Passed |
-| Browser sign-in, browse, SQL, users, sign-out | Chrome at 1340 and 390 px | Browser unverified |
+| Browser sign-in, browse, SQL, write timing, users, sign-out | Chrome at 1340 and 390 px | Browser unverified |
 | Offline init, seed, checkpoint, backup, restore, check with empty PATH | Passed | Passed |
 | Opt-in log benchmark, ignored by ordinary test runs | Ran separately | Ran separately |
 
@@ -33,8 +34,12 @@ On Linux run
 PULSE_TEST_SERVER="$PWD/target/package/pulsedb" cargo test --locked --workspace --features ui
 ```
 
+The update also checks a PC01 checkpoint built using the previous Windows release. The new server opened it and built a compacted copy. The earlier binary successfully checked that copy. Enabling consumer positions or bounded event retention is a format upgrade. Keep a backup before enabling either option.
+
 The packaged protocol regression verifies both the five-table counts and the recovered keys. Customer 1, address 401, orders 11 and 12, items 101–103 and payments 301–302 are gone. Customer 2, order 13, item 104 and shared product 42 remain. The test reads the base64 attachment via MCP before the delete and checks the full set of deletion events after termination. The retry case forces a 503, terminates the child and verifies the repeated request with the original ID, payload and a valid signature.
 
 Two further recovery tests use six writers issuing 144 distinct mutations and duplicate retries, then check every row and the committed event count after restart. Separate file-damage checks reject a corrupt external value and an invalid checkpoint. These are deliberately scoped tests. Full power loss, disk exhaustion, hostile inputs, clean-machine installation and sustained resource limits have not been qualified. There is no optional C# project to test. Docker and Compose were unavailable.
 
-See the [workload notes and raw measurements](../benchmarks/README.md) for reproduction commands and caveats.
+The coordinator tests hold the writer lock and queue jobs deterministically. They cover same-group duplicate receipts, uniqueness conflicts, splitting a group at a byte boundary, and withholding a dependent rejection if the sync outcome is unknown. The storage tests inject a partial final frame, simulate a sync failure, interrupt after successful synchronization, and interrupt either side of manifest publication. Fault injection is compiled only for unit tests. The sync simulation skips the flush after writing a complete frame. It cannot predict which bytes would survive a real device failure.
+
+See the [write experiments](../benchmarks/writes.md) and [original workload notes](../benchmarks/README.md) for reproduction commands and caveats.

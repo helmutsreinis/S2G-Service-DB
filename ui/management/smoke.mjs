@@ -44,6 +44,26 @@ try {
       .fill("select count(*) as total from retail.orders");
     await page.getByRole("button", { name: /Run SQL/ }).click();
     await page.getByRole("cell", { name: "3", exact: true }).waitFor();
+    await page.getByRole("button", { name: "Refresh", exact: true }).waitFor();
+    await page
+      .getByLabel("SQL", { exact: true })
+      .fill(`update retail.inventory set quantity=${width} where id=1`);
+    await page.getByRole("button", { name: /Run SQL/ }).click();
+    await page.getByRole("columnheader", { name: "id", exact: true }).waitFor();
+    await page.getByRole("button", { name: "Refresh", exact: true }).waitFor();
+    await page.getByRole("button", { name: "Writes", exact: true }).click();
+    await page.getByRole("meter", { name: "Disk sync" }).waitFor();
+    assert.equal(
+      await page.locator(".writes dd").first().innerText(),
+      width === 1340 ? "1" : "2",
+    );
+    assert.equal(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth > innerWidth,
+      ),
+      false,
+    );
+    await page.getByRole("button", { name: "Refresh", exact: true }).waitFor();
     await page.getByRole("button", { name: "Users", exact: true }).click();
     await page.getByRole("cell", { name: "admin", exact: true }).waitFor();
     assert.equal(

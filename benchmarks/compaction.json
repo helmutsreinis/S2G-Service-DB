@@ -1,0 +1,24 @@
+{
+  "after": {
+    "historical_blobs": 0,
+    "historical_bytes": 0,
+    "live_blobs": 1,
+    "payloads": 2,
+    "rows": 2,
+    "seq": 6,
+    "store_bytes": 91263,
+    "tables": 1
+  },
+  "before": {
+    "historical_blobs": 1,
+    "historical_bytes": 90002,
+    "live_blobs": 1,
+    "payloads": 2,
+    "rows": 2,
+    "seq": 6,
+    "store_bytes": 183649,
+    "tables": 1
+  },
+  "elapsed_us": 48526,
+  "seq": 6
+}

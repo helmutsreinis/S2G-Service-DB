@@ -3,6 +3,7 @@ use argon2::{
     Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
     password_hash::{SaltString, rand_core::OsRng},
 };
+use imbl::{OrdMap, OrdSet, Vector};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as V, json};
@@ -198,11 +199,13 @@ pub struct Foreign {
     pub target: String,
     pub action: String,
 }
-pub type Index = Map<String, Set<String>>;
+// Nodes are shared between snapshots. A write copies only its search paths,
+// including the member set of a high-fanout reverse index.
+pub type Index = OrdMap<String, OrdSet<String>>;
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Table {
     pub schema: Schema,
-    pub rows: Map<String, Arc<Row>>,
+    pub rows: OrdMap<String, Arc<Row>>,
     pub idx: Map<String, Index>,
 }
 impl Table {
@@ -259,14 +262,20 @@ impl Table {
         Ok(())
     }
     pub fn apply(&mut self, k: &str, patch: &Option<Row>) {
-        let old = self.rows.remove(k);
+        let old = self.rows.get(k);
         let new = patch.as_ref().map(|p| {
-            let mut r = old.as_deref().cloned().unwrap_or_default();
+            let mut r = old.map(|r| (**r).clone()).unwrap_or_default();
             r.extend(p.clone());
             Arc::new(r)
         });
         for (c, i) in &mut self.idx {
-            if let Some(x) = old.as_ref().and_then(|r| index_key(r, c))
+            // Skip unrelated indexes before formatting any keys.
+            if let (Some(_), Some(delta)) = (old, patch)
+                && !c.split(',').any(|col| delta.contains_key(col))
+            {
+                continue;
+            }
+            if let Some(x) = old.and_then(|r| index_key(r, c))
                 && let Some(set) = i.get_mut(&x)
             {
                 set.remove(k);
@@ -280,22 +289,26 @@ impl Table {
         }
         if let Some(r) = new {
             self.rows.insert(k.into(), r);
+        } else {
+            self.rows.remove(k);
         }
     }
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]
-    pub receipts: Map<String, V>,
+    pub streams: crate::streams::Streams,
+    #[serde(default)]
+    pub receipts: OrdMap<String, Arc<V>>,
     pub seq: u64,
     pub dbs: Set<String>,
     pub tables: Map<String, Arc<Table>>,
-    pub users: Map<String, User>,
-    pub hooks: Map<String, V>,
-    pub queue: Map<String, V>,
-    pub plans: Map<String, V>,
-    pub audit: Vec<V>,
-    pub events: Vec<Arc<V>>,
+    pub users: Arc<Map<String, User>>,
+    pub hooks: OrdMap<String, V>,
+    pub queue: OrdMap<String, Arc<V>>,
+    pub plans: OrdMap<String, V>,
+    pub audit: Vector<Arc<V>>,
+    pub events: Vector<Arc<V>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Change {
@@ -310,11 +323,13 @@ pub enum Change {
     Plan(String, V),
     Audit(V),
     Event(V),
+    Cursor(String, String),
+    Retain(u64),
 }
 impl State {
     fn memberships(&mut self) -> Result<()> {
         let raw = self.users.clone();
-        for (key, user) in &mut self.users {
+        for (key, user) in Arc::make_mut(&mut self.users) {
             user.inherited.clear();
             user.blocked.clear();
             let mut pending = user.roles.iter().collect::<Vec<_>>();
@@ -354,7 +369,7 @@ impl State {
         use Change::*;
         match c {
             Receipt(k, v) => {
-                self.receipts.insert(k.clone(), v.clone());
+                self.receipts.insert(k.clone(), Arc::new(v.clone()));
             }
             Database(d) => {
                 self.dbs.insert(d.clone());
@@ -370,23 +385,31 @@ impl State {
                 Arc::make_mut(self.tables.get_mut(t).ok_or_else(|| invalid("table"))?).apply(k, p)
             }
             Account(u, a) => {
-                self.users.insert(u.clone(), a.clone());
+                Arc::make_mut(&mut self.users).insert(u.clone(), a.clone());
                 self.memberships()?;
             }
             Hook(k, h) => {
                 self.hooks.insert(k.clone(), h.clone());
             }
             Delivery(k, d) => {
-                self.queue.insert(k.clone(), d.clone());
+                self.queue.insert(k.clone(), Arc::new(d.clone()));
             }
             Plan(k, p) => {
                 self.plans.insert(k.clone(), p.clone());
             }
             Audit(v) => {
-                self.audit.push(v.clone());
+                self.audit.push_back(Arc::new(v.clone()));
             }
             Event(v) => {
-                self.events.push(Arc::new(v.clone()));
+                self.events.push_back(Arc::new(v.clone()));
+                self.trim_events()?;
+            }
+            Cursor(k, v) => {
+                self.streams.cursors.insert(k.clone(), v.clone());
+            }
+            Retain(limit) => {
+                self.streams.limit = Some(*limit);
+                self.trim_events()?;
             }
         }
         Ok(())

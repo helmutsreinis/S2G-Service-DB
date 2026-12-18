@@ -1,9 +1,12 @@
 #![forbid(unsafe_code)]
+mod commit;
+pub use commit::CommitOptions;
 mod engine;
 mod events;
 mod model;
 mod relations;
 mod storage;
+mod streams;
 #[cfg(feature = "network")]
 pub use events::{dispatch_fixture, verify_signature};
 mod query;
@@ -23,6 +26,8 @@ pub enum Error {
     Denied,
     #[error("conflict, retry transaction")]
     Conflict,
+    #[error("change cursor expired, resynchronize before resetting")]
+    CursorExpired,
     #[error("outcome unknown, reopen before retry")]
     Unknown,
     #[error("storage or transport failure: {0}")]

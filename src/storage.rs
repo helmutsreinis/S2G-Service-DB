@@ -1,4 +1,18 @@
-use crate::{Error, Result, fail};
+use crate::{
+    Error, Result,
+    commit::{WriteStats, nanos},
+    fail,
+};
+use std::time::Instant;
+
+#[cfg(test)]
+pub(crate) enum Fault {
+    PartialFrame,
+    SyncError,
+    AfterSync,
+    BeforeManifest,
+    AfterManifest,
+}
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
@@ -16,7 +30,11 @@ pub(crate) struct Log {
     pub dir: PathBuf,
     pub seq: u64,
     pub bytes: u64,
-    poisoned: bool,
+    pub poisoned: bool,
+    pub writes: WriteStats,
+    pub buffer: Vec<u8>,
+    #[cfg(test)]
+    pub fault: Option<Fault>,
 }
 fn number(b: &[u8]) -> Result<u32> {
     Ok(u32::from_le_bytes(
@@ -58,6 +76,10 @@ impl Log {
             seq: 0,
             bytes,
             poisoned: false,
+            writes: WriteStats::default(),
+            buffer: Vec::new(),
+            #[cfg(test)]
+            fault: None,
         })
     }
     fn activate(&mut self, wal: File, seq: u64) -> Result<()> {
@@ -96,13 +118,26 @@ impl Log {
         next.sync_all()?;
         sync_dir(&self.dir)?;
         let mut manifest = tempfile::NamedTempFile::new_in(&self.dir)?;
-        write!(manifest, "PC01 {prefix} {}", digest(&body))?;
+        write!(
+            manifest,
+            "{} {prefix} {}",
+            s.manifest_version(),
+            digest(&body)
+        )?;
         manifest.as_file().sync_all()?;
         self.poisoned = true;
+        #[cfg(test)]
+        if matches!(self.fault, Some(Fault::BeforeManifest)) {
+            return Err(Error::Unknown);
+        }
         manifest
             .persist_noclobber(self.dir.join(format!("gen-{:020}.active", s.seq)))
             .map_err(|e| e.error)?;
         sync_dir(&self.dir)?;
+        #[cfg(test)]
+        if matches!(self.fault, Some(Fault::AfterManifest)) {
+            return Err(Error::Unknown);
+        }
         self.activate(next, s.seq)?;
         self.poisoned = false;
         Ok(())
@@ -131,7 +166,7 @@ impl Log {
             .read_to_string(&mut manifest)?;
         let pieces: Vec<_> = manifest.split_whitespace().collect();
         if pieces.len() != 3
-            || pieces[0] != "PC01"
+            || !matches!(pieces[0], "PC01" | "PC02")
             || !pieces[1]
                 .strip_prefix(&format!("gen-{seq:020}-"))
                 .is_some_and(|s| s.len() == 16 && s.bytes().all(|c| c.is_ascii_hexdigit()))
@@ -147,6 +182,9 @@ impl Log {
             fail!("checkpoint checksum mismatch")
         }
         let state: crate::model::State = serde_json::from_slice(&bytes)?;
+        if state.manifest_version() != pieces[0] {
+            fail!("checkpoint version mismatch")
+        }
         if state.seq != seq {
             fail!("checkpoint sequence mismatch")
         }
@@ -213,37 +251,65 @@ impl Log {
         Ok(())
     }
     pub fn commit(&mut self, changes: &impl Serialize) -> Result<u64> {
-        let frame = Self::encode(self.seq + 1, changes)?;
-        self.append(&frame, self.seq + 1)
+        let mut frame = Vec::new();
+        Self::encode_into(&mut frame, self.seq + 1, changes)?;
+        self.append(&frame, self.seq + 1)?;
+        Ok(self.seq)
     }
-    pub fn encode(seq: u64, changes: &impl Serialize) -> Result<Vec<u8>> {
-        let body = serde_json::to_vec(changes)?;
-        if body.len() > MAX {
+    // Append directly into a group buffer, restoring its last complete boundary
+    // on every encoding failure. The byte format is unchanged.
+    pub fn encode_into(frame: &mut Vec<u8>, seq: u64, changes: &impl Serialize) -> Result<()> {
+        let start = frame.len();
+        frame.resize(start + 20, 0);
+        let body = frame.len();
+        if let Err(e) = serde_json::to_writer(&mut *frame, changes) {
+            frame.truncate(start);
+            return Err(e.into());
+        }
+        let len = frame.len() - body;
+        if len > MAX {
+            frame.truncate(start);
             fail!("transaction too large")
         }
-        let mut frame = Vec::with_capacity(body.len() + 28);
-        frame.extend(b"TX01");
-        frame.extend((body.len() as u32).to_le_bytes());
-        frame.extend(seq.to_le_bytes());
-        frame.extend(crc32fast::hash(&frame).to_le_bytes());
-        frame.extend(&body);
-        frame.extend(crc32fast::hash(&body).to_le_bytes());
+        let header = &mut frame[start..body];
+        header[..4].copy_from_slice(b"TX01");
+        header[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        header[8..16].copy_from_slice(&seq.to_le_bytes());
+        let crc = crc32fast::hash(&header[..16]);
+        header[16..].copy_from_slice(&crc.to_le_bytes());
+        let crc = crc32fast::hash(&frame[body..]);
+        frame.extend(crc.to_le_bytes());
         frame.extend(b"DONE");
-        Ok(frame)
+        Ok(())
     }
-    pub fn append(&mut self, frame: &[u8], seq: u64) -> Result<u64> {
+    pub fn append(&mut self, frame: &[u8], seq: u64) -> Result<(u64, u64)> {
         if self.poisoned || self.readonly {
             return Err(Error::Unknown);
         }
         self.poisoned = true;
-        self.wal
-            .write_all(frame)
-            .and_then(|_| self.wal.sync_all())
-            .map_err(|_| Error::Unknown)?;
+        let begin = Instant::now();
+        #[cfg(test)]
+        if matches!(self.fault, Some(Fault::PartialFrame)) {
+            self.wal.write_all(&frame[..frame.len() - 1])?;
+            return Err(Error::Unknown);
+        }
+        self.wal.write_all(frame).map_err(|_| Error::Unknown)?;
+        let append = nanos(begin.elapsed());
+        #[cfg(test)]
+        if matches!(self.fault, Some(Fault::SyncError)) {
+            return Err(Error::Unknown);
+        }
+        let begin = Instant::now();
+        self.wal.sync_all().map_err(|_| Error::Unknown)?;
+        let sync = nanos(begin.elapsed());
+        #[cfg(test)]
+        if matches!(self.fault, Some(Fault::AfterSync)) {
+            return Err(Error::Unknown);
+        }
         self.seq = seq;
         self.bytes += frame.len() as u64;
         self.poisoned = false;
-        Ok(seq)
+        Ok((append, sync))
     }
 }
 #[cfg(unix)]

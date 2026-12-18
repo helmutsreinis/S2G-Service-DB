@@ -33,7 +33,39 @@ These JSON lines work in a signed-in CLI. The first three create and update a sa
 {"op":"preview","table":"retail.customers","id":1}
 ```
 
-Changes returns up to 1,000 committed key events with operation, table, key, seq and eventId. To continue, send the last eventId in the cursor field. Use after only for a complete sequence boundary. Multiple rows can share a sequence. The consumer must store its own cursor. Access is checked on every call.
+Changes returns up to 1,000 committed key events with operation, table, key, seq and eventId. To continue, send the last eventId in the cursor field. Use after only for a complete sequence boundary. Multiple rows can share a sequence. Access is checked on every call. Manual cursors and durable consumers are supported.
+
+### Consumer positions
+
+A consumer is scoped to the signed-in user and qualified table. Fetch a page, process it, then acknowledge its last event ID. The following requests show the shape. Replace the sample cursor with an eventId actually returned for this table.
+
+```json
+{"op":"changes","table":"retail.orders","consumer":"billing","limit":100}
+{"op":"ack_changes","table":"retail.orders","consumer":"billing","cursor":"2-8"}
+{"op":"consumer_status","table":"retail.orders","consumer":"billing"}
+```
+
+A repeated acknowledgement is idempotent. Moving backwards is rejected. Each account can persist up to 256 table and consumer pairs. Polling does not advance the position. Repeated polls can redeliver records, so process effects idempotently. Status counts remaining retained events for this table. It scans the remaining history. Acknowledgements require read permission and autocommit. The first acknowledgement or retention setting enables the PC02 checkpoint format. Keep a backup for use with earlier binaries.
+
+By default events are kept indefinitely. To set a store-wide count limit, an administrator must explicitly accept cursor expiration. The limit applies across all tables and can split a transaction's retained events. It does not remove pending deliveries or shrink old WAL files. A valid limit is between 1 and 10,000,000.
+
+```json
+{"op":"retain_changes","max_events":100000,"expire_slow":true}
+```
+
+If retained history no longer covers the requested position, the API reports CURSOR_EXPIRED. Restore the consumer's downstream state from a consistent source snapshot before continuing. Use changes with from_oldest set to true and no consumer, cursor or after field to inspect what remains. Only after reconciling the gap, acknowledge a valid retained event with reset set to true. A resume immediately after the last evicted event is still safe. This policy bounds logical event count only. There is no automatic resynchronization.
+
+### Write timing and tuning
+
+Open **Writes** in the administrator console or send `{"op":"write_stats"}` through the CLI. Totals cover successful autocommit groups since opening the database. Explicit transactions, catalog commands and network response time are excluded. Queue delay is per write. Row and index application, event generation and encoding are included in preparation time. The halted flag indicates a storage error requiring recovery.
+
+| Server variable | Default | Range |
+| --- | ---: | --- |
+| PULSE_GROUP_MAX | 32 | 1–128 requests |
+| PULSE_GROUP_BYTES | 4194304 | 1024–16777216 bytes |
+| PULSE_GROUP_WAIT_US | 0 | 0–5000 microseconds |
+
+Embedded callers can use Database::with_commit_options before sharing the handle. Changing the settings never disables sync. The optional wait ends when the requested number of writers has arrived or the oldest queued request has spent its requested time waiting. OS scheduling can extend the actual wait. A single oversize frame can exceed the group byte target. Use [the write experiments](../benchmarks/writes.md) to choose settings.
 
 ## Accounts and MCP
 
@@ -92,11 +124,13 @@ pulsedb check retail.db
 pulsedb checkpoint retail.db
 pulsedb backup retail.db snapshot.db
 pulsedb restore snapshot.db recovered.db
+pulsedb compact recovered.db compacted.db
+pulsedb check compacted.db
 pulsedb check recovered.db
 pulsedb serve recovered.db
 ```
 
-Check replays without repairing and verifies primary keys, foreign keys, index contents and referenced payload hashes. Backup and restore copy referenced payloads and publish a fresh snapshot, preserving password verifiers, grants and outstanding deliveries. Never run two copies with the same external receiver without accounting for duplicate deliveries. Verify the restored copy before retiring any prior directory. Retired segments and orphaned blobs are not automatically deleted.
+Check replays without repairing and verifies primary keys, foreign keys, index contents and referenced payload hashes. Backup and restore copy referenced payloads and publish a fresh snapshot, preserving password verifiers, grants and outstanding deliveries. Never run two copies with the same external receiver without accounting for duplicate deliveries. Verify the restored copy before retiring any prior directory. For offline compaction, open the source for inspection and choose a fresh sibling destination. The command copies each distinct live blob once, writes a new checkpoint, reopens it and verifies its contents. It reports elapsed time and storage counts before and after. Store bytes include generation files, the initial WAL and blob files. Historical blobs are files outside the current row set, potentially needed by earlier recovery points. Never delete them individually. The source remains intact and requires separate space until intentionally retired. Compaction retains receipts, pending deliveries, user state and retained change events.
 
 | Symptom | Action |
 | --- | --- |

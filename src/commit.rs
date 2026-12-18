@@ -1,0 +1,54 @@
+use crate::{Result, fail};
+use serde::Serialize;
+use std::time::Duration;
+
+/// Durable group commit controls. A single valid frame larger than the byte
+/// target is written alone. All configurations sync before publication.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct CommitOptions {
+    pub max_group: usize,
+    pub max_bytes: usize,
+    pub wait_us: u64,
+}
+impl Default for CommitOptions {
+    fn default() -> Self {
+        Self {
+            max_group: 32,
+            max_bytes: 4 << 20,
+            wait_us: 0,
+        }
+    }
+}
+impl CommitOptions {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if !(1..=128).contains(&self.max_group)
+            || !(1024..=16 << 20).contains(&self.max_bytes)
+            || self.wait_us > 5000
+        {
+            fail!("commit settings require group 1..128, bytes 1024..16777216 and wait 0..5000 us")
+        }
+        Ok(())
+    }
+}
+
+/// Totals for successful groups since open. Queue and preparation sum per
+/// request. Append, sync and publication are wall time per group.
+#[derive(Default, Debug, Serialize)]
+pub(crate) struct WriteStats {
+    pub groups: u64,
+    pub frames: u64,
+    pub bytes: u64,
+    pub peak_group: usize,
+    pub queue_ns: u64,
+    pub prepare_ns: u64,
+    pub apply_ns: u64,
+    pub events_ns: u64,
+    pub encode_ns: u64,
+    pub append_ns: u64,
+    pub sync_ns: u64,
+    pub publish_ns: u64,
+}
+
+pub(crate) fn nanos(duration: Duration) -> u64 {
+    duration.as_nanos().min(u64::MAX as u128) as u64
+}

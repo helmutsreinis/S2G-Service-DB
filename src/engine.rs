@@ -1,3 +1,7 @@
+#[cfg(test)]
+#[path = "faults.rs"]
+mod faults;
+use crate::commit::{CommitOptions, WriteStats, nanos};
 use crate::{Error, Result, fail, model::*, storage::*};
 use base64::Engine;
 use serde_json::{Value as V, json};
@@ -6,19 +10,51 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
 };
+use std::{
+    sync::Condvar,
+    time::{Duration, Instant},
+};
 
 use std::{collections::VecDeque, sync::mpsc};
 struct Work {
+    expires: u64,
+    queued: Instant,
     actor: String,
     db: String,
     agent: bool,
     generation: u64,
     q: V,
-    reply: mpsc::SyncSender<Result<V>>,
+    reply: mpsc::Sender<Notice>,
+}
+enum Notice {
+    Lead,
+    Done(Result<V>),
+}
+#[derive(Default)]
+struct Queue {
+    active: bool,
+    jobs: VecDeque<Work>,
+}
+
+// Only the oldest waiter needs to acquire the log. Followers whose requests
+// have already been committed can return immediately, even during another sync.
+struct Handoff<'a>(&'a Inner);
+impl Drop for Handoff<'_> {
+    fn drop(&mut self) {
+        let mut queue = self.0.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(next) = queue.jobs.front() {
+            // The blocking caller owns its receiver until completion.
+            let _ = next.reply.send(Notice::Lead);
+        } else {
+            queue.active = false;
+        }
+    }
 }
 struct Inner {
+    full: Condvar,
+    options: CommitOptions,
     readonly: bool,
-    pending: Mutex<VecDeque<Work>>,
+    pending: Mutex<Queue>,
     log: Mutex<Log>,
     current: RwLock<Arc<State>>,
     dir: PathBuf,
@@ -35,6 +71,7 @@ pub struct Session {
     agent: bool,
 }
 pub(crate) struct Txn {
+    apply_ns: u64,
     pub base: Arc<State>,
     pub s: Arc<State>,
     pub actor: String,
@@ -77,11 +114,25 @@ impl Database {
     fn wrap(log: Log, s: State) -> Self {
         Self(Arc::new(Inner {
             readonly: log.readonly,
-            pending: Mutex::new(VecDeque::new()),
+            full: Condvar::new(),
+            options: CommitOptions::default(),
+            pending: Mutex::default(),
             dir: log.dir.clone(),
             log: Mutex::new(log),
             current: RwLock::new(Arc::new(s)),
         }))
+    }
+    /// Configure an exclusively owned handle before giving sessions to clients.
+    pub fn with_commit_options(mut self, options: CommitOptions) -> Result<Self> {
+        options.validate()?;
+        Arc::get_mut(&mut self.0)
+            .ok_or_else(|| invalid("database already shared"))?
+            .options = options;
+        Ok(self)
+    }
+    pub fn write_stats(&self) -> Result<V> {
+        let log = self.0.log.lock().map_err(|_| Error::Unknown)?;
+        Ok(json!({"options":self.0.options,"writes":log.writes,"halted":log.poisoned}))
     }
     pub(crate) fn snapshot(&self) -> Arc<State> {
         self.0
@@ -111,10 +162,16 @@ impl Database {
         if tx.changes.is_empty() {
             return Ok(tx.s.seq);
         }
+        let originals = tx.changes.len();
         tx.events()?;
         let mut log = self.0.log.lock().map_err(|_| Error::Unknown)?;
+        if log.poisoned {
+            return Err(Error::Unknown);
+        }
         if tx.s.seq != log.seq {
-            return Err(Error::Conflict);
+            tx.changes.truncate(originals);
+            tx.rebase_updates(self.snapshot())?;
+            tx.events()?;
         }
         let seq = log.commit(&tx.changes)?;
         Arc::make_mut(&mut tx.s).seq = seq;
@@ -131,79 +188,181 @@ impl Database {
             s: base.clone(),
             base,
             changes: vec![],
+            apply_ns: 0,
             agent,
         }
     }
-    // Contending writers queue before taking the log lock. One caller drains
-    // each group. Every accepted request observes its predecessors in order.
+    // A caller drains the group under the same ordered lock as explicit
+    // transactions and checkpoints. Never report a result based on tentative
+    // predecessors until their sync and publication have succeeded.
     fn grouped(&self, session: &Session, q: V) -> Result<V> {
-        let (reply, rx) = mpsc::sync_channel(1);
-        {
+        let (reply, rx) = mpsc::channel();
+        let options = self.0.options;
+        let lead = {
             let mut queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
-            if queue.len() >= 128 {
+            if queue.jobs.len() >= 128 {
                 fail!("writer queue full")
             }
-            queue.push_back(Work {
+            queue.jobs.push_back(Work {
                 actor: session.actor.clone(),
                 db: session.selected.clone(),
                 agent: session.agent,
                 generation: session.generation,
+                expires: session.expires,
+                queued: Instant::now(),
                 q,
                 reply,
             });
+            if options.wait_us > 0 && queue.jobs.len() >= options.max_group {
+                self.0.full.notify_one();
+            }
+            !std::mem::replace(&mut queue.active, true)
+        };
+        if !lead {
+            match rx.recv().map_err(|_| Error::Unknown)? {
+                Notice::Done(result) => return result,
+                Notice::Lead => {}
+            }
         }
-        loop {
-            if let Ok(r) = rx.try_recv() {
-                return r;
-            }
-            let mut log = self.0.log.lock().map_err(|_| Error::Unknown)?;
-            if let Ok(r) = rx.try_recv() {
-                return r;
-            }
-            let mut state = self.snapshot();
-            let mut group = Vec::new();
-            let mut buf = Vec::new();
-            for _ in 0..32 {
-                let Some(job) = self
-                    .0
-                    .pending
-                    .lock()
-                    .map_err(|_| Error::Unknown)?
-                    .pop_front()
-                else {
-                    break;
-                };
-                match self.prepare(&job, &state) {
-                    Err(e) => {
-                        let _ = job.reply.send(Err(e));
-                    }
-                    Ok((next, frame, v)) => {
-                        buf.extend(frame);
-                        state = next;
-                        group.push((job.reply, v));
-                        if buf.len() >= 4 << 20 {
-                            break;
-                        }
-                    }
-                }
-            }
-            if !buf.is_empty() {
-                if log.append(&buf, state.seq).is_err() {
-                    for (reply, _) in group {
-                        let _ = reply.send(Err(Error::Unknown));
-                    }
-                    return Err(Error::Unknown);
-                }
-                *self.0.current.write().map_err(|_| Error::Unknown)? = state;
-            }
-            for (reply, v) in group {
-                let _ = reply.send(Ok(v));
-            }
+        let handoff = Handoff(&self.0);
+        self.drain_group()?;
+        drop(handoff);
+        match rx.recv().map_err(|_| Error::Unknown)? {
+            Notice::Done(result) => result,
+            Notice::Lead => Err(Error::Unknown),
         }
     }
-    fn prepare(&self, w: &Work, base: &Arc<State>) -> Result<(Arc<State>, Vec<u8>, V)> {
+    fn drain_group(&self) -> Result<()> {
+        let options = self.0.options;
+        let mut log = self.0.log.lock().unwrap_or_else(|e| {
+            let mut log = e.into_inner();
+            log.poisoned = true;
+            log
+        });
+        if log.poisoned {
+            for w in self
+                .0
+                .pending
+                .lock()
+                .map_err(|_| Error::Unknown)?
+                .jobs
+                .drain(..)
+            {
+                let _ = w.reply.send(Notice::Done(Err(Error::Unknown)));
+            }
+            return Err(Error::Unknown);
+        }
+        if options.wait_us > 0 && options.max_group > 1 {
+            let queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
+            if let Some(first) = queue.jobs.front() {
+                let remaining =
+                    Duration::from_micros(options.wait_us).saturating_sub(first.queued.elapsed());
+                if !remaining.is_zero() {
+                    drop(
+                        self.0
+                            .full
+                            .wait_timeout_while(queue, remaining, |q| {
+                                q.jobs.len() < options.max_group
+                            })
+                            .map_err(|_| Error::Unknown)?,
+                    );
+                }
+            }
+        }
+        let mut state = self.snapshot();
+        let start_seq = state.seq;
+        let mut replies = Vec::new();
+        let mut buf = std::mem::take(&mut log.buffer);
+        buf.clear();
+        let mut timing = WriteStats::default();
+        for _ in 0..options.max_group {
+            let Some(job) = self
+                .0
+                .pending
+                .lock()
+                .map_err(|_| Error::Unknown)?
+                .jobs
+                .pop_front()
+            else {
+                break;
+            };
+            let offset = buf.len();
+            let mut times = WriteStats {
+                queue_ns: nanos(job.queued.elapsed()),
+                ..Default::default()
+            };
+            let start = Instant::now();
+            match self.prepare(&job, &state, &mut buf, &mut times) {
+                Err(e) => replies.push((job.reply, Err(e))),
+                Ok((next, v)) => {
+                    // A frame cannot be split. Defer it to the next group and
+                    // revalidate if an explicit commit intervenes.
+                    if offset > 0 && buf.len() > options.max_bytes {
+                        buf.truncate(offset);
+                        self.0
+                            .pending
+                            .lock()
+                            .map_err(|_| Error::Unknown)?
+                            .jobs
+                            .push_front(job);
+                        break;
+                    }
+                    if buf.len() > offset {
+                        timing.queue_ns += times.queue_ns;
+                        timing.prepare_ns += nanos(start.elapsed());
+                        timing.apply_ns += times.apply_ns;
+                        timing.events_ns += times.events_ns;
+                        timing.encode_ns += times.encode_ns;
+                    }
+                    state = next;
+                    replies.push((job.reply, Ok(v)));
+                    if buf.len() >= options.max_bytes {
+                        break;
+                    }
+                }
+            }
+        }
+        if !buf.is_empty() {
+            let frames = state.seq - start_seq;
+            let Ok((append, sync)) = log.append(&buf, state.seq) else {
+                for (reply, _) in replies {
+                    let _ = reply.send(Notice::Done(Err(Error::Unknown)));
+                }
+                return Err(Error::Unknown);
+            };
+            let begin = Instant::now();
+            *self.0.current.write().map_err(|_| Error::Unknown)? = state;
+            let stats = &mut log.writes;
+            stats.publish_ns += nanos(begin.elapsed());
+            stats.groups += 1;
+            stats.frames += frames;
+            stats.bytes += buf.len() as u64;
+            stats.peak_group = stats.peak_group.max(frames as usize);
+            stats.queue_ns += timing.queue_ns;
+            stats.prepare_ns += timing.prepare_ns;
+            stats.apply_ns += timing.apply_ns;
+            stats.events_ns += timing.events_ns;
+            stats.encode_ns += timing.encode_ns;
+            stats.append_ns += append;
+            stats.sync_ns += sync;
+        }
+        if buf.capacity() <= 1 << 20 {
+            log.buffer = buf;
+        }
+        for (reply, result) in replies {
+            let _ = reply.send(Notice::Done(result));
+        }
+        Ok(())
+    }
+    fn prepare(
+        &self,
+        w: &Work,
+        base: &Arc<State>,
+        buf: &mut Vec<u8>,
+        times: &mut WriteStats,
+    ) -> Result<(Arc<State>, V)> {
         let u = base.users.get(&w.actor).ok_or(Error::Denied)?;
-        if u.generation != w.generation || !u.active {
+        if u.generation != w.generation || !u.active || now() >= w.expires {
             return Err(Error::Denied);
         }
         let mut tx = Txn {
@@ -213,6 +372,7 @@ impl Database {
             s: base.clone(),
             base: base.clone(),
             changes: Vec::new(),
+            apply_ns: 0,
             agent: w.agent,
         };
         let mut receipt = None;
@@ -231,7 +391,7 @@ impl Database {
                 if r["hash"] != hash {
                     fail!("operation id already used")
                 }
-                return Ok((base.clone(), vec![], r["response"].clone()));
+                return Ok((base.clone(), r["response"].clone()));
             }
             receipt = Some((k, hash));
         }
@@ -239,13 +399,18 @@ impl Database {
         if let Some((k, hash)) = receipt {
             tx.put(Change::Receipt(k, json!({"hash":hash,"response":v})))?;
         }
+        times.apply_ns = tx.apply_ns;
+        let begin = Instant::now();
         tx.events()?;
+        times.events_ns = nanos(begin.elapsed());
         if tx.changes.is_empty() {
-            return Ok((base.clone(), vec![], v));
+            return Ok((base.clone(), v));
         }
-        let frame = Log::encode(base.seq + 1, &tx.changes)?;
+        let begin = Instant::now();
+        Log::encode_into(buf, base.seq + 1, &tx.changes)?;
+        times.encode_ns = nanos(begin.elapsed());
         Arc::make_mut(&mut tx.s).seq = base.seq + 1;
-        Ok((tx.s, frame, v))
+        Ok((tx.s, v))
     }
     pub fn stats(&self) -> Result<V> {
         let log = self.0.log.lock().map_err(|_| Error::Unknown)?;
@@ -296,7 +461,11 @@ impl Session {
     }
     pub fn integrity(&self) -> Result<V> {
         let state = self.authorized_admin()?;
+        Self::verify_state(&state, &self.db.0.dir)
+    }
+    fn verify_state(state: &State, dir: &Path) -> Result<V> {
         let mut payloads = 0;
+        let mut checked = std::collections::BTreeSet::new();
         let mut rows = 0;
         for tab in state.tables.values() {
             let mut rebuilt = Table::new(tab.schema.clone());
@@ -321,7 +490,10 @@ impl Session {
                 }
                 for v in r.values() {
                     if v.get("$pulse").is_some() {
-                        expand(&self.db.0.dir, v)?;
+                        let id = text(v, "$pulse")?;
+                        if checked.insert(id) {
+                            expand(dir, v)?;
+                        }
                         payloads += 1;
                     }
                 }
@@ -332,15 +504,72 @@ impl Session {
                 fail!("index mismatch")
             }
         }
-        Ok(json!({"seq":state.seq,"rows":rows,"payloads":payloads,"tables":state.tables.len()}))
+        let mut bytes = 0u64;
+        let mut historical = 0u64;
+        let mut historical_bytes = 0u64;
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let blob = name.len() == 64 && name.bytes().all(|c| c.is_ascii_hexdigit());
+            if blob
+                || name == "pulse.wal"
+                || name.starts_with("gen-")
+                    && [".wal", ".seg", ".active"]
+                        .iter()
+                        .any(|suffix| name.ends_with(suffix))
+            {
+                let len = entry.metadata()?.len();
+                bytes += len;
+                if blob && !checked.contains(name.as_ref()) {
+                    historical += 1;
+                    historical_bytes += len;
+                }
+            }
+        }
+        Ok(
+            json!({"seq":state.seq,"rows":rows,"payloads":payloads,"tables":state.tables.len(),
+            "live_blobs":checked.len(),"historical_blobs":historical,"historical_bytes":historical_bytes,"store_bytes":bytes}),
+        )
+    }
+    /// Offline compaction builds a separate, verified generation. The original
+    /// directory stays intact, including every previous recovery point.
+    pub fn compact(&self, destination: &Path) -> Result<V> {
+        if !self.db.0.readonly {
+            fail!("open the source with Database::inspect for offline compaction")
+        }
+        let source = self.db.0.dir.canonicalize()?;
+        let dest = std::path::absolute(destination)?;
+        if dest
+            .parent()
+            .ok_or_else(|| invalid("missing parent"))?
+            .canonicalize()?
+            .starts_with(source)
+        {
+            fail!("choose a fresh destination outside the source directory")
+        }
+        let start = Instant::now();
+        let before = self.integrity()?;
+        let seq = self.backup(destination)?;
+        let copy = Database::inspect(destination)?;
+        let after = Self::verify_state(&copy.snapshot(), destination)?;
+        Ok(
+            json!({"seq":seq,"before":before,"after":after,"elapsed_us":start.elapsed().as_micros()}),
+        )
     }
     pub fn backup(&self, destination: &Path) -> Result<u64> {
         let state = self.authorized_admin()?;
         let mut log = Log::open(destination, true)?;
+        let mut copied = std::collections::BTreeSet::new();
         for tab in state.tables.values() {
             for r in tab.rows.values() {
                 for v in r.values() {
-                    if let Some(id) = v.get("$pulse").and_then(V::as_str) {
+                    if let Some(id) = v.get("$pulse").and_then(V::as_str)
+                        && copied.insert(id)
+                    {
                         save_blob(destination, &read_blob(&self.db.0.dir, id)?)?;
                     }
                 }
@@ -400,6 +629,7 @@ impl Session {
                     | "stats"
                     | "preview"
                     | "changes"
+                    | "consumer_status"
                     | "audit"
                     | "hooks"
                     | "deliveries"
@@ -410,14 +640,24 @@ impl Session {
         {
             fail!("read-only inspection")
         }
-        if self.tx.is_none() && matches!(op, "insert" | "update" | "patch" | "delete" | "execute") {
+        if self.tx.is_none()
+            && matches!(
+                op,
+                "insert" | "update" | "patch" | "delete" | "execute" | "ack_changes"
+            )
+        {
             return self.db.grouped(self, q);
         }
         if q.get("operation_id").is_some() {
             fail!("operation IDs require a single mutation")
         }
-        if self.tx.is_some() && matches!(op, "approve" | "execute" | "submit") {
-            fail!("approval requires autocommit")
+        if self.tx.is_some()
+            && matches!(
+                op,
+                "approve" | "execute" | "submit" | "ack_changes" | "retain_changes"
+            )
+        {
+            fail!("operation requires autocommit")
         }
         let make = || Txn {
             base: current.clone(),
@@ -427,6 +667,7 @@ impl Session {
             dir: self.db.0.dir.clone(),
             agent: self.agent,
             changes: vec![],
+            apply_ns: 0,
         };
         match op {
             "begin" => {
@@ -459,6 +700,7 @@ impl Session {
                 Ok(json!(true))
             }
             "stats" if u.admin => self.db.stats(),
+            "write_stats" if u.admin && !self.agent => self.db.write_stats(),
             _ => {
                 let open = self.tx.is_some();
                 let mut tx = self.tx.take().unwrap_or_else(make);
@@ -474,6 +716,40 @@ impl Session {
     }
 }
 impl Txn {
+    // Rebase only existing-row patches which cannot introduce a new key,
+    // uniqueness check or relationship dependency. Pointer identity detects
+    // even an intervening delete/reinsert or write which restored old values.
+    fn rebase_updates(&mut self, current: Arc<State>) -> Result<()> {
+        if !Arc::ptr_eq(&self.base.users, &current.users) {
+            return Err(Error::Conflict);
+        }
+        let mut next = current.clone();
+        for change in &self.changes {
+            let Change::Write(table, k, Some(delta)) = change else {
+                return Err(Error::Conflict);
+            };
+            let tab = current.get(table)?;
+            let original = self.base.get(table)?.rows.get(k).ok_or(Error::Conflict)?;
+            if !tab
+                .rows
+                .get(k)
+                .is_some_and(|row| Arc::ptr_eq(original, row))
+                || delta.contains_key(&tab.schema.pk)
+                || tab
+                    .schema
+                    .foreign
+                    .iter()
+                    .any(|fk| delta.contains_key(&fk.col))
+                || tab.schema.unique.iter().any(|col| delta.contains_key(col))
+            {
+                return Err(Error::Conflict);
+            }
+            Arc::make_mut(&mut next).change(change)?;
+        }
+        self.base = current;
+        self.s = next;
+        Ok(())
+    }
     pub fn user(&self) -> &User {
         &self.base.users[&self.actor]
     }
@@ -481,7 +757,11 @@ impl Txn {
         if self.changes.len() > 200000 {
             fail!("transaction limit")
         }
+        let start = matches!(c, Change::Write(..)).then(Instant::now);
         Arc::make_mut(&mut self.s).change(&c)?;
+        if let Some(start) = start {
+            self.apply_ns += nanos(start.elapsed());
+        }
         self.changes.push(c);
         Ok(())
     }
@@ -570,29 +850,7 @@ impl Txn {
                 self.write(&json!({"op":"update","table":t,"id":q["id"],"row":{(column):value}}))
             }
             "delete" | "tree" | "preview" | "submit" | "execute" | "approve" => self.cascade(q),
-            "changes" => {
-                let t = self.target(q)?;
-                self.user().check(&t, READ)?;
-                let first = if let Some(cursor) = q.get("cursor") {
-                    self.s
-                        .events
-                        .iter()
-                        .position(|e| e["table"] == t && e["eventId"] == *cursor)
-                        .ok_or_else(|| invalid("unknown cursor"))?
-                        + 1
-                } else {
-                    let from = q["after"].as_u64().unwrap_or(0);
-                    self.s
-                        .events
-                        .partition_point(|e| e["seq"].as_u64().unwrap_or(0) <= from)
-                };
-                let events = self.s.events[first..]
-                    .iter()
-                    .filter(|e| e["table"] == t)
-                    .take(1000)
-                    .collect::<Vec<_>>();
-                Ok(json!(events))
-            }
+            "changes" | "consumer_status" | "ack_changes" => self.stream(q),
             "plans" if admin && !self.agent => Ok(json!(self.s.plans)),
             "audit" if admin => Ok(json!(
                 self.s.audit.iter().rev().take(100).collect::<Vec<_>>()
@@ -634,6 +892,16 @@ impl Txn {
     fn admin(&mut self, q: &V) -> Result<V> {
         let op = text(q, "op")?;
         match op {
+            "retain_changes" => {
+                let max = q["max_events"]
+                    .as_u64()
+                    .filter(|n| (1..=10_000_000).contains(n))
+                    .ok_or_else(|| invalid("invalid event limit"))?;
+                if q["expire_slow"] != true {
+                    fail!("set expire_slow to acknowledge possible cursor expiration")
+                }
+                self.put(Change::Retain(max))?;
+            }
             "database" => {
                 let d = name(text(q, "name")?)?;
                 if self.s.dbs.contains(&d) {

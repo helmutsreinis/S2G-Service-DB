@@ -5,9 +5,9 @@ use tokio::net::TcpListener;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
-    let command = args
-        .next()
-        .ok_or("Usage: pulsedb init|seed|serve|stdio|check|checkpoint|backup|restore PATH")?;
+    let command = args.next().ok_or(
+        "Usage: pulsedb init|seed|serve|stdio|check|checkpoint|backup|restore|compact PATH",
+    )?;
     let dir = PathBuf::from(args.next().ok_or("database directory required")?);
     let password = || env::var("PULSE_PASSWORD").map_err(|_| "PULSE_PASSWORD is required");
     if command == "init" {
@@ -15,7 +15,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("Initialized");
         return Ok(());
     }
-    let db = if matches!(command.as_str(), "check" | "backup" | "restore") {
+    let db = if matches!(command.as_str(), "check" | "backup" | "restore" | "compact") {
         Database::inspect(&dir)?
     } else {
         Database::open(&dir)?
@@ -31,6 +31,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "checkpoint seq {}",
             db.login("admin", &password()?)?.checkpoint()?
         ),
+        "compact" => {
+            let dest = PathBuf::from(args.next().ok_or("supply a fresh destination")?);
+            println!("{}", db.login("admin", &password()?)?.compact(&dest)?);
+        }
         "backup" | "restore" => {
             let dest = PathBuf::from(args.next().ok_or("supply a fresh destination")?);
             let s = db.login("admin", &password()?)?;
@@ -39,6 +43,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "stdio" => http::stdio(db, &env::var("PULSE_USER")?, &password()?).await?,
         "serve" => {
+            let mut cfg = pulsedb::CommitOptions::default();
+            if let Some(v) = env::var_os("PULSE_GROUP_MAX") {
+                cfg.max_group = v.to_string_lossy().parse()?;
+            }
+            if let Some(v) = env::var_os("PULSE_GROUP_BYTES") {
+                cfg.max_bytes = v.to_string_lossy().parse()?;
+            }
+            if let Some(v) = env::var_os("PULSE_GROUP_WAIT_US") {
+                cfg.wait_us = v.to_string_lossy().parse()?;
+            }
+            let db = db.with_commit_options(cfg)?;
             let tls = net::tls(&dir)?;
             let native = TcpListener::bind((
                 "127.0.0.1",

@@ -4,6 +4,10 @@ PulseDB is a single-node Rust database prototype for relational records and JSON
 
 **Use synthetic data on an isolated development machine.** The console and MCP HTTP transport use unencrypted loopback HTTP. Files contain plaintext records and password hashes. There is no network deployment profile. The storage format is experimental. See [implementation status](IMPLEMENTATION_STATUS.md) and [operating limits](docs/architecture.md).
 
+### Write performance
+
+The [durable write experiments](benchmarks/writes.md) compare the previous release and the new shared snapshots on the same host. To inspect your own server, open **Writes** in the administrator console. It separates queue delay, row and index work, log encoding and file synchronization. [Operations](docs/operations.md) covers group settings, durable change consumers and offline compaction.
+
 ## Fastest demo
 
 Use a native Rust build environment with a C compiler and linker. On Windows x64 install the Visual Studio C++ build tools and Windows SDK. On Linux x86-64 install a C toolchain, libc development files and CA certificates. Use rustup with the pinned Rust 1.100.1 toolchain. Cargo fetches dependencies on the first run.
@@ -112,5 +116,5 @@ Stop the server with Ctrl+C after finishing active requests. It stops accepting 
 * [Release verification](docs/verification.md) records the platform checks, test counts and known gaps.
 * [Operations and APIs](docs/operations.md) covers permissions, CLI commands, MCP, the receiver, recovery, Docker and troubleshooting.
 * [Design and on-disk format](docs/architecture.md) covers isolation, authorization, relationships and crash boundaries.
-* [Measurements](benchmarks/README.md) lists the workloads and raw results. Run `target/package/pulsedb-bench 10000 200 4 5 256` for the four-client smoke run. Use backslashes on Windows.
+* [Measurements](benchmarks/README.md) lists the original workloads and raw results. [Write benchmarks](benchmarks/writes.md) cover the updated coordinator. Run `target/package/pulsedb-bench 10000 200 4 5 256` for the four-client smoke run. Use backslashes on Windows.
 * Run `cargo test --locked --test invariants`, `cargo test --locked --lib patch_restart` and `cargo test --locked --test protocol retry_survives_restart` for focused checks. Only test-created stores are deliberately damaged or terminated.

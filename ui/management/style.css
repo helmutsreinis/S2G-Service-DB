@@ -361,3 +361,60 @@ b {
     min-height: 110px;
   }
 }
+.writes {
+  max-width: 860px;
+  font-variant-numeric: tabular-nums;
+}
+.writes dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 18px;
+  padding: 18px 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+.writes dt {
+  color: var(--dim);
+  font-size: 13px;
+}
+.writes dd {
+  margin: 0;
+  font-size: 24px;
+  font-weight: 550;
+}
+.writes h3 {
+  margin: 26px 0 14px;
+}
+.stage {
+  display: grid;
+  grid-template-columns: 220px 1fr 100px;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 0;
+}
+.stage strong {
+  font-family: Consolas, monospace;
+  text-align: right;
+  color: var(--green);
+}
+.stage meter {
+  width: 100%;
+  height: 18px;
+}
+.stage meter::-webkit-meter-bar {
+  background: var(--line);
+  border: none;
+}
+.stage meter::-webkit-meter-optimum-value {
+  background: var(--green);
+}
+@media (max-width: 760px) {
+  .stage {
+    grid-template-columns: 1fr auto;
+    gap: 4px;
+  }
+  .stage meter {
+    grid-row: 2;
+    grid-column: 1 / -1;
+  }
+}

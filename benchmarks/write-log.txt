@@ -1,0 +1,7 @@
+Windows x64
+full=false ops=200 bytes=10200 ops_sec=199.2 p50_us=4769 p95_us=6940 p99_us=9687
+full=true ops=200 bytes=20492200 ops_sec=140.4 p50_us=6912 p95_us=9272 p99_us=11525
+
+Ubuntu 24.04 WSL
+full=false ops=200 bytes=10200 ops_sec=152.1 p50_us=6102 p95_us=10110 p99_us=12571
+full=true ops=200 bytes=20492200 ops_sec=101.7 p50_us=9291 p95_us=15032 p99_us=19206

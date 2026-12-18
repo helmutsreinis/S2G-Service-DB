@@ -32,7 +32,7 @@ All entry points use the same Rust engine. The embedded crate works without netw
 | `pulse.wal` | Always locked while in use. Initial log until a checkpoint is published. |
 | `gen-<sequence>-<nonce>.seg` | Immutable JSON snapshot of the catalog, users, rows, indexes, operations, approval state, changes and delivery queue. Limit 256 MiB. |
 | `gen-<sequence>-<nonce>.wal` | Continuation log starting at the checkpoint sequence plus one. |
-| `gen-<sequence>.active` | Manifest containing PC01, generation prefix and snapshot SHA-256. Highest published sequence wins. |
+| `gen-<sequence>.active` | Manifest containing PC01 or PC02, generation prefix and snapshot SHA-256. Highest published sequence wins. |
 | 64 hex digits | Serialized JSON field value addressed by SHA-256. Read with hash verification. |
 | `tail-*.bin` | Preserved incomplete final frame before normal startup truncates that tail. |
 | `server.der` | Public TLS certificate regenerated on every server start. Its key lives in memory. |
@@ -48,6 +48,8 @@ All entry points use the same Rust engine. The embedded crate works without netw
 | 20 through body end | JSON array of typed changes, including committed events and outbox work |
 | Last eight | Body CRC32 followed by DONE |
 
+PC01 remains available for stores using the original operations. Persisting a consumer position or configuring event retention opts the directory into new WAL change types and PC02 checkpoints. Earlier binaries reject the new change types and manifests. Take a verified backup before enabling these features. Downgrade by restoring that pre-upgrade backup to a different directory. The frame layout stays unchanged.
+
 The loader checks the magic, lengths, contiguous sequence, checksums and footer. Unknown magic and invalid complete frames fail closed. An incomplete final frame causes read-only inspection to fail. Writable startup saves a copy of the tail and returns to the last complete frame. Corrupt manifests or segments cause an error. There is no automatic fallback to an older generation which might omit acknowledged commits. Incompatible layouts require a new version and explicit migration. No migration utility or long-term compatibility guarantee exists yet.
 
 ## Writes and recovery
@@ -55,7 +57,7 @@ The loader checks the magic, lengths, contiguous sequence, checksums and footer.
 1. Validate names, types, permissions, foreign keys and limits. Copy modified state privately. Index changes are derived from row changes. Unchanged columns are omitted from update frames.
 2. Store large fields separately before the referencing frame. Strings over 32 KiB and containers with serialized sizes over 32 KiB use immutable blobs. Binary input is base64. A nested JSON patch rewrites the changed top-level field. Repeated content can share a blob. Rollbacks can leave unreferenced blobs.
 3. Derive one net event for each changed primary key per transaction. Evaluate active INSERT hooks against the final row. Write eligible projections and delivery metadata with the same commit.
-4. Serialize writers. A caller drains up to 32 queued autocommit mutations, stopping after the accumulated encoded bytes reach 4 MiB. The queue holds at most 128 waiting requests. Each accepted operation observes earlier candidates. Each transaction retains its own frame.
+4. Serialize writers. The oldest waiting caller leads one group. Other callers wait on individual completion channels. The coordinator passes leadership to the next queued caller after it finishes. By default a group takes up to 32 requests with a 4 MiB target and no deliberate wait. A frame crossing the target is deferred and revalidated, except that a single larger transaction can occupy a group by itself. Each accepted operation observes earlier candidates. Each transaction retains its own frame. A reusable group buffer serializes directly after the header and restores its previous boundary on error. Buffers above 1 MiB are released after a group.
 5. Append and call `sync_all` before publishing a new immutable state and replying. On write or sync failure, treat outcomes as unknown and reopen the directory before retrying. A complete unacknowledged frame may be recovered after a crash. A batch can recover a prefix of its transactions.
 6. A checkpoint holds the commit lock, syncs a new segment and log, then publishes a manifest without replacing earlier generations. The loader verifies and restores the snapshot before replaying its continuation. Old files are retained indefinitely. A backup into a new directory can omit historical generations and unreachable blobs.
 
@@ -68,11 +70,14 @@ Directory syncing is implemented on Unix. Windows uses file flushes. Tests exerc
 | Autocommit read | One published snapshot with current permissions. |
 | Explicit transaction | BEGIN captures a snapshot. Later reads see private writes. Other sessions cannot see them before commit. |
 | Concurrent autocommit mutation | Revalidated in queue order against preceding accepted changes. |
-| Explicit writer or catalog mutation | A change to the database sequence before publish returns a conflict. Retry the whole unit. Even unrelated writes can conflict. |
+| Explicit updates on existing rows | After an intervening commit, reapply patches under the log lock only if every target still has its original row identity and the accounts have not changed. Recompute the net events at the new sequence. The transaction keeps its original read snapshot until commit. |
+| Other explicit writes and catalog changes | Inserting, deleting, changing a primary, unique or foreign key, or modifying metadata retains the whole-database sequence check. A conflict requires retrying the entire transaction. |
 | Disconnect or rollback | Private state is discarded. On any statement failure issue ROLLBACK and start over. An execution error can abort the transaction. |
 | Unknown client outcome | Reconnect and verify. Use a stable operation ID on a structured single mutation when retrying. |
 
-The primary structures are resident ordered maps with shared snapshots. A table mutation may copy its key and index maps. There is no bounded buffer pool, distributed consensus or replication. Receipts, audit entries, events, deliveries and old generations have no retention service. This limits dataset size and sustained write rates.
+Row keys, secondary index buckets, reverse memberships and historical records use structurally shared collections. Updating one row copies changed tree paths. Indexes on unaffected columns are skipped. The catalog and row metadata remain memory-resident. Snapshot sharing reduces copying but a long reader can pin old values. There is no bounded buffer pool, distributed consensus or replication. An optional limit bounds retained change events. Receipts, audit entries, deliveries and old generations still need retention policies.
+
+The engine does not detect every read/write dependency. Transactions making decisions from the same snapshot and updating different rows can exhibit write skew. Cross-row invariants need explicit constraints. A stale patch cannot overwrite a row that was updated and then restored, because its shared identity changed. The rebase path relies on immutable table definitions. Adding schema alterations will require catalog version checks.
 
 The bootstrap administrator can manage users, policies, plans and delivery rules. Other identities start with no grants. Direct and nested role grants are combined across database and object scopes. Any applicable DENY masks corresponding rights. Roles cannot log in. Cycles are rejected. Password changes and account disabling invalidate existing sessions. Changed grants are checked on subsequent requests and can invalidate an open transaction. Sessions expire after an hour. Password verifiers use salted Argon2id. Audit capture is partial.
 

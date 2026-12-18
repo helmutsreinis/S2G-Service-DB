@@ -54,7 +54,7 @@ pub async fn dispatch_fixture(
                                 .is_some_and(|u| u.active && u.admin)
                     })
             })
-            .map(|(id, d)| (id.clone(), d.clone()));
+            .map(|(id, d)| (id.clone(), (**d).clone()));
         drop(s);
         let Some((id, mut d)) = next else {
             tokio::time::sleep(Duration::from_millis(40)).await;
@@ -184,17 +184,21 @@ impl Txn {
                 continue;
             }
             let Some(row) = new else { continue };
-            for (n, h) in self.s.hooks.clone() {
+            let hooks = self.s.hooks.clone();
+            let mut filtered = Row::new();
+            for (n, h) in &hooks {
                 if h["enabled"] != true || h["table"] != t {
                     continue;
                 }
-                let mut filtered = Row::new();
-                for col in ["name", "purchaseprice"] {
-                    if let Some(v) = row.get(col) {
+                for (col, predicate) in [("name", "contains"), ("purchaseprice", "below")] {
+                    if !h[predicate].is_null()
+                        && !filtered.contains_key(col)
+                        && let Some(v) = row.get(col)
+                    {
                         filtered.insert(col.into(), expand(&self.dir, v)?);
                     }
                 }
-                if !matches(&h, &filtered) {
+                if !matches(h, &filtered) {
                     continue;
                 }
                 let delivery = format!("{n}-{id}");

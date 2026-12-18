@@ -8,6 +8,7 @@ const pages = [
   "Webhooks",
   "Deliveries",
   "Activity",
+  "Writes",
   "MCP",
 ];
 const ops: Record<string, string> = {
@@ -16,6 +17,7 @@ const ops: Record<string, string> = {
   Webhooks: "hooks",
   Deliveries: "deliveries",
   Activity: "audit",
+  Writes: "write_stats",
   MCP: "list",
 };
 const Brand = () => (
@@ -26,6 +28,83 @@ const Brand = () => (
     PulseDB
   </h1>
 );
+function WriteReport({ report }: { report: Data }) {
+  const { options, writes: w, halted } = report;
+  const avg = (n: number, count: number) =>
+    count
+      ? (n / count).toLocaleString(undefined, { maximumFractionDigits: 2 })
+      : "—";
+  const stages: [string, number][] = [
+    [
+      "Validation and other preparation",
+      Math.max(0, w.prepare_ns - w.apply_ns - w.events_ns - w.encode_ns),
+    ],
+    ["Rows and indexes", w.apply_ns],
+    ["Events and outbox", w.events_ns],
+    ["WAL encoding", w.encode_ns],
+    ["File append", w.append_ns],
+    ["Disk sync", w.sync_ns],
+    ["Snapshot publication", w.publish_ns],
+  ];
+  const total = stages.reduce((sum, [, ns]) => sum + ns, 0);
+  return (
+    <div className="writes">
+      {halted && (
+        <p role="alert">
+          Writes halted. Reopen the store and verify uncertain commits before
+          retrying.
+        </p>
+      )}
+      <p>
+        Successful autocommit groups since startup. Refresh to sample again.
+      </p>
+      <dl>
+        <div>
+          <dt>Committed writes</dt>
+          <dd>{w.frames.toLocaleString()}</dd>
+        </div>
+        <div>
+          <dt>Disk syncs</dt>
+          <dd>{w.groups.toLocaleString()}</dd>
+        </div>
+        <div>
+          <dt>Writes per sync</dt>
+          <dd>{avg(w.frames, w.groups)}</dd>
+        </div>
+        <div>
+          <dt>Mean queue delay</dt>
+          <dd>{avg(w.queue_ns / 1e6, w.frames)} ms</dd>
+        </div>
+      </dl>
+      <h3>Time per group</h3>
+      {w.groups ? (
+        stages.map(([label, ns]) => (
+          <div className="stage" key={label}>
+            <span>{label}</span>
+            <meter aria-label={label} min={0} max={total || 1} value={ns} />
+            <strong>{avg(ns / 1000, w.groups)} µs</strong>
+          </div>
+        ))
+      ) : (
+        <p>Run a single-row write to start collecting timings.</p>
+      )}
+      <p>
+        The bars show each stage’s share of measured processing time. Queue
+        delay is measured separately for each committed write.
+      </p>
+      <h3>Group settings</h3>
+      <p>
+        Up to {options.max_group} requests ·{" "}
+        {options.max_bytes.toLocaleString()} byte target · {options.wait_us} µs
+        maximum collection wait
+      </p>
+      <p>
+        Largest observed group · {w.peak_group} writes. WAL growth ·{" "}
+        {w.bytes.toLocaleString()} bytes.
+      </p>
+    </div>
+  );
+}
 function Grid({ value }: { value: any }) {
   const rows = Array.isArray(value) ? value : [value];
   if (!rows.length) return <p>No rows returned</p>;
@@ -396,7 +475,9 @@ function App() {
               </>
             )}
             {err && <p role="alert">{err}</p>}
-            {result !== null &&
+            {page === "Writes" && result && <WriteReport report={result} />}
+            {page !== "Writes" &&
+              result !== null &&
               (["Webhooks", "Approvals", "Deliveries"].includes(page) ? (
                 entries.length === 0 ? (
                   <p>No entries</p>

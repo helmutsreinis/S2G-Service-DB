@@ -14,7 +14,7 @@ for %%f in (README.md IMPLEMENTATION_STATUS.md) do copy /y %%f target\package\ >
 if not exist target\package\docs mkdir target\package\docs
 if not exist target\package\benchmarks mkdir target\package\benchmarks
 copy /y docs\*.md target\package\docs\ >nul || exit /b 1
-for %%f in (benchmarks\*.md benchmarks\*.jsonl benchmarks\*.txt) do copy /y %%f target\package\benchmarks\ >nul || exit /b 1
+for %%f in (benchmarks\*.md benchmarks\compaction.json benchmarks\*.jsonl benchmarks\*.txt) do copy /y %%f target\package\benchmarks\ >nul || exit /b 1
 set "PULSE_TEST_SERVER=%CD%\target\package\pulsedb.exe"
 cargo test --locked --features ui --test protocol || exit /b 1
 echo Ready in target\package

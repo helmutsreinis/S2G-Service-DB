@@ -457,3 +457,62 @@ async fn retry_survives_restart() -> R<()> {
     assert_eq!(Database::open(&dir)?.stats()?["pending"], 0);
     Ok(())
 }
+#[tokio::test]
+async fn wire_reports_writes_and_expired_consumers() -> R<()> {
+    provider();
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("store");
+    fixture(&dir)?;
+    let mut child = server()
+        .arg("serve")
+        .arg(&dir)
+        .env("PULSE_GROUP_MAX", "8")
+        .env("PULSE_GROUP_BYTES", "65536")
+        .env("PULSE_GROUP_WAIT_US", "0")
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let line = timeout(
+        Duration::from_secs(30),
+        BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .next_line(),
+    )
+    .await??
+    .ok_or("no readiness")?;
+    let ready: V = serde_json::from_str(&line)?;
+    let addr = ready["native"].as_str().unwrap().parse()?;
+    let cert = std::fs::read(dir.join("server.der"))?;
+    let mut admin = Client::connect(addr, cert.clone(), "admin", PW).await?;
+    let mut reader = Client::connect(addr, cert, "reader", PW).await?;
+    let stats = json!({"op":"write_stats"});
+    assert!(matches!(
+        reader.run(stats.clone()).await,
+        Err(pulsedb::Error::Denied)
+    ));
+    let poll = json!({"op":"changes","table":"retail.products","consumer":"catalog"});
+    let first = reader.run(poll.clone()).await?;
+    let event = &first[0]["eventId"];
+    reader.run(json!({"op":"ack_changes","table":"retail.products","consumer":"catalog","cursor":event})).await?;
+    admin
+        .run(json!({"op":"retain_changes","max_events":1,"expire_slow":true}))
+        .await?;
+    for id in 50..53 {
+        reader
+            .run(json!({"op":"insert","table":"retail.products","row":{"id":id}}))
+            .await?;
+    }
+    assert!(matches!(
+        reader.run(poll).await,
+        Err(pulsedb::Error::CursorExpired)
+    ));
+    let profile = admin.run(stats).await?;
+    assert_eq!(profile["options"]["max_group"], 8);
+    assert_eq!(profile["writes"]["frames"], 4);
+    assert_eq!(profile["writes"]["groups"], 4);
+    assert_eq!(profile["halted"], false);
+    child.kill().await?;
+    let db = Database::inspect(&dir)?;
+    assert_eq!(db.stats()?["events"], 1);
+    Ok(())
+}

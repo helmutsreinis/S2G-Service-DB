@@ -1,5 +1,7 @@
 # Measurements
 
+See the [durable write experiments](writes.md) for the latest comparison, commit stage timings, grouping trials and new benchmark arguments. The measurements below describe the first release.
+
 These are short synthetic smoke runs, not capacity estimates. The development host ran Windows x64 build 26300 on an AMD Ryzen 5 3600 with six cores, twelve hardware threads and about 32 GiB of RAM. Both client and server used the same host. Rust 1.100.1, optimized release binaries, temporary local files, sync before reply and loopback TLS were used. The Ubuntu 24.04 WSL run shares this hardware. Disk caches were not flushed between tests.
 
 ## Windows native protocol
