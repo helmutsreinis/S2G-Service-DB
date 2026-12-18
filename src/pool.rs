@@ -9,7 +9,7 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Condvar, Mutex, OnceLock, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
 };
@@ -128,21 +128,86 @@ pub(crate) struct Pool {
     spilled: AtomicU64,
     reads: AtomicU64,
     spill_reads: AtomicU64,
+    pub run_dir: OnceLock<std::path::PathBuf>,
     builds: BuildStats,
+}
+
+// Charge a whole sorter including its merge, never individual allocations.
+// Acquiring more memory while holding a partial reservation could deadlock.
+const SORTERS: usize = 2;
+#[derive(Default)]
+struct Admission {
+    free: Vec<crate::pages::Batch>,
+    active: usize,
+    peak: usize,
+    waiting: usize,
+    waits: u64,
+    next: u64,
+    serving: u64,
 }
 
 #[derive(Default)]
 struct BuildStats {
+    gate: Mutex<Admission>,
+    available: Condvar,
+    hits: AtomicU64,
+    rebuilds: AtomicU64,
+    logical: AtomicU64,
     live: AtomicU64,
     peak: AtomicU64,
     written: AtomicU64,
+    reclaimed: AtomicU64,
     runs: AtomicU64,
     merges: AtomicU64,
 }
 
+pub(crate) struct SortPermit<'a> {
+    stats: &'a BuildStats,
+    pub batch: crate::pages::Batch,
+}
+impl Drop for SortPermit<'_> {
+    fn drop(&mut self) {
+        let mut g = self.stats.gate.lock().unwrap_or_else(|e| e.into_inner());
+        g.active -= 1;
+        // Move storage between workers instead of retaining a large heap
+        // allocation in every caller's thread-local allocator.
+        if g.waiting > g.free.len() {
+            self.batch.clear();
+            g.free.push(std::mem::take(&mut self.batch));
+        }
+        drop(g);
+        self.stats.available.notify_all();
+    }
+}
+
 pub(crate) struct IndexScratch {
     pool: Arc<Pool>,
-    bytes: u64,
+    pub bytes: u64,
+}
+impl IndexScratch {
+    pub fn grow(&mut self, n: u64) {
+        let b = &self.pool.builds;
+        self.bytes += n;
+        let live = b.live.fetch_add(n, Relaxed) + n;
+        b.peak.fetch_max(live, Relaxed);
+        b.written.fetch_add(n, Relaxed);
+    }
+    pub fn trim(&mut self, end: u64) {
+        let b = &self.pool.builds;
+        let n = self.bytes - end;
+        self.bytes = end;
+        b.live.fetch_sub(n, Relaxed);
+        b.reclaimed.fetch_add(n, Relaxed);
+    }
+    pub fn complete(&self, logical: u64, merge: bool) {
+        let b = &self.pool.builds;
+        b.logical.fetch_add(logical, Relaxed);
+        if merge {
+            b.merges.fetch_add(1, Relaxed);
+        } else {
+            b.runs.fetch_add(1, Relaxed);
+        }
+    }
 }
 impl Drop for IndexScratch {
     fn drop(&mut self) {
@@ -150,15 +215,39 @@ impl Drop for IndexScratch {
     }
 }
 impl Pool {
-    pub fn index_scratch(self: &Arc<Self>, bytes: u64, merge: bool) -> IndexScratch {
+    pub fn sorter(&self) -> Result<SortPermit<'_>> {
+        let b = &self.builds;
+        let mut gate = b.gate.lock().map_err(|_| Error::Unknown)?;
+        let ticket = gate.next;
+        gate.next += 1;
+        if gate.active == SORTERS || gate.serving != ticket {
+            gate.waits += 1;
+            gate.waiting += 1;
+            while gate.active == SORTERS || gate.serving != ticket {
+                gate = b.available.wait(gate).map_err(|_| Error::Unknown)?;
+            }
+            gate.waiting -= 1;
+        }
+        gate.serving += 1;
+        gate.active += 1;
+        gate.peak = gate.peak.max(gate.active);
+        if gate.active < SORTERS && gate.waiting > 0 {
+            b.available.notify_all();
+        }
+        Ok(SortPermit {
+            stats: b,
+            batch: gate.free.pop().unwrap_or_default(),
+        })
+    }
+    pub fn rebuild(&self) {
+        self.builds.rebuilds.fetch_add(1, Relaxed);
+    }
+    pub fn index_scratch(self: &Arc<Self>, bytes: u64) -> IndexScratch {
         let b = &self.builds;
         let live = b.live.fetch_add(bytes, Relaxed) + bytes;
         b.peak.fetch_max(live, Relaxed);
-        b.written.fetch_add(bytes, Relaxed);
-        if merge {
-            b.merges.fetch_add(1, Relaxed);
-        } else {
-            b.runs.fetch_add(1, Relaxed);
+        if bytes != 0 {
+            b.hits.fetch_add(1, Relaxed);
         }
         IndexScratch {
             pool: self.clone(),
@@ -203,11 +292,17 @@ impl Pool {
         let cache = self.cache.lock().map_err(|_| Error::Unknown)?;
         let (r, i) = (&cache.rows, &cache.indexes);
         let b = &self.builds;
+        let g = b.gate.lock().map_err(|_| Error::Unknown)?;
         Ok(
             json!({"options": self.options, "cached_bytes":r.bytes+i.bytes, "blocks":r.blocks.len()+i.blocks.len(),
           "hits":r.hits+i.hits,"misses":r.misses+i.misses,"evictions":r.evictions+i.evictions,
           "row_cache":r.stats(),"index_cache":i.stats(),
           "index_build":{"runs":b.runs.load(Relaxed),"merges":b.merges.load(Relaxed),
+              "max_active":SORTERS,"active":g.active,"peak_active":g.peak,
+              "waiting":g.waiting,"waits":g.waits,
+              "reused":b.hits.load(Relaxed),"rebuilt":b.rebuilds.load(Relaxed),
+              "logical_bytes":b.logical.load(Relaxed),
+              "trimmed_bytes":b.reclaimed.load(Relaxed),
               "scratch_bytes":b.live.load(Relaxed),"peak_scratch_bytes":b.peak.load(Relaxed),
               "written_bytes":b.written.load(Relaxed)},
           "page_read_bytes":self.reads.load(Relaxed),"dirty_bytes":self.dirty.load(Relaxed),

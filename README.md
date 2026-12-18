@@ -4,11 +4,17 @@ PulseDB is a single-node Rust database prototype for relational records and JSON
 
 **Use synthetic data on an isolated development machine.** The console and MCP HTTP transport use unencrypted loopback HTTP. Files contain plaintext records and password hashes. There is no network deployment profile. The storage format is experimental. See [implementation status](IMPLEMENTATION_STATUS.md) and [operating limits](docs/architecture.md).
 
-### Indexed reads and index creation
+### Index creation and recovery
+
+PulseDB admits two active sorts per store. They can reuse memory between waiting requests and release consumed portions of temporary files during a merge. A large committed index keeps its verified final run until the next checkpoint. A missing or damaged run at startup triggers a rebuild from the logged definition. The WAL and checkpoint formats remain unchanged.
+
+On 65,536 repetitive wide keys, median peak temporary space fell from 67.75 to 2.08 MiB and pre-checkpoint reopen time fell from 364 to 47 ms. With less compressible keys, peak temporary space fell 45% and creation took 30% longer. Eight simultaneous requests used 37% less additional resident memory and finished 7% later. See [measurements and reproduction commands](benchmarks/runs.md).
+
+Keep free space in the store and the OS temporary directory. The [operating guide](docs/operations.md#row-memory-and-temporary-space) explains the counters on **Writes**, the reserved cache names and when to checkpoint.
+
+### Indexed reads
 
 PulseDB can return fields directly from a secondary index and use a primary or secondary index for equality joins. Use `EXPLAIN SELECT` to see `covering` and `join_access`. In [the indexed-read trials](benchmarks/lookups.md), 4,096 ID lookups took 30 ms at the median, down from 199 ms. Lookups that also fetched a row column took 108 ms, down from 209 ms.
-
-Large `CREATE INDEX` operations sort in batches and merge temporary files. With 65,536 wide keys, resident memory after creation fell from 78.75 to 6.75 MiB. The build took 45% longer. Allow space in the OS temporary directory and checkpoint after creating a large index. The [operating guide](docs/operations.md#row-memory-and-temporary-space) explains cache and scratch counters.
 
 ### Checkpoints and memory
 
@@ -16,7 +22,7 @@ Rows and secondary indexes share a bounded page cache. In the [earlier Linux ind
 
 Open **Writes** to create a checkpoint and inspect page reuse, index size in entries, cache use, scratch space, snapshots and history limits. Recent row bodies can spill. The directory, pending keys, merge buffers and retained metadata still require memory. Set [history limits](docs/operations.md#history-limits-and-safe-retries) only after upgrading retry clients. [Operating limits](docs/operations.md#row-memory-and-temporary-space) explain import and temporary storage budgets.
 
-**Format upgrade** — New checkpoints, backups and compacted copies use PC04. This release reads PC01 through PC03. Older binaries reject PC04. Keep a verified pre-upgrade backup and use a fresh destination for migration. An incremental checkpoint can reference earlier segments. Never remove individual files from a live store.
+**Format upgrade** — New checkpoints, backups and compacted copies use PC04. This release reads PC01 through PC03. Binaries predating PC04 reject that format. Keep a verified pre-upgrade backup and use a fresh destination for migration. An incremental checkpoint can reference earlier segments. Never remove individual files from a live store.
 
 ### Write performance
 

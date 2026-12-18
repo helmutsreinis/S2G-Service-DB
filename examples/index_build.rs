@@ -10,7 +10,18 @@ const OPTIONS: PageOptions = PageOptions {
     dirty_bytes: 4 << 20,
 };
 const BASE: usize = 1_000_000;
-fn sku(n: usize, width: usize) -> String {
+fn sku(n: usize, width: usize, varied: bool) -> String {
+    if varied {
+        let mut x = n as u64 + 23456;
+        let mut s = format!("{:07}", n * 7919 % 1_000_003);
+        for _ in 7..width {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            s.push((b'A' + (x % 26) as u8) as char);
+        }
+        return s;
+    }
     // A permutation of seven-digit IDs puts entries out of row order.
     format!("{:07}{}", n * 7919 % 1_000_003, "s".repeat(width - 7))
 }
@@ -31,8 +42,94 @@ fn peak() -> Option<u64> {
     proc_number("/proc/self/status", "VmHWM:")
 }
 
-fn bench(path: &Path, rows: usize, width: usize, pw: &str) -> Result<()> {
+// Start private builds on the same committed snapshot, verify their results,
+// then roll them all back. Hold the finished indexes until every worker returns.
+fn pressure(
+    db: Database,
+    pw: &str,
+    rows: usize,
+    width: usize,
+    varied: bool,
+    clients: usize,
+) -> Result<()> {
+    use std::{sync::Barrier, thread, time::Duration};
+    let mut sessions = Vec::new();
+    for _ in 0..clients {
+        let mut s = db.login("admin", pw)?;
+        s.sql("begin", V::Null)?;
+        sessions.push(s);
+    }
+    let barrier = Barrier::new(clients + 1);
+    let (mut samples, mut high) = (0, 0);
+    let (mut results, elapsed, before) = thread::scope(|scope| {
+        let jobs = sessions
+            .into_iter()
+            .map(|mut s| {
+                let start = &barrier;
+                scope.spawn(move || {
+                    start.wait();
+                    let now = Instant::now();
+                    s.sql("create index ix on d.items(sku)", V::Null).unwrap();
+                    let us = now.elapsed().as_micros();
+                    assert_eq!(
+                        s.sql(
+                            "select id from d.items where sku=@v",
+                            json!({"v":sku(3,width,varied)})
+                        )
+                        .unwrap(),
+                        json!([{"id":BASE+3}])
+                    );
+                    (s, us)
+                })
+            })
+            .collect::<Vec<_>>();
+        let before = rss();
+        let start = Instant::now();
+        barrier.wait();
+        while jobs.iter().any(|j| !j.is_finished()) {
+            if let Some(kib) = rss() {
+                high = high.max(kib);
+                samples += 1;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        let elapsed = start.elapsed().as_micros();
+        (
+            jobs.into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>(),
+            elapsed,
+            before,
+        )
+    });
+    let stats = db.page_stats()?;
+    let times = results.iter().map(|(_, us)| *us).collect::<Vec<_>>();
+    for (s, _) in &mut results {
+        s.sql("rollback", V::Null)?;
+    }
+    assert_eq!(db.page_stats()?["index_build"]["scratch_bytes"], 0);
+    assert_eq!(stats["index_memberships"], 0);
+    println!(
+        "{}",
+        json!({"clients":clients,"rows":rows,"width":width,"varied":varied,"rss_before_kib":before,
+        "max_sample_kib":(samples>0).then_some(high),"samples":samples,"build_us":times,
+        "wall_us":elapsed,"pages":stats,"rolled_back":clients})
+    );
+    Ok(())
+}
+
+fn bench(
+    path: &Path,
+    rows: usize,
+    width: usize,
+    pw: &str,
+    varied: bool,
+    clients: usize,
+) -> Result<()> {
     let db = Database::open_with_pages(path, OPTIONS)?;
+    if clients > 0 {
+        return pressure(db, pw, rows, width, varied, clients);
+    }
     let mut s = db.login("admin", pw)?;
     let before = rss();
     let start = Instant::now();
@@ -42,7 +139,7 @@ fn bench(path: &Path, rows: usize, width: usize, pw: &str) -> Result<()> {
     assert_eq!(
         s.sql(
             "select id from d.items where sku=@v",
-            json!({"v":sku(3,width)})
+            json!({"v":sku(3,width,varied)})
         )?,
         json!([{"id":BASE+3}])
     );
@@ -51,11 +148,12 @@ fn bench(path: &Path, rows: usize, width: usize, pw: &str) -> Result<()> {
     let start = Instant::now();
     let db = Database::open_with_pages(path, OPTIONS)?;
     let replay_us = start.elapsed().as_micros();
+    let replay_pages = db.page_stats()?;
     let mut s = db.login("admin", pw)?;
     assert_eq!(
         s.sql(
             "select id from d.items where sku=@v",
-            json!({"v":sku(4,width)})
+            json!({"v":sku(4,width,varied)})
         )?,
         json!([{"id":BASE+4}])
     );
@@ -70,12 +168,12 @@ fn bench(path: &Path, rows: usize, width: usize, pw: &str) -> Result<()> {
         let db = Database::inspect_with_pages(path, OPTIONS)?;
         let mut s = db.login("admin", pw)?;
         let sql = format!("select {select} from d.items where sku=@v");
-        let explain = s.sql(&format!("explain {sql}"), json!({"v":sku(0,width)}))?;
+        let explain = s.sql(&format!("explain {sql}"), json!({"v":sku(0,width,varied)}))?;
         assert_eq!(explain["access"], "sku");
         let mut nanos = Vec::new();
         for n in 0..4096 {
             let k = (n * 3571) % if skew && n % 10 != 0 { 128 } else { rows };
-            let params = json!({"v":sku(k,width)});
+            let params = json!({"v":sku(k,width,varied)});
             let start = Instant::now();
             let got = s.sql(&sql, params)?;
             nanos.push(start.elapsed().as_nanos());
@@ -96,7 +194,7 @@ fn bench(path: &Path, rows: usize, width: usize, pw: &str) -> Result<()> {
     println!(
         "{}",
         json!({"rows":rows,"width":width,"limit_bytes":proc_number("/proc/self/limits","Max address space"),
-        "built":built,"replay_us":replay_us,"cp_us":cp_us,"checkpoint":cp,"queries":queries,"verified":rows,"peak_kib":peak()})
+        "varied":varied,"built":built,"replay_pages":replay_pages,"replay_us":replay_us,"cp_us":cp_us,"checkpoint":cp,"queries":queries,"verified":rows,"peak_kib":peak()})
     );
     Ok(())
 }
@@ -114,8 +212,26 @@ fn main() -> Result<()> {
         .transpose()?
         .unwrap_or(16);
     assert!((1024..=300000).contains(&rows) && (8..=1024).contains(&width));
+    let clients = args
+        .next()
+        .map(|n| n.to_string_lossy().parse::<usize>())
+        .transpose()?
+        .unwrap_or(0);
+    let varied = match args.next().as_deref().and_then(|v| v.to_str()) {
+        None | Some("repeat") => false,
+        Some("varied") => true,
+        _ => return Err("use repeat or varied".into()),
+    };
+    assert!(clients <= 16);
     if let Some(path) = args.next() {
-        return bench(Path::new(&path), rows, width, &env::var("BENCH_SECRET")?);
+        return bench(
+            Path::new(&path),
+            rows,
+            width,
+            &env::var("BENCH_SECRET")?,
+            varied,
+            clients,
+        );
     }
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("store");
@@ -133,7 +249,7 @@ fn main() -> Result<()> {
         if n % 256 == 0 {
             s.sql("begin", V::Null)?;
         }
-        s.run(json!({"op":"insert","table":"d.items","row":{"id":BASE+n,"sku":sku(n,width),"tag":n%16,"body":body}}))?;
+        s.run(json!({"op":"insert","table":"d.items","row":{"id":BASE+n,"sku":sku(n,width,varied),"tag":n%16,"body":body}}))?;
         if n % 256 == 255 || n + 1 == rows {
             s.sql("commit", V::Null)?;
         }
@@ -146,6 +262,8 @@ fn main() -> Result<()> {
     let status = Command::new(env::current_exe()?)
         .arg(rows.to_string())
         .arg(width.to_string())
+        .arg(clients.to_string())
+        .arg(if varied { "varied" } else { "repeat" })
         .arg(&path)
         .env("BENCH_SECRET", pw)
         .status()?;

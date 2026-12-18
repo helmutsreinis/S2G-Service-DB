@@ -47,6 +47,54 @@ fn unknown_outcome_requires_reopen_and_safe_retry() -> Result<()> {
 }
 
 #[test]
+fn checkpoint_retires_only_indexes_in_its_snapshot() -> Result<()> {
+    let (dir, db, mut s) = store(Default::default())?;
+    s.sql("begin", V::Null)?;
+    for id in 0..16 {
+        s.run(json!({"op":"insert","table":"test.items",
+            "row":{"id":id,"label":format!("n{id}"),"body":"s".repeat(8192)}}))?;
+    }
+    s.sql("commit", V::Null)?;
+    s.sql("create index ix on test.items(body)", V::Null)?;
+    let mut writer = db.login("admin", PW)?;
+    s.checkpoint_inner(
+        || {
+            writer.sql("create index iy on test.items(body,label)", V::Null)?;
+            Ok(())
+        },
+        || Ok(()),
+    )?;
+    let path = dir.path().join("store");
+    drop(writer);
+    drop(s);
+    drop(db);
+    let db = Database::open(&path)?;
+    let mut s = db.login("admin", PW)?;
+    assert_eq!(db.page_stats()?["index_build"]["reused"], 1);
+    assert_eq!(db.page_stats()?["index_build"]["rebuilt"], 0);
+    assert_eq!(s.integrity()?["rows"], 16);
+    assert_eq!(
+        s.sql(
+            "select id from test.items where body=@b and label='n7'",
+            json!({"b":"s".repeat(8192)})
+        )?,
+        json!([{"id":7}])
+    );
+    db.0.log.lock().unwrap().fault = Some(Fault::AfterSync);
+    assert!(matches!(
+        s.sql("create index iz on test.items(body,id)", V::Null),
+        Err(Error::Unknown)
+    ));
+    drop(s);
+    drop(db);
+    let db = Database::open(&path)?;
+    assert_eq!(db.page_stats()?["index_build"]["reused"], 1);
+    assert_eq!(db.page_stats()?["index_build"]["rebuilt"], 1);
+    assert_eq!(db.page_stats()?["index_memberships"], 64);
+    assert_eq!(db.login("admin", PW)?.integrity()?["rows"], 16);
+    Ok(())
+}
+#[test]
 fn checkpoint_carries_commits_from_both_logs() -> Result<()> {
     let (dir, db, admin) = store(Default::default())?;
     let mut writer = db.login("admin", PW)?;

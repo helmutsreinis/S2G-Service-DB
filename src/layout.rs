@@ -310,43 +310,6 @@ impl<W: Write> Builder<'_, W> {
     }
 }
 
-// Use the same checked, sorted page representation for private scratch
-// runs. Their file is anonymous and closes with the last snapshot.
-pub(super) fn scratch_pages(
-    keys: impl Iterator<Item = Result<String>>,
-    pool: &Arc<Pool>,
-    seq: u64,
-    merge: bool,
-) -> Result<Rows> {
-    let mut file = tempfile::tempfile()?;
-    let mut writer = Builder {
-        plan: Plan::default(),
-        out: &mut file,
-        index_target: TARGET,
-        buf: Vec::with_capacity(TARGET),
-    };
-    let mut pages = Vec::new();
-    writer.write_range(
-        &mut pages,
-        keys.map(|entry| Ok((entry?, seq, RowRef::Member))),
-        true,
-    )?;
-    let len = pages.iter().map(|p| p.count as usize).sum();
-    let bytes = writer.plan.offset;
-    let segment = Segment::open(file, pool.clone(), seq, String::new(), bytes)?;
-    let base = Base {
-        files: Arc::new(Files::from([(String::new(), segment)])),
-        scratch: Some(pool.index_scratch(bytes, merge)),
-        index: true,
-        pages,
-    };
-    Ok(Rows {
-        base: Some(Arc::new(base)),
-        len,
-        ..Default::default()
-    })
-}
-
 pub(crate) fn write_pages(s: &State, out: &mut impl Write, incremental: bool) -> Result<Plan> {
     let mut w = Builder {
         plan: Plan::default(),

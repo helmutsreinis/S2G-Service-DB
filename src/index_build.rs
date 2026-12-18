@@ -1,12 +1,71 @@
 //! Build a secondary index from an existing snapshot. Keep small indexes
 //! in the overlay. Sort larger inputs in bounded batches and merge private
-//! PC04 runs. Neither the WAL nor a manifest ever names a scratch file.
+//! runs. The WAL may identify an optional PR01 cache. A checkpoint never
+//! references these files.
 use super::*;
 use std::{cmp::Reverse, collections::BinaryHeap};
 
 const MAX_KEYS: usize = 32768;
-const KEY_BYTES: usize = (2 << 20) - MAX_KEYS * size_of::<Box<str>>();
-const FAN_IN: usize = 8;
+const KEY_BYTES: usize = (2 << 20) - MAX_KEYS * size_of::<(u32, u32)>();
+const FAN_IN: usize = 32;
+
+// Oversized memberships can make a single page much larger than its
+// target. Merge earlier when simultaneous input pages exceed the ordinary
+// working set. At least two inputs are needed to make progress.
+fn ready(runs: &[Rows]) -> bool {
+    runs.len() >= FAN_IN
+        || (runs.len() > 1
+            && runs
+                .iter()
+                .filter_map(|run| {
+                    run.base
+                        .as_ref()?
+                        .pages
+                        .iter()
+                        .map(|p| p.length as u64)
+                        .max()
+                })
+                .sum::<u64>()
+                >= 2 << 20)
+}
+
+// One contiguous allocation avoids a separate boxed allocation per key.
+#[derive(Default)]
+pub(crate) struct Batch {
+    data: String,
+    slots: Vec<(u32, u32)>,
+}
+impl Batch {
+    pub(crate) fn clear(&mut self) {
+        self.slots.clear();
+        self.data.clear();
+        if self.data.capacity() > KEY_BYTES {
+            self.data = String::new();
+        }
+    }
+    fn full(&self, n: usize) -> bool {
+        !self.slots.is_empty() && (self.slots.len() == MAX_KEYS || self.data.len() + n > KEY_BYTES)
+    }
+    fn push(&mut self, v: &str, pk: &str) {
+        let start = self.data.len();
+        let end = start + v.len() + pk.len() + 1;
+        if end > TARGET && end > self.data.capacity() {
+            self.data.reserve_exact(KEY_BYTES.max(end) - start);
+        }
+        self.data.push_str(v);
+        self.data.push('\0');
+        self.data.push_str(pk);
+        self.slots.push((start as u32, self.data.len() as u32));
+    }
+    fn sorted(&mut self) -> impl DoubleEndedIterator<Item = Result<String>> {
+        let data = &self.data;
+        self.slots
+            .sort_unstable_by_key(|&(a, b)| &data[a as usize..b as usize]);
+        self.slots
+            .iter()
+            .map(move |&(a, b)| Ok(data[a as usize..b as usize].to_owned()))
+    }
+}
 
 impl Rows {
     pub fn build_index(
@@ -15,8 +74,8 @@ impl Rows {
         pool: &Arc<Pool>,
         value: impl Fn(&Record) -> Option<String>,
     ) -> Result<Rows> {
-        let mut keys = Vec::new();
-        let mut bytes = 0;
+        let mut permit = pool.sorter()?;
+        let batch = &mut permit.batch;
         let mut levels: Vec<Vec<Rows>> = Vec::new();
         for row in self.iter() {
             let (pk, _, record) = row?;
@@ -26,83 +85,84 @@ impl Rows {
                 fail!("index key too large")
             }
             // One large membership may occupy a run by itself.
-            if !keys.is_empty() && (keys.len() == MAX_KEYS || bytes + size > KEY_BYTES) {
-                let mut run = sort_run(std::mem::take(&mut keys), pool, seq)?;
-                bytes = 0;
+            if batch.full(size) {
+                let mut run = index_run::write(batch.sorted().rev(), pool, seq, false, false)?;
+                batch.clear();
                 let mut i = 0;
                 loop {
                     if i == levels.len() {
                         levels.push(Vec::new());
                     }
                     levels[i].push(run);
-                    if levels[i].len() < FAN_IN {
+                    if !ready(&levels[i]) {
                         break;
                     }
-                    run = merge(&levels[i], pool, seq)?;
-                    levels[i].clear();
+                    run = merge(std::mem::take(&mut levels[i]), pool, seq, None)?;
                     i += 1;
                 }
             }
-            let mut key = String::with_capacity(size);
-            key.push_str(&v);
-            key.push('\0');
-            key.push_str(&pk);
-            bytes += size;
-            keys.push(key.into_boxed_str());
+            batch.push(&v, &pk);
         }
-        if levels.is_empty() && bytes + keys.len() * size_of::<Box<str>>() <= TARGET {
-            let mut result = Rows::default();
-            for key in keys {
-                let (v, pk) = key
-                    .split_once('\0')
-                    .ok_or_else(|| invalid("invalid membership"))?;
-                result.member(v, pk, true, seq)?;
+        if levels.is_empty() {
+            if batch.data.len() + batch.slots.len() * size_of::<(u32, u32)>() <= TARGET {
+                let mut result = Rows::default();
+                for &(a, b) in &batch.slots {
+                    let (v, pk) = batch.data[a as usize..b as usize]
+                        .split_once('\0')
+                        .ok_or_else(|| invalid("invalid membership"))?;
+                    result.member(v, pk, true, seq)?;
+                }
+                return Ok(result);
             }
-            return Ok(result);
+            return index_run::write(batch.sorted(), pool, seq, false, true);
         }
-        let mut run = sort_run(keys, pool, seq)?;
-        // Each partially filled tier has at most FAN_IN - 1 runs.
-        for mut level in levels {
-            if !level.is_empty() {
-                level.push(run);
-                run = merge(&level, pool, seq)?;
+        // Keep the tail in its existing workspace. Spilling it just to read
+        // it immediately would cost up to another full run of disk space.
+        let mut pending = Vec::new();
+        for level in levels.into_iter().filter(|l| !l.is_empty()) {
+            for run in level {
+                pending.push(run);
+                if ready(&pending) {
+                    let merged = merge(std::mem::take(&mut pending), pool, seq, None)?;
+                    pending.push(merged);
+                }
             }
         }
-        Ok(run)
+        merge(pending, pool, seq, Some(batch))
     }
-}
-
-fn sort_run(mut keys: Vec<Box<str>>, pool: &Arc<Pool>, seq: u64) -> Result<Rows> {
-    keys.sort_unstable();
-    layout::scratch_pages(
-        keys.into_iter().map(|k| Ok(k.into_string())),
-        pool,
-        seq,
-        false,
-    )
 }
 
 // Only one page and one next key per input. The scan bypasses cache
 // admission and verifies CRC, order and framing before any key is used.
-fn merge(runs: &[Rows], pool: &Arc<Pool>, seq: u64) -> Result<Rows> {
-    let mut cursors = runs.iter().map(Rows::entries).collect::<Vec<_>>();
-    let mut heap = BinaryHeap::with_capacity(runs.len());
+fn merge(runs: Vec<Rows>, pool: &Arc<Pool>, seq: u64, tail: Option<&mut Batch>) -> Result<Rows> {
+    let expected =
+        runs.iter().map(Rows::len).sum::<usize>() + tail.as_ref().map_or(0, |t| t.slots.len());
+    let last = tail.is_some();
+    let mut cursors: Vec<Box<dyn Iterator<Item = Result<String>> + '_>> =
+        Vec::with_capacity(runs.len() + 1);
+    for r in runs {
+        cursors.push(Box::new(r.merge_keys()?));
+    }
+    if let Some(tail) = tail {
+        cursors.push(Box::new(tail.sorted()));
+    }
+    let mut heap = BinaryHeap::with_capacity(cursors.len());
     for (i, cursor) in cursors.iter_mut().enumerate() {
-        if let Some((key, _, _)) = cursor.next().transpose()? {
+        if let Some(key) = cursor.next().transpose()? {
             heap.push(Reverse((key, i)));
         }
     }
     let ordered = std::iter::from_fn(|| {
         let Reverse((key, i)) = heap.pop()?;
         match cursors[i].next() {
-            Some(Ok((next, _, _))) => heap.push(Reverse((next, i))),
+            Some(Ok(next)) => heap.push(Reverse((next, i))),
             Some(Err(e)) => return Some(Err(e)),
             None => {}
         }
         Some(Ok(key))
     });
-    let merged = layout::scratch_pages(ordered, pool, seq, true)?;
-    if merged.len() != runs.iter().map(Rows::len).sum::<usize>() {
+    let merged = index_run::write(ordered, pool, seq, true, last)?;
+    if merged.len() != expected {
         fail!("incomplete index merge")
     }
     Ok(merged)
@@ -114,23 +174,102 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn backwards_runs_release_disk_while_preserving_key_order() -> Result<()> {
+        let pool = Arc::new(Pool::default());
+        // Non-repeating printable suffixes force the physical file over
+        // the truncate threshold even when the codec is enabled.
+        let key = |i: u32| {
+            let mut x = 1 + i;
+            let mut key = format!("{i:06}-");
+            for _ in 0..250 {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                key.push((b'A' + (x % 26) as u8) as char);
+            }
+            format!("{key}\0{i}")
+        };
+        let run = index_run::write((0..4000).rev().map(|n| Ok(key(n))), &pool, 1, false, false)?;
+        assert!(run.pages() > 10);
+        let mut it = run.merge_keys()?;
+        for i in 0..4000 {
+            assert_eq!(it.next().unwrap()?, key(i));
+            if i == 2000 {
+                assert!(
+                    pool.stats()?["index_build"]["trimmed_bytes"]
+                        .as_u64()
+                        .unwrap()
+                        >= 256 << 10
+                );
+            }
+        }
+        assert!(it.next().is_none());
+        drop(it);
+        assert_eq!(pool.stats()?["index_build"]["scratch_bytes"], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn sort_slots_wait_then_transfer_empty_workspace() -> Result<()> {
+        let pool = Pool::default();
+        let mut first = pool.sorter()?;
+        let second = pool.sorter()?;
+        first.batch.push("v", "id");
+        let capacity = first.batch.data.capacity();
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| {
+                let permit = pool.sorter().unwrap();
+                assert!(permit.batch.data.is_empty() && permit.batch.slots.is_empty());
+                assert_eq!(permit.batch.data.capacity(), capacity);
+            });
+            let start = std::time::Instant::now();
+            while pool.stats().unwrap()["index_build"]["waiting"] != 1 {
+                if start.elapsed().as_secs() >= 5 {
+                    drop(first);
+                    panic!("sorter did not wait")
+                }
+                std::thread::yield_now();
+            }
+            drop(first);
+            job.join().unwrap();
+        });
+        drop(second);
+        let stats = pool.stats()?["index_build"].clone();
+        assert_eq!(stats["active"], 0);
+        assert_eq!(stats["peak_active"], 2);
+        assert_eq!(stats["waits"], 1);
+        assert_eq!(stats["waiting"], 0);
+        Ok(())
+    }
+
+    #[test]
     fn damaged_scratch_run_aborts_merge_and_releases_files() -> Result<()> {
         let pool = Arc::new(Pool::default());
-        let runs = (0..FAN_IN)
-            .map(|n| sort_run(vec![format!("1\x00{n}").into_boxed_str()], &pool, 1))
-            .collect::<Result<Vec<_>>>()?;
-        let merged = merge(&runs, &pool, 1)?;
+        let make = || {
+            (0..FAN_IN)
+                .map(|n| {
+                    index_run::write(
+                        std::iter::once(Ok(format!("1\x00{n}"))),
+                        &pool,
+                        1,
+                        false,
+                        false,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()
+        };
+        let merged = merge(make()?, &pool, 1, None)?;
         assert_eq!(merged.verify_members()?, FAN_IN);
         drop(merged);
+        let runs = make()?;
         let source = &runs[0].base.as_ref().unwrap().files[""];
         {
             let mut file = source.file.lock().unwrap();
             file.rewind()?;
             file.write_all(&[255])?;
         }
-        assert!(merge(&runs, &pool, 1).is_err());
+        assert!(merge(runs, &pool, 1, None).is_err());
         assert_eq!(pool.stats()?["index_build"]["merges"], 1);
-        drop(runs);
         assert_eq!(pool.stats()?["index_build"]["scratch_bytes"], 0);
         Ok(())
     }

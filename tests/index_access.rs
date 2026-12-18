@@ -104,12 +104,11 @@ fn sorted_runs_rollback_replay_and_checkpoint_without_scratch_dependencies() -> 
     s.sql("begin", V::Null)?;
     s.sql(build, V::Null)?;
     assert_eq!(s.sql(query, args.clone())?, json!(original));
-    assert!(
-        db.page_stats()?["index_build"]["scratch_bytes"]
-            .as_u64()
-            .unwrap()
-            > 3 << 20
-    );
+    let stats = db.page_stats()?["index_build"].clone();
+    assert!(stats["logical_bytes"].as_u64().unwrap() > 6 << 20);
+    assert!((1..(1 << 20)).contains(&stats["scratch_bytes"].as_u64().unwrap()));
+    assert!(stats["runs"].as_u64().unwrap() >= 2);
+    assert_eq!(stats["merges"], 1);
     s.sql("rollback", V::Null)?;
     assert_eq!(db.page_stats()?["index_build"]["scratch_bytes"], 0);
     assert_eq!(
@@ -128,8 +127,9 @@ fn sorted_runs_rollback_replay_and_checkpoint_without_scratch_dependencies() -> 
     expected[0] = json!({"id":1000});
     assert_eq!(s.sql(query, args.clone())?, json!(expected));
     let stats = db.page_stats()?;
-    assert!(stats["index_build"]["runs"].as_u64().unwrap() >= 3);
-    assert!(stats["index_build"]["merges"].as_u64().unwrap() >= 1);
+    assert_eq!(stats["index_build"]["runs"], 0);
+    assert_eq!(stats["index_build"]["written_bytes"], 0);
+    assert_eq!(stats["index_build"]["reused"], 1);
     let mut old = db.login("admin", PW)?;
     old.sql("begin", V::Null)?;
     s.checkpoint()?;

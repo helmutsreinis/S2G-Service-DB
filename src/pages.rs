@@ -44,7 +44,7 @@ pub(crate) struct Segment {
 type Files = BTreeMap<String, Arc<Segment>>;
 struct Base {
     // A sorted CREATE INDEX run is never a durable checkpoint dependency.
-    scratch: Option<crate::pool::IndexScratch>,
+    scratch: Option<index_run::Run>,
     files: Arc<Files>,
     index: bool,
     pages: Vec<Page>,
@@ -156,11 +156,28 @@ impl Base {
         let page = &self.pages[i];
         let s = &self.files[&page.file];
         s.pool.block((s.id, page.offset), self.index, scan, || {
-            let mut data = vec![0; page.length as usize];
+            // Only private runs can have compressed pages. Directory lengths
+            // and page CRCs always describe the uncompressed frames.
+            let stored = if let Some(run) = &self.scratch {
+                run.end(&self.pages, i, s.end)
+                    .checked_sub(page.offset)
+                    .filter(|n| *n > 0 && *n <= page.length as u64)
+                    .ok_or_else(|| invalid("invalid run offset"))? as usize
+            } else {
+                page.length as usize
+            };
+            let mut data = vec![0; stored];
             let mut file = s.file.lock().map_err(|_| Error::Unknown)?;
             file.seek(SeekFrom::Start(page.offset))?;
             file.read_exact(&mut data)?;
             drop(file);
+            if stored < page.length as usize {
+                let mut raw = vec![0; page.length as usize];
+                if lz4_flex::block::decompress_into(&data, &mut raw).ok() != Some(raw.len()) {
+                    fail!("invalid compressed index page")
+                }
+                data = raw;
+            }
             Block::parse(
                 data,
                 page,
@@ -472,6 +489,9 @@ pub(crate) fn advance(staged: &mut State, old: &State, new: &State) -> Result<()
 
 #[path = "index_build.rs"]
 mod index_build;
+pub(crate) use index_build::Batch;
+#[path = "index_run.rs"]
+mod index_run;
 #[path = "layout.rs"]
 mod layout;
 pub(crate) use layout::{Layout, MAX_DEPTH, PageStats, attach, write_pages};

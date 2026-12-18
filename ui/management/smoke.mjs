@@ -66,6 +66,10 @@ try {
     await page.getByText("Index cache", { exact: true }).waitFor();
     await page.getByText("Row misses", { exact: true }).waitFor();
     await page.getByText(/Temporary indexes use/).waitFor();
+    await page.getByText("Active sorters").waitFor();
+    await page.getByText("Reused on restart").waitFor();
+    await page.getByText(/Merges released/).waitFor();
+    await page.getByText(/builds waited for a slot/).waitFor();
     await page.getByText(/pages written,/).waitFor();
     await page.getByRole("button", { name: "Inspect memory" }).click();
     await page.getByText(/superseded rows/).waitFor();

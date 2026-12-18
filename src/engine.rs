@@ -124,19 +124,17 @@ impl Database {
     fn open_inner(path: &Path, readonly: bool, options: PageOptions) -> Result<Self> {
         let mut log = Log::access(path, false, readonly)?;
         let mut s = log.load_checkpoint(Pool::new(options))?;
-        log.replay(|c: Vec<Change>, seq| {
-            for x in &c {
-                s.change(x)?;
-            }
-            s.seq = seq;
-            Ok(())
-        })?;
+        log.replay(|c: Vec<Change>, seq| s.replay_frame(&c, path, seq))?;
         if !s.users.contains_key("admin") {
             fail!("bootstrap missing")
         }
         Ok(Self::wrap(log, s))
     }
     fn wrap(log: Log, s: State) -> Self {
+        if !log.readonly {
+            s.clean_runs(&log.dir);
+            let _ = s.pool.run_dir.set(log.dir.clone());
+        }
         Self(Arc::new(Inner {
             checkpoint: Mutex::new(()),
             snapshots: Default::default(),
@@ -217,12 +215,18 @@ impl Database {
             let mut current = self.snapshot();
             if !Arc::ptr_eq(&tx.base, &current) {
                 for change in &tx.changes {
-                    Arc::make_mut(&mut current).change(change)?;
+                    if let Change::Index(t, c) = change {
+                        let prepared = tx.s.get(t)?.idx.get(c).and_then(pages::Rows::initial_run);
+                        Arc::make_mut(&mut current).create_index(t, c, prepared)?;
+                    } else {
+                        Arc::make_mut(&mut current).change(change)?;
+                    }
                 }
                 tx.s = current;
             }
         }
         let seq = log.commit(&tx.changes)?;
+        tx.s.published_runs(&tx.changes);
         Arc::make_mut(&mut tx.s).seq = seq;
         *self.0.current.write().map_err(|_| Error::Unknown)? = tx.s;
         Ok(seq)
@@ -620,6 +624,7 @@ impl Session {
             final_copy_bytes: end - through,
         };
         drop(log);
+        state.retire_runs(&inner.dir);
         Ok(state.seq)
     }
     pub fn integrity(&self) -> Result<V> {
@@ -946,9 +951,13 @@ impl Txn {
         Ok(())
     }
     pub fn audit(&mut self, op: &str) -> Result<()> {
-        self.put(Change::Audit(
-            json!({"user":self.actor,"action":op,"seq":self.s.seq+1,"time":now()}),
-        ))
+        let mut entry = json!({"user":self.actor,"action":op,"seq":self.s.seq+1,"time":now()});
+        if op == "index"
+            && let Some(Change::Index(t, c)) = self.changes.last()
+        {
+            entry["build"] = self.s.index_audit(t, c)?;
+        }
+        self.put(Change::Audit(entry))
     }
     pub fn target(&self, q: &V) -> Result<String> {
         table(&self.db, text(q, "table")?)

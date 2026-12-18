@@ -267,7 +267,13 @@ impl Table {
         }
         Ok(Box::new(std::iter::empty()))
     }
-    pub fn index(&mut self, c: &str, seq: u64, pool: &Arc<crate::pool::Pool>) -> Result<()> {
+    fn index(
+        &mut self,
+        c: &str,
+        seq: u64,
+        pool: &Arc<crate::pool::Pool>,
+        prepared: Option<Index>,
+    ) -> Result<()> {
         if self.idx.contains_key(c) {
             fail!("index exists")
         }
@@ -280,7 +286,10 @@ impl Table {
                 fail!("invalid index column")
             }
         }
-        let idx = self.rows.build_index(seq, pool, |row| index_key(row, c))?;
+        let idx = match prepared {
+            Some(idx) => idx,
+            None => self.rows.build_index(seq, pool, |row| index_key(row, c))?,
+        };
         self.idx.insert(c.into(), idx);
         Ok(())
     }
@@ -438,6 +447,14 @@ impl State {
             .map(Arc::as_ref)
             .ok_or_else(|| invalid("unknown table"))
     }
+    pub(crate) fn create_index(&mut self, t: &str, c: &str, prepared: Option<Index>) -> Result<()> {
+        Arc::make_mut(self.tables.get_mut(t).ok_or_else(|| invalid("table"))?).index(
+            c,
+            self.seq + 1,
+            &self.pool,
+            prepared,
+        )
+    }
     pub fn change(&mut self, c: &Change) -> Result<()> {
         use Change::*;
         match c {
@@ -452,8 +469,7 @@ impl State {
                 self.tables
                     .insert(t.clone(), Arc::new(Table::new(s.clone())));
             }
-            Index(t, c) => Arc::make_mut(self.tables.get_mut(t).ok_or_else(|| invalid("table"))?)
-                .index(c, self.seq + 1, &self.pool)?,
+            Index(t, c) => self.create_index(t, c, None)?,
             Write(t, k, p) => Arc::make_mut(
                 self.tables.get_mut(t).ok_or_else(|| invalid("table"))?,
             )

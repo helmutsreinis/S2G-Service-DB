@@ -155,6 +155,16 @@ function WriteReport({ report, busy, checkpoint, inspect }: {
         {" "}{pages.index_build.merges.toLocaleString()} merges since startup.
         {" "}Temporary indexes use {pages.index_build.scratch_bytes.toLocaleString()} bytes
         {" "}with a peak of {pages.index_build.peak_scratch_bytes.toLocaleString()} bytes.</p>
+      <dl>
+        <div><dt>Active sorters</dt><dd>{pages.index_build.active} / {pages.index_build.max_active}</dd></div>
+        <div><dt>Waiting to sort</dt><dd>{pages.index_build.waiting}</dd></div>
+        <div><dt>Reused on restart</dt><dd>{pages.index_build.reused.toLocaleString()}</dd></div>
+        <div><dt>Rebuilt on restart</dt><dd>{pages.index_build.rebuilt.toLocaleString()}</dd></div>
+      </dl>
+      <p>Sorters processed {pages.index_build.logical_bytes.toLocaleString()} bytes of index entries
+        {" "}and wrote {pages.index_build.written_bytes.toLocaleString()} bytes to temporary files.
+        {" "}Merges released {pages.index_build.trimmed_bytes.toLocaleString()} bytes before closing their inputs.
+        {" "}{pages.index_build.waits.toLocaleString()} builds waited for a slot.</p>
       <h3>History retention</h3>
       <p>Change event limit · {report.history.max_events?.toLocaleString() ?? "Unlimited"}.
         {" "}Receipt limit · {report.history.limits?.max_receipts.toLocaleString() ?? "Unlimited"}.

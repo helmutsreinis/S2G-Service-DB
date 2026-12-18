@@ -10,6 +10,7 @@ node_modules/
 *.key
 *.wal
 *.seg
+pulse-index-*.pidx
 *.active
 *.db/
 .run/
