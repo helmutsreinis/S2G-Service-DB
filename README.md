@@ -6,7 +6,9 @@ PulseDB is a single-node Rust database prototype for relational records and JSON
 
 ### Checkpoints and memory
 
-Open **Writes** in the administrator console to create an online checkpoint, compare total duration with time holding the writer lock and inspect active snapshots. Checkpoint serialization runs alongside normal writes. The current format still limits each checkpoint to 256 MiB. The [checkpoint and memory benchmarks](benchmarks/checkpoints.md) include a long-lived reader, scheduled latency, sampled server memory and recovery measurements.
+PulseDB can keep more row data on disk than fits in process memory. [The paging experiment](benchmarks/paging.md) built, reopened, scanned and compacted a 1.01 GiB checkpoint under a 128 MiB process address-space limit. Opening checks the full segment digest and loads a sparse directory. Point queries decode rows on demand. Recent row bodies can spill to temporary storage. The catalog, secondary indexes, retained events and keys changed since checkpoint still need memory. See [settings and limits](docs/operations.md#row-memory-and-temporary-space).
+
+Open **Writes** to create an online checkpoint and inspect cache use, scratch space, snapshots and time holding the writer lock. **Format upgrade** — New checkpoints, backups and compacted copies use PC03. This release reads PC01 and PC02. Older binaries cannot read PC03. Keep a verified pre-upgrade backup.
 
 ### Write performance
 

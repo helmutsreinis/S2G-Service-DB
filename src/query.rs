@@ -169,15 +169,17 @@ impl Txn {
                 json!({"access":index.as_ref().map(|(c,_)|c.as_str()).unwrap_or("scan"),"join":join.is_some(),"group":group}),
             );
         }
-        let rows: Box<dyn Iterator<Item = &Record> + '_> = if let Some((c, v)) = index {
-            let keys = tab.lookup(&c, &v);
-            Box::new(
-                keys.into_iter()
-                    .filter_map(|k| tab.rows.get(&k).map(|r| r.as_ref())),
-            )
-        } else {
-            Box::new(tab.rows.values().map(|r| r.as_ref()))
-        };
+        let rows: Box<dyn Iterator<Item = Result<std::sync::Arc<Record>>> + '_> =
+            if let Some((c, v)) = index {
+                let keys = tab.lookup(&c, &v)?;
+                Box::new(keys.map(|k| {
+                    tab.rows
+                        .get(&k)?
+                        .ok_or_else(|| invalid("missing index row"))
+                }))
+            } else {
+                Box::new(tab.rows.values())
+            };
         let mut groups = BTreeMap::<String, Vec<(V, u64)>>::new();
         if aggregate && group.is_empty() {
             groups.insert("[]".into(), vec![(V::Null, 0); cols.len()]);
@@ -199,29 +201,32 @@ impl Txn {
             if unordered && output.len() >= max {
                 break;
             }
-            let others: Vec<Option<&Record>> = if let Some(other) = join {
-                let mut v = vec![];
-                for o in other.rows.values() {
+            let r = &*r?;
+            // Stream the inner side. A broad join cannot pin all matching pages.
+            let mut inner = join.map(|other| other.rows.values());
+            let mut matched = false;
+            'outer: loop {
+                let other = if let Some(row) = inner.as_mut().and_then(Iterator::next) {
                     work += 1;
                     if work > 1000000 {
                         fail!("join budget")
                     }
-                    if test(
-                        &field(r, Some(o), text(j, "a")?)?,
+                    let row = row?;
+                    if !test(
+                        &field(r, Some(&row), text(j, "a")?)?,
                         "=",
-                        &field(r, Some(o), text(j, "b")?)?,
+                        &field(r, Some(&row), text(j, "b")?)?,
                     )? {
-                        v.push(Some(o.as_ref()));
+                        continue;
                     }
-                }
-                if v.is_empty() && j["left"] == true {
-                    v.push(None)
-                }
-                v
-            } else {
-                vec![None]
-            };
-            'outer: for o in others {
+                    Some(row)
+                } else if !matched && (inner.is_none() || j["left"] == true) {
+                    None
+                } else {
+                    break;
+                };
+                matched = true;
+                let o = other.as_deref();
                 for p in &filters {
                     if !test(
                         &field(r, o, p[0].as_str().unwrap_or(""))?,

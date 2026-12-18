@@ -2,7 +2,7 @@
 #[path = "faults.rs"]
 mod faults;
 use crate::commit::{CommitOptions, WriteStats, nanos};
-use crate::{Error, Result, fail, model::*, storage::*};
+use crate::{Error, PageOptions, Result, fail, model::*, pages, pool::Pool, storage::*};
 use base64::Engine;
 use serde_json::{Value as V, json};
 use std::str::FromStr;
@@ -91,23 +91,39 @@ pub(crate) struct Txn {
 }
 impl Database {
     pub fn create(path: impl AsRef<Path>, password: &str) -> Result<Self> {
+        Self::create_with_pages(path, password, PageOptions::default())
+    }
+    pub fn create_with_pages(
+        path: impl AsRef<Path>,
+        password: &str,
+        options: PageOptions,
+    ) -> Result<Self> {
         let admin = User::new(password, true, false)?;
         let mut log = Log::open(path.as_ref(), true)?;
         let changes = vec![Change::Account("admin".into(), admin)];
-        let mut s = State::default();
+        let mut s = State {
+            pool: Pool::new(options),
+            ..Default::default()
+        };
         s.change(&changes[0])?;
         s.seq = log.commit(&changes)?;
         Ok(Self::wrap(log, s))
     }
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_inner(path.as_ref(), false)
+        Self::open_with_pages(path, PageOptions::default())
+    }
+    pub fn open_with_pages(path: impl AsRef<Path>, options: PageOptions) -> Result<Self> {
+        Self::open_inner(path.as_ref(), false, options)
     }
     pub fn inspect(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_inner(path.as_ref(), true)
+        Self::inspect_with_pages(path, PageOptions::default())
     }
-    fn open_inner(path: &Path, readonly: bool) -> Result<Self> {
+    pub fn inspect_with_pages(path: impl AsRef<Path>, options: PageOptions) -> Result<Self> {
+        Self::open_inner(path.as_ref(), true, options)
+    }
+    fn open_inner(path: &Path, readonly: bool, options: PageOptions) -> Result<Self> {
         let mut log = Log::access(path, false, readonly)?;
-        let mut s = log.load_checkpoint()?;
+        let mut s = log.load_checkpoint(Pool::new(options))?;
         log.replay(|c: Vec<Change>, seq| {
             for x in &c {
                 s.change(x)?;
@@ -141,13 +157,16 @@ impl Database {
             .options = options;
         Ok(self)
     }
+    pub fn page_stats(&self) -> Result<V> {
+        self.snapshot().page_stats()
+    }
     pub fn write_stats(&self) -> Result<V> {
         let log = self.0.log.lock().map_err(|_| Error::Unknown)?;
         let queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
         Ok(
             json!({"options":self.0.options,"writes":log.writes,"halted":log.poisoned,
             "queue_depth":queue.jobs.len(),"peak_queue":queue.peak,
-            "checkpoint":log.checkpoint_stats,"snapshots":self.0.snapshots.summary()}),
+            "checkpoint":log.checkpoint_stats,"pages":self.page_stats()?,"snapshots":self.0.snapshots.summary()}),
         )
     }
     pub(crate) fn snapshot(&self) -> Arc<State> {
@@ -192,6 +211,16 @@ impl Database {
             }
             tx.rebase_updates(self.snapshot())?;
             tx.events()?;
+        } else {
+            // A checkpoint can replace the physical base without advancing seq.
+            // Keep the new layout even for an already open explicit transaction.
+            let mut current = self.snapshot();
+            if !Arc::ptr_eq(&tx.base, &current) {
+                for change in &tx.changes {
+                    Arc::make_mut(&mut current).change(change)?;
+                }
+                tx.s = current;
+            }
         }
         let seq = log.commit(&tx.changes)?;
         Arc::make_mut(&mut tx.s).seq = seq;
@@ -515,6 +544,7 @@ impl Session {
         }
         after_cut()?;
         let mut stage = Checkpoint::stage(&inner.dir, &state)?;
+        let mut carried = state.clone();
         let mut buf = vec![0; CHUNK];
         let mut through = offset;
         let mut hook = Some(before_switch);
@@ -539,6 +569,9 @@ impl Session {
                 continue;
             }
             stage.sync_files(&inner.dir)?;
+            let snapshot = self.db.snapshot();
+            pages::advance(&mut stage.view, &carried, &snapshot)?;
+            carried = snapshot;
             if let Some(f) = hook.take() {
                 f()?;
             }
@@ -561,7 +594,19 @@ impl Session {
             stage.sync_files(&inner.dir)?;
         }
         let segment_bytes = stage.segment_bytes;
+        let latest_view = self.db.snapshot();
+        if latest_view.seq != latest {
+            return Err(Error::Unknown);
+        }
+        pages::advance(&mut stage.view, &carried, &latest_view)?;
+        let view = Arc::new(std::mem::take(&mut stage.view));
         stage.install(&mut log, latest)?;
+        // Readers may continue on the previous, logically identical view
+        // throughout the manifest sync. The writer gate remains held.
+        *inner.current.write().map_err(|_| {
+            log.poisoned = true;
+            Error::Unknown
+        })? = view;
         log.checkpoint_stats = CheckpointStats {
             seq: state.seq,
             published_seq: latest,
@@ -584,18 +629,19 @@ impl Session {
         let mut rows = 0;
         for tab in state.tables.values() {
             tab.verify_indexes()?;
-            for (k, r) in &tab.rows {
+            for entry in tab.rows.iter() {
+                let (k, _, r) = entry?;
                 if key(r
                     .get(&tab.schema.pk)
                     .ok_or_else(|| invalid("missing primary key"))?)?
-                    != *k
+                    != k
                 {
                     fail!("primary key mismatch")
                 }
                 for f in &tab.schema.foreign {
                     if let Some(v) = r.get(&f.col)
                         && !v.is_null()
-                        && !state.get(&f.parent)?.rows.contains_key(&key(v)?)
+                        && !state.get(&f.parent)?.rows.contains_key(&key(v)?)?
                     {
                         fail!("orphan foreign key")
                     }
@@ -603,7 +649,7 @@ impl Session {
                 for (_, v) in r.iter() {
                     if v.get("$pulse").is_some() {
                         let id = text(v, "$pulse")?;
-                        if checked.insert(id) {
+                        if checked.insert(id.to_owned()) {
                             expand(dir, v)?;
                         }
                         payloads += 1;
@@ -662,7 +708,7 @@ impl Session {
         let start = Instant::now();
         let before = self.integrity()?;
         let seq = self.backup(destination)?;
-        let copy = Database::inspect(destination)?;
+        let copy = Database::inspect_with_pages(destination, self.db.snapshot().pool.options)?;
         let after = Self::verify_state(&copy.snapshot(), destination)?;
         Ok(
             json!({"seq":seq,"before":before,"after":after,"elapsed_us":start.elapsed().as_micros()}),
@@ -674,9 +720,10 @@ impl Session {
         let mut copied = std::collections::BTreeSet::new();
         for tab in state.tables.values() {
             for r in tab.rows.values() {
+                let r = r?;
                 for (_, v) in r.iter() {
                     if let Some(id) = v.get("$pulse").and_then(V::as_str)
-                        && copied.insert(id)
+                        && copied.insert(id.to_owned())
                     {
                         save_blob(destination, &read_blob(&self.db.0.dir, id)?)?;
                     }
@@ -685,7 +732,7 @@ impl Session {
         }
         log.checkpoint(&state)?;
         drop(log);
-        let verify = Database::inspect(destination)?;
+        let verify = Database::inspect_with_pages(destination, state.pool.options)?;
         if verify.snapshot().seq != state.seq {
             fail!("backup verification")
         }
@@ -833,7 +880,7 @@ impl Session {
 }
 impl Txn {
     // Rebase only existing-row patches which cannot introduce a new key,
-    // uniqueness check or relationship dependency. Pointer identity detects
+    // uniqueness check or relationship dependency. The durable row sequence detects
     // even an intervening delete/reinsert or write which restored old values.
     fn rebase_updates(&mut self, current: Arc<State>) -> Result<()> {
         if !Arc::ptr_eq(&self.base.users, &current.users) {
@@ -845,11 +892,13 @@ impl Txn {
                 return Err(Error::Conflict);
             };
             let tab = current.get(table)?;
-            let original = self.base.get(table)?.rows.get(k).ok_or(Error::Conflict)?;
-            if !tab
+            let original = self
+                .base
+                .get(table)?
                 .rows
-                .get(k)
-                .is_some_and(|row| Arc::ptr_eq(original, row))
+                .version(k)?
+                .ok_or(Error::Conflict)?;
+            if tab.rows.version(k)? != Some(original)
                 || delta.contains_key(&tab.schema.pk)
                 || tab
                     .schema
@@ -930,8 +979,8 @@ impl Txn {
                 let t = self.target(q)?;
                 self.user().check(&t, READ)?;
                 let tab = self.s.get(&t)?;
-                match tab.rows.get(&key(&q["id"])?) {
-                    Some(row) => self.project(row, &q["select"]),
+                match tab.rows.get(&key(&q["id"])?)? {
+                    Some(row) => self.project(&row, &q["select"]),
                     None => Ok(V::Null),
                 }
             }
@@ -943,7 +992,7 @@ impl Txn {
                 let tab = self.s.get(&t)?;
                 let r = tab
                     .rows
-                    .get(&key(&q["id"])?)
+                    .get(&key(&q["id"])?)?
                     .ok_or_else(|| invalid("missing key"))?;
                 let (column, pointer) = text(q, "path")?
                     .split_once('/')
@@ -958,7 +1007,7 @@ impl Txn {
                 {
                     fail!("expected JSON column")
                 }
-                let mut value = self.field(r, &column)?;
+                let mut value = self.field(&r, &column)?;
                 let item = value
                     .pointer_mut(&format!("/{pointer}"))
                     .ok_or_else(|| invalid("unknown path"))?;
@@ -1248,7 +1297,7 @@ impl Txn {
             q["id"].clone()
         };
         let k = key(&id)?;
-        let old = tab.rows.get(&k);
+        let old = tab.rows.get(&k)?;
         if old.is_some() == insert {
             fail!("duplicate or missing key")
         }
@@ -1316,13 +1365,13 @@ impl Txn {
 
             for fk in schema.foreign.iter().filter(|f| &f.col == c) {
                 if !(fk.parent == t && v == &id
-                    || self.s.get(&fk.parent)?.rows.contains_key(&key(v)?))
+                    || self.s.get(&fk.parent)?.rows.contains_key(&key(v)?)?)
                 {
                     fail!("foreign key")
                 }
             }
             *v = external(&self.dir, v)?;
-            if schema.unique.contains(c) && tab.lookup(c, v).iter().any(|x| x != &k) {
+            if schema.unique.contains(c) && tab.lookup(c, v)?.any(|x| x != k) {
                 fail!("unique constraint")
             }
         }

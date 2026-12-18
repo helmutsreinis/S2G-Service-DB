@@ -10,15 +10,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let dir = PathBuf::from(args.next().ok_or("database directory required")?);
     let password = || env::var("PULSE_PASSWORD").map_err(|_| "PULSE_PASSWORD is required");
+    let mut pages = pulsedb::PageOptions::default();
+    if let Some(v) = env::var_os("PULSE_CACHE_BYTES") {
+        pages.cache_bytes = v.to_string_lossy().parse()?;
+    }
+    if let Some(v) = env::var_os("PULSE_DIRTY_BYTES") {
+        pages.dirty_bytes = v.to_string_lossy().parse()?;
+    }
     if command == "init" {
-        Database::create(&dir, &password()?)?;
+        Database::create_with_pages(&dir, &password()?, pages)?;
         println!("Initialized");
         return Ok(());
     }
     let db = if matches!(command.as_str(), "check" | "backup" | "restore" | "compact") {
-        Database::inspect(&dir)?
+        Database::inspect_with_pages(&dir, pages)?
     } else {
-        Database::open(&dir)?
+        Database::open_with_pages(&dir, pages)?
     };
     match command.as_str() {
         "seed" => {

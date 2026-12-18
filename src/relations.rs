@@ -66,7 +66,7 @@ impl Txn {
             }
             self.user().check(&table, need)?;
             let tab = self.s.get(&table)?;
-            let row = tab.rows.get(&k).ok_or_else(|| invalid("missing root"))?;
+            let row = tab.rows.get(&k)?.ok_or_else(|| invalid("missing root"))?;
             let pk = row
                 .get(&tab.schema.pk)
                 .ok_or_else(|| invalid("missing primary key"))?;
@@ -76,10 +76,10 @@ impl Txn {
             }
             footprint.push(table.to_string());
             footprint.push(k.clone());
-            footprint.push(digest(&serde_json::to_vec(row)?));
+            footprint.push(digest(&serde_json::to_vec(&row)?));
             for (ct, ch) in &self.s.tables {
                 for f in ch.schema.foreign.iter().filter(|f| f.parent == table) {
-                    for ck in ch.lookup(&f.col, pk) {
+                    for ck in ch.lookup(&f.col, pk)? {
                         if f.action == "cascade" {
                             queue.push_back((ct.clone(), ck));
                         } else if !tree {
@@ -110,7 +110,11 @@ impl Txn {
                 tab,
                 k,
                 p,
-                &self.s.get(tab)?.rows[k],
+                self.s
+                    .get(tab)?
+                    .rows
+                    .get(k)?
+                    .ok_or_else(|| invalid("missing child"))?,
             ))?));
         }
         let schemas: Map<_, _> = self.s.tables.iter().map(|(k, v)| (k, &v.schema)).collect();

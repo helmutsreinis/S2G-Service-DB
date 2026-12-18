@@ -101,7 +101,10 @@ impl Log {
         self.bytes = bytes;
         Ok(())
     }
-    pub fn load_checkpoint(&mut self) -> Result<crate::model::State> {
+    pub fn load_checkpoint(
+        &mut self,
+        pool: std::sync::Arc<crate::pool::Pool>,
+    ) -> Result<crate::model::State> {
         let mut last = None;
         for file in fs::read_dir(&self.dir)? {
             let file = file?.file_name();
@@ -117,7 +120,10 @@ impl Log {
             }
         }
         let Some(seq) = last else {
-            return Ok(Default::default());
+            return Ok(crate::model::State {
+                pool,
+                ..Default::default()
+            });
         };
         let mut manifest = String::new();
         File::open(self.dir.join(format!("gen-{seq:020}.active")))?
@@ -125,7 +131,7 @@ impl Log {
             .read_to_string(&mut manifest)?;
         let pieces: Vec<_> = manifest.split_whitespace().collect();
         if pieces.len() != 3
-            || !matches!(pieces[0], "PC01" | "PC02")
+            || !matches!(pieces[0], "PC01" | "PC02" | "PC03")
             || !pieces[1]
                 .strip_prefix(&format!("gen-{seq:020}-"))
                 .is_some_and(|s| s.len() == 16 && s.bytes().all(|c| c.is_ascii_hexdigit()))
@@ -133,8 +139,13 @@ impl Log {
             fail!("invalid manifest")
         }
         let prefix = pieces[1];
-        let state = checkpoint::read_segment(&self.dir.join(format!("{prefix}.seg")), pieces[2])?;
-        if state.manifest_version() != pieces[0] {
+        let state = checkpoint::read_segment(
+            &self.dir.join(format!("{prefix}.seg")),
+            pieces[2],
+            pieces[0],
+            pool,
+        )?;
+        if pieces[0] != "PC03" && state.manifest_version() != pieces[0] {
             fail!("checkpoint version mismatch")
         }
         if state.seq != seq {

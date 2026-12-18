@@ -206,7 +206,11 @@ pub type Index = OrdMap<String, OrdSet<String>>;
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Table {
     pub schema: Schema,
-    pub rows: OrdMap<String, Arc<Record>>,
+    // Only the two legacy JSON formats carried rows inside the catalog.
+    #[serde(rename = "rows", skip_serializing)]
+    pub legacy_rows: Option<OrdMap<String, Arc<Record>>>,
+    #[serde(skip)]
+    pub rows: crate::pages::Rows,
     pub idx: Map<String, Index>,
 }
 impl Table {
@@ -226,19 +230,27 @@ impl Table {
         }
         t
     }
-    pub fn lookup(&self, col: &str, val: &V) -> Vec<String> {
+    // Clone only the keys actually visited, even for an index bucket with
+    // millions of members and a small query or cascade budget.
+    pub fn lookup<'a>(
+        &'a self,
+        col: &str,
+        val: &V,
+    ) -> Result<impl Iterator<Item = String> + use<'a>> {
+        let mut single = None;
+        let mut members = None;
         if col == self.schema.pk {
-            return key(val)
-                .ok()
-                .filter(|k| self.rows.contains_key(k))
-                .into_iter()
-                .collect();
+            if let Ok(k) = key(val)
+                && self.rows.contains_key(&k)?
+            {
+                single = Some(k);
+            }
+        } else {
+            members = self.idx.get(col).and_then(|i| i.get(&val.to_string()));
         }
-        self.idx
-            .get(col)
-            .and_then(|i| i.get(&val.to_string()))
-            .map(|s| s.iter().cloned().collect())
-            .unwrap_or_default()
+        Ok(single
+            .into_iter()
+            .chain(members.into_iter().flat_map(|s| s.iter().cloned())))
     }
     pub fn index(&mut self, c: &str) -> Result<()> {
         if self.idx.contains_key(c) {
@@ -254,27 +266,34 @@ impl Table {
             }
         }
         let mut idx = Index::new();
-        for (k, r) in &self.rows {
-            if let Some(v) = index_key(r, c) {
-                idx.entry(v).or_default().insert(k.clone());
+        for entry in self.rows.iter() {
+            let (k, _, r) = entry?;
+            if let Some(v) = index_key(&r, c) {
+                idx.entry(v).or_default().insert(k);
             }
         }
         self.idx.insert(c.into(), idx);
         Ok(())
     }
-    pub fn apply(&mut self, k: &str, patch: &Option<Row>) {
-        let old = self.rows.get(k);
+    pub fn apply(
+        &mut self,
+        k: &str,
+        patch: &Option<Row>,
+        seq: u64,
+        pool: &Arc<crate::pool::Pool>,
+    ) -> Result<()> {
+        let old = self.rows.get(k)?;
         let new = patch
             .as_ref()
-            .map(|p| Arc::new(Record::patch(old.map(Arc::as_ref), p)));
+            .map(|p| Arc::new(Record::patch(old.as_deref(), p)));
         for (c, i) in &mut self.idx {
             // Skip unrelated indexes before formatting any keys.
-            if let (Some(_), Some(delta)) = (old, patch)
+            if let (Some(_), Some(delta)) = (&old, patch)
                 && !c.split(',').any(|col| delta.contains_key(col))
             {
                 continue;
             }
-            if let Some(x) = old.and_then(|r| index_key(r, c))
+            if let Some(x) = old.as_ref().and_then(|r| index_key(r, c))
                 && let Some(set) = i.get_mut(&x)
             {
                 set.remove(k);
@@ -286,11 +305,7 @@ impl Table {
                 i.entry(v).or_default().insert(k.into());
             }
         }
-        if let Some(r) = new {
-            self.rows.insert(k.into(), r);
-        } else {
-            self.rows.remove(k);
-        }
+        self.rows.put(k, old.is_some(), new, seq, pool)
     }
     // Verify every expected membership, then count actual memberships.
     // This detects extras without constructing a duplicate table or index.
@@ -308,9 +323,10 @@ impl Table {
         }
         for (columns, idx) in &self.idx {
             let mut expected = 0usize;
-            for (key, row) in &self.rows {
-                if let Some(value) = index_key(row, columns) {
-                    if !idx.get(&value).is_some_and(|set| set.contains(key)) {
+            for entry in self.rows.iter() {
+                let (key, _, row) = entry?;
+                if let Some(value) = index_key(&row, columns) {
+                    if !idx.get(&value).is_some_and(|set| set.contains(&key)) {
                         fail!("index mismatch")
                     }
                     expected += 1;
@@ -339,6 +355,8 @@ pub(crate) struct RowEvent {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct State {
+    #[serde(skip)]
+    pub pool: Arc<crate::pool::Pool>,
     #[serde(default)]
     pub streams: crate::streams::Streams,
     #[serde(default)]
@@ -424,9 +442,10 @@ impl State {
             Index(t, c) => {
                 Arc::make_mut(self.tables.get_mut(t).ok_or_else(|| invalid("table"))?).index(c)?
             }
-            Write(t, k, p) => {
-                Arc::make_mut(self.tables.get_mut(t).ok_or_else(|| invalid("table"))?).apply(k, p)
-            }
+            Write(t, k, p) => Arc::make_mut(
+                self.tables.get_mut(t).ok_or_else(|| invalid("table"))?,
+            )
+            .apply(k, p, self.seq + 1, &self.pool)?,
             Account(u, a) => {
                 Arc::make_mut(&mut self.users).insert(u.clone(), a.clone());
                 self.memberships()?;

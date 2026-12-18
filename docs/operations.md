@@ -45,7 +45,7 @@ A consumer is scoped to the signed-in user and qualified table. Fetch a page, pr
 {"op":"consumer_status","table":"retail.orders","consumer":"billing"}
 ```
 
-A repeated acknowledgement is idempotent. Moving backwards is rejected. Each account can persist up to 256 table and consumer pairs. Polling does not advance the position. Repeated polls can redeliver records, so process effects idempotently. Status counts remaining retained events for this table. It scans the remaining history. Acknowledgements require read permission and autocommit. The first acknowledgement or retention setting enables the PC02 checkpoint format. Keep a backup for use with earlier binaries.
+A repeated acknowledgement is idempotent. Moving backwards is rejected. Each account can persist up to 256 table and consumer pairs. Polling does not advance the position. Repeated polls can redeliver records, so process effects idempotently. Status counts remaining retained events for this table. It scans the remaining history. Acknowledgements require read permission and autocommit. Acknowledgements and retention use WAL changes introduced alongside PC02. Every new checkpoint uses PC03.
 
 By default events are kept indefinitely. To set a store-wide count limit, an administrator must explicitly accept cursor expiration. The limit applies across all tables and can split a transaction's retained events. It does not remove pending deliveries or shrink old WAL files. A valid limit is between 1 and 10,000,000.
 
@@ -54,6 +54,23 @@ By default events are kept indefinitely. To set a store-wide count limit, an adm
 ```
 
 If retained history no longer covers the requested position, the API reports CURSOR_EXPIRED. Restore the consumer's downstream state from a consistent source snapshot before continuing. Use changes with from_oldest set to true and no consumer, cursor or after field to inspect what remains. Only after reconciling the gap, acknowledge a valid retained event with reset set to true. A resume immediately after the last evicted event is still safe. This policy bounds logical event count only. There is no automatic resynchronization.
+
+### Row memory and temporary space
+
+Set these optional process variables before starting the server or an offline command. Use nonnegative integer byte counts. Defaults apply independently per database handle.
+
+| Setting | Default | Scope | Effect of zero |
+| --- | ---: | --- | --- |
+| `PULSE_CACHE_BYTES` | 8388608 | Immutable page bytes and offset arrays retained across point reads | Bypass cache admission |
+| `PULSE_DIRTY_BYTES` | 33554432 | Encoded size of recent row versions held in memory across tables and snapshots | Spill every new body |
+
+Embedded Rust callers can pass `PageOptions { cache_bytes, dirty_bytes }` to `Database::create_with_pages`, `open_with_pages` or `inspect_with_pages`. These settings do not change WAL sync or the on-disk format. To exercise a small budget, run the [embedded example](../examples/paged.rs) using the [Linux limit command](../benchmarks/paging.md).
+
+Open **Writes** to inspect page counts, recent keys, cache hits, misses and scratch space. The `pages` object in `write_stats`, `memory_stats` and the embedded `Database::page_stats()` output also reports evictions and cumulative page and temporary I/O. The embedded method returns this object directly. Scan reads count toward `page_read_bytes`. The startup digest pass and catalog are excluded. Cache and scratch gauges cover all live views, including pinned readers. Directory and overlay counts refer to the current view. An overlay key may be a deletion.
+
+Keep the OS temporary directory private and on a volume with enough space for spilled row bodies. Use a disk-backed temporary volume when the dataset exceeds RAM. Scratch files can contain plaintext. An old reader can keep entire files alive. Budget for WAL growth, the next full checkpoint and all retained generations separately. Checkpoint regularly during large imports to reduce the number of uncheckpointed keys. Use small transactions and consider event retention only if consumers can handle gaps.
+
+The server still needs memory for indexes, recent keys, catalog data, retained history, request and result buffers, and in-flight reads. A row is limited to 32 MiB encoded and a WAL transaction to 16 MiB. The checkpoint catalog including the page directory is limited to 256 MiB. A store with too much metadata can exhaust memory or fail to checkpoint. Old PC01 and PC02 files require eager legacy row decoding on the first open. To migrate while preserving the original, stop the old server, retain its verified backup and use the new `compact` command with a fresh destination. Check the destination before switching over. Older executables reject PC03.
 
 ### Write timing and tuning
 

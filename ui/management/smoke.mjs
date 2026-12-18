@@ -59,6 +59,8 @@ try {
     );
     await page.getByRole("button", { name: "Create checkpoint" }).click();
     await page.getByText(/Last checkpoint published through sequence/).waitFor();
+    await page.getByText("Checkpoint pages", {exact: true}).waitFor();
+    await page.getByText(/Page cache uses/).waitFor();
     await page.getByRole("button", { name: "Inspect memory" }).click();
     await page.getByText(/superseded rows/).waitFor();
     await page.getByText("Change events", { exact: true }).waitFor();

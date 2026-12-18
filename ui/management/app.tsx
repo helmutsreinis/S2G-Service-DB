@@ -34,7 +34,7 @@ function WriteReport({ report, busy, checkpoint, inspect }: {
   checkpoint: () => void;
   inspect: () => void;
 }) {
-  const { options, writes: w, halted, checkpoint: cp, snapshots, memory } = report;
+  const { options, writes: w, halted, checkpoint: cp, snapshots, memory, pages } = report;
   const avg = (n: number, count: number) =>
     count
       ? (n / count).toLocaleString(undefined, { maximumFractionDigits: 2 })
@@ -125,6 +125,16 @@ function WriteReport({ report, busy, checkpoint, inspect }: {
         </>
       ) : <p>No checkpoint has been created since startup.</p>}
       <p>Each new checkpoint uses additional disk space. Earlier generations are retained.</p>
+      <h3>Row storage</h3>
+      <dl>
+        <div><dt>Checkpoint pages</dt><dd>{pages.directory_pages.toLocaleString()}</dd></div>
+        <div><dt>Keys since checkpoint</dt><dd>{pages.overlay_keys.toLocaleString()}</dd></div>
+        <div><dt>Cache hits</dt><dd>{pages.hits.toLocaleString()}</dd></div>
+        <div><dt>Cache misses</dt><dd>{pages.misses.toLocaleString()}</dd></div>
+      </dl>
+      <p>Page cache uses {pages.cached_bytes.toLocaleString()} of {pages.options.cache_bytes.toLocaleString()} bytes.
+        {" "}Recent rows use {pages.dirty_bytes.toLocaleString()} of {pages.options.dirty_bytes.toLocaleString()} encoded bytes.
+        {" "}Temporary files hold {pages.scratch_bytes.toLocaleString()} bytes.</p>
       <div className="report-heading">
         <h3>Snapshots and queue</h3>
         <button disabled={busy} onClick={inspect}>Inspect memory</button>

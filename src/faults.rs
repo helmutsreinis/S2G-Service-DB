@@ -296,3 +296,44 @@ fn group_conflict_waits_for_durability() -> Result<()> {
     assert_eq!(db.stats()?["rows"], 0);
     Ok(())
 }
+
+#[test]
+fn checkpoint_switch_tracks_updates_deletes_and_new_tables() -> Result<()> {
+    let (dir, db, mut admin) = store(Default::default())?;
+    admin.run(insert(1, "a"))?;
+    admin.run(insert(2, "b"))?;
+    let mut writer = db.login("admin", PW)?;
+    let mut late = db.login("admin", PW)?;
+    admin.checkpoint_inner(
+        || {
+            writer.sql("update test.items set body='first' where id=1", V::Null)?;
+            writer.sql("delete from test.items where id=2", V::Null)?;
+            writer.sql("create table test.extra (id int primary key)", V::Null)?;
+            writer.sql("insert into test.extra (id) values (1)", V::Null)?;
+            Ok(())
+        },
+        || {
+            late.sql("update test.items set body='late' where id=1", V::Null)?;
+            late.sql("insert into test.extra (id) values (2)", V::Null)?;
+            Ok(())
+        },
+    )?;
+    let check = |s: &mut Session| -> Result<()> {
+        assert_eq!(
+            s.sql("select id,body from test.items", V::Null)?,
+            json!([{"id":1,"body":"late"}])
+        );
+        assert_eq!(
+            s.sql("select id from test.extra", V::Null)?,
+            json!([{"id":1},{"id":2}])
+        );
+        assert_eq!(s.integrity()?["rows"], 3);
+        Ok(())
+    };
+    check(&mut admin)?;
+    drop(writer);
+    drop(late);
+    drop(admin);
+    drop(db);
+    check(&mut Database::open(dir.path().join("store"))?.login("admin", PW)?)
+}

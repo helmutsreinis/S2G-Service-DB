@@ -1,8 +1,13 @@
 //! A generation is visible only after the durable manifest is published.
 //! The caller serializes checkpoint jobs, not foreground commits.
 use super::*;
-use crate::model::State;
+use crate::{
+    model::State,
+    pages::{self, Directory},
+    pool::Pool,
+};
 use std::io::{BufReader, BufWriter};
+use std::sync::Arc;
 use tempfile::{NamedTempFile, TempPath};
 
 pub(crate) const CHUNK: usize = 128 << 10;
@@ -29,9 +34,6 @@ impl<T> Segment<T> {
 }
 impl<W: Write> Write for Segment<W> {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        if data.len() as u64 > LIMIT - self.bytes {
-            return Err(std::io::Error::other("checkpoint exceeds 256 MiB"));
-        }
         let n = self.file.write(data)?;
         self.account(&data[..n]);
         Ok(n)
@@ -40,24 +42,79 @@ impl<W: Write> Write for Segment<W> {
         self.file.flush()
     }
 }
-impl<R: Read> Read for Segment<R> {
-    fn read(&mut self, data: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.file.read(data)?;
-        self.account(&data[..n]);
-        Ok(n)
+// Keep a fast slice decoder for small catalogs. Large catalogs and legacy
+// snapshots use the bounded reader. Neither path buffers the row region.
+fn decode<T: serde::de::DeserializeOwned>(file: &mut File, len: u64) -> Result<T> {
+    if len > LIMIT {
+        fail!("checkpoint catalog exceeds 256 MiB")
+    }
+    if len <= 32 << 20 {
+        let mut bytes = vec![0; len as usize];
+        file.read_exact(&mut bytes)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    } else {
+        Ok(serde_json::from_reader(BufReader::with_capacity(
+            CHUNK,
+            file.take(len),
+        ))?)
     }
 }
 
-pub(super) fn read_segment(path: &Path, expected: &str) -> Result<State> {
-    let file = File::open(path)?;
-    if file.metadata()?.len() > LIMIT {
-        fail!("checkpoint exceeds 256 MiB")
+pub(super) fn read_segment(
+    path: &Path,
+    expected: &str,
+    version: &str,
+    pool: Arc<Pool>,
+) -> Result<State> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if version != "PC03" && len > LIMIT {
+        fail!("legacy checkpoint exceeds 256 MiB")
     }
-    let mut input = Segment::new(file.take(LIMIT + 1));
-    let state = serde_json::from_reader(BufReader::with_capacity(CHUNK, &mut input))?;
-    if input.bytes > LIMIT || hex::encode(input.hash.finalize()) != expected {
+    // Preserve fail-closed open on corruption anywhere in a committed file.
+    let mut hash = Sha256::new();
+    let mut chunk = vec![0; CHUNK];
+    loop {
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&chunk[..n]);
+    }
+    if hex::encode(hash.finalize()) != expected {
         fail!("checkpoint checksum mismatch")
     }
+    if version != "PC03" {
+        file.rewind()?;
+        let mut state: State = decode(&mut file, len)?;
+        state.pool = pool;
+        for table in state.tables.values_mut() {
+            let table = Arc::make_mut(table);
+            let old = table
+                .legacy_rows
+                .take()
+                .ok_or_else(|| crate::model::invalid("missing legacy rows"))?;
+            for (k, r) in old {
+                table.rows.put(&k, false, Some(r), state.seq, &state.pool)?;
+            }
+        }
+        return Ok(state);
+    }
+    if len < 12 {
+        fail!("missing checkpoint trailer")
+    }
+    file.seek(SeekFrom::End(-12))?;
+    let mut trailer = [0; 12];
+    file.read_exact(&mut trailer)?;
+    let size = u64::from_le_bytes(trailer[..8].try_into().unwrap());
+    if &trailer[8..] != b"PC03" || size > len - 12 {
+        fail!("bad checkpoint trailer")
+    }
+    let start = len - 12 - size;
+    file.seek(SeekFrom::Start(start))?;
+    let (mut state, directory): (State, Directory) = decode(&mut file, size)?;
+    state.pool = pool;
+    pages::attach(&mut state, file, directory, start)?;
     Ok(state)
 }
 
@@ -73,6 +130,7 @@ pub(crate) struct CheckpointStats {
 }
 
 pub(crate) struct Checkpoint {
+    pub view: State,
     seq: u64,
     wal: File,
     staged: [TempPath; 2],
@@ -86,17 +144,29 @@ impl Checkpoint {
         let prefix = format!("gen-{:020}-{:016x}", s.seq, rand::random::<u64>());
         let mut temp = NamedTempFile::new_in(dir)?;
         let mut segment = Segment::new(temp.as_file_mut());
+        let (directory, offset) = pages::write_pages(s, &mut segment)?;
         {
             let mut writer = BufWriter::with_capacity(CHUNK, &mut segment);
-            serde_json::to_writer(&mut writer, s)?;
+            serde_json::to_writer(&mut writer, &(s, &directory))?;
             writer.flush()?;
         }
+        let size = segment.bytes - offset;
+        if size > LIMIT {
+            fail!("checkpoint catalog exceeds 256 MiB")
+        }
+        segment.write_all(&size.to_le_bytes())?;
+        segment.write_all(b"PC03")?;
         segment.file.sync_all()?;
         let segment_bytes = segment.bytes;
         let digest = hex::encode(segment.hash.finalize());
         let segment_path = dir.join(format!("{prefix}.seg"));
         temp.persist_noclobber(&segment_path).map_err(|e| e.error)?;
         let segment_guard = TempPath::try_from_path(segment_path)?;
+        let mut view = s.clone();
+        for table in view.tables.values_mut() {
+            Arc::make_mut(table).rows = Default::default();
+        }
+        pages::attach(&mut view, File::open(&segment_guard)?, directory, offset)?;
         let path = dir.join(format!("{prefix}.wal"));
         let mut wal = OpenOptions::new()
             .create_new(true)
@@ -106,10 +176,11 @@ impl Checkpoint {
         let wal_guard = TempPath::try_from_path(path)?;
         wal.write_all(MAGIC)?;
         let mut manifest = NamedTempFile::new_in(dir)?;
-        write!(manifest, "{} {prefix} {digest}", s.manifest_version())?;
+        write!(manifest, "PC03 {prefix} {digest}")?;
         manifest.as_file().sync_all()?;
         Ok(Self {
             seq: s.seq,
+            view,
             wal,
             staged: [segment_guard, wal_guard],
             manifest,
@@ -199,5 +270,84 @@ impl Log {
         let stage = Checkpoint::stage(&self.dir, state)?;
         stage.sync_files(&self.dir)?;
         stage.install(self, state.seq)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        PageOptions,
+        model::{Schema, Table},
+    };
+    use serde_json::json;
+    #[test]
+    fn legacy_manifest_migrates_with_continuation_and_retention() -> Result<()> {
+        for version in ["PC01", "PC02"] {
+            let dir = tempfile::tempdir()?;
+            let mut s = State {
+                seq: 9,
+                ..Default::default()
+            };
+            if version == "PC02" {
+                s.streams.limit = Some(5)
+            }
+            s.tables.insert(
+                "d.t".into(),
+                Arc::new(Table::new(Schema {
+                    pk: "id".into(),
+                    ..Default::default()
+                })),
+            );
+            let mut old = serde_json::to_value(&s)?;
+            old["tables"]["d.t"]["rows"] = json!({"7":{"id":7,"data":"row"}});
+            let bytes = serde_json::to_vec(&old)?;
+            let path = dir.path().join("store");
+            let mut log = Log::open(&path, true)?;
+            let prefix = format!("gen-{:020}-0000111122223333", s.seq);
+            fs::write(path.join(format!("{prefix}.seg")), &bytes)?;
+            fs::write(path.join(format!("{prefix}.wal")), MAGIC)?;
+            fs::write(
+                path.join(format!("gen-{:020}.active", s.seq)),
+                format!("{version} {prefix} {}", digest(&bytes)),
+            )?;
+            let pool = Pool::new(PageOptions {
+                dirty_bytes: 0,
+                cache_bytes: 0,
+            });
+            let mut recovered = log.load_checkpoint(pool.clone())?;
+            assert_eq!(recovered.streams.limit, s.streams.limit);
+            assert_eq!(
+                recovered.get("d.t")?.rows.get("7")?.unwrap().get("data"),
+                Some(&json!("row"))
+            );
+            recovered.seq = log.commit(&json!([]))?;
+            let stage = Checkpoint::stage(&path, &recovered)?;
+            stage.sync_files(&path)?;
+            stage.install(&mut log, recovered.seq)?;
+            drop(log);
+            let mut log = Log::open(&path, false)?;
+            let latest = log.load_checkpoint(pool)?;
+            assert_eq!(latest.seq, 10);
+            assert_eq!(latest.streams.limit, s.streams.limit);
+            assert_eq!(latest.get("d.t")?.rows.pages(), 1);
+            assert_eq!(
+                latest.get("d.t")?.rows.get("7")?.unwrap().get("data"),
+                Some(&json!("row"))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_trailer_length_and_directory_rejected_even_with_matching_digest() -> Result<()> {
+        let mut f = NamedTempFile::new()?;
+        for size in [0, u64::MAX, LIMIT + 1] {
+            let bytes = [size.to_le_bytes().as_slice(), b"PC03"].concat();
+            f.as_file_mut().rewind()?;
+            f.write_all(&bytes)?;
+            assert!(read_segment(f.path(), &digest(&bytes), "PC03", Arc::default()).is_err());
+        }
+        Ok(())
     }
 }

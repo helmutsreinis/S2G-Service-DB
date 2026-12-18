@@ -44,7 +44,7 @@ impl Snapshot {
 pub(crate) struct Registry(Mutex<Vec<Weak<Snapshot>>>);
 
 #[derive(Default)]
-struct Count(u64);
+pub(crate) struct Count(pub u64);
 impl Write for Count {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.0 += bytes.len() as u64;
@@ -100,17 +100,25 @@ impl Registry {
                 if latest.is_some_and(|t| Arc::ptr_eq(t, table)) {
                     continue;
                 }
-                for (key, row) in &table.rows {
-                    if !latest
-                        .and_then(|t| t.rows.get(key))
-                        .is_some_and(|v| Arc::ptr_eq(v, row))
-                    {
-                        serde_json::to_writer(&mut bytes, row)?;
+                for entry in table.rows.iter() {
+                    let (key, seq, row) = entry?;
+                    if latest.map(|t| t.rows.version(&key)).transpose()?.flatten() != Some(seq) {
+                        serde_json::to_writer(&mut bytes, &row)?;
                         rows += 1;
                     }
                 }
             }
         }
+        result["pages"] = current.page_stats()?;
+        result["index_memberships"] = json!(
+            current
+                .tables
+                .values()
+                .flat_map(|t| t.idx.values())
+                .flat_map(|index| index.values())
+                .map(|set| set.len())
+                .sum::<usize>()
+        );
         result["compared_seq"] = json!(current.seq);
         result["oldest_changed_rows"] = json!(rows);
         result["oldest_changed_row_bytes"] = json!(bytes.0);

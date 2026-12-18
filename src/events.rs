@@ -166,10 +166,16 @@ impl Txn {
             })
             .collect();
         for (i, (t, k)) in touched.into_iter().enumerate() {
-            let old = self.base.tables.get(&t).and_then(|a| a.rows.get(&k));
+            let old = self
+                .base
+                .tables
+                .get(&t)
+                .map(|a| a.rows.get(&k))
+                .transpose()?
+                .flatten();
             let tab = self.s.get(&t)?;
-            let new = tab.rows.get(&k).cloned();
-            if old == new.as_ref() {
+            let new = tab.rows.get(&k)?;
+            if old == new {
                 continue;
             }
             let op = match (old, &new) {
