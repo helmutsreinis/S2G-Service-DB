@@ -6,9 +6,11 @@ PulseDB is a single-node Rust database prototype for relational records and JSON
 
 ### Checkpoints and memory
 
-PulseDB can keep more row data on disk than fits in process memory. [The paging experiment](benchmarks/paging.md) built, reopened, scanned and compacted a 1.01 GiB checkpoint under a 128 MiB process address-space limit. Opening checks the full segment digest and loads a sparse directory. Point queries decode rows on demand. Recent row bodies can spill to temporary storage. The catalog, secondary indexes, retained events and keys changed since checkpoint still need memory. See [settings and limits](docs/operations.md#row-memory-and-temporary-space).
+Rows and secondary indexes share a bounded page cache. In the [Linux index experiment](benchmarks/indexes.md), PulseDB built, reopened and verified a 139.7 MiB unique index with a 128 MiB process address-space limit. In a separate workload, checkpoints after 64 adjacent updates wrote 297,420 bytes instead of 40,784,451 bytes at the median. Indexed point queries took longer. The [earlier row experiment](benchmarks/paging.md) used a 1.01 GiB checkpoint.
 
-Open **Writes** to create an online checkpoint and inspect cache use, scratch space, snapshots and time holding the writer lock. **Format upgrade** — New checkpoints, backups and compacted copies use PC03. This release reads PC01 and PC02. Older binaries cannot read PC03. Keep a verified pre-upgrade backup.
+Open **Writes** to create a checkpoint and inspect page reuse, index size in entries, cache use, scratch space, snapshots and history limits. Recent row bodies can spill. The directory, pending keys, initial index construction and retained metadata still require memory. Set [history limits](docs/operations.md#history-limits-and-safe-retries) only after upgrading retry clients. [Operating limits](docs/operations.md#row-memory-and-temporary-space) explain import and temporary storage budgets.
+
+**Format upgrade** — New checkpoints, backups and compacted copies use PC04. This release reads PC01 through PC03. Older binaries reject PC04. Keep a verified pre-upgrade backup and use a fresh destination for migration. An incremental checkpoint can reference earlier segments. Never remove individual files from a live store.
 
 ### Write performance
 

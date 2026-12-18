@@ -85,7 +85,7 @@ pub fn response(r: Result<V>) -> V {
     match r {
         Ok(v) => json!({"ok":v}),
         Err(e) => {
-            json!({"error":match e{Error::Denied=>"DENIED",Error::Unknown=>"UNKNOWN",Error::Conflict=>"CONFLICT",Error::CursorExpired=>"CURSOR_EXPIRED",_=>"INVALID"},"message":match e{Error::Io(_)|Error::Json(_)=>"invalid input or storage failure".to_string(),_=>e.to_string()}})
+            json!({"error":match e{Error::Denied=>"DENIED",Error::Unknown=>"UNKNOWN",Error::Conflict=>"CONFLICT",Error::CursorExpired=>"CURSOR_EXPIRED",Error::ReceiptExpired=>"RECEIPT_EXPIRED",_=>"INVALID"},"message":match e{Error::Io(_)|Error::Json(_)=>"invalid input or storage failure".to_string(),_=>e.to_string()}})
         }
     }
 }
@@ -203,6 +203,7 @@ impl Client {
             None => Ok(r["ok"].clone()),
             Some("DENIED") => Err(Error::Denied),
             Some("CONFLICT") => Err(Error::Conflict),
+            Some("RECEIPT_EXPIRED") => Err(Error::ReceiptExpired),
             Some("CURSOR_EXPIRED") => Err(Error::CursorExpired),
             Some("UNKNOWN") => Err(Error::Unknown),
             _ => Err(invalid(r["message"].as_str().unwrap_or("request failed"))),

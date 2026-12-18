@@ -1,5 +1,5 @@
-//! PC03 immutable sorted pages plus a persistent overlay of later writes.
-//! The sparse directory has one high key per block. Only point reads enter
+//! Immutable sorted row and membership pages plus a persistent overlay of later writes.
+//! The sparse directory has one high key per block. Point reads and index probes enter
 //! the shared cache. Scans recheck the underlying bytes even on cache hits.
 use crate::{
     Error, Result, fail,
@@ -11,16 +11,20 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom},
+    ops::Bound::{self, Excluded, Included, Unbounded},
     sync::{Arc, Mutex},
 };
 
 pub(crate) const MAX_ROW: usize = 32 << 20;
+const MAX_INDEX: usize = MAX_ROW + 2048;
 const TARGET: usize = 64 << 10;
 const HEADER: usize = 14;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Page {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    file: String,
     offset: u64,
     length: u32,
     count: u32,
@@ -28,26 +32,38 @@ pub(crate) struct Page {
     crc: u32,
 }
 pub(crate) type Directory = BTreeMap<String, Vec<Page>>;
-struct Segment {
+pub(crate) struct Segment {
+    digest: String,
+    end: u64,
     file: Mutex<File>,
+    pub file_bytes: u64,
     pool: Arc<Pool>,
     id: u64,
     seq: u64,
 }
+type Files = BTreeMap<String, Arc<Segment>>;
 struct Base {
-    segment: Arc<Segment>,
+    files: Arc<Files>,
+    index: bool,
     pages: Vec<Page>,
 }
 
 pub(crate) struct Block {
     pub data: Box<[u8]>,
     offsets: Box<[u32]>,
+    index: bool,
 }
 impl Block {
     pub fn size(&self) -> usize {
         self.data.len() + 4 * self.offsets.len()
     }
-    fn parse(data: Vec<u8>, page: &Page, lower: Option<&str>, seq: u64) -> Result<Self> {
+    fn parse(
+        data: Vec<u8>,
+        page: &Page,
+        lower: Option<&str>,
+        seq: u64,
+        index: bool,
+    ) -> Result<Self> {
         if crc32fast::hash(&data) != page.crc {
             fail!("page checksum mismatch at {}", page.offset)
         }
@@ -56,27 +72,45 @@ impl Block {
         let mut previous = lower;
         while pos < data.len() {
             let frame = &data[pos..];
-            if frame.len() < HEADER {
-                fail!("short page frame")
+            let (header, k, n) = if index {
+                if frame.len() < 4 {
+                    fail!("short index frame")
+                }
+                let k = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
+                if !(3..=MAX_INDEX).contains(&k) {
+                    fail!("invalid membership size")
+                }
+                (4, k, 0)
+            } else {
+                if frame.len() < HEADER {
+                    fail!("short page frame")
+                }
+                let k = u16::from_le_bytes(frame[..2].try_into().unwrap()) as usize;
+                let n = u32::from_le_bytes(frame[2..6].try_into().unwrap()) as usize;
+                let version = u64::from_le_bytes(frame[6..HEADER].try_into().unwrap());
+                if !(1..=1024).contains(&k) || !(2..=MAX_ROW).contains(&n) || version > seq {
+                    fail!("invalid row frame")
+                }
+                (HEADER, k, n)
+            };
+            if header + k + n > frame.len() {
+                fail!("truncated page frame")
             }
-            let k = u16::from_le_bytes(frame[..2].try_into().unwrap()) as usize;
-            let n = u32::from_le_bytes(frame[2..6].try_into().unwrap()) as usize;
-            let version = u64::from_le_bytes(frame[6..HEADER].try_into().unwrap());
-            if !(1..=1024).contains(&k)
-                || !(2..=MAX_ROW).contains(&n)
-                || HEADER + k + n > frame.len()
-                || version > seq
-            {
-                fail!("invalid row frame")
-            }
-            let key = std::str::from_utf8(&frame[HEADER..HEADER + k])
+            let key = std::str::from_utf8(&frame[header..header + k])
                 .map_err(|_| invalid("invalid key encoding"))?;
+            if index
+                && !key.split_once('\0').is_some_and(|(v, k)| {
+                    !v.is_empty() && (1..=1024).contains(&k.len()) && !k.contains('\0')
+                })
+            {
+                fail!("invalid membership")
+            }
             if previous.is_some_and(|p| p >= key) {
                 fail!("unsorted page")
             }
             previous = Some(key);
             offsets.push(pos as u32);
-            pos += HEADER + k + n;
+            pos += header + k + n;
         }
         if previous != Some(page.last.as_str()) || offsets.len() != page.count as usize {
             fail!("page directory mismatch")
@@ -84,29 +118,40 @@ impl Block {
         Ok(Self {
             data: data.into_boxed_slice(),
             offsets: offsets.into_boxed_slice(),
+            index,
         })
     }
-    // Access only frames checked above. A point read decodes one JSON body.
+    fn key(&self, offset: u32) -> &str {
+        let b = &self.data[offset as usize..];
+        let (header, n) = if self.index {
+            (4, u32::from_le_bytes(b[..4].try_into().unwrap()) as usize)
+        } else {
+            (
+                HEADER,
+                u16::from_le_bytes(b[..2].try_into().unwrap()) as usize,
+            )
+        };
+        std::str::from_utf8(&b[header..header + n]).unwrap()
+    }
     fn frame(&self, index: usize) -> (&str, u64, &[u8]) {
-        let start = self.offsets[index] as usize;
+        let start = self.offsets[index];
+        let key = self.key(start);
+        if self.index {
+            return (key, 0, &[]);
+        }
         let end = self
             .offsets
             .get(index + 1)
             .map_or(self.data.len(), |p| *p as usize);
-        let b = &self.data[start..end];
-        let k = u16::from_le_bytes(b[..2].try_into().unwrap()) as usize;
+        let b = &self.data[start as usize..end];
         let seq = u64::from_le_bytes(b[6..HEADER].try_into().unwrap());
-        (
-            std::str::from_utf8(&b[HEADER..HEADER + k]).unwrap(),
-            seq,
-            &b[HEADER + k..],
-        )
+        (key, seq, &b[HEADER + key.len()..])
     }
 }
 impl Base {
     fn load(&self, i: usize, scan: bool) -> Result<Arc<Block>> {
         let page = &self.pages[i];
-        let s = &self.segment;
+        let s = &self.files[&page.file];
         s.pool.block((s.id, page.offset), scan, || {
             let mut data = vec![0; page.length as usize];
             let mut file = s.file.lock().map_err(|_| Error::Unknown)?;
@@ -118,6 +163,7 @@ impl Base {
                 page,
                 i.checked_sub(1).map(|p| self.pages[p].last.as_str()),
                 s.seq,
+                self.index,
             )
         })
     }
@@ -127,19 +173,20 @@ impl Base {
             return Ok(None);
         }
         let block = self.load(i, false)?;
-        let j = block.offsets.partition_point(|pos| {
-            let b = &block.data[*pos as usize..];
-            let len = u16::from_le_bytes(b[..2].try_into().unwrap()) as usize;
-            &b[HEADER..HEADER + len] < key.as_bytes()
-        });
+        let j = block.offsets.partition_point(|pos| block.key(*pos) < key);
         Ok((j < block.offsets.len() && block.frame(j).0 == key).then_some((block, j)))
     }
 }
 
 #[derive(Clone)]
+enum Payload {
+    Record(Arc<Body>),
+    Member,
+}
+#[derive(Clone)]
 struct Version {
     seq: u64,
-    body: Option<Arc<Body>>,
+    body: Option<Payload>,
 }
 impl PartialEq for Version {
     fn eq(&self, other: &Self) -> bool {
@@ -163,11 +210,18 @@ impl State {
                 .map(|t| t.rows.pending())
                 .sum::<usize>()
         );
+        let indexes = || self.tables.values().flat_map(|t| t.idx.values());
+        stats["index_pages"] = serde_json::json!(indexes().map(Rows::pages).sum::<usize>());
+        stats["index_overlay_keys"] =
+            serde_json::json!(indexes().map(Rows::pending).sum::<usize>());
+        stats["index_memberships"] = serde_json::json!(indexes().map(Rows::len).sum::<usize>());
+        stats["incremental_depth"] = serde_json::json!(self.generation);
         Ok(stats)
     }
 }
 type Item = (String, u64, Arc<Record>);
 enum RowRef<'a> {
+    Member,
     Disk(Arc<Block>, usize),
     Recent(&'a Body),
 }
@@ -176,12 +230,14 @@ impl RowRef<'_> {
         match self {
             Self::Disk(block, i) => Ok(Arc::new(serde_json::from_slice(block.frame(i).2)?)),
             Self::Recent(body) => body.read(),
+            Self::Member => fail!("expected row"),
         }
     }
     fn append(self, out: &mut Vec<u8>) -> Result<()> {
         match self {
             Self::Disk(block, i) => out.extend_from_slice(block.frame(i).2),
             Self::Recent(body) => body.append(out)?,
+            Self::Member => fail!("expected row"),
         }
         Ok(())
     }
@@ -198,7 +254,11 @@ impl Rows {
     }
     pub fn get(&self, key: &str) -> Result<Option<Arc<Record>>> {
         if let Some(v) = self.delta.get(key) {
-            return v.body.as_ref().map(|b| b.read()).transpose();
+            return match &v.body {
+                Some(Payload::Record(b)) => Ok(Some(b.read()?)),
+                Some(Payload::Member) => fail!("expected row"),
+                None => Ok(None),
+            };
         }
         let Some(base) = &self.base else {
             return Ok(None);
@@ -228,7 +288,7 @@ impl Rows {
         seq: u64,
         pool: &Arc<Pool>,
     ) -> Result<()> {
-        let body = new.map(|r| pool.store(r)).transpose()?;
+        let body = new.map(|r| pool.store(r)).transpose()?.map(Payload::Record);
         self.len = self.len - usize::from(old) + usize::from(body.is_some());
         // Retain every deletion through the next switch, even for an insert
         // made after the last checkpoint. A checkpoint may include the insert.
@@ -241,33 +301,99 @@ impl Rows {
             Ok((key, seq, body.read()?))
         })
     }
+    // Serialized JSON cannot contain an unescaped NUL. Each pair sorts by
+    // value, then by the original primary key, including string quotes.
+    pub fn member(&mut self, value: &str, pk: &str, add: bool, seq: u64) -> Result<()> {
+        let key = format!("{value}\0{pk}");
+        if key.len() > MAX_INDEX {
+            fail!("index key too large")
+        }
+        if add {
+            self.len += 1;
+        } else {
+            self.len = self
+                .len
+                .checked_sub(1)
+                .ok_or_else(|| invalid("missing membership"))?;
+        }
+        let body = add.then_some(Payload::Member);
+        self.delta.insert(key, Version { seq, body });
+        Ok(())
+    }
+    pub fn members(&self, value: String) -> impl Iterator<Item = Result<String>> + '_ {
+        let low = format!("{value}\0");
+        let high = format!("{value}\x01");
+        let (start, end) = self.base.as_ref().map_or((0, 0), |b| {
+            let start = b.pages.partition_point(|p| p.last < low);
+            let stop = b.pages.partition_point(|p| p.last < high);
+            (start, (stop + 1).min(b.pages.len()))
+        });
+        let skip = low.len();
+        self.range(Included(low), Excluded(high), start..end, false)
+            .map(move |entry| {
+                let (k, _, _) = entry?;
+                Ok(k[skip..].to_owned())
+            })
+    }
+    pub fn verify_members(&self) -> Result<usize> {
+        let mut count = 0;
+        for entry in self.entries() {
+            entry?;
+            count += 1;
+        }
+        if count != self.len {
+            fail!("index count mismatch")
+        }
+        Ok(count)
+    }
     fn entries(&self) -> impl Iterator<Item = Result<(String, u64, RowRef<'_>)>> + '_ {
-        let mut delta = self.delta.iter().peekable();
-        let mut pages = self
-            .base
-            .iter()
-            .flat_map(|base| (0..base.pages.len()).map(|i| base.load(i, true)));
+        self.range(Unbounded, Unbounded, 0..self.pages(), true)
+    }
+    fn range(
+        &self,
+        low: Bound<String>,
+        high: Bound<String>,
+        disk: std::ops::Range<usize>,
+        scan: bool,
+    ) -> impl Iterator<Item = Result<(String, u64, RowRef<'_>)>> + '_ {
+        let mut delta = self
+            .delta
+            .range::<_, String>((low.clone(), high.clone()))
+            .peekable();
+        let mut pages = disk;
         let mut block: Option<Arc<Block>> = None;
         let mut j = 0;
         std::iter::from_fn(move || {
             loop {
                 if block.as_ref().is_none_or(|b| j == b.offsets.len()) {
-                    block = match pages.next() {
-                        Some(Ok(b)) => Some(b),
-                        Some(Err(e)) => return Some(Err(e)),
-                        None => None,
+                    block = if let Some(i) = pages.next() {
+                        let b = match self.base.as_ref().unwrap().load(i, scan) {
+                            Ok(b) => b,
+                            Err(e) => return Some(Err(e)),
+                        };
+                        j = match &low {
+                            Included(k) => b.offsets.partition_point(|p| b.key(*p) < k.as_str()),
+                            Excluded(k) => b.offsets.partition_point(|p| b.key(*p) <= k.as_str()),
+                            Unbounded => 0,
+                        };
+                        if j == b.offsets.len() {
+                            continue;
+                        }
+                        Some(b)
+                    } else {
+                        None
                     };
-                    j = 0;
                 }
-                let disk = block.as_ref().map(|b| b.frame(j));
-                if let Some((k, seq, _)) = disk {
+                if let Some(b) = &block {
+                    let (k, seq, _) = b.frame(j);
                     if delta.peek().is_none_or(|(next, _)| k < next.as_str()) {
+                        if let Excluded(end) = &high
+                            && k >= end.as_str()
+                        {
+                            return None;
+                        }
                         j += 1;
-                        return Some(Ok((
-                            k.into(),
-                            seq,
-                            RowRef::Disk(block.as_ref().unwrap().clone(), j - 1),
-                        )));
+                        return Some(Ok((k.into(), seq, RowRef::Disk(b.clone(), j - 1))));
                     }
                     if delta.peek().is_some_and(|(next, _)| k == next.as_str()) {
                         j += 1
@@ -275,7 +401,11 @@ impl Rows {
                 }
                 let (k, v) = delta.next()?;
                 if let Some(body) = &v.body {
-                    return Some(Ok((k.clone(), v.seq, RowRef::Recent(body))));
+                    let row = match body {
+                        Payload::Record(r) => RowRef::Recent(r),
+                        Payload::Member => RowRef::Member,
+                    };
+                    return Some(Ok((k.clone(), v.seq, row)));
                 }
             }
         })
@@ -299,127 +429,75 @@ impl Rows {
     }
 }
 
-// Reuse the latest indexes, catalog and subscriptions. Replace only the rows
-// captured at the cut. Unchanged subtrees are skipped by the persistent map.
+// Rebase post-cut row and membership changes on the new disk pages. Keep
+// tables and indexes created since the cut along with the latest catalog.
 pub(crate) fn advance(staged: &mut State, old: &State, new: &State) -> Result<()> {
     if old.seq == new.seq {
         return Ok(());
     }
     let mut next = new.clone();
+    next.generation = staged.generation;
     for (name, table) in &mut next.tables {
         if let Some(prev) = old.tables.get(name) {
             let mut rows = staged.get(name)?.rows.clone();
             rows.carry(&prev.rows, &table.rows)?;
-            Arc::make_mut(table).rows = rows;
+            let table = Arc::make_mut(table);
+            table.rows = rows;
+            for (columns, idx) in &mut table.idx {
+                if let Some(old_idx) = prev.idx.get(columns) {
+                    let mut merged = staged
+                        .get(name)?
+                        .idx
+                        .get(columns)
+                        .ok_or_else(|| invalid("missing staged index"))?
+                        .clone();
+                    merged.carry(old_idx, idx)?;
+                    *idx = merged;
+                }
+            }
         }
     }
     *staged = next;
     Ok(())
 }
 
-pub(crate) fn attach(s: &mut State, file: File, mut directory: Directory, end: u64) -> Result<()> {
-    let seg = Arc::new(Segment {
-        file: Mutex::new(file),
-        pool: s.pool.clone(),
-        id: s.pool.file_id(),
-        seq: s.seq,
-    });
-    let mut offset = 0u64;
-    for (name, table) in &mut s.tables {
-        if table.legacy_rows.is_some() || table.rows.pending() != 0 {
-            fail!("unexpected inline rows")
-        }
-        let pages = directory
-            .remove(name)
-            .ok_or_else(|| invalid("missing table directory"))?;
-        let mut len = 0usize;
-        let mut previous = None;
-        for page in &pages {
-            if page.offset != offset
-                || page.length as usize > MAX_ROW + TARGET + HEADER + 1024
-                || page.count == 0
-                || page.count > page.length / (HEADER + 3) as u32
-                || page.last.is_empty()
-                || page.last.len() > 1024
-                || previous.is_some_and(|k| k >= &page.last)
-            {
-                fail!("invalid page directory")
-            }
-            offset = offset
-                .checked_add(page.length as u64)
-                .filter(|n| *n <= end)
-                .ok_or_else(|| invalid("invalid page offset"))?;
-            len = len
-                .checked_add(page.count as usize)
-                .ok_or_else(|| invalid("row count overflow"))?;
-            previous = Some(&page.last);
-        }
-        Arc::make_mut(table).rows = Rows {
-            base: Some(Arc::new(Base {
-                segment: seg.clone(),
-                pages,
-            })),
-            delta: OrdMap::new(),
-            len,
-        };
-    }
-    if !directory.is_empty() || offset != end {
-        fail!("segment length mismatch")
-    }
-    Ok(())
-}
-
-pub(crate) fn write_pages(s: &State, out: &mut impl Write) -> Result<(Directory, u64)> {
-    let mut dir = Directory::new();
-    let mut offset = 0u64;
-    let mut buf = Vec::with_capacity(TARGET);
-    for (name, tab) in &s.tables {
-        let mut pages = Vec::new();
-        let mut count = 0u32;
-        let mut total = 0;
-        for entry in tab.rows.entries() {
-            let (key, seq, row) = entry?;
-            let start = buf.len();
-            buf.extend((key.len() as u16).to_le_bytes());
-            buf.extend([0; 4]);
-            buf.extend(seq.to_le_bytes());
-            buf.extend(key.as_bytes());
-            let body = buf.len();
-            row.append(&mut buf)?;
-            let n = buf.len() - body;
-            if n > MAX_ROW || key.len() > 1024 {
-                fail!("row too large")
-            }
-            buf[start + 2..start + 6].copy_from_slice(&(n as u32).to_le_bytes());
-            count += 1;
-            total += 1;
-            if buf.len() >= TARGET || total == tab.rows.len() {
-                pages.push(Page {
-                    offset,
-                    length: buf.len() as u32,
-                    count,
-                    last: key,
-                    crc: crc32fast::hash(&buf),
-                });
-                out.write_all(&buf)?;
-                offset += buf.len() as u64;
-                count = 0;
-                buf.clear();
-            }
-        }
-        if total != tab.rows.len() {
-            fail!("invalid row count")
-        }
-        dir.insert(name.clone(), pages);
-    }
-    Ok((dir, offset))
-}
+#[path = "layout.rs"]
+mod layout;
+pub(crate) use layout::{Layout, MAX_DEPTH, PageStats, attach, write_pages};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{Schema, Table};
     use serde_json::json;
+    #[test]
+    fn membership_frame_and_bounds() -> Result<()> {
+        let mut state = State {
+            seq: 1,
+            ..Default::default()
+        };
+        let mut table = Table::new(Schema::default());
+        let mut idx = Rows::default();
+        idx.member("1", "7", true, 1)?;
+        table.idx.insert("x".into(), idx);
+        state.tables.insert("d.t".into(), Arc::new(table));
+        let mut data = Vec::new();
+        let plan = write_pages(&state, &mut data, false)?;
+        assert_eq!(hex::encode(&data), "03000000310037");
+        let mut page = plan.layout.indexes["d.t"]["x"][0].clone();
+        assert_eq!(
+            Block::parse(data.clone(), &page, None, 1, true)?.frame(0).0,
+            "1\x007"
+        );
+        for (pos, byte) in [(0, 2), (0, 4), (4, 255), (5, b'x'), (6, 0)] {
+            let mut bad = data.clone();
+            bad[pos] = byte;
+            page.crc = crc32fast::hash(&bad);
+            assert!(Block::parse(bad, &page, None, 1, true).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn known_frame_and_bounds() -> Result<()> {
         let mut state = State {
@@ -434,25 +512,34 @@ mod tests {
         t.rows.put("7", false, Some(row), 5, &state.pool)?;
         state.tables.insert("d.t".into(), Arc::new(t));
         let mut data = Vec::new();
-        let (mut dir, len) = write_pages(&state, &mut data)?;
+        let plan = write_pages(&state, &mut data, false)?;
+        let mut dir = plan.layout.rows;
         assert_eq!(
             hex::encode(&data),
             "0100080000000500000000000000377b226964223a377d"
         );
         let p = &mut dir.get_mut("d.t").unwrap()[0];
-        let b = Block::parse(data.clone(), p, None, 5)?;
+        let b = Block::parse(data.clone(), p, None, 5, false)?;
         assert_eq!(b.frame(0), ("7", 5, br#"{"id":7}"#.as_slice()));
-        assert!(Block::parse(data.clone(), p, Some("7"), 5).is_err());
-        assert!(Block::parse(data.clone(), p, None, 4).is_err());
+        assert!(Block::parse(data.clone(), p, Some("7"), 5, false).is_err());
+        assert!(Block::parse(data.clone(), p, None, 4, false).is_err());
         for pos in [0, 2, 5, 14] {
             let mut bad = data.clone();
             bad[pos] = 255;
             p.crc = crc32fast::hash(&bad);
-            assert!(Block::parse(bad, p, None, 5).is_err());
+            assert!(Block::parse(bad, p, None, 5, false).is_err());
         }
         p.offset = u64::MAX;
         Arc::make_mut(state.tables.get_mut("d.t").unwrap()).rows = Default::default();
-        assert!(attach(&mut state, tempfile::tempfile()?, dir, len).is_err());
+        let f = tempfile::tempfile()?;
+        f.set_len(plan.offset)?;
+        let seg = Segment::open(f, state.pool.clone(), 5, String::new(), plan.offset)?;
+        let files = Files::from([("test".into(), seg)]);
+        let layout = Layout {
+            rows: dir,
+            ..Default::default()
+        };
+        assert!(attach(&mut state, "test", files, layout, false).is_err());
         Ok(())
     }
 }

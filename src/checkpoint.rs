@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     model::State,
-    pages::{self, Directory},
+    pages::{self, Directory, Layout, PageStats},
     pool::Pool,
 };
 use std::io::{BufReader, BufWriter};
@@ -60,17 +60,8 @@ fn decode<T: serde::de::DeserializeOwned>(file: &mut File, len: u64) -> Result<T
     }
 }
 
-pub(super) fn read_segment(
-    path: &Path,
-    expected: &str,
-    version: &str,
-    pool: Arc<Pool>,
-) -> Result<State> {
+fn checked_file(path: &Path, expected: &str) -> Result<File> {
     let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
-    if version != "PC03" && len > LIMIT {
-        fail!("legacy checkpoint exceeds 256 MiB")
-    }
     // Preserve fail-closed open on corruption anywhere in a committed file.
     let mut hash = Sha256::new();
     let mut chunk = vec![0; CHUNK];
@@ -84,12 +75,24 @@ pub(super) fn read_segment(
     if hex::encode(hash.finalize()) != expected {
         fail!("checkpoint checksum mismatch")
     }
-    if version != "PC03" {
+    Ok(file)
+}
+
+pub(super) fn read_segment(
+    path: &Path,
+    expected: &str,
+    version: &str,
+    pool: Arc<Pool>,
+) -> Result<State> {
+    let mut file = checked_file(path, expected)?;
+    let len = file.metadata()?.len();
+    if !matches!(version, "PC03" | "PC04") {
         file.rewind()?;
         let mut state: State = decode(&mut file, len)?;
         state.pool = pool;
         for table in state.tables.values_mut() {
             let table = Arc::make_mut(table);
+            table.import_indexes(state.seq)?;
             let old = table
                 .legacy_rows
                 .take()
@@ -107,19 +110,61 @@ pub(super) fn read_segment(
     let mut trailer = [0; 12];
     file.read_exact(&mut trailer)?;
     let size = u64::from_le_bytes(trailer[..8].try_into().unwrap());
-    if &trailer[8..] != b"PC03" || size > len - 12 {
+    if &trailer[8..] != version.as_bytes() || size > len - 12 {
         fail!("bad checkpoint trailer")
     }
     let start = len - 12 - size;
     file.seek(SeekFrom::Start(start))?;
-    let (mut state, directory): (State, Directory) = decode(&mut file, size)?;
+    let legacy = version == "PC03";
+    let (mut state, layout): (State, Layout) = if legacy {
+        let (state, rows): (State, Directory) = decode(&mut file, size)?;
+        (
+            state,
+            Layout {
+                rows,
+                ..Default::default()
+            },
+        )
+    } else {
+        decode(&mut file, size)?
+    };
+    if layout.depth > pages::MAX_DEPTH || layout.parents.len() > layout.depth as usize {
+        fail!("invalid segment dependencies")
+    }
+    let current = path
+        .file_stem()
+        .and_then(|v| v.to_str())
+        .ok_or_else(|| crate::model::invalid("invalid generation"))?;
+    let mut files = std::collections::BTreeMap::new();
+    for (name, parent) in &layout.parents {
+        let seq = super::generation(name)?;
+        if seq >= state.seq {
+            fail!("invalid parent sequence")
+        }
+        let previous = checked_file(&path.with_file_name(format!("{name}.seg")), &parent.digest)?;
+        files.insert(
+            name.clone(),
+            pages::Segment::open(
+                previous,
+                pool.clone(),
+                seq,
+                parent.digest.clone(),
+                parent.end,
+            )?,
+        );
+    }
+    files.insert(
+        current.into(),
+        pages::Segment::open(file, pool.clone(), state.seq, expected.into(), start)?,
+    );
     state.pool = pool;
-    pages::attach(&mut state, file, directory, start)?;
+    pages::attach(&mut state, current, files, layout, legacy)?;
     Ok(state)
 }
 
 #[derive(Default, Serialize, Clone)]
 pub(crate) struct CheckpointStats {
+    pub pages: PageStats,
     pub seq: u64,
     pub published_seq: u64,
     pub elapsed_ns: u64,
@@ -130,6 +175,7 @@ pub(crate) struct CheckpointStats {
 }
 
 pub(crate) struct Checkpoint {
+    pub pages: PageStats,
     pub view: State,
     seq: u64,
     wal: File,
@@ -141,13 +187,25 @@ pub(crate) struct Checkpoint {
 }
 impl Checkpoint {
     pub fn stage(dir: &Path, s: &State) -> Result<Self> {
+        Self::prepare(dir, s, true)
+    }
+    fn prepare(dir: &Path, s: &State, incremental: bool) -> Result<Self> {
         let prefix = format!("gen-{:020}-{:016x}", s.seq, rand::random::<u64>());
         let mut temp = NamedTempFile::new_in(dir)?;
         let mut segment = Segment::new(temp.as_file_mut());
-        let (directory, offset) = pages::write_pages(s, &mut segment)?;
+        let mut plan = pages::write_pages(s, &mut segment, incremental)?;
+        // An open handle may outlive its directory entry. Never knowingly
+        // publish references to absent or truncated files. Reopen checks
+        // full digests, including same-length damage.
+        for (name, source) in &plan.files {
+            if fs::metadata(dir.join(format!("{name}.seg")))?.len() != source.file_bytes {
+                fail!("changed segment length")
+            }
+        }
+        let offset = plan.offset;
         {
             let mut writer = BufWriter::with_capacity(CHUNK, &mut segment);
-            serde_json::to_writer(&mut writer, &(s, &directory))?;
+            serde_json::to_writer(&mut writer, &(s, &plan.layout))?;
             writer.flush()?;
         }
         let size = segment.bytes - offset;
@@ -155,7 +213,7 @@ impl Checkpoint {
             fail!("checkpoint catalog exceeds 256 MiB")
         }
         segment.write_all(&size.to_le_bytes())?;
-        segment.write_all(b"PC03")?;
+        segment.write_all(b"PC04")?;
         segment.file.sync_all()?;
         let segment_bytes = segment.bytes;
         let digest = hex::encode(segment.hash.finalize());
@@ -163,10 +221,17 @@ impl Checkpoint {
         temp.persist_noclobber(&segment_path).map_err(|e| e.error)?;
         let segment_guard = TempPath::try_from_path(segment_path)?;
         let mut view = s.clone();
-        for table in view.tables.values_mut() {
-            Arc::make_mut(table).rows = Default::default();
-        }
-        pages::attach(&mut view, File::open(&segment_guard)?, directory, offset)?;
+        plan.files.insert(
+            prefix.clone(),
+            pages::Segment::open(
+                File::open(&segment_guard)?,
+                s.pool.clone(),
+                s.seq,
+                digest.clone(),
+                offset,
+            )?,
+        );
+        pages::attach(&mut view, &prefix, plan.files, plan.layout, false)?;
         let path = dir.join(format!("{prefix}.wal"));
         let mut wal = OpenOptions::new()
             .create_new(true)
@@ -176,9 +241,10 @@ impl Checkpoint {
         let wal_guard = TempPath::try_from_path(path)?;
         wal.write_all(MAGIC)?;
         let mut manifest = NamedTempFile::new_in(dir)?;
-        write!(manifest, "PC03 {prefix} {digest}")?;
+        write!(manifest, "PC04 {prefix} {digest}")?;
         manifest.as_file().sync_all()?;
         Ok(Self {
+            pages: plan.stats,
             seq: s.seq,
             view,
             wal,
@@ -267,7 +333,7 @@ impl Log {
         if self.readonly || self.poisoned || self.seq != 0 {
             return Err(Error::Unknown);
         }
-        let stage = Checkpoint::stage(&self.dir, state)?;
+        let stage = Checkpoint::prepare(&self.dir, state, false)?;
         stage.sync_files(&self.dir)?;
         stage.install(self, state.seq)
     }
@@ -300,6 +366,7 @@ mod tests {
                 })),
             );
             let mut old = serde_json::to_value(&s)?;
+            old["tables"]["d.t"]["idx"] = json!({});
             old["tables"]["d.t"]["rows"] = json!({"7":{"id":7,"data":"row"}});
             let bytes = serde_json::to_vec(&old)?;
             let path = dir.path().join("store");
@@ -337,6 +404,48 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn pc03_imports_nonempty_index_and_migrates_to_disk() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut s = State {
+            seq: 1,
+            ..Default::default()
+        };
+        let mut t = Table::new(Schema {
+            pk: "id".into(),
+            ..Default::default()
+        });
+        let row = Arc::new(serde_json::from_value(json!({"id":7,"x":1}))?);
+        t.rows.put("7", false, Some(row), 1, &s.pool)?;
+        s.tables.insert("d.t".into(), Arc::new(t));
+        let mut bytes = vec![];
+        let plan = pages::write_pages(&s, &mut bytes, false)?;
+        let mut meta = serde_json::to_value(&s)?;
+        meta["tables"]["d.t"]["idx"] = json!({"x":{"1":["7"]}});
+        let footer = serde_json::to_vec(&(meta, plan.layout.rows))?;
+        bytes.extend_from_slice(&footer);
+        bytes.extend((footer.len() as u64).to_le_bytes());
+        bytes.extend(b"PC03");
+        let path = dir.path().join("legacy.seg");
+        fs::write(&path, &bytes)?;
+        let old = read_segment(&path, &digest(&bytes), "PC03", Arc::default())?;
+        let check = |s: &State| -> Result<()> {
+            let t = s.get("d.t")?;
+            t.verify_indexes()?;
+            assert_eq!(
+                t.lookup("x", &json!(1))?.collect::<Result<Vec<_>>>()?,
+                ["7"]
+            );
+            Ok(())
+        };
+        check(&old)?;
+        let stage = Checkpoint::stage(dir.path(), &old)?;
+        assert_eq!(stage.pages.reused_pages, 0);
+        assert_eq!(stage.view.page_stats()?["index_pages"], 1);
+        assert_eq!(stage.view.page_stats()?["index_overlay_keys"], 0);
+        check(&stage.view)
     }
 
     #[test]

@@ -174,7 +174,7 @@ impl Txn {
                 let keys = tab.lookup(&c, &v)?;
                 Box::new(keys.map(|k| {
                     tab.rows
-                        .get(&k)?
+                        .get(&k?)?
                         .ok_or_else(|| invalid("missing index row"))
                 }))
             } else {

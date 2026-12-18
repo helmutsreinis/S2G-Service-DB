@@ -166,7 +166,7 @@ impl Database {
         Ok(
             json!({"options":self.0.options,"writes":log.writes,"halted":log.poisoned,
             "queue_depth":queue.jobs.len(),"peak_queue":queue.peak,
-            "checkpoint":log.checkpoint_stats,"pages":self.page_stats()?,"snapshots":self.0.snapshots.summary()}),
+            "checkpoint":log.checkpoint_stats,"pages":self.page_stats()?,"history":self.snapshot().history_stats(),"snapshots":self.0.snapshots.summary()}),
         )
     }
     pub(crate) fn snapshot(&self) -> Arc<State> {
@@ -450,6 +450,7 @@ impl Database {
                 }
                 return Ok((base.clone(), r["response"].clone()));
             }
+            base.check_window(&w.q)?;
             receipt = Some((k, hash));
         }
         let v = tx.execute(&w.q)?;
@@ -594,6 +595,7 @@ impl Session {
             stage.sync_files(&inner.dir)?;
         }
         let segment_bytes = stage.segment_bytes;
+        let pages = stage.pages.clone();
         let latest_view = self.db.snapshot();
         if latest_view.seq != latest {
             return Err(Error::Unknown);
@@ -608,6 +610,7 @@ impl Session {
             Error::Unknown
         })? = view;
         log.checkpoint_stats = CheckpointStats {
+            pages,
             seq: state.seq,
             published_seq: latest,
             elapsed_ns: nanos(started.elapsed()),
@@ -785,6 +788,8 @@ impl Session {
                     | "preview"
                     | "changes"
                     | "consumer_status"
+                    | "history_stats"
+                    | "operation_window"
                     | "audit"
                     | "hooks"
                     | "deliveries"
@@ -809,7 +814,12 @@ impl Session {
         if self.tx.is_some()
             && matches!(
                 op,
-                "approve" | "execute" | "submit" | "ack_changes" | "retain_changes"
+                "approve"
+                    | "execute"
+                    | "submit"
+                    | "ack_changes"
+                    | "retain_changes"
+                    | "retain_history"
             )
         {
             fail!("operation requires autocommit")
@@ -858,6 +868,8 @@ impl Session {
                 Ok(json!(true))
             }
             "stats" if u.admin => self.db.stats(),
+            "operation_window" if !self.agent => Ok(current.window()),
+            "history_stats" => Ok(self.authorized_admin()?.history_stats()),
             "memory_stats" => {
                 let current = self.authorized_admin()?;
                 self.db.0.snapshots.inspect(&current)
@@ -1060,13 +1072,17 @@ impl Txn {
     fn admin(&mut self, q: &V) -> Result<V> {
         let op = text(q, "op")?;
         match op {
-            "retain_changes" => {
+            "retain_changes" | "retain_history" => {
                 let max = q["max_events"]
                     .as_u64()
                     .filter(|n| (1..=10_000_000).contains(n))
                     .ok_or_else(|| invalid("invalid event limit"))?;
                 if q["expire_slow"] != true {
                     fail!("set expire_slow to acknowledge possible cursor expiration")
+                }
+                if op == "retain_history" {
+                    let limits = crate::history::Limits::parse(q)?;
+                    self.put(Change::History(limits, now()))?;
                 }
                 self.put(Change::Retain(max))?;
             }
@@ -1371,8 +1387,12 @@ impl Txn {
                 }
             }
             *v = external(&self.dir, v)?;
-            if schema.unique.contains(c) && tab.lookup(c, v)?.any(|x| x != k) {
-                fail!("unique constraint")
+            if schema.unique.contains(c) {
+                for other in tab.lookup(c, v)? {
+                    if other? != k {
+                        fail!("unique constraint")
+                    }
+                }
             }
         }
         if let Some(r) = old {

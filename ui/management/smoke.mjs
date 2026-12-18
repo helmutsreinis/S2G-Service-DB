@@ -61,6 +61,9 @@ try {
     await page.getByText(/Last checkpoint published through sequence/).waitFor();
     await page.getByText("Checkpoint pages", {exact: true}).waitFor();
     await page.getByText(/Page cache uses/).waitFor();
+    await page.getByText("Index pages", { exact: true }).waitFor();
+    await page.getByText("History retention", { exact: true }).waitFor();
+    await page.getByText(/pages written,/).waitFor();
     await page.getByRole("button", { name: "Inspect memory" }).click();
     await page.getByText(/superseded rows/).waitFor();
     await page.getByText("Change events", { exact: true }).waitFor();

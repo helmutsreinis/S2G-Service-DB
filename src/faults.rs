@@ -302,10 +302,14 @@ fn checkpoint_switch_tracks_updates_deletes_and_new_tables() -> Result<()> {
     let (dir, db, mut admin) = store(Default::default())?;
     admin.run(insert(1, "a"))?;
     admin.run(insert(2, "b"))?;
+    admin.checkpoint()?;
+    admin.sql("create table test.empty (id int primary key)", V::Null)?;
     let mut writer = db.login("admin", PW)?;
     let mut late = db.login("admin", PW)?;
     admin.checkpoint_inner(
         || {
+            writer.sql("update test.items set label='temp' where id=1", V::Null)?;
+            writer.sql("create index fresh on test.items(body)", V::Null)?;
             writer.sql("update test.items set body='first' where id=1", V::Null)?;
             writer.sql("delete from test.items where id=2", V::Null)?;
             writer.sql("create table test.extra (id int primary key)", V::Null)?;
@@ -313,12 +317,27 @@ fn checkpoint_switch_tracks_updates_deletes_and_new_tables() -> Result<()> {
             Ok(())
         },
         || {
+            late.sql("update test.items set label='b' where id=1", V::Null)?;
             late.sql("update test.items set body='late' where id=1", V::Null)?;
             late.sql("insert into test.extra (id) values (2)", V::Null)?;
             Ok(())
         },
     )?;
+    assert_eq!(db.write_stats()?["checkpoint"]["pages"]["reused_pages"], 2);
     let check = |s: &mut Session| -> Result<()> {
+        for filter in ["label='b'", "body='late'"] {
+            assert_eq!(
+                s.sql(
+                    &format!("select id from test.items where {filter}"),
+                    V::Null
+                )?,
+                json!([{"id":1}])
+            );
+        }
+        assert_eq!(
+            s.sql("select id from test.items where label='temp'", V::Null)?,
+            json!([])
+        );
         assert_eq!(
             s.sql("select id,body from test.items", V::Null)?,
             json!([{"id":1,"body":"late"}])
@@ -336,4 +355,55 @@ fn checkpoint_switch_tracks_updates_deletes_and_new_tables() -> Result<()> {
     drop(admin);
     drop(db);
     check(&mut Database::open(dir.path().join("store"))?.login("admin", PW)?)
+}
+
+#[test]
+fn history_retains_pending_and_bounds_terminal_bytes_on_replay() -> Result<()> {
+    let (dir, db, mut admin) = store(Default::default())?;
+    let policy = json!({"op":"retain_history","max_audit":2,"max_delivered":2,"max_dead_letters":2,
+        "max_plans":2,"max_receipts":1,"max_events":4,"max_terminal_bytes":1024,
+        "accept_expiry":true,"expire_dead_letters":true,"expire_slow":true});
+    let put = |id: &str, status: &str, n: usize| -> Result<()> {
+        let mut tx = Txn {
+            pin: None,
+            apply_ns: 0,
+            base: db.snapshot(),
+            s: db.snapshot(),
+            actor: "admin".into(),
+            db: String::new(),
+            dir: dir.path().join("store"),
+            changes: vec![],
+            agent: false,
+        };
+        tx.put(Change::Delivery(
+            id.into(),
+            json!({"status":status,"body":"x".repeat(n)}),
+        ))?;
+        db.publish(tx)?;
+        Ok(())
+    };
+    put("pending", "pending", 3000)?;
+    put("old", "delivered", 600)?;
+    admin.run(policy)?;
+    admin.checkpoint()?;
+    put("new", "delivered", 600)?;
+    for id in ["first", "second", "third"] {
+        put(id, "dead_letter", 50)?;
+    }
+    let history = admin.run(json!({"op":"history_stats"}))?;
+    assert_eq!(history["removed"]["delivered"], 1);
+    assert_eq!(history["removed"]["dead_letters"], 1);
+    assert_eq!(history["dead_letters"], 2);
+    assert_eq!(history["delivered"], 1);
+    drop(admin);
+    drop(db);
+    let db = Database::open(dir.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    assert_eq!(s.run(json!({"op":"history_stats"}))?, history);
+    let deliveries = s.run(json!({"op":"deliveries"}))?;
+    assert_eq!(deliveries["pending"]["status"], "pending");
+    assert_eq!(deliveries["new"]["status"], "delivered");
+    assert!(deliveries["old"].is_null());
+    assert!(deliveries["first"].is_null());
+    Ok(())
 }

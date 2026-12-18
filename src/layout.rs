@@ -1,0 +1,330 @@
+//! Writing and binding immutable row and index pages.
+use super::*;
+use std::io::Write;
+
+// A layout directly names each file backing a live page. No recursive
+// manifest lookup is needed. Force a self-contained generation periodically
+// so startup verifies at most eight files, even for mostly idle tables.
+pub(crate) const MAX_DEPTH: u8 = 7;
+#[derive(Serialize, Deserialize, Default)]
+pub(crate) struct Layout {
+    pub depth: u8,
+    pub rows: Directory,
+    pub indexes: BTreeMap<String, Directory>,
+    pub parents: BTreeMap<String, Parent>,
+}
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Parent {
+    pub digest: String,
+    pub end: u64,
+}
+
+impl Segment {
+    pub fn open(
+        file: File,
+        pool: Arc<Pool>,
+        seq: u64,
+        digest: String,
+        end: u64,
+    ) -> Result<Arc<Self>> {
+        let file_bytes = file.metadata()?.len();
+        if end > file_bytes {
+            fail!("truncated segment")
+        }
+        Ok(Arc::new(Self {
+            file: Mutex::new(file),
+            file_bytes,
+            id: pool.file_id(),
+            pool,
+            seq,
+            digest,
+            end,
+        }))
+    }
+}
+
+struct Binder<'a> {
+    files: Arc<Files>,
+    current: &'a str,
+    offset: u64,
+}
+impl Binder<'_> {
+    fn bind(&mut self, mut pages: Vec<Page>, index: bool) -> Result<Rows> {
+        let mut len = 0usize;
+        let mut previous = None;
+        for page in &mut pages {
+            let local = page.file.is_empty();
+            if local {
+                if page.offset != self.offset {
+                    fail!("invalid page offset")
+                }
+                page.file = self.current.into();
+            } else if page.file == self.current {
+                fail!("circular page reference")
+            }
+            let source = self
+                .files
+                .get(&page.file)
+                .ok_or_else(|| invalid("unknown page source"))?;
+            let min = if index { 7 } else { (HEADER + 3) as u32 };
+            if page.length as usize > MAX_INDEX + TARGET + HEADER
+                || page.count == 0
+                || page.count > page.length / min
+                || page.last.is_empty()
+                || page.last.len() > if index { MAX_INDEX } else { 1024 }
+                || previous.is_some_and(|k| k >= &page.last)
+            {
+                fail!("invalid page directory")
+            }
+            let end = page
+                .offset
+                .checked_add(page.length as u64)
+                .filter(|n| *n <= source.end)
+                .ok_or_else(|| invalid("invalid page offset"))?;
+            if local {
+                self.offset = end;
+            }
+            len = len
+                .checked_add(page.count as usize)
+                .ok_or_else(|| invalid("row count overflow"))?;
+            previous = Some(&page.last);
+        }
+        Ok(Rows {
+            base: Some(Arc::new(Base {
+                files: self.files.clone(),
+                index,
+                pages,
+            })),
+            delta: OrdMap::new(),
+            len,
+        })
+    }
+}
+pub(crate) fn attach(
+    s: &mut State,
+    current: &str,
+    files: Files,
+    mut layout: Layout,
+    legacy: bool,
+) -> Result<()> {
+    let end = files[current].end;
+    let mut binder = Binder {
+        files: Arc::new(files),
+        current,
+        offset: 0,
+    };
+    for (name, table) in &mut s.tables {
+        let table = Arc::make_mut(table);
+        if table.legacy_rows.is_some() {
+            fail!("unexpected inline rows")
+        }
+        table.rows = binder.bind(
+            layout
+                .rows
+                .remove(name)
+                .ok_or_else(|| invalid("missing table directory"))?,
+            false,
+        )?;
+        if legacy {
+            table.import_indexes(s.seq)?;
+        } else {
+            if table.legacy_idx.is_some() {
+                fail!("unexpected inline indexes")
+            }
+            table.idx.clear();
+            let indexes = layout
+                .indexes
+                .remove(name)
+                .ok_or_else(|| invalid("missing index directory"))?;
+            for (columns, pages) in indexes {
+                table.idx.insert(columns, binder.bind(pages, true)?);
+            }
+            for c in table
+                .schema
+                .foreign
+                .iter()
+                .map(|f| &f.col)
+                .chain(&table.schema.unique)
+            {
+                if !table.idx.contains_key(c) {
+                    fail!("missing constraint index")
+                }
+            }
+        }
+    }
+    if !layout.rows.is_empty() || !layout.indexes.is_empty() || binder.offset != end {
+        fail!("segment length mismatch")
+    }
+    s.generation = (!legacy).then_some(layout.depth);
+    Ok(())
+}
+
+#[derive(Default, Serialize, Clone)]
+pub(crate) struct PageStats {
+    pub written_pages: u64,
+    pub reused_pages: u64,
+    pub reused_bytes: u64,
+    pub index_bytes: u64,
+    pub depth: u8,
+    pub source_files: usize,
+}
+#[derive(Default)]
+pub(crate) struct Plan {
+    pub layout: Layout,
+    pub files: Files,
+    pub offset: u64,
+    pub stats: PageStats,
+}
+
+struct Builder<'a, W> {
+    plan: Plan,
+    out: &'a mut W,
+    buf: Vec<u8>,
+}
+impl<W: Write> Builder<'_, W> {
+    fn reuse(&mut self, base: &Base, page: &Page) {
+        let source = &base.files[&page.file];
+        if !self.plan.files.contains_key(&page.file) {
+            self.plan.files.insert(page.file.clone(), source.clone());
+            self.plan.layout.parents.insert(
+                page.file.clone(),
+                Parent {
+                    digest: source.digest.clone(),
+                    end: source.end,
+                },
+            );
+        }
+        self.plan.stats.reused_pages += 1;
+        self.plan.stats.reused_bytes += page.length as u64;
+    }
+    fn flush(
+        &mut self,
+        pages: &mut Vec<Page>,
+        last: String,
+        count: u32,
+        index: bool,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let length = u32::try_from(self.buf.len()).map_err(|_| invalid("page too large"))?;
+        pages.push(Page {
+            file: String::new(),
+            offset: self.plan.offset,
+            length,
+            count,
+            last,
+            crc: crc32fast::hash(&self.buf),
+        });
+        self.out.write_all(&self.buf)?;
+        self.plan.offset += length as u64;
+        self.plan.stats.written_pages += 1;
+        if index {
+            self.plan.stats.index_bytes += length as u64;
+        }
+        self.buf.clear();
+        Ok(())
+    }
+    fn write_range<'a>(
+        &mut self,
+        pages: &mut Vec<Page>,
+        entries: impl Iterator<Item = Result<(String, u64, RowRef<'a>)>>,
+        index: bool,
+    ) -> Result<()> {
+        let mut count = 0u32;
+        let mut last = String::new();
+        for entry in entries {
+            let (key, seq, row) = entry?;
+            let buf = &mut self.buf;
+            if index {
+                if key.len() > MAX_INDEX {
+                    fail!("index key too large")
+                }
+                buf.extend((key.len() as u32).to_le_bytes());
+                buf.extend(key.as_bytes());
+            } else {
+                if key.len() > 1024 {
+                    fail!("row key too large")
+                }
+                let start = buf.len();
+                buf.extend((key.len() as u16).to_le_bytes());
+                buf.extend([0; 4]);
+                buf.extend(seq.to_le_bytes());
+                buf.extend(key.as_bytes());
+                let body = buf.len();
+                row.append(buf)?;
+                let n = buf.len() - body;
+                if n > MAX_ROW {
+                    fail!("row too large")
+                }
+                buf[start + 2..start + 6].copy_from_slice(&(n as u32).to_le_bytes());
+            }
+            last = key;
+            count += 1;
+            if buf.len() >= TARGET {
+                self.flush(pages, std::mem::take(&mut last), count, index)?;
+                count = 0;
+            }
+        }
+        self.flush(pages, last, count, index)
+    }
+    fn build(&mut self, rows: &Rows, index: bool) -> Result<Vec<Page>> {
+        let mut pages = Vec::new();
+        if self.plan.layout.depth != 0
+            && let Some(base) = &rows.base
+        {
+            let mut low = Unbounded;
+            for (i, page) in base.pages.iter().enumerate() {
+                let high = Included(page.last.clone());
+                let dirty = rows
+                    .delta
+                    .range::<_, String>((low.clone(), high.clone()))
+                    .next()
+                    .is_some();
+                if dirty {
+                    self.write_range(&mut pages, rows.range(low, high, i..i + 1, true), index)?;
+                } else {
+                    self.reuse(base, page);
+                    pages.push(page.clone());
+                }
+                low = Excluded(page.last.clone());
+            }
+            self.write_range(&mut pages, rows.range(low, Unbounded, 0..0, true), index)?;
+        } else {
+            self.write_range(&mut pages, rows.entries(), index)?;
+        }
+        if pages.iter().map(|p| p.count as usize).sum::<usize>() != rows.len() {
+            fail!("invalid page count")
+        }
+        Ok(pages)
+    }
+}
+
+pub(crate) fn write_pages(s: &State, out: &mut impl Write, incremental: bool) -> Result<Plan> {
+    let mut w = Builder {
+        plan: Plan::default(),
+        out,
+        buf: Vec::with_capacity(TARGET),
+    };
+    if incremental
+        && let Some(depth) = s.generation
+        && depth < MAX_DEPTH
+    {
+        w.plan.layout.depth = depth + 1;
+    }
+    for (name, tab) in &s.tables {
+        let rows = w.build(&tab.rows, false)?;
+        w.plan.layout.rows.insert(name.clone(), rows);
+        let mut indexes = Directory::new();
+        for (columns, idx) in &tab.idx {
+            indexes.insert(columns.clone(), w.build(idx, true)?);
+        }
+        w.plan.layout.indexes.insert(name.clone(), indexes);
+    }
+    if w.plan.files.is_empty() {
+        w.plan.layout.depth = 0;
+    }
+    w.plan.stats.depth = w.plan.layout.depth;
+    w.plan.stats.source_files = w.plan.files.len();
+    Ok(w.plan)
+}

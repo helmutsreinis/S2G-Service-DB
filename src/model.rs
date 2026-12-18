@@ -200,9 +200,8 @@ pub struct Foreign {
     pub target: String,
     pub action: String,
 }
-// Nodes are shared between snapshots. A write copies only its search paths,
-// including the member set of a high-fanout reverse index.
-pub type Index = OrdMap<String, OrdSet<String>>;
+type LegacyIndex = OrdMap<String, OrdSet<String>>;
+type Index = crate::pages::Rows;
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Table {
     pub schema: Schema,
@@ -211,6 +210,9 @@ pub struct Table {
     pub legacy_rows: Option<OrdMap<String, Arc<Record>>>,
     #[serde(skip)]
     pub rows: crate::pages::Rows,
+    #[serde(rename = "idx", skip_serializing)]
+    pub legacy_idx: Option<Map<String, LegacyIndex>>,
+    #[serde(skip)]
     pub idx: Map<String, Index>,
 }
 impl Table {
@@ -230,29 +232,42 @@ impl Table {
         }
         t
     }
-    // Clone only the keys actually visited, even for an index bucket with
-    // millions of members and a small query or cascade budget.
-    pub fn lookup<'a>(
-        &'a self,
+    pub fn import_indexes(&mut self, seq: u64) -> Result<()> {
+        for (columns, buckets) in self
+            .legacy_idx
+            .take()
+            .ok_or_else(|| invalid("missing legacy indexes"))?
+        {
+            let mut idx = Index::default();
+            for (value, keys) in buckets {
+                if keys.is_empty() {
+                    fail!("empty index bucket")
+                }
+                for k in keys {
+                    idx.member(&value, &k, true, seq)?;
+                }
+            }
+            self.idx.insert(columns, idx);
+        }
+        Ok(())
+    }
+    pub fn lookup(
+        &self,
         col: &str,
         val: &V,
-    ) -> Result<impl Iterator<Item = String> + use<'a>> {
-        let mut single = None;
-        let mut members = None;
+    ) -> Result<Box<dyn Iterator<Item = Result<String>> + '_>> {
         if col == self.schema.pk {
             if let Ok(k) = key(val)
                 && self.rows.contains_key(&k)?
             {
-                single = Some(k);
+                return Ok(Box::new(std::iter::once(Ok(k))));
             }
-        } else {
-            members = self.idx.get(col).and_then(|i| i.get(&val.to_string()));
+        } else if let Some(idx) = self.idx.get(col) {
+            return Ok(Box::new(idx.members(val.to_string())));
         }
-        Ok(single
-            .into_iter()
-            .chain(members.into_iter().flat_map(|s| s.iter().cloned())))
+        Ok(Box::new(std::iter::empty()))
     }
-    pub fn index(&mut self, c: &str) -> Result<()> {
+    pub fn index(&mut self, c: &str, seq: u64) -> Result<()> {
         if self.idx.contains_key(c) {
             fail!("index exists")
         }
@@ -265,11 +280,11 @@ impl Table {
                 fail!("invalid index column")
             }
         }
-        let mut idx = Index::new();
+        let mut idx = Index::default();
         for entry in self.rows.iter() {
             let (k, _, r) = entry?;
             if let Some(v) = index_key(&r, c) {
-                idx.entry(v).or_default().insert(k);
+                idx.member(&v, &k, true, seq)?;
             }
         }
         self.idx.insert(c.into(), idx);
@@ -293,16 +308,15 @@ impl Table {
             {
                 continue;
             }
-            if let Some(x) = old.as_ref().and_then(|r| index_key(r, c))
-                && let Some(set) = i.get_mut(&x)
-            {
-                set.remove(k);
-                if set.is_empty() {
-                    i.remove(&x);
+            let previous = old.as_ref().and_then(|r| index_key(r, c));
+            let next = new.as_ref().and_then(|r| index_key(r, c));
+            if previous != next {
+                if let Some(v) = previous {
+                    i.member(&v, k, false, seq)?;
                 }
-            }
-            if let Some(v) = new.as_ref().and_then(|r| index_key(r, c)) {
-                i.entry(v).or_default().insert(k.into());
+                if let Some(v) = next {
+                    i.member(&v, k, true, seq)?;
+                }
             }
         }
         self.rows.put(k, old.is_some(), new, seq, pool)
@@ -326,15 +340,13 @@ impl Table {
             for entry in self.rows.iter() {
                 let (key, _, row) = entry?;
                 if let Some(value) = index_key(&row, columns) {
-                    if !idx.get(&value).is_some_and(|set| set.contains(&key)) {
+                    if !idx.contains_key(&format!("{value}\0{key}"))? {
                         fail!("index mismatch")
                     }
                     expected += 1;
                 }
             }
-            if idx.values().any(|set| set.is_empty())
-                || idx.values().map(|s| s.len()).sum::<usize>() != expected
-            {
+            if idx.verify_members()? != expected {
                 fail!("index mismatch")
             }
         }
@@ -357,8 +369,12 @@ pub(crate) struct RowEvent {
 pub struct State {
     #[serde(skip)]
     pub pool: Arc<crate::pool::Pool>,
+    #[serde(skip)]
+    pub generation: Option<u8>,
     #[serde(default)]
     pub streams: crate::streams::Streams,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<Arc<crate::history::History>>,
     #[serde(default)]
     pub receipts: OrdMap<String, Arc<V>>,
     pub seq: u64,
@@ -386,6 +402,8 @@ pub enum Change {
     Event(Arc<RowEvent>),
     Cursor(String, String),
     Retain(u64),
+    History(crate::history::Limits, u64),
+    PrunePlans(u64),
 }
 impl State {
     fn memberships(&mut self) -> Result<()> {
@@ -431,6 +449,7 @@ impl State {
         match c {
             Receipt(k, v) => {
                 self.receipts.insert(k.clone(), Arc::new(v.clone()));
+                self.record_receipt(k)?;
             }
             Database(d) => {
                 self.dbs.insert(d.clone());
@@ -439,9 +458,8 @@ impl State {
                 self.tables
                     .insert(t.clone(), Arc::new(Table::new(s.clone())));
             }
-            Index(t, c) => {
-                Arc::make_mut(self.tables.get_mut(t).ok_or_else(|| invalid("table"))?).index(c)?
-            }
+            Index(t, c) => Arc::make_mut(self.tables.get_mut(t).ok_or_else(|| invalid("table"))?)
+                .index(c, self.seq + 1)?,
             Write(t, k, p) => Arc::make_mut(
                 self.tables.get_mut(t).ok_or_else(|| invalid("table"))?,
             )
@@ -455,12 +473,17 @@ impl State {
             }
             Delivery(k, d) => {
                 self.queue.insert(k.clone(), Arc::new(d.clone()));
+                self.record_delivery(k, d)?;
             }
             Plan(k, p) => {
+                if self.at_plan_limit() && !self.plans.contains_key(k) {
+                    fail!("approval capacity reached")
+                }
                 self.plans.insert(k.clone(), p.clone());
             }
             Audit(v) => {
                 self.audit.push_back(Arc::new(v.clone()));
+                self.trim_history()?;
             }
             Event(v) => {
                 self.events.push_back(v.clone());
@@ -469,6 +492,8 @@ impl State {
             Cursor(k, v) => {
                 self.streams.cursors.insert(k.clone(), v.clone());
             }
+            History(limits, time) => self.configure_history(*limits, *time)?,
+            PrunePlans(cutoff) => self.prune_plans(*cutoff)?,
             Retain(limit) => {
                 self.streams.limit = Some(*limit);
                 self.trim_events()?;

@@ -3,6 +3,7 @@ mod commit;
 pub use commit::CommitOptions;
 mod engine;
 mod events;
+mod history;
 mod model;
 mod pages;
 mod pool;
@@ -33,6 +34,10 @@ pub enum Error {
     Conflict,
     #[error("change cursor expired, resynchronize before resetting")]
     CursorExpired,
+    #[error(
+        "operation_seq missing or expired, reconcile the outcome before submitting a new operation"
+    )]
+    ReceiptExpired,
     #[error("outcome unknown, reopen before retry")]
     Unknown,
     #[error("storage or transport failure: {0}")]

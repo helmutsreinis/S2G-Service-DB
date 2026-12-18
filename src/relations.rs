@@ -80,6 +80,7 @@ impl Txn {
             for (ct, ch) in &self.s.tables {
                 for f in ch.schema.foreign.iter().filter(|f| f.parent == table) {
                     for ck in ch.lookup(&f.col, pk)? {
+                        let ck = ck?;
                         if f.action == "cascade" {
                             queue.push_back((ct.clone(), ck));
                         } else if !tree {
@@ -126,6 +127,9 @@ impl Txn {
         ))?);
         let mut result = json!({"table":t,"id":id,"counts":counts,"deleted":seen.len(),"updated":updates.len(),"sample":sample,"fingerprint":fp});
         if op == "submit" {
+            if self.s.at_plan_limit() {
+                self.put(Change::PrunePlans(now()))?;
+            }
             let code = token();
             result["expires"] = json!(now() + 300);
             result["requester"] = json!(self.actor);

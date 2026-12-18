@@ -44,6 +44,22 @@ pub(crate) struct Log {
     #[cfg(test)]
     pub fault: Option<Fault>,
 }
+// Parse a complete generated file stem before using it as a relative path.
+fn generation(name: &str) -> Result<u64> {
+    let bad = || Error::Invalid("invalid generation name".into());
+    let (seq, nonce) = name
+        .strip_prefix("gen-")
+        .and_then(|s| s.split_once('-'))
+        .ok_or_else(bad)?;
+    if seq.len() != 20
+        || !seq.bytes().all(|c| c.is_ascii_digit())
+        || nonce.len() != 16
+        || !nonce.bytes().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err(bad());
+    }
+    seq.parse().map_err(|_| bad())
+}
 fn number(b: &[u8]) -> Result<u32> {
     Ok(u32::from_le_bytes(
         b.try_into().map_err(|_| Error::Invalid("frame".into()))?,
@@ -131,10 +147,8 @@ impl Log {
             .read_to_string(&mut manifest)?;
         let pieces: Vec<_> = manifest.split_whitespace().collect();
         if pieces.len() != 3
-            || !matches!(pieces[0], "PC01" | "PC02" | "PC03")
-            || !pieces[1]
-                .strip_prefix(&format!("gen-{seq:020}-"))
-                .is_some_and(|s| s.len() == 16 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+            || !matches!(pieces[0], "PC01" | "PC02" | "PC03" | "PC04")
+            || generation(pieces[1])? != seq
         {
             fail!("invalid manifest")
         }
@@ -145,7 +159,7 @@ impl Log {
             pieces[0],
             pool,
         )?;
-        if pieces[0] != "PC03" && state.manifest_version() != pieces[0] {
+        if !matches!(pieces[0], "PC03" | "PC04") && state.manifest_version() != pieces[0] {
             fail!("checkpoint version mismatch")
         }
         if state.seq != seq {

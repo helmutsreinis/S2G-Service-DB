@@ -22,7 +22,7 @@ Use qualified database.table names or select a database with USE. Identifiers ar
 
 The default read limit is 1,000 rows and the maximum is 10,000. The join budget is one million pairs. The planner probes primary and fully constrained composite indexes for selected equality-compatible types. Other predicates can scan. There are no optimizer statistics, subqueries, unions, OR expressions, range scans, stored procedures or MySQL protocol compatibility.
 
-These JSON lines work in a signed-in CLI. The first three create and update a sample document once. Each collection has an id, generated when omitted. Patches replace an existing value at a top-level column followed by a JSON pointer. Operation IDs apply to single structured autocommit mutations. A retry must supply the same command and effective identity. Conflicting reuse is rejected.
+These JSON lines work in a signed-in CLI. The first three create and update a sample document once. Each collection has an id, generated when omitted. Patches replace an existing value at a top-level column followed by a JSON pointer. Operation IDs apply to single structured autocommit mutations. A retry must supply the same command and effective identity. Conflicting reuse of a retained ID is rejected. These examples assume default retention. With [history limits](#history-limits-and-safe-retries), include the original `operation_seq` whenever you send an ID.
 
 ```json
 {"op":"insert","table":"retail.documents","row":{"id":"example","items":[{"value":3}]}}
@@ -45,7 +45,7 @@ A consumer is scoped to the signed-in user and qualified table. Fetch a page, pr
 {"op":"consumer_status","table":"retail.orders","consumer":"billing"}
 ```
 
-A repeated acknowledgement is idempotent. Moving backwards is rejected. Each account can persist up to 256 table and consumer pairs. Polling does not advance the position. Repeated polls can redeliver records, so process effects idempotently. Status counts remaining retained events for this table. It scans the remaining history. Acknowledgements require read permission and autocommit. Acknowledgements and retention use WAL changes introduced alongside PC02. Every new checkpoint uses PC03.
+A repeated acknowledgement is idempotent. Moving backwards is rejected. Each account can persist up to 256 table and consumer pairs. Polling does not advance the position. Repeated polls can redeliver records, so process effects idempotently. Status counts remaining retained events for this table. It scans the remaining history. Acknowledgements require read permission and autocommit. Acknowledgements and retention use WAL changes introduced alongside PC02. New checkpoints use PC04.
 
 By default events are kept indefinitely. To set a store-wide count limit, an administrator must explicitly accept cursor expiration. The limit applies across all tables and can split a transaction's retained events. It does not remove pending deliveries or shrink old WAL files. A valid limit is between 1 and 10,000,000.
 
@@ -55,22 +55,47 @@ By default events are kept indefinitely. To set a store-wide count limit, an adm
 
 If retained history no longer covers the requested position, the API reports CURSOR_EXPIRED. Restore the consumer's downstream state from a consistent source snapshot before continuing. Use changes with from_oldest set to true and no consumer, cursor or after field to inspect what remains. Only after reconciling the gap, acknowledge a valid retained event with reset set to true. A resume immediately after the last evicted event is still safe. This policy bounds logical event count only. There is no automatic resynchronization.
 
+### History limits and safe retries
+
+Default retention keeps historical metadata indefinitely. The narrower `retain_changes` command above can cap events on its own. To bound more categories, first upgrade retry clients, export any history you need and take a verified backup. A human administrator can then apply the following policy outside a transaction. The three acknowledgements are required. Changing the limits again cannot restore evicted entries.
+
+```json
+{"op":"retain_history","max_audit":10000,"max_receipts":50000,"max_events":100000,"max_plans":500,"max_delivered":1000,"max_dead_letters":500,"max_terminal_bytes":8388608,"accept_expiry":true,"expire_dead_letters":true,"expire_slow":true}
+{"op":"history_stats"}
+```
+
+All counts except `max_events` range from 1 to 1,000,000. The event limit uses the same range and cursor rules as `retain_changes`. The policy and its eviction counters survive restart and backup. A human administrator can inspect `history_stats` outside a transaction or open **Writes**. The report includes limits, retained counts, the retry window and removal counts for receipts, audit, plans and completed deliveries.
+
+| Category | Behavior |
+| --- | --- |
+| Audit and receipts | Evict the oldest entries first. Pre-policy receipts share the activation sequence and use key order to break ties. |
+| Delivered and dead-letter records | Each class has its own count cap and independently applies `max_terminal_bytes` (1,024 to 134,217,728 bytes of serialized delivery values per class). Older completions go first. Pre-policy entries use key order. Even the newest entry can expire immediately if too large. Pending deliveries are protected. |
+| Approval plans | Remove used or expired plans when setting limits or submitting at capacity. Reject limits or new submissions that would displace live plans. |
+
+#### Retrying a mutation
+
+1. Before issuing a new structured mutation with an `operation_id`, a signed-in non-agent client reads `{"op":"operation_window"}`. Keep the returned `seq` as `operation_seq` and use a new unique ID. For example, if the response contains `"seq":42`, the request could be `{"op":"update","table":"retail.documents","id":"example","row":{"v":1},"operation_id":"change-42-a","operation_seq":42}`.
+2. Save both values with the request before sending. On a timeout, retry the identical request with the same identity. A matching retained receipt returns the original response even if the window advanced. Ordinary mutations without an ID still work and provide no receipt.
+3. On a receipt miss under this policy, an absent sequence or one below `earliest` returns `RECEIPT_EXPIRED`. A future sequence is invalid. The rejection can also occur if the request was delayed before its first submission. **Reconcile the outcome before issuing a new operation.** Replacing the sequence on an old request can apply it twice.
+
+Retention removes records from the current view. Existing snapshots, older checkpoints, backups and WAL files may still contain them. Count limits do not bound overall process memory or disk space. Plan for pending deliveries and large responses separately. There is no automatic archive or secure erasure.
+
 ### Row memory and temporary space
 
 Set these optional process variables before starting the server or an offline command. Use nonnegative integer byte counts. Defaults apply independently per database handle.
 
 | Setting | Default | Scope | Effect of zero |
 | --- | ---: | --- | --- |
-| `PULSE_CACHE_BYTES` | 8388608 | Immutable page bytes and offset arrays retained across point reads | Bypass cache admission |
+| `PULSE_CACHE_BYTES` | 8388608 | Immutable row and index pages and offset arrays cached for point reads and equality probes | Bypass cache admission |
 | `PULSE_DIRTY_BYTES` | 33554432 | Encoded size of recent row versions held in memory across tables and snapshots | Spill every new body |
 
 Embedded Rust callers can pass `PageOptions { cache_bytes, dirty_bytes }` to `Database::create_with_pages`, `open_with_pages` or `inspect_with_pages`. These settings do not change WAL sync or the on-disk format. To exercise a small budget, run the [embedded example](../examples/paged.rs) using the [Linux limit command](../benchmarks/paging.md).
 
-Open **Writes** to inspect page counts, recent keys, cache hits, misses and scratch space. The `pages` object in `write_stats`, `memory_stats` and the embedded `Database::page_stats()` output also reports evictions and cumulative page and temporary I/O. The embedded method returns this object directly. Scan reads count toward `page_read_bytes`. The startup digest pass and catalog are excluded. Cache and scratch gauges cover all live views, including pinned readers. Directory and overlay counts refer to the current view. An overlay key may be a deletion.
+Open **Writes** to inspect page counts, recent keys, cache hits, misses and scratch space. The `pages` object in `write_stats`, `memory_stats` and the embedded `Database::page_stats()` output also reports evictions and cumulative page and temporary I/O. The embedded method returns this object directly. Scan reads count toward `page_read_bytes`. The startup digest pass and catalog are excluded. Cache and scratch gauges cover all live views, including pinned readers. Directory and overlay counts refer to the current view. An overlay key may be a deletion. `index_pages`, `index_memberships`, `index_overlay_keys` and `incremental_depth` describe the disk index directory, live count, pending membership changes and generation depth.
 
 Keep the OS temporary directory private and on a volume with enough space for spilled row bodies. Use a disk-backed temporary volume when the dataset exceeds RAM. Scratch files can contain plaintext. An old reader can keep entire files alive. Budget for WAL growth, the next full checkpoint and all retained generations separately. Checkpoint regularly during large imports to reduce the number of uncheckpointed keys. Use small transactions and consider event retention only if consumers can handle gaps.
 
-The server still needs memory for indexes, recent keys, catalog data, retained history, request and result buffers, and in-flight reads. A row is limited to 32 MiB encoded and a WAL transaction to 16 MiB. The checkpoint catalog including the page directory is limited to 256 MiB. A store with too much metadata can exhaust memory or fail to checkpoint. Old PC01 and PC02 files require eager legacy row decoding on the first open. To migrate while preserving the original, stop the old server, retain its verified backup and use the new `compact` command with a fresh destination. Check the destination before switching over. Older executables reject PC03.
+The server still needs memory for the sparse directory, recent row and membership keys, initial index construction, catalog data, retained history, request and result buffers, and in-flight reads. Define indexes before bulk imports and checkpoint periodically to bound recent keys. A row is limited to 32 MiB encoded and a WAL transaction to 16 MiB. The checkpoint catalog including the page directory is limited to 256 MiB. A store with too much metadata can exhaust memory or fail to checkpoint. Old PC01 and PC02 files require eager legacy row decoding. PC01 through PC03 load legacy indexes into memory. To migrate while preserving the original, stop the old server, retain its verified backup and use the new `compact` command with a fresh destination. Check the destination before switching over. Older executables reject PC04 and do not support the new history commands in the WAL.
 
 ### Write timing and tuning
 
@@ -136,9 +161,9 @@ The worker expects 2xx. Transport errors, 408, 429 and 5xx retry after 5, 30, 12
 
 ## Checkpoint while serving
 
-Sign in with a human administrator account outside an explicit transaction. Use **Writes → Create checkpoint** or send `{"op":"checkpoint"}` in the CLI. The response gives the snapshot sequence. Repeating at the same sequence reuses the active generation. Another checkpoint in progress returns a busy error. Earlier generation files remain on disk. Check free space first.
+Sign in with a human administrator account outside an explicit transaction. Use **Writes → Create checkpoint** or send `{"op":"checkpoint"}` in the CLI. The response gives the snapshot sequence. Repeating at the same sequence reuses the active generation. Another checkpoint in progress returns a busy error. Earlier generation files remain on disk. Check free space first. **Never delete or copy individual generations.** An incremental checkpoint can depend on several earlier segments. Use backup or compact for a self-contained copy.
 
-Foreground writes can commit while the snapshot is serialized. They are copied into the new generation before publication. The last tail sync and manifest switch still hold the writer lock. Use `{"op":"write_stats"}` to see the last successful rotation since open. The checkpoint fields include snapshot and publication sequences, elapsed and cumulative writer-lock nanoseconds, segment bytes, total duplicated log bytes and bytes copied under the final lock. No rotation since open reports zeroes. See the [checkpoint experiments](../benchmarks/checkpoints.md).
+Foreground writes can commit while the snapshot is serialized. They are copied into the new generation before publication. The last tail sync and manifest switch still hold the writer lock. Use `{"op":"write_stats"}` to see the last successful rotation since open. The checkpoint fields include snapshot and publication sequences, elapsed and cumulative writer-lock nanoseconds, segment bytes, total duplicated log bytes and bytes copied under the final lock. Before the first rotation these fields are zero. Within `checkpoint.pages`, `written_pages` counts newly emitted pages and `index_bytes` counts their index data. The `reused_pages`, `reused_bytes` and `source_files` fields measure direct references to prior files. A depth of zero indicates a full generation. At depth seven the following rotation consolidates everything, so reserve space and time for a full copy. Every generation writes the entire directory and catalog. See the [incremental results](../benchmarks/indexes.md).
 
 ### Inspect snapshot memory
 

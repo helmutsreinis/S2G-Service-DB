@@ -115,8 +115,7 @@ impl Registry {
                 .tables
                 .values()
                 .flat_map(|t| t.idx.values())
-                .flat_map(|index| index.values())
-                .map(|set| set.len())
+                .map(|index| index.len())
                 .sum::<usize>()
         );
         result["compared_seq"] = json!(current.seq);

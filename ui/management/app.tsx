@@ -120,21 +120,39 @@ function WriteReport({ report, busy, checkpoint, inspect }: {
             <div><dt>Writer lock held</dt><dd>{avg(cp.lock_ns, 1e6)} ms</dd></div>
             <div><dt>Segment size</dt><dd>{avg(cp.segment_bytes, 1024)} KiB</dd></div>
           </dl>
+          <p>{cp.pages.depth ? "Incremental" : "Full"} checkpoint · {cp.pages.written_pages.toLocaleString()} pages written,
+            {" "}{cp.pages.reused_pages.toLocaleString()} reused from {cp.pages.source_files} earlier files.
+            {" "}{cp.pages.reused_bytes.toLocaleString()} bytes reused.</p>
           <p role="status">Last checkpoint published through sequence {cp.published_seq.toLocaleString()}.
             {" "}{cp.copied_bytes.toLocaleString()} log bytes copied during rotation.</p>
         </>
       ) : <p>No checkpoint has been created since startup.</p>}
       <p>Each new checkpoint uses additional disk space. Earlier generations are retained.</p>
-      <h3>Row storage</h3>
+      <h3>Rows and indexes</h3>
       <dl>
         <div><dt>Checkpoint pages</dt><dd>{pages.directory_pages.toLocaleString()}</dd></div>
         <div><dt>Keys since checkpoint</dt><dd>{pages.overlay_keys.toLocaleString()}</dd></div>
         <div><dt>Cache hits</dt><dd>{pages.hits.toLocaleString()}</dd></div>
         <div><dt>Cache misses</dt><dd>{pages.misses.toLocaleString()}</dd></div>
       </dl>
+      <dl>
+        <div><dt>Index pages</dt><dd>{pages.index_pages.toLocaleString()}</dd></div>
+        <div><dt>Index entries</dt><dd>{pages.index_memberships.toLocaleString()}</dd></div>
+        <div><dt>Index changes</dt><dd>{pages.index_overlay_keys.toLocaleString()}</dd></div>
+        <div><dt>Checkpoint depth</dt><dd>{pages.incremental_depth ?? "—"}</dd></div>
+      </dl>
       <p>Page cache uses {pages.cached_bytes.toLocaleString()} of {pages.options.cache_bytes.toLocaleString()} bytes.
         {" "}Recent rows use {pages.dirty_bytes.toLocaleString()} of {pages.options.dirty_bytes.toLocaleString()} encoded bytes.
         {" "}Temporary files hold {pages.scratch_bytes.toLocaleString()} bytes.</p>
+      <h3>History retention</h3>
+      <p>Change event limit · {report.history.max_events?.toLocaleString() ?? "Unlimited"}.
+        {" "}Receipt limit · {report.history.limits?.max_receipts.toLocaleString() ?? "Unlimited"}.
+        {" "}Audit limit · {report.history.limits?.max_audit.toLocaleString() ?? "Unlimited"}.</p>
+      {report.history.removed && (
+        <p>Expired since activation · {report.history.removed.receipts.toLocaleString()} receipts,
+          {" "}{report.history.removed.delivered.toLocaleString()} successful deliveries and
+          {" "}{report.history.removed.dead_letters.toLocaleString()} dead letters.</p>
+      )}
       <div className="report-heading">
         <h3>Snapshots and queue</h3>
         <button disabled={busy} onClick={inspect}>Inspect memory</button>

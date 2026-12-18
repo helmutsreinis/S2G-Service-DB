@@ -533,3 +533,58 @@ async fn wire_reports_writes_and_expired_consumers() -> R<()> {
     assert_eq!(db.stats()?["events"], 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn wire_history_rejects_an_expired_retry() -> R<()> {
+    provider();
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("store");
+    fixture(&dir)?;
+    let mut child = server()
+        .arg("serve")
+        .arg(&dir)
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let line = timeout(
+        Duration::from_secs(30),
+        BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .next_line(),
+    )
+    .await??
+    .ok_or("no readiness")?;
+    let ready: V = serde_json::from_str(&line)?;
+    let addr = ready["native"].as_str().unwrap().parse()?;
+    let cert = std::fs::read(dir.join("server.der"))?;
+    let mut admin = Client::connect(addr, cert.clone(), "admin", PW).await?;
+    let mut reader = Client::connect(addr, cert, "reader", PW).await?;
+    let policy = json!({"op":"retain_history","max_audit":2,"max_delivered":2,"max_dead_letters":2,
+        "max_plans":2,"max_receipts":1,"max_events":4,"max_terminal_bytes":4096,
+        "accept_expiry":true,"expire_dead_letters":true,"expire_slow":true});
+    assert!(matches!(
+        reader.run(policy.clone()).await,
+        Err(pulsedb::Error::Denied)
+    ));
+    admin.run(policy).await?;
+    let win = reader.run(json!({"op":"operation_window"})).await?;
+    let cmd = |id| {
+        json!({"op":"insert","table":"retail.products","row":{"id":id},
+                    "operation_id":format!("item-{id}"),"operation_seq":win["seq"]})
+    };
+    reader.run(cmd(54)).await?;
+    reader.run(cmd(55)).await?;
+    admin.run(json!({"op":"checkpoint"})).await?;
+    assert!(matches!(
+        reader.run(cmd(54)).await,
+        Err(pulsedb::Error::ReceiptExpired)
+    ));
+    reader.run(cmd(55)).await?;
+    child.kill().await?;
+    let db = Database::inspect(&dir)?;
+    assert_eq!(
+        db.login("admin", PW)?.run(json!({"op":"history_stats"}))?["receipts"],
+        1
+    );
+    Ok(())
+}
