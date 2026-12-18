@@ -21,7 +21,7 @@ Each matrix completed 8,400 requests with 5,070 committed updates, zero conflict
 
 1. The previous transaction cloned every primary key, index bucket and event reference on a write. [Sharing immutable roots](write-shared.jsonl) brought the 100,000-row case to 395 updates/s in the intermediate build. The single-client rate on 10,000 rows fell to 195 updates/s in that run. Differences in storage latency are a confounding factor.
 2. The [first instrumented run](write-profile.jsonl) measured a mean 2.60 ms per sync against 35 µs of preparation per write in the single-client case. The [handoff run](write-handoff.jsonl) elected the oldest waiting caller to lead the next group. Other callers could receive their results while the next group flushed. These two exploratory files have one trial per combination. Use the repeated results below for tuning.
-3. The final driver checks actual committed frame count and WAL growth, terminates the child, then verifies recovered row counts, event counts, indexes and the possible last writer for every changed key. The stronger verification is outside the measurement interval. The old driver checked row count on recovery. Client commands, warmup and durability were held constant.
+3. The updated driver checks actual committed frame count and WAL growth, terminates the child, then verifies recovered row counts, event counts, indexes and the possible last writer for every changed key. The stronger verification is outside the measurement interval. The old driver checked row count on recovery. Client commands, warmup and durability were held constant.
 
 The profile in each JSON record covers successfully published autocommit frames since server open. Divide queue_ns and prepare_ns by frames for mean queue and preparation times. Preparation includes apply_ns for row and index mutation, events_ns for change and outbox derivation, and encode_ns for WAL serialization. Divide append_ns, sync_ns and publish_ns by groups for mean per-group times. Do not add queue time across writers to elapsed time. Each writer can wait while another prepares or syncs. Client latency covers the complete request and response. Transport and runtime scheduling are included in round-trip times but have no independent counters. No group in these tests relaxed the file synchronization boundary.
 
@@ -58,7 +58,7 @@ The [Ubuntu 24.04 WSL samples](write-wsl.jsonl) used the same eight-client 8/500
 
 ## Reproduction
 
-Windows x64 build 26300, AMD Ryzen 5 3600, six cores, twelve hardware threads, about 32 GiB RAM. Rust and Cargo 1.100.1, x86_64-pc-windows-msvc, system allocator, optimized release profile, network and ui enabled. Each process used a new temporary directory on a fixed NTFS volume. Hardware write cache behavior was not measured. No forced file-cache eviction. Rust server and client shared the same host over loopback TLS. Follow the [build instructions](../README.md) and run the following in the package directory three times. Replace ./ with .\\ on Windows. The original release accepts only the first five arguments.
+Windows x64 build 26300, AMD Ryzen 5 3600, six cores, twelve hardware threads, about 32 GiB RAM. Rust and Cargo 1.100.1, x86_64-pc-windows-msvc, system allocator, optimized release profile, network and ui enabled. Each process used a new temporary directory on a fixed NTFS volume. Hardware write cache behavior was not measured. No forced file-cache eviction. Rust server and client shared the same host over loopback TLS. Follow the [build instructions](../README.md) and run the following in the package directory three times. Replace ./ with .\\ on Windows. The original release accepts only the first five arguments. The baseline comparisons predate the optional scheduling mode and extra queue counters. Use [4707b37](https://github.com/helmutsreinis/S2G-Service-DB/tree/4707b37) for the corresponding unpaced driver.
 
 ```sh
 ./pulsedb-bench 10000 300 1 0 256
@@ -76,8 +76,42 @@ Windows x64 build 26300, AMD Ryzen 5 3600, six cores, twelve hardware threads, a
 ./pulsedb-bench 10000 100 16 50 4096 32 0 1 1
 ```
 
-Arguments are rows, operations per client, clients, percentage writes, payload bytes and optionally group cap, wait in microseconds, secondary indexes (0/1) and hot-key mode (0/1). Each client authenticates and issues 20 untimed reads before a shared start barrier. The driver uses deterministic modular sequences, one in-flight request per connection and nearest-rank percentiles. Throughput divides successes by elapsed wall time. It exits unsuccessfully for conflicts or errors. There is no independent offered-load generator. Requests stalled behind a previous request do not contribute additional latency samples. These trials cannot establish saturation or a production service-level objective.
+Arguments are rows, operations per client, clients, percentage writes, payload bytes and optionally group cap, wait in microseconds, secondary indexes (0/1) and hot-key mode (0/1). Each client authenticates and issues 20 untimed reads before a shared start barrier. The driver uses deterministic modular sequences, one in-flight request per connection and nearest-rank percentiles. Throughput divides successes by elapsed wall time. It exits unsuccessfully for conflicts or errors. The commands above use closed-loop requests. Waiting for the previous reply delays the next request without counting that delay in its latency. These trials cannot establish saturation or a production service-level objective.
+
+## Scheduled arrivals
+
+The optional tenth argument specifies a total offered rate across all clients. The eleventh requests one administrator checkpoint at the schedule midpoint on a separate connection. Use zero for either option to disable it. The checkpoint needs a nonzero rate and at most 127 other connections. Schedules are capped at one million requests and 120 seconds of planned arrivals. The driver allows additional time to finish outstanding work.
+
+```sh
+./pulsedb-bench 10000 150 8 100 256 32 0 0 0 500 0
+./pulsedb-bench 10000 150 8 100 256 32 0 0 0 500 1
+./pulsedb-bench 10000 150 8 100 256 32 0 0 0 2500 0
+./pulsedb-bench 10000 150 8 100 256 8 500 0 0 2500 0
+./pulsedb-bench 10000 150 8 100 256 8 500 0 0 500 0
+```
+
+The driver assigns request number *k* on client *i* a deadline at (k × clients + i) / rate seconds from a shared start, counting from zero. Each TLS connection runs one request at a time. When late, it catches up without rescheduling or dropping work. This models a fixed arrival stream queued at the client. The actual wire traffic can be bursty. Timer resolution and work on the load generator affect the measurements.
+
+- `p99_us` covers the interval from send to reply. `dispatch_p99_us` measures delay between the planned start and actual send. `scheduled_p99_us` measures from planned start to reply. Compute each percentile separately. The p99.9 estimates have only 1,200 observations per run and are especially sensitive to single stalls.
+- `peak_queue` is the maximum server queue length. `profile.max_overshoot_ns` is the largest excess over a deliberate wait's remaining budget. The driver reports achieved throughput over the entire interval until the last worker completes.
+- `checkpoint` records the start offset, request duration and returned sequence. Checkpoint segment bytes are reported separately. WAL growth sums committed frame bytes across generations, excluding the new log header. Recovery and integrity checks run after timing.
+
+The [Windows scheduled trials](write-paced.jsonl) used the same release profile and host as the main matrix. Three rounds rotated the order of the five commands above. Each row shows the median for each metric. All 18,000 updates completed and passed restart verification, with zero conflicts or errors.
+
+| Offered/s | Group/wait µs | Checkpoint | Achieved/s | Round trip p99 ms | Dispatch delay p99 ms | Scheduled p99 ms | Scheduled p99.9 ms | Peak queue |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 500 | 32/0 | no | 499 | 11.17 | 4.03 | 12.85 | 18.08 | 5 |
+| 500 | 32/0 | yes | 499 | 9.91 | 13.21 | 24.63 | 43.12 | 8 |
+| 500 | 8/500 | no | 499 | 15.86 | 11.67 | 19.18 | 23.77 | 7 |
+| 2500 | 32/0 | no | 1513 | 8.29 | 303.96 | 309.22 | 314.42 | 7 |
+| 2500 | 8/500 | no | 2010 | 10.74 | 99.82 | 103.48 | 118.88 | 8 |
+
+At 500 scheduled writes/s, the checkpoint request took a median of 42.28 ms and wrote a 3.92 MB segment. The scheduled p99 increased from 12.85 to 24.63 ms while throughput remained near 499/s. The p99 delay before sending rose from 4.03 to 13.21 ms. A round-trip percentile alone would miss this effect.
+
+At 2,500 scheduled writes/s, both settings accumulated a backlog. With the default settings the round-trip p99 was 8.29 ms while the scheduled p99 was 309.22 ms. A group of eight and a 500 µs wait improved throughput under that load but increased the scheduled p99 at 500/s. The median of the three maximum wait overshoots at 500/s was 15.39 ms. One of those runs also had a 12.32 ms mean sync and a 1.78 second scheduled p99. That run remains in the raw results. Avoid enabling a fixed delay globally on the strength of the busy-client benchmark.
+
+## Compaction
 
 The offline compaction test uses a replaced 90,000-byte string and two rows sharing the new value. The [Windows test record](compaction.json) counts 183,649 source bytes, 91,263 destination bytes and one historical blob left behind. The scan omits unrelated files. The source remains untouched, so this is a size comparison for a new copy. Peak space includes both directories. Reproduce with `cargo test --locked --test recovery offline_compaction -- --nocapture`.
 
-The next experiment should use an open-loop arrival schedule and measure timer overshoot, queue depth, retained snapshot memory, and p99.9 latency during checkpoints. Include slow readers and a stalled delivery receiver, then compare fixed delays with a policy that learns actual concurrency.
+The next experiment should measure how long checkpoint serialization holds the writer lock and how much memory old snapshots retain. Compare lock duration and scheduled p99.9 latency with a design that serializes an immutable snapshot outside the writer lock and safely replays all intervening commits. Test interruption before and after each manifest change.

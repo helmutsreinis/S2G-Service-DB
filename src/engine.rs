@@ -33,7 +33,13 @@ enum Notice {
 #[derive(Default)]
 struct Queue {
     active: bool,
+    peak: usize,
     jobs: VecDeque<Work>,
+}
+impl Queue {
+    fn observe_depth(&mut self) {
+        self.peak = self.peak.max(self.jobs.len());
+    }
 }
 
 // Only the oldest waiter needs to acquire the log. Followers whose requests
@@ -132,7 +138,11 @@ impl Database {
     }
     pub fn write_stats(&self) -> Result<V> {
         let log = self.0.log.lock().map_err(|_| Error::Unknown)?;
-        Ok(json!({"options":self.0.options,"writes":log.writes,"halted":log.poisoned}))
+        let queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
+        Ok(
+            json!({"options":self.0.options,"writes":log.writes,"halted":log.poisoned,
+            "queue_depth":queue.jobs.len(),"peak_queue":queue.peak}),
+        )
     }
     pub(crate) fn snapshot(&self) -> Arc<State> {
         self.0
@@ -213,6 +223,7 @@ impl Database {
                 q,
                 reply,
             });
+            queue.observe_depth();
             if options.wait_us > 0 && queue.jobs.len() >= options.max_group {
                 self.0.full.notify_one();
             }
@@ -252,12 +263,14 @@ impl Database {
             }
             return Err(Error::Unknown);
         }
+        let mut timing = WriteStats::default();
         if options.wait_us > 0 && options.max_group > 1 {
             let queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
             if let Some(first) = queue.jobs.front() {
                 let remaining =
                     Duration::from_micros(options.wait_us).saturating_sub(first.queued.elapsed());
-                if !remaining.is_zero() {
+                if !remaining.is_zero() && queue.jobs.len() < options.max_group {
+                    let start = Instant::now();
                     drop(
                         self.0
                             .full
@@ -266,6 +279,10 @@ impl Database {
                             })
                             .map_err(|_| Error::Unknown)?,
                     );
+                    let actual = start.elapsed();
+                    timing.waits = 1;
+                    timing.wait_ns = nanos(actual);
+                    timing.max_overshoot_ns = nanos(actual.saturating_sub(remaining));
                 }
             }
         }
@@ -274,7 +291,6 @@ impl Database {
         let mut replies = Vec::new();
         let mut buf = std::mem::take(&mut log.buffer);
         buf.clear();
-        let mut timing = WriteStats::default();
         for _ in 0..options.max_group {
             let Some(job) = self
                 .0
@@ -299,12 +315,9 @@ impl Database {
                     // revalidate if an explicit commit intervenes.
                     if offset > 0 && buf.len() > options.max_bytes {
                         buf.truncate(offset);
-                        self.0
-                            .pending
-                            .lock()
-                            .map_err(|_| Error::Unknown)?
-                            .jobs
-                            .push_front(job);
+                        let mut queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
+                        queue.jobs.push_front(job);
+                        queue.observe_depth();
                         break;
                     }
                     if buf.len() > offset {
@@ -335,6 +348,9 @@ impl Database {
             let stats = &mut log.writes;
             stats.publish_ns += nanos(begin.elapsed());
             stats.groups += 1;
+            stats.waits += timing.waits;
+            stats.wait_ns += timing.wait_ns;
+            stats.max_overshoot_ns = stats.max_overshoot_ns.max(timing.max_overshoot_ns);
             stats.frames += frames;
             stats.bytes += buf.len() as u64;
             stats.peak_group = stats.peak_group.max(frames as usize);
@@ -700,6 +716,7 @@ impl Session {
                 Ok(json!(true))
             }
             "stats" if u.admin => self.db.stats(),
+            "checkpoint" => Ok(json!({"seq": self.checkpoint()?})),
             "write_stats" if u.admin && !self.agent => self.db.write_stats(),
             _ => {
                 let open = self.tx.is_some();

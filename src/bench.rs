@@ -1,12 +1,32 @@
 use pulsedb::{Database, net::Client};
 use serde_json::{Value, json};
-use std::{env, process::Stdio, sync::Arc, time::Instant};
+use std::{
+    env,
+    process::Stdio,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     process::Command,
     sync::Barrier,
 };
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+// Each request has a permanent position on a shared timeline. A connection
+// falling behind never moves later deadlines or drops scheduled requests.
+fn slot(ordinal: usize, rate: usize) -> Duration {
+    Duration::from_nanos(ordinal as u64 * 1_000_000_000 / rate as u64)
+}
+async fn wait_until(due: Instant) {
+    if due > Instant::now() {
+        tokio::time::sleep_until(due.into()).await;
+    }
+}
+fn percentile(sorted: &[u64], per_mille: usize) -> Option<u64> {
+    let rank = (sorted.len() * per_mille).div_ceil(1000);
+    sorted.get(rank.saturating_sub(1)).copied()
+}
 #[tokio::main]
 async fn main() -> R<()> {
     let args = env::args()
@@ -22,9 +42,17 @@ async fn main() -> R<()> {
         opt(4, 256),
     );
     let (group, wait, indexed, hot) = (opt(5, 32), opt(6, 0), opt(7, 0), opt(8, 0));
-    if args.len() > 9 || !(1..=128).contains(&group) || wait > 5000 || indexed > 1 || hot > 1 {
+    let (rate, checkpoint) = (opt(9, 0), opt(10, 0));
+    if args.len() > 11
+        || !(1..=128).contains(&group)
+        || wait > 5000
+        || indexed > 1
+        || hot > 1
+        || rate > 1_000_000
+        || checkpoint > 1
+    {
         return Err(
-            "optional arguments: group 1..128, wait_us 0..5000, indexed 0/1, hot 0/1".into(),
+            "optional arguments: group 1..128, wait_us 0..5000, indexed 0/1, hot 0/1, requests/s 0..1000000, midpoint checkpoint 0/1".into(),
         );
     }
     if !(1..=100000).contains(&n)
@@ -35,6 +63,13 @@ async fn main() -> R<()> {
         || n * size > 256_000_000
     {
         return Err("limits: 1..100000 rows, 10..100000 requests per client, 1..128 clients, 0..100 write %, payload <=102400 and total <=256MB".into());
+    }
+    let count = ops * clients;
+    if rate > 0 && (count > 1_000_000 || count > 120 * rate) {
+        return Err("paced runs allow at most 1M scheduled requests and 120 s of arrivals".into());
+    }
+    if checkpoint == 1 && (rate == 0 || clients == 128) {
+        return Err("checkpoint requires paced arrivals and a spare connection".into());
     }
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path().join("bench");
@@ -93,6 +128,7 @@ async fn main() -> R<()> {
     let addr = ready["native"].as_str().ok_or("native")?.parse()?;
     let cert = std::fs::read(dir.join("server.der"))?;
     let barrier = Arc::new(Barrier::new(clients + 1));
+    let clock = Arc::new(OnceLock::new());
     let keyspace = if hot == 1 { (n / 100).max(1) } else { n };
     let workload = move |client: usize, request: usize| {
         let id = (client * 173 + request * 7919) % keyspace;
@@ -104,16 +140,24 @@ async fn main() -> R<()> {
     for i in 0..clients {
         let mut c = Client::connect(addr, cert.clone(), "admin", &pw).await?;
         let wait = barrier.clone();
+        let epoch = clock.clone();
         for j in 0..20 {
             c.run(json!({"op":"get","table":"bench.orders","id":j%n,"select":["status"]}))
                 .await?;
         }
         jobs.push(tokio::spawn(async move {
             let mut times = Vec::with_capacity(ops);
+            let mut scheduled = Vec::new();
+            let mut delays = Vec::new();
+            if rate > 0 {
+                scheduled.reserve(ops);
+                delays.reserve(ops);
+            }
             let mut conflicts = 0;
             let mut updates = 0;
             let mut errors = 0;
             wait.wait().await;
+            let origin = *epoch.get_or_init(Instant::now);
             for k in 0..ops {
                 let (id, write) = workload(i, k);
                 let q = if write {
@@ -122,49 +166,100 @@ async fn main() -> R<()> {
                 } else {
                     json!({"op":"get","table":"bench.orders","id":id,"select":["status"]})
                 };
+                let due = if rate > 0 {
+                    let due = origin + slot(k * clients + i, rate);
+                    wait_until(due).await;
+                    Some(due)
+                } else {
+                    None
+                };
                 let start = Instant::now();
                 match c.run(q).await {
                     Ok(v) if !v.is_null() => {
-                        times.push(start.elapsed().as_micros());
+                        let end = Instant::now();
+                        times.push((end - start).as_micros() as u64);
+                        if let Some(due) = due {
+                            scheduled.push((end - due).as_micros() as u64);
+                            delays.push((start - due).as_micros() as u64);
+                        }
                         updates += usize::from(write);
                     }
                     Err(pulsedb::Error::Conflict) => conflicts += 1,
                     _ => errors += 1,
                 }
             }
-            (times, conflicts, updates, errors, (i == 0).then_some(c))
+            (
+                times,
+                scheduled,
+                delays,
+                conflicts,
+                updates,
+                errors,
+                (i == 0).then_some(c),
+            )
         }));
     }
-    let start = Instant::now();
+    let check_client = if checkpoint == 1 {
+        Some(Client::connect(addr, cert, "admin", &pw).await?)
+    } else {
+        None
+    };
     barrier.wait().await;
+    let start = *clock.get_or_init(Instant::now);
+    let checkpoint_task = check_client.map(|mut c| tokio::spawn(async move {
+        wait_until(start + slot(count/2, rate)).await;
+        let begin = Instant::now();
+        let result = c.run(json!({"op":"checkpoint"})).await?;
+        Ok::<_, pulsedb::Error>(json!({"seq":result["seq"], "started_us":(begin-start).as_micros(),"elapsed_us":begin.elapsed().as_micros()}))
+    }));
     let mut times = vec![];
+    let mut scheduled = vec![];
+    let mut delays = vec![];
     let mut conflicts = 0;
     let mut updates = 0;
     let mut errors = 0;
     for j in jobs {
-        let (t, c, u, e, client) = j.await?;
+        let (t, s, d, c, u, e, client) = j.await?;
         if client.is_some() {
             observer = client;
         }
         times.extend(t);
+        scheduled.extend(s);
+        delays.extend(d);
         conflicts += c;
         updates += u;
         errors += e;
     }
     let seconds = start.elapsed().as_secs_f64();
+    let checkpoint_result = match checkpoint_task {
+        Some(task) => Some(task.await??),
+        None => None,
+    };
     let profile = observer
         .ok_or("no client")?
         .run(json!({"op":"write_stats"}))
         .await?;
     assert_eq!(profile["writes"]["frames"], updates);
     times.sort_unstable();
-    let p = |pct: usize| {
-        times
-            .get((times.len() * pct).div_ceil(100).saturating_sub(1))
-            .copied()
-    };
+    scheduled.sort_unstable();
+    delays.sort_unstable();
     child.kill().await?;
-    let bytes = file.metadata()?.len() - start_bytes;
+    let mut bytes = file.metadata()?.len() - start_bytes;
+    let mut segments = 0;
+    let mut segment_bytes = 0;
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path != file && path.extension().is_some_and(|ext| ext == "wal") {
+            // Exclude the eight-byte file header from the committed frame count.
+            bytes += entry.metadata()?.len().checked_sub(8).ok_or("short WAL")?;
+            segments += 1;
+        }
+        if path.extension().is_some_and(|ext| ext == "seg") {
+            segment_bytes += entry.metadata()?.len();
+        }
+    }
+    assert_eq!(segments, checkpoint);
     let restart = Instant::now();
     let db = Database::open(&dir)?;
     let recovery_ms = restart.elapsed().as_millis();
@@ -202,7 +297,13 @@ async fn main() -> R<()> {
             "write_pct":writes,"requests":ops*clients,"completed":times.len(),
             "committed_updates":updates,"conflicts":conflicts,"errors":errors,
             "elapsed_s":seconds,"ops_s":times.len() as f64/seconds,
-            "p50_us":p(50),"p95_us":p(95),"p99_us":p(99),"wal_growth":bytes,
+            "p50_us":percentile(&times,500),"p95_us":percentile(&times,950),
+            "p99_us":percentile(&times,990),"p999_us":percentile(&times,999),
+            "offered_ops_s":rate, "scheduled_p50_us":percentile(&scheduled,500),
+            "scheduled_p95_us":percentile(&scheduled,950),"scheduled_p99_us":percentile(&scheduled,990),
+            "scheduled_p999_us":percentile(&scheduled,999), "dispatch_p99_us":percentile(&delays,990),
+            "peak_queue":profile["peak_queue"],"checkpoint":checkpoint_result,
+            "segment_bytes":segment_bytes,"wal_growth":bytes,
             "startup_ms":startup_ms,"replay_ms":recovery_ms
         })
     );
@@ -210,4 +311,15 @@ async fn main() -> R<()> {
         return Err("request errors".into());
     }
     Ok(())
+}
+
+#[test]
+fn scheduled_deadlines_and_tail_ranks() {
+    assert_eq!(slot(1, 3), Duration::from_nanos(333_333_333));
+    assert_eq!(slot(3, 3), Duration::from_secs(1));
+    assert_eq!(slot(1_000_000, 10_000), Duration::from_secs(100));
+    let samples = (1..=1200).collect::<Vec<_>>();
+    assert_eq!(percentile(&samples, 990), Some(1188));
+    assert_eq!(percentile(&samples, 999), Some(1199));
+    assert_eq!(percentile(&[], 999), None);
 }

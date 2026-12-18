@@ -59,6 +59,8 @@ If retained history no longer covers the requested position, the API reports CUR
 
 Open **Writes** in the administrator console or send `{"op":"write_stats"}` through the CLI. Totals cover successful autocommit groups since opening the database. Explicit transactions, catalog commands and network response time are excluded. Queue delay is per write. Row and index application, event generation and encoding are included in preparation time. The halted flag indicates a storage error requiring recovery.
 
+The CLI response includes `queue_depth` and `peak_queue` for current and maximum requests queued since open. Counts include queued validation failures and retries, and exclude work already dequeued. The write counters include `waits`, `wait_ns` and `max_overshoot_ns` for deliberate waits in groups that published frames. Overshoot measures elapsed wait beyond the oldest request's remaining budget, including time to reacquire the queue lock. Wait time already contributes to queue delay.
+
 | Server variable | Default | Range |
 | --- | ---: | --- |
 | PULSE_GROUP_MAX | 32 | 1–128 requests |
@@ -114,6 +116,10 @@ A matching committed insert queues one delivery. Rollback, non-matching rows and
 The UTF-8 JSON body contains eventId, deliveryId, webhookId, seq, operation, table, key and current. Read the raw body before decoding. Verify X-PulseDB-Signature as hex HMAC-SHA256 of the bytes `v1.<timestamp>.<delivery-id>.` followed immediately by the original body. Use the X-PulseDB-Timestamp and Idempotency-Key headers. The [Rust verifier](../src/events.rs) accepts timestamps within 300 seconds. Deduplicate by delivery ID in persistent receiver storage before applying effects. X-PulseDB-Delivery-Attempt counts requests. The body and delivery ID survive retries.
 
 The worker expects 2xx. Transport errors, 408, 429 and 5xx retry after 5, 30, 120, 600, 1,800, 7,200 and 43,200 seconds, up to eight attempts. Other responses enter dead_letter. A crash after remote acceptance can cause a repeat. Manual redrive, leases, production destinations and exactly-once effects are unavailable.
+
+## Checkpoint while serving
+
+Sign in with a human administrator account outside an explicit transaction and send `{"op":"checkpoint"}` in the CLI. The response includes the durable sequence. Repeating at the same sequence reuses the active generation. This operation holds the writer lock during serialization, file sync and manifest publication. It can delay other clients. Earlier generation files remain on disk. Check free space first. For high write loads, measure the effect with the [paced workload](../benchmarks/writes.md#scheduled-arrivals).
 
 ## Offline maintenance
 

@@ -105,6 +105,8 @@ fn group_validation_dedup_and_byte_target() -> Result<()> {
     assert_eq!(stats["writes"]["groups"], 3);
     assert_eq!(stats["writes"]["frames"], 4);
     assert_eq!(stats["writes"]["peak_group"], 2);
+    assert_eq!(stats["peak_queue"], 2);
+    assert_eq!(stats["queue_depth"], 0);
     let large = |id| {
         let mut cmd = insert(id, &format!("row{id}"));
         cmd["row"]["body"] = json!("a".repeat(420));

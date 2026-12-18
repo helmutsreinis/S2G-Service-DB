@@ -6,7 +6,7 @@ PulseDB is a single-node Rust database prototype for relational records and JSON
 
 ### Write performance
 
-The [durable write experiments](benchmarks/writes.md) compare the previous release and the new shared snapshots on the same host. To inspect your own server, open **Writes** in the administrator console. It separates queue delay, row and index work, log encoding and file synchronization. [Operations](docs/operations.md) covers group settings, durable change consumers and offline compaction.
+The [durable write experiments](benchmarks/writes.md) compare the previous release and the new shared snapshots on the same host. To inspect your own server, open **Writes** in the administrator console. It separates queue delay, row and index work, log encoding and file synchronization. [Operations](docs/operations.md) covers group settings, durable change consumers, online checkpoints and offline compaction. Run `pulsedb-bench 10000 150 8 100 256 32 0 0 0 500 1` from the package with the appropriate path prefix to [measure latency at 500 scheduled writes/s during a checkpoint](benchmarks/writes.md#scheduled-arrivals).
 
 ## Fastest demo
 

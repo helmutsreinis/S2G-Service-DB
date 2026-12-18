@@ -510,9 +510,26 @@ async fn wire_reports_writes_and_expired_consumers() -> R<()> {
     assert_eq!(profile["options"]["max_group"], 8);
     assert_eq!(profile["writes"]["frames"], 4);
     assert_eq!(profile["writes"]["groups"], 4);
+    assert_eq!(profile["writes"]["waits"], 0);
+    assert_eq!(profile["peak_queue"], 1);
+    assert_eq!(profile["queue_depth"], 0);
     assert_eq!(profile["halted"], false);
+    let checkpoint = json!({"op":"checkpoint"});
+    assert!(matches!(
+        reader.run(checkpoint.clone()).await,
+        Err(pulsedb::Error::Denied)
+    ));
+    admin.sql("begin", V::Null).await?;
+    assert!(admin.run(checkpoint.clone()).await.is_err());
+    admin.sql("rollback", V::Null).await?;
+    let seq = admin.run(checkpoint).await?["seq"].as_u64().unwrap();
+    assert!(dir.join(format!("gen-{seq:020}.active")).exists());
+    reader
+        .run(json!({"op":"insert","table":"retail.products","row":{"id":53}}))
+        .await?;
     child.kill().await?;
     let db = Database::inspect(&dir)?;
+    assert_eq!(db.stats()?["seq"], seq + 1);
     assert_eq!(db.stats()?["events"], 1);
     Ok(())
 }

@@ -1,13 +1,13 @@
 # Native release verification
 
-Tested 18 December 2026. All tests use synthetic stores. The latest pass extends the original 16 tests with four coordinator and storage fault cases, two transaction cases, two consumer and retention cases, offline compaction, and one native protocol case. Counts describe distinct passing tests on each platform. The embedded run exercises the shared tests again without the four network cases.
+Tested 18 December 2026. All tests use synthetic stores. The latest pass extends the original 16 tests with four coordinator and storage fault cases, two transaction cases, two consumer and retention cases, offline compaction, one native protocol case and one benchmark scheduling test. Counts describe distinct passing tests on each platform. The embedded run exercises the shared tests again without the four network cases or the standalone load driver's scheduling test.
 
 | Check | Windows x64 | Ubuntu 24.04 x86-64 on WSL |
 | --- | --- | --- |
 | Rust 1.100.1, formatting and Clippy with warnings denied | Passed | Passed |
 | Locked npm install, TypeScript check, production bundle | Node 22.15.1, npm 11 | Node 22.22.2, npm 10 |
 | Release scripts, native server, CLI and benchmark executable | Passed | Passed |
-| Final suite including bundled console route and packaged server | 26 passed, 0 failed | 26 passed, 0 failed |
+| Final suite including bundled console route and packaged server | 27 passed, 0 failed | 27 passed, 0 failed |
 | Tests with default features disabled | 22 passed, 0 failed | 22 passed, 0 failed |
 | Embedded example with default features disabled | Passed | Passed |
 | Standalone stdio and Streamable HTTP MCP clients | Passed | Passed |
@@ -33,6 +33,8 @@ On Linux run
 ```sh
 PULSE_TEST_SERVER="$PWD/target/package/pulsedb" cargo test --locked --workspace --features ui
 ```
+
+The native protocol test checks that ordinary users and administrators in explicit transactions cannot trigger a checkpoint. It then uses an administrator to publish a checkpoint, writes another row over TLS, terminates the child and verifies the recovered sequence. The scheduled driver checks the full event count and changed keys after each run. Its unit test covers scheduling arithmetic and percentile ranks.
 
 The update also checks a PC01 checkpoint built using the previous Windows release. The new server opened it and built a compacted copy. The earlier binary successfully checked that copy. Enabling consumer positions or bounded event retention is a format upgrade. Keep a backup before enabling either option.
 
