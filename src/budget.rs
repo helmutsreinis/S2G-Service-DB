@@ -67,6 +67,13 @@ pub(crate) struct Lease {
     budget: Arc<Budget>,
     bytes: u64,
 }
+impl Lease {
+    pub fn shrink_to(&mut self, n: usize) {
+        let n = n as u64;
+        self.budget.release(self.bytes - n);
+        self.bytes = n;
+    }
+}
 impl Drop for Lease {
     fn drop(&mut self) {
         self.budget.release(self.bytes);

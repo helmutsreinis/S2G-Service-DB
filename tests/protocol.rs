@@ -477,6 +477,8 @@ async fn wire_storage_limits_and_cleanup_rights() -> R<()> {
             .arg(&dir)
             .env(variable, "0")
             .env("PULSE_DIRTY_BYTES", "0")
+            .env("PULSE_MAINTENANCE_DIR", tmp.path())
+            .env("PULSE_MAINTENANCE_WAIT_MS", "0")
             .kill_on_drop(true)
             .stdout(Stdio::piped())
             .spawn()?;
@@ -497,6 +499,18 @@ async fn wire_storage_limits_and_cleanup_rights() -> R<()> {
             reader.run(json!({"op":"reclaim","apply":true})).await,
             Err(pulsedb::Error::Denied)
         ));
+        let held = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(tmp.path().join("pulse-maintenance.lock"))?;
+        held.try_lock()?;
+        for op in ["reclaim", "checkpoint"] {
+            assert!(matches!(
+                admin.run(json!({"op":op})).await,
+                Err(pulsedb::Error::MaintenanceBusy)
+            ));
+        }
+        drop(held);
         assert_eq!(admin.run(json!({"op":"reclaim"})).await?["applied"], false);
         let result = admin
             .run(json!({"op":"insert","table":"d.t","row":{"id":1}}))
@@ -508,6 +522,8 @@ async fn wire_storage_limits_and_cleanup_rights() -> R<()> {
         ));
         let stats = admin.run(json!({"op":"write_stats"})).await?;
         assert_eq!(stats["pages"][key]["limit_bytes"], 0);
+        assert_eq!(stats["maintenance"]["timeouts"], 2);
+        assert_eq!(stats["maintenance"]["attempts"], 3);
         assert_eq!(stats["pages"][key]["rejected"], 1);
         child.kill().await?;
     }

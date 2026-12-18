@@ -36,6 +36,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Database::open_with_limits(&dir, pages, limits)?
     };
+    let db = if !matches!(command.as_str(), "serve" | "checkpoint" | "stdio") {
+        db
+    } else if let Some(path) = env::var_os("PULSE_MAINTENANCE_DIR") {
+        db.with_maintenance_dir(path, quota("PULSE_MAINTENANCE_WAIT_MS")?.unwrap_or(5000))?
+    } else if env::var_os("PULSE_MAINTENANCE_WAIT_MS").is_some() {
+        return Err("PULSE_MAINTENANCE_WAIT_MS requires PULSE_MAINTENANCE_DIR".into());
+    } else {
+        db
+    };
     match command.as_str() {
         "seed" => {
             let mut session = db.login("admin", &password()?)?;

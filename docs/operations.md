@@ -192,6 +192,28 @@ Sign in with a human administrator account outside an explicit transaction. Use 
 
 Foreground writes can commit while the snapshot is serialized. They are copied into the new generation before publication. The last tail sync and manifest switch still hold the writer lock. Use `{"op":"write_stats"}` to see the last successful rotation since open. The checkpoint fields include snapshot and publication sequences, elapsed and cumulative writer-lock nanoseconds, segment bytes, total duplicated log bytes and bytes copied under the final lock. Before the first rotation these fields are zero. Within `checkpoint.pages`, `written_pages` counts newly emitted pages and `index_bytes` counts their index data. The `reused_pages`, `reused_bytes` and `source_files` fields measure direct references to prior files. A depth of zero indicates a full generation. At depth seven the following rotation consolidates everything, so reserve space and time for a full copy. Every generation writes the entire directory and catalog. See the [incremental results](../benchmarks/indexes.md).
 
+### Coordinate maintenance across stores
+
+Stores run maintenance independently by default. To allow only one checkpoint or cleanup at a time across cooperating stores, point each process at **the same existing, private directory** on a local filesystem. Use a separate directory for each group. Keep it outside the database directories. The owner needs permission to create and open a zero-byte `pulse-maintenance.lock`. Do not replace or unlink this file while any participant is running. The operating system releases the lock on close or process exit. Network filesystems and untrusted directories are unsupported.
+
+On Windows Command Prompt, set these before launching each server. Choose a directory you control.
+
+```bat
+set "PULSE_MAINTENANCE_DIR=D:\PulseShared"
+set "PULSE_MAINTENANCE_WAIT_MS=5000"
+```
+
+In a Linux shell use the corresponding private directory.
+
+```sh
+export PULSE_MAINTENANCE_DIR="$HOME/pulse-shared"
+export PULSE_MAINTENANCE_WAIT_MS=5000
+```
+
+The settings apply to `serve`, `checkpoint` and `stdio`. Embedded applications can call `db.with_maintenance_dir(path, 5000)?` before sharing the handle. The wait limit is 0–20,000 ms and defaults to 5,000 ms. Zero fails immediately on contention. A native `MAINTENANCE_BUSY` response means the request did no maintenance work. Retry later with backoff. The limit covers waiting for the shared lock. Once admitted, a large job can run longer than the client's request deadline. Inspect the store before retrying an interrupted operation.
+
+**Writes → Shared disk maintenance** and `write_stats.maintenance` show local attempts, waits, timeouts, cumulative wait in microseconds and the current waiting and active flags. Elapsed times reported for checkpoint work and cleanup exclude admission delay. A waiting job reserves the store's checkpoint slot. Foreground commits do not acquire this lock. Previews and paced sweeps also use the slot. Normal reads, index builds, backups, offline compaction and other processes can still compete for disk bandwidth. Expect longer maintenance windows. See the [three-store measurements](../benchmarks/refs.md#shared-disk-contention).
+
 ### Online checkpoint cleanup
 
 1. Keep a verified independent backup. Run `{"op":"reclaim"}` in the native client or choose **Writes → Preview reclamation**. Inspection allows preview only. Both operations require a human administrator outside a transaction.
@@ -211,7 +233,7 @@ Use **Writes → Pace checks** for a target of 128 MiB/s and at most eight new r
 {"op":"reclaim","max_generations":8,"io_mib_per_sec":128,"apply":true}
 ```
 
-`max_generations` accepts 1–64 and defaults to 64. `io_mib_per_sec` accepts 1–4096 and defaults to unpaced. The rate applies to cumulative verified bytes per pass. It can extend the time before another checkpoint can start. It does not cap filesystem read-ahead, metadata operations, sync time, CPU or the total bytes in one pass. Each pass still verifies the retained recovery files when there is work. Smaller batches can repeat those reads.
+`max_generations` accepts 1–64 and defaults to 64. `io_mib_per_sec` accepts 1–4096 and defaults to unpaced. The rate applies to cumulative verified bytes per pass. It can extend the time before another checkpoint can start. It does not cap filesystem read-ahead, metadata operations, sync time, CPU or the total bytes in one pass. Smaller batches can repeat verification work.
 
 The response reports `io.verified_bytes`, `io.segment_checks`, `io.shared_checks_skipped`, `io.directory_barriers` and `io.throttle_us`. Barrier counts reflect calls to the directory sync abstraction. On Windows only file flushes are available here. See [scheduled load measurements](../benchmarks/sweep.md).
 
@@ -229,6 +251,14 @@ This is an explicit request to clean both generations and payloads. Embedded cal
 The nested `blobs` report lists names examined, references found, eligible files, eligible bytes and bytes removed. The top-level byte and file totals already include them. The default batch covers 128 names and `max_blobs` accepts 1–1024. If `blobs.next_after` contains a string, pass it as `after_blob` for the next preview and corresponding apply, or use **Preview next blob batch**. This cursor is a filename boundary, not a snapshot. Later runs should start again at the beginning to pick up additions and released references.
 
 If `blobs.deferred` is set, finish the outstanding generations, wait for an old reader or staged blob write to end, or retry after competing payload writes stop. At least two valid PC04 recovery points are required. A value present only in an old page of a retained parent or an overwritten log entry can stay until later rotations. `historical_blobs` in the integrity report means absent from current rows. That count can include protected files. For an independent copy containing only live payloads use offline compaction.
+
+#### Reuse verified blob references
+
+A first batch with more names to process builds exact, sorted sets of external IDs for both checkpoint generations and all retained parent segments. A request using `after_blob` can reuse these sets in the same open database. Every continuation still enumerates names, checks both manifests, checks the retained files' metadata, verifies both WALs and hashes deletion candidates. A checkpoint switch, restart, changed file identity or unavailable summary causes full verification. Omit `after_blob` to start a fresh sweep. File timestamps cannot detect every kind of damage. Run an independent integrity check if storage health is in doubt.
+
+The per-store summary allowance is the smaller of 1 MiB and one eighth of `PULSE_CACHE_BYTES`, in addition to the page cache. Zero disables reuse. A large set of references can exceed the allowance. The sweep then continues with the full scanner. Temporary allocations and allocator overhead are separate. A completed final apply releases the summaries.
+
+Look at `io.summary_builds` and `io.summary_hits` for the number of segments summarized and reused. `summary_bytes` is the accounted size of the reference sets including a per-file allowance. `summary_skipped_bytes` counts segment bytes excluded from this pass's checksum reads. `summary_fallbacks` counts abandoned or disabled builds. Raw verification volume is logical byte traffic and can be served by the OS cache.
 
 ### Inspect snapshot memory
 

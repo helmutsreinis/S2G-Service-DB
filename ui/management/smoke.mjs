@@ -12,7 +12,7 @@ const root = realpathSync(tmpdir());
 const tmp = mkdtempSync(join(root, "pulsedb-browser-"));
 const dir = join(tmp, "synthetic");
 const pw = randomBytes(24).toString("hex");
-const opt = { env: { ...process.env, PULSE_PASSWORD: pw }, windowsHide: true };
+const opt = { env: { ...process.env, PULSE_PASSWORD: pw, PULSE_MAINTENANCE_DIR: tmp, PULSE_MAINTENANCE_WAIT_MS: "5000" }, windowsHide: true };
 delete opt.env.PULSE_FIXTURE_ADDR;
 let server, browser;
 try {
@@ -72,11 +72,13 @@ try {
     await page.getByText(/builds waited for a slot/).waitFor();
     await page.getByText(/pages written,/).waitFor();
     await page.getByText("Storage limits", { exact: true }).waitFor();
+    await page.getByText(/Coordination enabled/).waitFor();
     await page.getByLabel("Include unused blobs").check();
     await page.getByLabel(/Pace checks/).check();
     await page.getByRole("button", { name: "Preview reclamation" }).click();
     await page.getByText(/Eligible for cleanup/).waitFor();
     await page.getByText(/Blobs examined/).waitFor();
+    await page.getByText(/Blob summaries/).waitFor();
     await page.getByText(/duplicate segment checks/).waitFor();
     const apply = page.getByRole("button", { name: /Retire old checkpoints/ });
     if (width === 390) {

@@ -9,9 +9,18 @@ const OPTIONS: PageOptions = PageOptions {
     cache_bytes: 4 << 20,
     dirty_bytes: 4 << 20,
 };
+#[derive(Clone, Copy, PartialEq)]
+enum Shape {
+    Repeat,
+    Common,
+    Varied,
+}
 const BASE: usize = 1_000_000;
-fn sku(n: usize, width: usize, varied: bool) -> String {
-    if varied {
+fn sku(n: usize, width: usize, shape: Shape) -> String {
+    if shape == Shape::Common {
+        return format!("{}{:07}", "s".repeat(width - 7), n * 7919 % 1_000_003);
+    }
+    if shape == Shape::Varied {
         let mut x = n as u64 + 23456;
         let mut s = format!("{:07}", n * 7919 % 1_000_003);
         for _ in 7..width {
@@ -49,7 +58,7 @@ fn pressure(
     pw: &str,
     rows: usize,
     width: usize,
-    varied: bool,
+    shape: Shape,
     clients: usize,
 ) -> Result<()> {
     use std::{sync::Barrier, thread, time::Duration};
@@ -74,7 +83,7 @@ fn pressure(
                     assert_eq!(
                         s.sql(
                             "select id from d.items where sku=@v",
-                            json!({"v":sku(3,width,varied)})
+                            json!({"v":sku(3,width, shape)})
                         )
                         .unwrap(),
                         json!([{"id":BASE+3}])
@@ -111,7 +120,7 @@ fn pressure(
     assert_eq!(stats["index_memberships"], 0);
     println!(
         "{}",
-        json!({"clients":clients,"rows":rows,"width":width,"varied":varied,"rss_before_kib":before,
+        json!({"clients":clients,"rows":rows,"width":width,"varied":shape == Shape::Varied,"rss_before_kib":before,
         "max_sample_kib":(samples>0).then_some(high),"samples":samples,"build_us":times,
         "wall_us":elapsed,"pages":stats,"rolled_back":clients})
     );
@@ -123,12 +132,12 @@ fn bench(
     rows: usize,
     width: usize,
     pw: &str,
-    varied: bool,
+    shape: Shape,
     clients: usize,
 ) -> Result<()> {
     let db = Database::open_with_pages(path, OPTIONS)?;
     if clients > 0 {
-        return pressure(db, pw, rows, width, varied, clients);
+        return pressure(db, pw, rows, width, shape, clients);
     }
     let mut s = db.login("admin", pw)?;
     let before = rss();
@@ -139,7 +148,7 @@ fn bench(
     assert_eq!(
         s.sql(
             "select id from d.items where sku=@v",
-            json!({"v":sku(3,width,varied)})
+            json!({"v":sku(3,width, shape)})
         )?,
         json!([{"id":BASE+3}])
     );
@@ -153,7 +162,7 @@ fn bench(
     assert_eq!(
         s.sql(
             "select id from d.items where sku=@v",
-            json!({"v":sku(4,width,varied)})
+            json!({"v":sku(4,width, shape)})
         )?,
         json!([{"id":BASE+4}])
     );
@@ -168,12 +177,12 @@ fn bench(
         let db = Database::inspect_with_pages(path, OPTIONS)?;
         let mut s = db.login("admin", pw)?;
         let sql = format!("select {select} from d.items where sku=@v");
-        let explain = s.sql(&format!("explain {sql}"), json!({"v":sku(0,width,varied)}))?;
+        let explain = s.sql(&format!("explain {sql}"), json!({"v":sku(0,width, shape)}))?;
         assert_eq!(explain["access"], "sku");
         let mut nanos = Vec::new();
         for n in 0..4096 {
             let k = (n * 3571) % if skew && n % 10 != 0 { 128 } else { rows };
-            let params = json!({"v":sku(k,width,varied)});
+            let params = json!({"v":sku(k,width, shape)});
             let start = Instant::now();
             let got = s.sql(&sql, params)?;
             nanos.push(start.elapsed().as_nanos());
@@ -194,7 +203,7 @@ fn bench(
     println!(
         "{}",
         json!({"rows":rows,"width":width,"limit_bytes":proc_number("/proc/self/limits","Max address space"),
-        "varied":varied,"built":built,"replay_pages":replay_pages,"replay_us":replay_us,"cp_us":cp_us,"checkpoint":cp,"queries":queries,"verified":rows,"peak_kib":peak()})
+        "varied":shape == Shape::Varied,"common":shape == Shape::Common,"built":built,"replay_pages":replay_pages,"replay_us":replay_us,"cp_us":cp_us,"checkpoint":cp,"queries":queries,"verified":rows,"peak_kib":peak()})
     );
     Ok(())
 }
@@ -217,10 +226,11 @@ fn main() -> Result<()> {
         .map(|n| n.to_string_lossy().parse::<usize>())
         .transpose()?
         .unwrap_or(0);
-    let varied = match args.next().as_deref().and_then(|v| v.to_str()) {
-        None | Some("repeat") => false,
-        Some("varied") => true,
-        _ => return Err("use repeat or varied".into()),
+    let shape = match args.next().as_deref().and_then(|v| v.to_str()) {
+        None | Some("repeat") => Shape::Repeat,
+        Some("varied") => Shape::Varied,
+        Some("common") => Shape::Common,
+        _ => return Err("use repeat, common or varied".into()),
     };
     assert!(clients <= 16);
     if let Some(path) = args.next() {
@@ -229,7 +239,7 @@ fn main() -> Result<()> {
             rows,
             width,
             &env::var("BENCH_SECRET")?,
-            varied,
+            shape,
             clients,
         );
     }
@@ -249,7 +259,7 @@ fn main() -> Result<()> {
         if n % 256 == 0 {
             s.sql("begin", V::Null)?;
         }
-        s.run(json!({"op":"insert","table":"d.items","row":{"id":BASE+n,"sku":sku(n,width,varied),"tag":n%16,"body":body}}))?;
+        s.run(json!({"op":"insert","table":"d.items","row":{"id":BASE+n,"sku":sku(n,width, shape),"tag":n%16,"body":body}}))?;
         if n % 256 == 255 || n + 1 == rows {
             s.sql("commit", V::Null)?;
         }
@@ -263,7 +273,13 @@ fn main() -> Result<()> {
         .arg(rows.to_string())
         .arg(width.to_string())
         .arg(clients.to_string())
-        .arg(if varied { "varied" } else { "repeat" })
+        .arg(if shape == Shape::Common {
+            "common"
+        } else if shape == Shape::Varied {
+            "varied"
+        } else {
+            "repeat"
+        })
         .arg(&path)
         .env("BENCH_SECRET", pw)
         .status()?;

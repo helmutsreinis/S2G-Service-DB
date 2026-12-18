@@ -43,7 +43,9 @@ fn percentile(mut samples: Vec<u64>, p: usize) -> Option<u64> {
         .copied()
 }
 fn main() -> Result<()> {
-    let blobs = std::env::args().nth(1).is_some_and(|s| s == "blobs");
+    let batches = std::env::args().nth(1).is_some_and(|s| s == "batches");
+    let blobs = batches || std::env::args().nth(1).is_some_and(|s| s == "blobs");
+    let rows = if batches { 8192 } else { 2048 };
     let paced = std::env::args().nth(2).is_some_and(|s| s == "paced");
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("store");
@@ -61,7 +63,7 @@ fn main() -> Result<()> {
     )?;
     s.run(json!({"op":"retain_changes","max_events":64,"expire_slow":true}))?;
     let body = "r".repeat(8192);
-    for id in 0..2048 {
+    for id in 0..rows {
         if id % 128 == 0 {
             s.sql("begin", V::Null)?;
         }
@@ -97,18 +99,42 @@ fn main() -> Result<()> {
     if paced {
         request["io_mib_per_sec"] = json!(128);
     }
+    if batches {
+        request["max_blobs"] = json!(4);
+    }
     let start = Instant::now() + Duration::from_millis(20);
     let (result, from, to, samples) = thread::scope(|scope| -> Result<_> {
         let worker = scope.spawn(move || traffic(writer, start));
         until(start + Duration::from_millis(50));
         let from = start.elapsed().as_micros() as u64;
-        let result = s.run(request)?;
+        let mut reports = Vec::new();
+        loop {
+            let report = s.run(request.clone())?;
+            let next = report["blobs"]["next_after"].clone();
+            reports.push(report);
+            if next.is_null() {
+                break;
+            }
+            assert!(reports.len() < 12 && next.is_string());
+            request["after_blob"] = next;
+        }
         let to = start.elapsed().as_micros() as u64;
-        Ok((result, from, to, worker.join().unwrap()?))
+        Ok((reports, from, to, worker.join().unwrap()?))
     })?;
-    assert_eq!(result["retiring"], 11);
+    assert_eq!(result[0]["retiring"], 11);
+    assert_eq!(result.len(), if batches { 12 } else { 1 });
+    let verified_bytes = result
+        .iter()
+        .map(|r| r["io"]["verified_bytes"].as_u64().unwrap())
+        .sum::<u64>();
     if blobs {
-        assert_eq!(result["blobs"]["removed_bytes"], 24 * 102402);
+        assert_eq!(
+            result
+                .iter()
+                .map(|r| r["blobs"]["removed_bytes"].as_u64().unwrap())
+                .sum::<u64>(),
+            24 * 102402
+        );
     }
     let scheduled = samples.iter().map(|t| t.1).collect::<Vec<_>>();
     let during = samples
@@ -121,7 +147,7 @@ fn main() -> Result<()> {
     let db = Database::open_with_pages(&path, pages)?;
     let mut s = db.login("admin", &pw)?;
     let check = s.integrity()?;
-    assert_eq!(check["rows"], 2048);
+    assert_eq!(check["rows"], rows);
     assert_eq!(check["live_blobs"], if blobs { 24 } else { 0 });
     for i in (0..200).step_by(4) {
         assert_eq!(
@@ -131,7 +157,7 @@ fn main() -> Result<()> {
     }
     println!(
         "{}",
-        json!({"cleanup":result,"blobs":blobs,"paced":paced,"verified":check["rows"],
+        json!({"cleanup":result[0],"further_passes":result[1..],"verified_bytes":verified_bytes,"blobs":blobs,"paced":paced,"verified":check["rows"],
         "issued":samples.len(),"updates":50,"offered_ops_s":200,"achieved_ops_s":200_000_000.0/elapsed as f64,
         "cleanup_start_us":from,"cleanup_us":to-from,"scheduled_p50_us":percentile(scheduled.clone(),50),
         "scheduled_p95_us":percentile(scheduled.clone(),95),"scheduled_p99_us":percentile(scheduled,99),

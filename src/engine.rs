@@ -58,6 +58,7 @@ impl Drop for Handoff<'_> {
 }
 struct Inner {
     checkpoint: Mutex<()>,
+    maintenance: crate::maintenance::Maintenance,
     snapshots: crate::snapshots::Registry,
     full: Condvar,
     options: CommitOptions,
@@ -165,6 +166,7 @@ impl Database {
         }
         Self(Arc::new(Inner {
             checkpoint: Mutex::new(()),
+            maintenance: Default::default(),
             snapshots: Default::default(),
             readonly: log.readonly,
             full: Condvar::new(),
@@ -183,6 +185,17 @@ impl Database {
             .options = options;
         Ok(self)
     }
+    /// Coordinate checkpoints and cleanup across stores and processes.
+    /// Use the same private local directory for all stores sharing a disk.
+    /// Zero fails immediately on contention. The maximum wait is 20 seconds.
+    pub fn with_maintenance_dir(mut self, dir: impl AsRef<Path>, wait_ms: u64) -> Result<Self> {
+        let inner = Arc::get_mut(&mut self.0).ok_or_else(|| invalid("database already shared"))?;
+        if inner.readonly {
+            fail!("read-only inspection")
+        }
+        inner.maintenance = crate::maintenance::Maintenance::new(dir.as_ref(), wait_ms)?;
+        Ok(self)
+    }
     pub fn page_stats(&self) -> Result<V> {
         self.snapshot().page_stats()
     }
@@ -192,6 +205,7 @@ impl Database {
         Ok(
             json!({"options":self.0.options,"writes":log.writes,"halted":log.poisoned,
             "queue_depth":queue.jobs.len(),"peak_queue":queue.peak,
+            "maintenance":self.0.maintenance.stats(),
             "checkpoint":log.checkpoint_stats,"pages":self.page_stats()?,"history":self.snapshot().history_stats(),"snapshots":self.0.snapshots.summary()}),
         )
     }
@@ -551,7 +565,7 @@ impl Session {
     }
     /// Limit cleanup work, pace verification or include external payloads.
     pub fn reclaim_with_options(&self, options: ReclaimOptions) -> Result<V> {
-        let state = self.authorized_admin()?;
+        self.authorized_admin()?;
         let inner = &self.db.0;
         if options.apply && inner.readonly {
             fail!("read-only inspection")
@@ -560,6 +574,8 @@ impl Session {
             .checkpoint
             .try_lock()
             .map_err(|_| invalid("checkpoint busy"))?;
+        let _permit = inner.maintenance.enter()?;
+        let state = self.authorized_admin()?;
         let plan = {
             let log = inner.log.lock().map_err(|_| Error::Unknown)?;
             Reclaim::capture(&log, &state.pool.blobs, options)?
@@ -591,6 +607,7 @@ impl Session {
             .checkpoint
             .try_lock()
             .map_err(|_| invalid("checkpoint busy"))?;
+        let _permit = inner.maintenance.enter()?;
         let started = Instant::now();
         let lock = || inner.log.lock().map_err(|_| Error::Unknown);
         let log = lock()?;

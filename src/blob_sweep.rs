@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex, Weak};
 #[derive(Default)]
 pub(crate) struct Blobs {
     gate: Mutex<Gate>,
+    pub(super) summaries: Mutex<Option<Arc<blob_refs::Summaries>>>,
+    pub(super) limit: usize,
 }
 #[derive(Default)]
 struct Gate {
@@ -25,9 +27,19 @@ impl Drop for BlobWriter {
     }
 }
 impl Blobs {
+    pub fn new(cache_bytes: usize) -> Self {
+        Self {
+            limit: (cache_bytes / 8).min(1 << 20),
+            ..Default::default()
+        }
+    }
     // All states published between two successful checkpoints share an
     // epoch. This includes implicit reads and backups, not only BEGIN.
     pub fn rotate(&self, epoch: &Arc<()>) {
+        self.summaries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         gate.old.retain(|p| p.strong_count() != 0);
         gate.old.push(Arc::downgrade(epoch));
@@ -63,7 +75,8 @@ pub(super) struct Report {
 }
 
 pub(super) struct Sweep {
-    tracker: Arc<Blobs>,
+    pub(super) tracker: Arc<Blobs>,
+    pub(super) builder: Option<blob_refs::Builder>,
     version: u64,
     ids: BTreeSet<String>,
     carry: Vec<u8>,
@@ -88,6 +101,7 @@ impl Sweep {
         }
         Ok(Self {
             tracker: tracker.clone(),
+            builder: None,
             version: gate.version,
             ids: BTreeSet::new(),
             carry: Vec::new(),
@@ -122,17 +136,25 @@ impl Sweep {
         self.carry.clear();
     }
 
+    pub fn mark_summary(&mut self, ids: &[[u8; 32]]) {
+        self.ids.retain(|name| {
+            let mut id = [0; 32];
+            hex::decode_to_slice(name, &mut id).is_err() || ids.binary_search(&id).is_err()
+        });
+        self.report.referenced = self.report.examined - self.ids.len();
+    }
+
     // PC04 rows, catalogs and TX01 changes all use compact serde_json with
     // literal ASCII reference keys and lowercase hex IDs. Scan the verified
     // bytes, including whole parent segments and overwritten WAL versions.
     // Extra matches (for example unused parent pages) only delay collection.
     pub fn mark(&mut self, chunk: &[u8]) {
-        if self.ids.is_empty() {
+        if self.ids.is_empty() && self.builder.is_none() {
             return;
         }
         const TAG: &[u8] = b"\"$pulse\":\"";
         const WIDTH: usize = TAG.len() + 64;
-        fn scan(ids: &mut BTreeSet<String>, buf: &[u8]) {
+        fn scan(ids: &mut BTreeSet<String>, builder: &mut Option<blob_refs::Builder>, buf: &[u8]) {
             if buf.len() < WIDTH || !buf.contains(&b'$') {
                 return;
             }
@@ -142,15 +164,18 @@ impl Sweep {
                     && let Ok(id) = std::str::from_utf8(&w[TAG.len()..])
                 {
                     ids.remove(id);
+                    if builder.as_mut().is_some_and(|b| !b.record(id)) {
+                        *builder = None;
+                    }
                 }
             }
         }
         if !self.carry.is_empty() {
             self.carry
                 .extend_from_slice(&chunk[..chunk.len().min(WIDTH - 1)]);
-            scan(&mut self.ids, &self.carry);
+            scan(&mut self.ids, &mut self.builder, &self.carry);
         }
-        scan(&mut self.ids, chunk);
+        scan(&mut self.ids, &mut self.builder, chunk);
         if chunk.len() >= WIDTH - 1 {
             self.carry.clear();
             self.carry

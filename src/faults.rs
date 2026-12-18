@@ -3,6 +3,35 @@ use std::thread;
 
 const PW: &str = "isolated fixture only";
 
+#[test]
+fn maintenance_permit_survives_neighbor_exit() -> Result<()> {
+    const CHILD: &str = "PULSE_TEST_EXIT_WHILE_CHECKPOINTING";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let dir = std::path::PathBuf::from(dir);
+        let db = Database::create(dir.join("neighbor"), PW)?.with_maintenance_dir(&dir, 0)?;
+        let mut s = db.login("admin", PW)?;
+        s.sql("create database test", V::Null)?;
+        s.checkpoint_inner(|| std::process::exit(63), || Ok(()))?;
+        panic!("missing checkpoint interruption");
+    }
+    let tmp = tempfile::tempdir()?;
+    let db = Database::create(tmp.path().join("store"), PW)?.with_maintenance_dir(tmp.path(), 0)?;
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "engine::faults::maintenance_permit_survives_neighbor_exit",
+        ])
+        .env(CHILD, tmp.path())
+        .output()?;
+    assert_eq!(status.status.code(), Some(63));
+    db.login("admin", PW)?.checkpoint()?;
+    let neighbor =
+        Database::open(tmp.path().join("neighbor"))?.with_maintenance_dir(tmp.path(), 0)?;
+    let s = neighbor.login("admin", PW)?;
+    assert_eq!(s.checkpoint()?, 2);
+    Ok(())
+}
+
 fn store(options: CommitOptions) -> Result<(tempfile::TempDir, Database, Session)> {
     let dir = tempfile::tempdir()?;
     let db = Database::create(dir.path().join("store"), PW)?.with_commit_options(options)?;

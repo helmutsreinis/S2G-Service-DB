@@ -101,6 +101,9 @@ impl Binder<'_> {
             previous = Some(&page.last);
         }
         pages.shrink_to_fit();
+        if index {
+            HighKey::share(&mut pages, &self.files[self.current].pool.metadata);
+        }
         Ok(Rows {
             base: Some(Arc::new(Base {
                 files: self.files.clone(),
@@ -319,11 +322,12 @@ impl<W: Write> Builder<'_, W> {
                     self.write_range(&mut pages, rows.range(low, high, i..i + 1, true), index)?;
                 } else {
                     self.reuse(base, page);
+                    let key = page.last.for_checkpoint(&last);
                     pages.push(Page {
-                        charge: Page::reserve(self.pool, &page.last)?,
+                        charge: Page::reserve(self.pool, &key)?,
                         file: page.file.clone(),
                         packed: page.packed,
-                        last: page.last.clone(),
+                        last: key,
                         offset: page.offset,
                         length: page.length,
                         count: page.count,

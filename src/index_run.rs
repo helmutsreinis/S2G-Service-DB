@@ -281,6 +281,9 @@ fn bind(segment: Arc<Segment>, mut pages: Vec<Page>, run: Run) -> Result<Rows> {
         fail!("empty index run")
     }
     pages.shrink_to_fit();
+    if !run.backwards {
+        HighKey::share(&mut pages, &segment.pool.metadata);
+    }
     let base = Base {
         files: Arc::new(Files::from([(String::new(), segment)])),
         scratch: Some(run),

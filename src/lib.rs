@@ -6,6 +6,7 @@ pub use commit::CommitOptions;
 mod engine;
 mod events;
 mod history;
+mod maintenance;
 mod model;
 mod pages;
 mod pool;
@@ -29,6 +30,8 @@ pub mod net;
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("shared disk maintenance busy, retry later")]
+    MaintenanceBusy,
     #[error("temporary disk quota exceeded")]
     TempLimit,
     #[error("metadata quota exceeded")]

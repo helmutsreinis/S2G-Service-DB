@@ -132,6 +132,12 @@ fn staged_writes_and_bounded_blob_pages() -> Result<()> {
     loop {
         let result = s.reclaim_with_options(opts.clone())?;
         assert_eq!(result["blobs"]["examined"], 2);
+        if passes == 0 {
+            assert_eq!(result["io"]["summary_builds"], 2);
+        } else {
+            assert_eq!(result["io"]["summary_hits"], 2);
+            assert_eq!(result["io"]["segment_checks"], 0);
+        }
         passes += 1;
         if let Some(id) = result["blobs"]["next_after"].as_str() {
             assert!(opts.after_blob.as_deref().is_none_or(|old| old < id));
@@ -148,6 +154,141 @@ fn staged_writes_and_bounded_blob_pages() -> Result<()> {
     let mut s = db.login("admin", PW)?;
     assert_eq!(sweep(&mut s, false)?["blobs"]["referenced"], 1);
     assert!(sweep(&mut s, true).is_err());
+    Ok(())
+}
+
+#[test]
+fn summaries_protect_later_names_and_recheck_the_wal() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("store");
+    let (db, mut s) = setup(&path)?;
+    let body = |i| format!("{i}{}", "a".repeat(65536));
+    for i in 1..=5 {
+        insert(&mut s, i, &body(i))?;
+    }
+    roots(&mut s)?;
+    let start = json!({"op":"reclaim","blobs":true,"max_blobs":1});
+    let first = s.run(start.clone())?;
+    assert_eq!(first["blobs"]["referenced"], 1);
+    assert_eq!(first["io"]["summary_builds"], 2);
+    let cursor = first["blobs"]["next_after"].clone();
+    let more = json!({"op":"reclaim","blobs":true,"apply":true,"after_blob":cursor});
+    // Reuse a rolled-back value after the initial scan. Choose a name above
+    // the cursor so the second pass has to find it in the active WAL.
+    let i = (6..1000)
+        .find(|i| {
+            use sha2::{Digest, Sha256};
+            hex::encode(Sha256::digest(serde_json::to_vec(&body(*i)).unwrap())).as_str()
+                > cursor.as_str().unwrap()
+        })
+        .unwrap();
+    s.sql("begin", V::Null)?;
+    insert(&mut s, i, &body(i))?;
+    s.sql("rollback", V::Null)?;
+    insert(&mut s, i, &body(i))?;
+    let report = s.run(more.clone())?;
+    assert_eq!(report["io"]["summary_hits"], 2);
+    assert_eq!(report["blobs"]["referenced"], 5);
+    assert_eq!(report["blobs"]["removed_bytes"], 0);
+    s.run(start.clone())?;
+    s.checkpoint()?;
+    assert_eq!(s.run(more.clone())?["io"]["summary_hits"], 0);
+    s.run(start.clone())?;
+    drop((s, db));
+    let db = Database::open(&path)?;
+    let mut s = db.login("admin", PW)?;
+    assert_eq!(s.run(more.clone())?["io"]["summary_hits"], 0);
+    assert_eq!(s.integrity()?["live_blobs"], 6);
+    assert_eq!(value(&mut s, i)?, body(i));
+    drop((s, db));
+    let db = Database::open_with_pages(
+        &path,
+        pulsedb::PageOptions {
+            cache_bytes: 128,
+            ..Default::default()
+        },
+    )?;
+    let mut s = db.login("admin", PW)?;
+    assert_eq!(s.run(start)?["io"]["summary_fallbacks"], 1);
+    let fallback = s.run(more)?;
+    assert_eq!(fallback["io"]["summary_hits"], 0);
+    assert_eq!(fallback["blobs"]["referenced"], 5);
+    Ok(())
+}
+
+#[test]
+fn summaries_protect_parent_pages_and_the_previous_root_only() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("store");
+    let (db, mut s) = setup(&path)?;
+    let body = |i| format!("{i}{}", "p".repeat(65536));
+    for i in 1..=4 {
+        insert(&mut s, i, &body(i))?;
+    }
+    // Leave d.t completely untouched for two more rotations. These four
+    // values live only in the parent shared by both retained roots.
+    s.sql(
+        "create table d.extra (id int primary key, body text)",
+        V::Null,
+    )?;
+    s.checkpoint()?;
+    for i in 5..=8 {
+        s.run(json!({"op":"insert","table":"d.extra","row":{"id":i,"body":body(i)}}))?;
+    }
+    s.checkpoint()?;
+    for i in 5..=8 {
+        s.sql("delete from d.extra where id=@id", json!({"id":i}))?;
+    }
+    s.checkpoint()?;
+    let first = s.run(json!({"op":"reclaim","apply":true,"blobs":true,"max_blobs":1}))?;
+    assert_eq!(first["retiring"], 1);
+    assert_eq!(first["io"]["summary_builds"], 3);
+    let next = s.run(json!({"op":"reclaim","apply":true,"blobs":true,
+        "after_blob":first["blobs"]["next_after"]}))?;
+    assert_eq!(next["io"]["summary_hits"], 3);
+    assert_eq!(next["blobs"]["referenced"], 7);
+    assert_eq!(files(&path).len(), 8);
+    assert_eq!(s.integrity()?["live_blobs"], 4);
+    drop((s, db));
+    let mut s = Database::open(&path)?.login("admin", PW)?;
+    for i in 1..=4 {
+        assert_eq!(value(&mut s, i)?, body(i));
+    }
+    Ok(())
+}
+
+#[test]
+fn resumed_sweep_rejects_changed_files_before_any_unlink() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("store");
+    let (_db, mut s) = setup(&path)?;
+    roots(&mut s)?;
+    s.sql("begin", V::Null)?;
+    for i in 1..=3 {
+        insert(&mut s, i, &format!("{i}{}", "b".repeat(65536)))?;
+    }
+    s.sql("rollback", V::Null)?;
+    let mut segments: Vec<_> = fs::read_dir(&path)?
+        .map(|e| e.unwrap().path())
+        .filter(|f| f.extension().is_some_and(|ext| ext == "seg"))
+        .collect();
+    segments.sort();
+    for ext in ["seg", "wal"] {
+        let report = s.run(json!({"op":"reclaim","blobs":true,"max_blobs":1}))?;
+        assert_eq!(report["io"]["summary_builds"], 2);
+        let f = segments[0].with_extension(ext);
+        let good = fs::read(&f)?;
+        let mut bad = good.clone();
+        bad[0] ^= 1;
+        fs::write(&f, bad)?;
+        fs::File::options()
+            .write(true)
+            .open(&f)?
+            .set_modified(std::time::UNIX_EPOCH)?;
+        assert!(s.run(json!({"op":"reclaim","blobs":true,"apply":true,"after_blob":report["blobs"]["next_after"]})).is_err());
+        assert_eq!(files(&path).len(), 3);
+        fs::write(f, good)?;
+    }
     Ok(())
 }
 
@@ -274,5 +415,66 @@ fn incremental_parents_hash_once_and_cleanup_is_paged() -> Result<()> {
     }
     assert!(!left);
     assert_eq!(s.integrity()?["rows"], 180);
+    Ok(())
+}
+
+#[test]
+fn shared_disk_wait_does_not_hold_writer_or_snapshot() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("store");
+    drop(setup(&path)?);
+    let db = Database::open(&path)?.with_maintenance_dir(tmp.path(), 5000)?;
+    let mut writer = db.login("admin", PW)?;
+    let admin = db.login("admin", PW)?;
+    let held = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(tmp.path().join("pulse-maintenance.lock"))?;
+    held.lock()?;
+    let worker = std::thread::spawn(move || admin.checkpoint());
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while db.write_stats()?["maintenance"]["waiting"] != true {
+        assert!(std::time::Instant::now() < until);
+        std::thread::yield_now();
+    }
+    assert_eq!(db.write_stats()?["snapshots"]["checkpoints"], 0);
+    insert(&mut writer, 1, "while waiting")?;
+    assert!(writer.reclaim(false).is_err());
+    drop(held);
+    assert_eq!(worker.join().unwrap()?, db.stats()?["seq"]);
+    let stats = db.write_stats()?;
+    assert_eq!(stats["maintenance"]["waits"], 1);
+    assert_eq!(stats["maintenance"]["waiting"], false);
+    assert_eq!(stats["maintenance"]["active"], false);
+    assert!(stats["maintenance"]["wait_us"].as_u64().unwrap() > 0);
+    drop((writer, db));
+    let mut s = Database::open(&path)?.login("admin", PW)?;
+    assert_eq!(value(&mut s, 1)?, "while waiting");
+    Ok(())
+}
+
+#[test]
+fn shared_disk_lock_configuration_fails_closed() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("store");
+    drop(setup(&path)?);
+    assert!(
+        Database::open(&path)?
+            .with_maintenance_dir(tmp.path(), 20001)
+            .is_err()
+    );
+    assert!(
+        Database::inspect(&path)?
+            .with_maintenance_dir(tmp.path(), 0)
+            .is_err()
+    );
+    let file = tmp.path().join("pulse-maintenance.lock");
+    fs::write(&file, b"unrelated")?;
+    assert!(
+        Database::open(&path)?
+            .with_maintenance_dir(tmp.path(), 0)
+            .is_err()
+    );
+    assert_eq!(fs::read(&file)?, b"unrelated");
     Ok(())
 }

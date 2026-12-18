@@ -437,13 +437,12 @@ impl Rows {
     pub fn members(&self, value: String) -> impl Iterator<Item = Result<String>> + '_ {
         let low = format!("{value}\0");
         let high = format!("{value}\x01");
-        let (start, end) = self.base.as_ref().map_or((0, 0), |b| {
-            let start = b.pages.partition_point(|p| p.last.before(&low));
-            let stop = b.pages.partition_point(|p| p.last.before(&high));
-            (start, (stop + 1).min(b.pages.len()))
-        });
+        let disk = self
+            .base
+            .as_ref()
+            .map_or(0..0, |b| HighKey::range(&b.pages, &low, &high));
         let skip = low.len();
-        self.range(Included(low), Excluded(high), start..end, false)
+        self.range(Included(low), Excluded(high), disk, false)
             .map(move |entry| {
                 let (k, _, _) = entry?;
                 Ok(k[skip..].to_owned())

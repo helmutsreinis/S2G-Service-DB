@@ -282,6 +282,7 @@ impl Pool {
     }
     pub fn limited(options: PageOptions, limits: crate::StorageLimits) -> Arc<Self> {
         Arc::new(Self {
+            blobs: Arc::new(crate::storage::Blobs::new(options.cache_bytes)),
             temp: crate::budget::Budget::new(limits.temp_bytes),
             metadata: Arc::new(crate::budget::Budget::new(limits.metadata_bytes)),
             options,

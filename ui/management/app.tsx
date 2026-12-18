@@ -35,13 +35,13 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect }: {
   reclaim: (request: Data) => void;
   inspect: () => void;
 }) {
-  const { options, writes: w, halted, checkpoint: cp, snapshots, memory, pages } = report;
+  const { options, writes: w, halted, checkpoint: cp, snapshots, memory, pages, maintenance } = report;
   const [blobs, includeBlobs] = useState(false);
   const [paced, pace] = useState(false);
   const cleanup = { blobs, io_mib_per_sec: paced ? 128 : null, max_generations: paced ? 8 : 64 };
   const reclamation = report.cleanup?.blobs === blobs &&
     report.cleanup?.io_mib_per_sec === cleanup.io_mib_per_sec ? report.reclamation : null;
-  const cleanupBusy = busy || halted || snapshots.checkpoints > 0;
+  const cleanupBusy = busy || halted || snapshots.checkpoints > 0 || maintenance.waiting || maintenance.active;
   const avg = (n: number, count: number) =>
     count
       ? (n / count).toLocaleString(undefined, { maximumFractionDigits: 2 })
@@ -116,7 +116,7 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect }: {
       </p>
       <div className="report-heading">
         <h3>Checkpoints</h3>
-        <button disabled={busy || halted || snapshots.checkpoints > 0}
+        <button disabled={cleanupBusy}
           onClick={checkpoint}>Create checkpoint</button>
       </div>
       {cp.seq ? (
@@ -134,6 +134,17 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect }: {
             {" "}{cp.copied_bytes.toLocaleString()} log bytes copied during rotation.</p>
         </>
       ) : <p>No checkpoint has been created since startup.</p>}
+      <h3>Shared disk maintenance</h3>
+      {maintenance.shared ? <>
+        <p>Coordination enabled · {maintenance.waiting ? "Waiting for another store" :
+          maintenance.active ? "Running" : "Idle"}. Wait limit {maintenance.timeout_ms.toLocaleString()} ms.</p>
+        <dl>
+          <div><dt>Attempts</dt><dd>{maintenance.attempts.toLocaleString()}</dd></div>
+          <div><dt>Waits</dt><dd>{maintenance.waits.toLocaleString()}</dd></div>
+          <div><dt>Total wait</dt><dd>{avg(maintenance.wait_us,1000)} ms</dd></div>
+          <div><dt>Timeouts</dt><dd>{maintenance.timeouts.toLocaleString()}</dd></div>
+        </dl>
+      </> : <p>This store schedules checkpoints and cleanup independently.</p>}
       <h3>Checkpoint cleanup</h3>
       <p>Keep the newest two checkpoints, all pages they need and files held by readers.
         {" "}Cleanup checks the files again before deleting eligible generations.</p>
@@ -155,6 +166,10 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect }: {
         <p>Verified {reclamation.io.verified_bytes.toLocaleString()} bytes.
           {" "}Skipped {reclamation.io.shared_checks_skipped} duplicate segment checks.
           {" "}Pacing delay {avg(reclamation.io.throttle_us, 1000)} ms.</p>
+        {blobs && <p>Blob summaries · {reclamation.io.summary_builds.toLocaleString()} built,
+          {" "}{reclamation.io.summary_hits.toLocaleString()} reused.
+          {" "}{reclamation.io.summary_skipped_bytes.toLocaleString()} bytes of segment reads avoided.
+          {reclamation.io.summary_fallbacks > 0 && " Summary unavailable. Cleanup used a full scan."}</p>}
         {blobs && <p>Blobs examined · {reclamation.blobs.examined.toLocaleString()}.
           {" "}{reclamation.blobs.referenced.toLocaleString()} referenced.
           {" "}{reclamation.blobs.eligible_bytes.toLocaleString()} bytes {reclamation.applied ? "removed" : "eligible"}.

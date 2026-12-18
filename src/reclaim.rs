@@ -10,6 +10,8 @@ use std::{
     io::BufReader,
 };
 
+#[path = "blob_refs.rs"]
+mod blob_refs;
 #[path = "blob_sweep.rs"]
 mod blob_sweep;
 use blob_sweep::Sweep;
@@ -69,6 +71,11 @@ struct IoStats {
     verified_bytes: u64,
     segment_checks: u64,
     shared_checks_skipped: u64,
+    summary_builds: u64,
+    summary_hits: u64,
+    summary_bytes: usize,
+    summary_skipped_bytes: u64,
+    summary_fallbacks: u64,
     directory_barriers: u64,
     throttle_us: u64,
 }
@@ -148,7 +155,20 @@ impl Verify {
             self.stats.shared_checks_skipped += 1;
             return Ok(File::open(path)?);
         }
+        let stamp = if sweep.builder.is_some() {
+            blob_refs::Stamp::read(&File::open(path)?)
+        } else {
+            None
+        };
         let file = self.checked_file(path, digest, Some(sweep))?;
+        if let Some(builder) = &mut sweep.builder
+            && !stamp.is_some_and(|s| {
+                blob_refs::Stamp::read(&file).as_ref() == Some(&s)
+                    && builder.finish_segment(name, digest, s)
+            })
+        {
+            sweep.builder = None;
+        }
         self.stats.segment_checks += 1;
         keep.insert(name.to_owned(), digest.to_owned());
         Ok(file)
@@ -416,8 +436,29 @@ impl Reclaim {
         }
         let prior = marker(dir, previous, false, None)?;
         let mut keep = BTreeMap::new();
-        protect(dir, &current, &mut keep, &mut io, sweep)?;
-        protect(dir, &prior, &mut keep, &mut io, sweep)?;
+        // A cursor can reuse an earlier verified graph in this open store.
+        // A cursor alone is never evidence that a file is unreferenced.
+        let tracker = sweep.tracker.clone();
+        let mut summaries = tracker.summaries.lock().map_err(|_| Error::Unknown)?.take();
+        let continuation = sweep.pending() && roots.is_empty() && self.options.after_blob.is_some();
+        let mut reused = false;
+        if continuation && let Some(cache) = &summaries {
+            reused = cache.restore(dir, [&current, &prior], &mut keep, sweep, &mut io.stats)?;
+        }
+        if !reused {
+            summaries = None;
+            let build = sweep.pending() && sweep.report.next_after.is_some();
+            if build && tracker.limit > 0 {
+                sweep.builder = Some(blob_refs::Builder::new(tracker.limit, &current, &prior));
+            }
+            protect(dir, &current, &mut keep, &mut io, sweep)?;
+            protect(dir, &prior, &mut keep, &mut io, sweep)?;
+            if let Some(builder) = sweep.builder.take() {
+                summaries = Some(builder.finish(&mut io.stats));
+            } else if build {
+                io.stats.summary_fallbacks += 1;
+            }
+        }
         verify_log(
             dir,
             &current,
@@ -476,6 +517,15 @@ impl Reclaim {
                 plan.consider(dir, &m, false, &keep, pinned, &mut io)?;
             }
         }
+        // Even a resumed pass must verify all retained bytes before
+        // completing a previously interrupted generation retirement.
+        if reused && !plan.markers.is_empty() {
+            for (name, digest) in &keep {
+                io.checked_file(&dir.join(format!("{name}.seg")), digest, None)?;
+                io.stats.segment_checks += 1;
+            }
+            io.stats.summary_skipped_bytes = 0;
+        }
         // Preflight the entire batch before changing visibility.
         // On interruption all removed pairs still have a retirement record
         // until their unlinks have crossed a directory barrier.
@@ -502,6 +552,9 @@ impl Reclaim {
         sweep.finish(payloads, apply, &authorize)?;
         if apply && (!plan.markers.is_empty() || sweep.report.removed_bytes > 0) {
             io.sync(dir)?;
+        }
+        if sweep.report.deferred.is_none() && (!apply || sweep.report.next_after.is_some()) {
+            *tracker.summaries.lock().map_err(|_| Error::Unknown)? = summaries;
         }
         let eligible = plan.bytes + sweep.report.eligible_bytes;
         Ok(

@@ -4,6 +4,12 @@ PulseDB is a single-node Rust database prototype for relational records and JSON
 
 **Use synthetic data on an isolated development machine.** The console and MCP HTTP transport use unencrypted loopback HTTP. Files contain plaintext records and password hashes. There is no network deployment profile. The storage format is experimental. See [implementation status](IMPLEMENTATION_STATUS.md) and [operating limits](docs/architecture.md).
 
+### Stores sharing a disk
+
+To let several servers take turns checkpointing and cleaning up, set `PULSE_MAINTENANCE_DIR` to the same existing private directory for all participating stores. This is optional. Monitor waits and timeouts in **Writes → Shared disk maintenance**. See [setup and retry behavior](docs/operations.md#coordinate-maintenance-across-stores).
+
+In [five paired trials](benchmarks/refs.md), 12 blob batches took 313 ms at the median, down from 827 ms. Scheduled foreground p99 rose from 8.11 to 10.15 ms. Index lookups on long common prefixes took 11% less time. Summaries are memory-only. Opening an existing store needs no migration.
+
 ### Storage limits and checkpoint cleanup
 
 Set `PULSE_TEMP_BYTES` to cap active row spills and index runs per store. Set `PULSE_METADATA_BYTES` to cap accounted overlay keys and page directories. Both are optional. The **Writes** panel shows live use, peaks and refused allocations. Leave room for the next checkpoint and for readers holding old versions. These controls cover only part of process memory and disk usage.
