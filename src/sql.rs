@@ -1,0 +1,480 @@
+use crate::{Result, fail, model::*};
+use serde_json::{Value as V, json};
+
+struct Parser<'a> {
+    words: Vec<String>,
+    pos: usize,
+    args: &'a V,
+}
+pub fn parse(sql: &str, args: &V) -> Result<V> {
+    if sql.len() > 1048576 {
+        fail!("SQL too large")
+    }
+    let mut it = sql.chars().peekable();
+    let mut words = vec![];
+    while let Some(c) = it.next() {
+        if c.is_whitespace() {
+            continue;
+        }
+        let mut s = c.to_string();
+        if c == '\'' {
+            loop {
+                match it.next() {
+                    Some('\'') if it.peek() == Some(&'\'') => {
+                        it.next();
+                        s.push('\'');
+                    }
+                    Some('\'') => break,
+                    Some(x) => s.push(x),
+                    None => fail!("unclosed string"),
+                }
+            }
+        } else if c.is_ascii_alphanumeric() || "_@-".contains(c) {
+            while it
+                .peek()
+                .is_some_and(|x| x.is_ascii_alphanumeric() || "_.".contains(*x))
+            {
+                s.push(it.next().unwrap_or_default());
+            }
+            if !s.starts_with('@') {
+                s = s.to_ascii_lowercase()
+            }
+        } else if "<>!".contains(c) && it.peek().is_some_and(|x| "=>".contains(*x)) {
+            s.push(it.next().unwrap_or_default());
+        }
+        words.push(s);
+        if words.len() > 32000 {
+            fail!("too many tokens")
+        }
+    }
+    let mut p = Parser {
+        words,
+        pos: 0,
+        args,
+    };
+    let q = p
+        .statement()
+        .map_err(|e| invalid(&format!("{e} at token {}", p.pos + 1)))?;
+    p.eat(";");
+    if p.pos != p.words.len() {
+        fail!("trailing SQL at token {}", p.pos + 1)
+    }
+    Ok(q)
+}
+impl Parser<'_> {
+    fn peek(&self) -> &str {
+        self.words.get(self.pos).map(String::as_str).unwrap_or("")
+    }
+    fn eat(&mut self, k: &str) -> bool {
+        if self.peek() == k {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+    fn need(&mut self, k: &str) -> Result<()> {
+        if !self.eat(k) {
+            fail!("expected {k}")
+        }
+        Ok(())
+    }
+    fn next(&mut self) -> Result<String> {
+        let s = self.peek().to_string();
+        if s.is_empty() {
+            fail!("unexpected end")
+        }
+        self.pos += 1;
+        Ok(s)
+    }
+    fn val(&mut self) -> Result<V> {
+        let s = self.next()?;
+        if let Some(p) = s.strip_prefix('@') {
+            return self
+                .args
+                .get(p)
+                .cloned()
+                .ok_or_else(|| invalid("missing parameter"));
+        }
+        if let Some(v) = s.strip_prefix('\'') {
+            return Ok(json!(v));
+        }
+        let v: V =
+            serde_json::from_str(&s).map_err(|_| invalid("expected literal or parameter"))?;
+        if !(v.is_boolean() || v.is_null() || v.is_number()) {
+            fail!("bad literal")
+        }
+        Ok(v)
+    }
+    fn list(&mut self) -> Result<Vec<String>> {
+        let mut v = vec![self.next()?];
+        while self.eat(",") {
+            v.push(self.next()?)
+        }
+        Ok(v)
+    }
+    fn primary(&mut self) -> Result<(String, V)> {
+        self.need("where")?;
+        let k = self.next()?;
+        self.need("=")?;
+        Ok((k, self.val()?))
+    }
+    fn statement(&mut self) -> Result<V> {
+        let op = self.next()?;
+        Ok(match op.as_str() {
+            "begin" | "rollback" | "commit" => json!({"op":op}),
+            "use" => json!({"op":"use","database":self.next()?}),
+            "create" => return self.create(),
+            "grant" | "deny" | "revoke" => {
+                let denial = op == "revoke" && self.eat("deny");
+                let level = self.list()?.join(",");
+                if matches!(self.peek(), "to" | "from") && op != "deny" {
+                    self.need(if op == "grant" { "to" } else { "from" })?;
+                    return Ok(
+                        json!({"op":if op=="grant"{"member"}else{"unmember"},"user":self.next()?.trim_start_matches('\''),"role":level}),
+                    );
+                }
+                self.need("on")?;
+                let mut scope = self.next()?;
+                if scope.ends_with('.') {
+                    self.need("*")?;
+                    scope.push('*')
+                }
+                self.need(if op == "revoke" { "from" } else { "to" })?;
+                json!({"op":op,"denial":denial,"scope":scope,"level":level,"user":self.next()?.trim_start_matches('\'')})
+            }
+            "insert" => {
+                self.need("into")?;
+                let t = self.next()?;
+                self.need("(")?;
+                let cols = self.list()?;
+                self.need(")")?;
+                self.need("values")?;
+                self.need("(")?;
+                let mut row = Row::new();
+                for (i, c) in cols.into_iter().enumerate() {
+                    if i > 0 {
+                        self.need(",")?
+                    }
+                    if row.insert(c, self.val()?).is_some() {
+                        fail!("duplicate column")
+                    }
+                }
+                self.need(")")?;
+                json!({"op":"insert","table":t,"row":row})
+            }
+            "update" => {
+                let t = self.next()?;
+                self.need("set")?;
+                let mut row = Row::new();
+                loop {
+                    let k = self.next()?;
+                    self.need("=")?;
+                    if row.insert(k, self.val()?).is_some() {
+                        fail!("duplicate column")
+                    }
+                    if !self.eat(",") {
+                        break;
+                    }
+                }
+                let (pk, id) = self.primary()?;
+                json!({"op":"update","table":t,"pk":pk,"id":id,"row":row})
+            }
+            "delete" => return self.delete(false),
+            "select" => return self.select(false),
+            "explain" => {
+                if self.eat("delete") {
+                    return self.delete(true);
+                } else {
+                    self.need("select")?;
+                    return self.select(true);
+                }
+            }
+            "alter" => {
+                self.need("user")?;
+                let user = self.next()?.trim_start_matches('\'').to_string();
+                if self.eat("identified") {
+                    self.need("by")?;
+                    if !self.peek().starts_with('@') {
+                        fail!("bind password")
+                    }
+                    json!({"op":"password","user":user,"password":self.val()?})
+                } else {
+                    let action = self.next()?;
+                    if !matches!(action.as_str(), "disable" | "enable") {
+                        fail!("unsupported ALTER")
+                    }
+                    json!({"op":action,"user":user})
+                }
+            }
+            "show" if self.peek() == "grants" || self.peek() == "effective" => {
+                self.eat("effective");
+                if !self.eat("permissions") {
+                    self.need("grants")?;
+                }
+                self.need("for")?;
+                json!({"op":"grants","user":self.next()?.trim_start_matches('\'')})
+            }
+            "show" => {
+                json!({"op":match self.next()?.as_str(){"users"=>"users","webhooks"=>"hooks","tables"=>"list",_=>fail!("unsupported SHOW")}})
+            }
+            _ => fail!("unsupported SQL"),
+        })
+    }
+    fn delete(&mut self, preview: bool) -> Result<V> {
+        self.need("from")?;
+        let t = self.next()?;
+        let (pk, id) = self.primary()?;
+        Ok(json!({"op":if preview{"preview"}else{"delete"},"table":t,"pk":pk,"id":id}))
+    }
+    fn create(&mut self) -> Result<V> {
+        let kind = self.next()?;
+        let t = self.next()?;
+        Ok(match kind.as_str() {
+            "role" => json!({"op":"role","user":t}),
+            "database" => json!({"op":"database","name":t}),
+            "collection" => json!({"op":"collection","table":t}),
+            "user" => {
+                self.need("identified")?;
+                self.need("by")?;
+                if !self.peek().starts_with('@') {
+                    fail!("bind password")
+                }
+                json!({"op":"user","user":t.trim_start_matches('\''),"password":self.val()?})
+            }
+            "index" => {
+                self.need("on")?;
+                let tab = self.next()?;
+                self.need("(")?;
+                let cols = self.list()?;
+                self.need(")")?;
+                json!({"op":"index","table":tab,"column":cols.join(",")})
+            }
+            "table" => {
+                let mut s = Schema::default();
+                self.need("(")?;
+                loop {
+                    if self.eat("foreign") {
+                        self.need("key")?;
+                        self.need("(")?;
+                        let col = self.next()?;
+                        self.need(")")?;
+                        self.need("references")?;
+                        let parent = self.next()?;
+                        self.need("(")?;
+                        let target = self.next()?;
+                        self.need(")")?;
+                        let mut action = "restrict".to_string();
+                        if self.eat("on") {
+                            self.need("delete")?;
+                            action = self.next()?;
+                            if action == "set" {
+                                self.need("null")?;
+                                action = "set null".into()
+                            }
+                        }
+                        s.foreign.push(Foreign {
+                            col,
+                            parent,
+                            target,
+                            action,
+                        });
+                    } else if self.eat("primary") {
+                        self.need("key")?;
+                        self.need("(")?;
+                        if !s.pk.is_empty() {
+                            fail!("duplicate primary key")
+                        }
+                        s.pk = self.next()?;
+                        self.need(")")?;
+                    } else {
+                        let c = name(&self.next()?)?;
+                        let ty = self.next()?;
+                        if !matches!(
+                            ty.as_str(),
+                            "int"
+                                | "bigint"
+                                | "boolean"
+                                | "bool"
+                                | "decimal"
+                                | "double"
+                                | "uuid"
+                                | "varchar"
+                                | "text"
+                                | "date"
+                                | "datetime"
+                                | "timestamp"
+                                | "json"
+                                | "binary"
+                                | "blob"
+                        ) {
+                            fail!("unsupported type")
+                        }
+                        if self.eat("(") {
+                            let n = self.next()?.parse::<u32>().map_err(|_| invalid("size"))?;
+                            let scale = if self.eat(",") {
+                                self.next()?.parse::<u32>().map_err(|_| invalid("scale"))?
+                            } else {
+                                0
+                            };
+                            if n == 0 || scale > n || ty == "decimal" && n > 28 {
+                                fail!("invalid precision")
+                            }
+                            self.need(")")?;
+                            s.sizes.insert(c.clone(), (n, scale));
+                        }
+                        if s.fields.insert(c.clone(), ty).is_some() {
+                            fail!("duplicate column")
+                        }
+                        loop {
+                            if self.eat("primary") {
+                                self.need("key")?;
+                                if !s.pk.is_empty() {
+                                    fail!("duplicate primary key")
+                                }
+                                s.pk = c.clone()
+                            } else if self.eat("not") {
+                                self.need("null")?;
+                                s.required.insert(c.clone());
+                            } else if self.eat("unique") {
+                                s.unique.insert(c.clone());
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if !self.eat(",") {
+                        break;
+                    }
+                }
+                self.need(")")?;
+                s.required.insert(s.pk.clone());
+                json!({"op":"create","table":t,"schema":s})
+            }
+            "webhook" => {
+                self.need("on")?;
+                let tab = self.next()?;
+                self.need("after")?;
+                self.need("insert")?;
+                let mut h = json!({"op":"hook","name":t,"table":tab});
+                if self.eat("when") {
+                    self.need("contains")?;
+                    self.need("(")?;
+                    self.need("new.name")?;
+                    self.need(",")?;
+                    h["contains"] = self.val()?;
+                    self.need(",")?;
+                    self.need("'ignore_case")?;
+                    self.need(")")?;
+                    if self.eat("and") {
+                        self.need("new.purchaseprice")?;
+                        self.need("<")?;
+                        h["below"] = self.val()?;
+                    }
+                }
+                self.need("destination")?;
+                h["destination"] = json!(self.next()?);
+                h
+            }
+            _ => fail!("unsupported CREATE"),
+        })
+    }
+    fn alias(&mut self) -> Result<Option<String>> {
+        if self.eat("as") {
+            return Ok(Some(self.next()?));
+        }
+        if matches!(
+            self.peek(),
+            "" | ";" | "where" | "group" | "order" | "limit" | "inner" | "left" | "on" | "join"
+        ) {
+            Ok(None)
+        } else {
+            Ok(Some(name(&self.next()?)?))
+        }
+    }
+    fn select(&mut self, explain: bool) -> Result<V> {
+        let mut cols = vec![];
+        loop {
+            let mut col = self.next()?;
+            let mut fun = String::new();
+            if self.eat("(") {
+                fun = col;
+                col = self.next()?;
+                self.need(")")?;
+            }
+            let alias = if self.eat("as") {
+                self.next()?
+            } else if fun.is_empty() {
+                col.clone()
+            } else {
+                format!("{fun}({col})")
+            };
+            cols.push(json!({"col":col,"fn":fun,"as":alias}));
+            if !self.eat(",") {
+                break;
+            }
+        }
+        self.need("from")?;
+        let t = self.next()?;
+        let alias = self.alias()?;
+        let mut q =
+            json!({"op":if explain{"explain"}else{"select"},"table":t,"cols":cols,"alias":alias});
+        if matches!(self.peek(), "inner" | "left" | "join") {
+            let left = self.eat("left");
+            if !left {
+                self.eat("inner");
+            }
+            self.need("join")?;
+            let join = self.next()?;
+            let alias = self.alias()?;
+            self.need("on")?;
+            let a = self.next()?;
+            self.need("=")?;
+            let b = self.next()?;
+            q["join"] = json!({"table":join,"alias":alias,"a":a,"b":b,"left":left});
+        }
+        if self.eat("where") {
+            let mut predicates = vec![];
+            loop {
+                let c = self.next()?;
+                let op = self.next()?;
+                let v = if op == "is" {
+                    let n = self.eat("not");
+                    self.need("null")?;
+                    json!(n)
+                } else {
+                    self.val()?
+                };
+                predicates.push(json!([c, op, v]));
+                if !self.eat("and") {
+                    break;
+                }
+            }
+            q["where"] = json!(predicates);
+        }
+        if self.eat("group") {
+            self.need("by")?;
+            q["group"] = json!(self.list()?);
+        }
+        if self.eat("order") {
+            self.need("by")?;
+            let mut order = vec![];
+            loop {
+                let c = self.next()?;
+                let desc = self.eat("desc");
+                if !desc {
+                    self.eat("asc");
+                }
+                order.push(json!([c, desc]));
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            q["order"] = json!(order)
+        }
+        if self.eat("limit") {
+            q["limit"] = self.val()?;
+        }
+        Ok(q)
+    }
+}

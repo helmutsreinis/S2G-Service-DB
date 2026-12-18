@@ -1,0 +1,15 @@
+**
+!Cargo.lock
+!Cargo.toml
+!rust-toolchain.toml
+!src/
+!src/*.rs
+!benches/
+!benches/*.rs
+!ui/
+!ui/management/
+!ui/management/package*.json
+!ui/management/tsconfig.json
+!ui/management/app.tsx
+!ui/management/index.html
+!ui/management/style.css

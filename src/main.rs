@@ -1,0 +1,81 @@
+use pulsedb::{Database, demo, http, net};
+use serde_json::json;
+use std::{env, path::PathBuf};
+use tokio::net::TcpListener;
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = env::args().skip(1);
+    let command = args
+        .next()
+        .ok_or("Usage: pulsedb init|seed|serve|stdio|check|checkpoint|backup|restore PATH")?;
+    let dir = PathBuf::from(args.next().ok_or("database directory required")?);
+    let password = || env::var("PULSE_PASSWORD").map_err(|_| "PULSE_PASSWORD is required");
+    if command == "init" {
+        Database::create(&dir, &password()?)?;
+        println!("Initialized");
+        return Ok(());
+    }
+    let db = if matches!(command.as_str(), "check" | "backup" | "restore") {
+        Database::inspect(&dir)?
+    } else {
+        Database::open(&dir)?
+    };
+    match command.as_str() {
+        "seed" => {
+            let mut session = db.login("admin", &password()?)?;
+            demo::seed(&mut session)?;
+            println!("{}", db.stats()?);
+        }
+        "check" => println!("{}", db.login("admin", &password()?)?.integrity()?),
+        "checkpoint" => println!(
+            "checkpoint seq {}",
+            db.login("admin", &password()?)?.checkpoint()?
+        ),
+        "backup" | "restore" => {
+            let dest = PathBuf::from(args.next().ok_or("supply a fresh destination")?);
+            let s = db.login("admin", &password()?)?;
+            s.integrity()?;
+            println!("copied seq {}", s.backup(&dest)?);
+        }
+        "stdio" => http::stdio(db, &env::var("PULSE_USER")?, &password()?).await?,
+        "serve" => {
+            let tls = net::tls(&dir)?;
+            let native = TcpListener::bind((
+                "127.0.0.1",
+                args.next().unwrap_or_else(|| "0".into()).parse::<u16>()?,
+            ))
+            .await?;
+            let http = TcpListener::bind((
+                "127.0.0.1",
+                args.next().unwrap_or_else(|| "0".into()).parse::<u16>()?,
+            ))
+            .await?;
+            let app = http::router(db.clone());
+            let dispatcher = if let Ok(address) = env::var("PULSE_FIXTURE_ADDR") {
+                let addr: std::net::SocketAddr = address.parse()?;
+                let key = env::var("PULSE_HOOK_KEY")?;
+                if !addr.ip().is_loopback() || key.len() < 32 {
+                    return Err("invalid fixture configuration".into());
+                }
+                Some(tokio::spawn(pulsedb::dispatch_fixture(
+                    db.clone(),
+                    addr,
+                    key,
+                )))
+            } else {
+                None
+            };
+            println!(
+                "{}",
+                json!({"native":native.local_addr()?.to_string(),"http":http.local_addr()?.to_string(),"fixture":dispatcher.is_some()})
+            );
+            tokio::select! {
+            result=net::accept(db,native,tls)=>result?,
+            result=axum::serve(http,app)=>result?,
+            _=tokio::signal::ctrl_c()=>{},
+            }
+        }
+        _ => return Err("unknown command".into()),
+    }
+    Ok(())
+}

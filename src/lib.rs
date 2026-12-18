@@ -1,0 +1,34 @@
+#![forbid(unsafe_code)]
+mod engine;
+mod events;
+mod model;
+mod relations;
+mod storage;
+#[cfg(feature = "network")]
+pub use events::{dispatch_fixture, verify_signature};
+mod query;
+mod sql;
+pub use engine::{Database, Session};
+pub mod demo;
+#[cfg(feature = "network")]
+pub mod http;
+#[cfg(feature = "network")]
+pub mod net;
+pub type Result<T> = std::result::Result<T, Error>;
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("denied")]
+    Denied,
+    #[error("conflict, retry transaction")]
+    Conflict,
+    #[error("outcome unknown, reopen before retry")]
+    Unknown,
+    #[error("storage or transport failure: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid encoding: {0}")]
+    Json(#[from] serde_json::Error),
+}
+#[macro_export]
+macro_rules! fail{($($arg:tt)*)=>{return Err($crate::Error::Invalid(format!($($arg)*)))}}

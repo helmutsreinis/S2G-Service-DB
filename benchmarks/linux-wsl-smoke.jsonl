@@ -1,0 +1,1 @@
+{"clients":4,"committed_updates":40,"completed":800,"conflicts":0,"elapsed_s":0.277159069,"errors":0,"ops_s":2886.4290924573716,"p50_us":277,"p95_us":1120,"p99_us":25423,"payload":256,"replay_ms":40,"requests":800,"rows":10000,"startup_ms":110,"wal_growth":6946,"write_pct":5}

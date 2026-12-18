@@ -1,0 +1,124 @@
+# Operations and API reference
+
+## Listeners and login
+
+`pulsedb serve PATH [native-port] [http-port]` binds both listeners to 127.0.0.1. Zero requests an available port. Use the printed addresses. Native TLS clients trust only the current `PATH/server.der` and check the localhost server name. Protect the file against substitution. The server accepts at most 128 native sockets. Authentication has four concurrent worker permits. A native frame has a four-byte big-endian size followed by at most 4 MiB of JSON. The first frame supplies version 1, user and password. Later frames pair a request number with a command. Use the [Rust client](../src/net.rs) for framing, timeout handling and typed `get`.
+
+Local HTTP accepts Host localhost or 127.0.0.1. Browser Origin must match. GET /health returns ready. POST /login accepts a JSON object with user and password. Send the returned token as an Authorization Bearer header on POST /api and /mcp. POST /api returns an object with ok or error. Log out with the logout operation. Credentials should be provided by a private client, never embedded in URLs, scripts, transcripts or connection profiles. The management console stores its token in memory. HTTP is for a trusted local machine only.
+
+## Query and command surface
+
+Use qualified database.table names or select a database with USE. Identifiers are case-insensitive ASCII letters, digits and underscore, up to 100 characters. Text literals use single quotes with doubled quotes inside. Bind values with @name and a JSON parameters object. Send one statement per request.
+
+| Area | Supported subset |
+| --- | --- |
+| Catalog | CREATE DATABASE, USE, CREATE TABLE, CREATE COLLECTION, CREATE INDEX, SHOW TABLES |
+| Columns | INT, BIGINT, BOOL, BOOLEAN, DECIMAL up to 28 declared digits, DOUBLE, VARCHAR, TEXT, JSON, base64 BINARY and BLOB. DATE, DATETIME, TIMESTAMP and UUID are strings without semantic validation. |
+| Constraints | Single integer or string primary key, NOT NULL, single-field UNIQUE, single-field foreign key with ON DELETE CASCADE, RESTRICT or SET NULL. |
+| Reads | SELECT, dotted JSON fields, AS aliases, one inner or left equality join, WHERE comparisons joined by AND, IS NULL, IS NOT NULL, GROUP BY, COUNT, SUM, AVG, MIN, MAX, ORDER BY projected fields, LIMIT and EXPLAIN SELECT. Qualify both sides of a join and project explicit fields. |
+| Writes | Single-row INSERT, UPDATE and DELETE using primary-key equality, EXPLAIN DELETE, BEGIN, COMMIT and ROLLBACK. |
+| Access | CREATE USER, ALTER USER, CREATE ROLE, GRANT, REVOKE, DENY, REVOKE DENY, SHOW USERS, SHOW GRANTS and SHOW EFFECTIVE PERMISSIONS. |
+| Delivery | CREATE WEBHOOK for the local destination, SHOW WEBHOOKS and structured pause and resume. |
+
+The default read limit is 1,000 rows and the maximum is 10,000. The join budget is one million pairs. The planner probes primary and fully constrained composite indexes for selected equality-compatible types. Other predicates can scan. There are no optimizer statistics, subqueries, unions, OR expressions, range scans, stored procedures or MySQL protocol compatibility.
+
+These JSON lines work in a signed-in CLI. The first three create and update a sample document once. Each collection has an id, generated when omitted. Patches replace an existing value at a top-level column followed by a JSON pointer. Operation IDs apply to single structured autocommit mutations. A retry must supply the same command and effective identity. Conflicting reuse is rejected.
+
+```json
+{"op":"insert","table":"retail.documents","row":{"id":"example","items":[{"value":3}]}}
+{"op":"patch","table":"retail.documents","id":"example","path":"items/0/value","value":4,"operation_id":"patch-001"}
+{"op":"get","table":"retail.documents","id":"example","select":["items.0.value"]}
+{"op":"changes","table":"retail.documents","after":0}
+{"op":"tree","table":"retail.customers","id":1}
+{"op":"preview","table":"retail.customers","id":1}
+```
+
+Changes returns up to 1,000 committed key events with operation, table, key, seq and eventId. To continue, send the last eventId in the cursor field. Use after only for a complete sequence boundary. Multiple rows can share a sequence. The consumer must store its own cursor. Access is checked on every call.
+
+## Accounts and MCP
+
+Create an account from an authenticated administrator session with `CREATE USER analyst IDENTIFIED BY @password` and bind a unique password from the calling application. SQL rejects password literals. Then run
+
+```sql
+CREATE ROLE reporting
+GRANT R ON Retail.* TO reporting
+GRANT reporting TO analyst
+GRANT RW ON Retail.Inventory TO analyst
+DENY ALL ON Retail.Payments TO analyst
+SHOW EFFECTIVE PERMISSIONS FOR analyst
+```
+
+R grants read access. RW grants read, insert, update and delete. WRITE covers only mutations. SQL primary-key predicates and cascade planning also require read access. The same scopes apply to collections. Use the structured user operation with user, password and ai set to true for a separate AI principal. Grant only the rights needed on affected tables. Do not share the administrator's credentials.
+
+* **Stdio** uses an MCP client configured to run the absolute path to pulsedb with arguments `stdio` and the absolute database directory. Inject PULSE_USER and PULSE_PASSWORD through its private environment. Stop any existing owner first. Stdio protocol output uses stdout.
+* **Streamable HTTP** uses the running server's HTTP address with path /mcp. Supply the short-lived bearer from /login. Send fully qualified table names. The transport is stateless and has no OAuth discovery.
+* **Verification** runs real rmcp clients with `cargo test --locked --test protocol -- --nocapture`. The client examples are in [protocol.rs](../tests/protocol.rs).
+
+| MCP tool | Input and behavior |
+| --- | --- |
+| list_tables | No arguments. Returns visible objects. |
+| describe_table | table. Returns columns and visible relationships. |
+| get_record | table and id. Returns a record or null. |
+| get_record_tree | table and id. Lists reachable keys by cascade edges. |
+| execute_readonly_sql | sql and optional params. Accepts SELECT or EXPLAIN SELECT. |
+| preview_delete | table and id. Computes counts, sample and fingerprint with permission checks. |
+| submit_delete | table and id. Creates a pending exact plan for an authorized AI identity. |
+| execute_approved_delete | plan. Revalidates, consumes approval and deletes atomically. |
+
+Tool responses are JSON text limited to 64 KiB. Only a separate administrator in the console or the native API can approve a pending plan. Normal MCP identities are read-only. There is no unrestricted SQL or webhook configuration tool. Resources, prompts and delegated authorization are pending.
+
+## Local signed webhook
+
+The complete receiver and retry simulation run with `cargo test --locked --test protocol retry_survives_restart -- --nocapture`. For manual operation start your own isolated listener on a free loopback port accepting POST /events. Pass its numeric host and port in PULSE_FIXTURE_ADDR and a randomly generated secret of at least 32 bytes in PULSE_HOOK_KEY to both server and receiver as needed. Leave these variables unset to prevent outbound requests. No user-supplied URLs, redirects or proxies are used. Register the example once as administrator.
+
+```sql
+CREATE WEBHOOK AffordableSamsung ON Retail.Products AFTER INSERT WHEN CONTAINS(NEW.Name, 'Samsung', 'ignore_case') AND NEW.PurchasePrice < 200 DESTINATION fixture
+INSERT INTO Retail.Products (Id,Name,PurchasePrice) VALUES (82,'Samsung Monitor',149.99)
+SHOW WEBHOOKS
+```
+
+A matching committed insert queues one delivery. Rollback, non-matching rows and updates do not queue it. A structured hook can restrict its payload using an array of lowercase fields. With no projection it includes the whole row. The filter uses lowercase substring matching and strict numeric less-than. NULL fails a configured predicate. In the console inspect Webhooks and Deliveries. Pausing a hook stops new queue entries and defers future dispatch. It does not recall an in-flight request.
+
+The UTF-8 JSON body contains eventId, deliveryId, webhookId, seq, operation, table, key and current. Read the raw body before decoding. Verify X-PulseDB-Signature as hex HMAC-SHA256 of the bytes `v1.<timestamp>.<delivery-id>.` followed immediately by the original body. Use the X-PulseDB-Timestamp and Idempotency-Key headers. The [Rust verifier](../src/events.rs) accepts timestamps within 300 seconds. Deduplicate by delivery ID in persistent receiver storage before applying effects. X-PulseDB-Delivery-Attempt counts requests. The body and delivery ID survive retries.
+
+The worker expects 2xx. Transport errors, 408, 429 and 5xx retry after 5, 30, 120, 600, 1,800, 7,200 and 43,200 seconds, up to eight attempts. Other responses enter dead_letter. A crash after remote acceptance can cause a repeat. Manual redrive, leases, production destinations and exactly-once effects are unavailable.
+
+## Offline maintenance
+
+Stop the owner first. Supply PULSE_PASSWORD for the bootstrap administrator. Use fresh destination paths on private local storage. The following commands assume the package directory is on PATH.
+
+```sh
+pulsedb check retail.db
+pulsedb checkpoint retail.db
+pulsedb backup retail.db snapshot.db
+pulsedb restore snapshot.db recovered.db
+pulsedb check recovered.db
+pulsedb serve recovered.db
+```
+
+Check replays without repairing and verifies primary keys, foreign keys, index contents and referenced payload hashes. Backup and restore copy referenced payloads and publish a fresh snapshot, preserving password verifiers, grants and outstanding deliveries. Never run two copies with the same external receiver without accounting for duplicate deliveries. Verify the restored copy before retiring any prior directory. Retired segments and orphaned blobs are not automatically deleted.
+
+| Symptom | Action |
+| --- | --- |
+| Directory locked | Close the other server, stdio process or inspection tool. Do not remove any WAL. |
+| TLS failure on reconnect | Read the newly generated server.der from the intended private directory. |
+| DENIED | Check the account, scopes, denials, session expiry and child-table permissions. |
+| CONFLICT | Restart the entire transaction and recompute decisions. |
+| UNKNOWN or connection loss | Inspect the outcome before replaying. Reuse an existing operation ID when supported. |
+| Corrupt data | Preserve an offline copy and inspect it. Restore to a new directory from a known valid backup. |
+| Missing browser bundle | Run npm ci and npm run build in ui/management, then rebuild the server with the ui feature. |
+
+## Container recipe
+
+The Dockerfile and Compose example are unverified. They deliberately isolate the database inside its own network namespace. The non-root process uses UID/GID 10001, data in /var/lib/pulsedb/store on a named volume, native port 7580 and HTTP health on 8080. Supply PULSE_PASSWORD only for initialization, seeding and the CLI. Use the native package for browser access.
+
+```sh
+docker compose build
+docker compose run --rm -e PULSE_PASSWORD database init store
+docker compose run --rm -e PULSE_PASSWORD database seed store
+docker compose up -d
+docker compose exec -e PULSE_USER=admin -e PULSE_PASSWORD database pulsedb-cli 127.0.0.1:7580 store/server.der "SHOW TABLES"
+docker compose stop
+```
+
+For later starts use only docker compose up. The volume persists after stop. Do not publish these HTTP endpoints to a network.

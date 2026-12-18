@@ -1,0 +1,223 @@
+use crate::{Database, Error, Result, Session, fail, model::*};
+use serde_json::{Value as V, json};
+use std::{
+    net::SocketAddr,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::Semaphore,
+    time::{Duration, timeout},
+};
+use tokio_rustls::{
+    TlsAcceptor, TlsConnector,
+    rustls::{
+        self,
+        pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName},
+    },
+};
+pub type Handle = Arc<Mutex<Session>>;
+const TIMEOUT: Duration = Duration::from_secs(30);
+const MAX: usize = 4 << 20;
+// Keep ring for portable builds without a CMake dependency. It only supplies classical TLS.
+#[allow(deprecated)]
+fn crypto() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+pub fn provider() {
+    let _ = crypto().install_default();
+}
+pub fn tls(dir: &Path) -> Result<TlsAcceptor> {
+    provider();
+    let k = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+        .map_err(|_| invalid("certificate generation"))?;
+    let cert = k.cert.der().clone();
+    let conf = rustls::ServerConfig::builder_with_provider(Arc::new(crypto()))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| invalid("TLS versions"))?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.clone()],
+            PrivatePkcs8KeyDer::from(k.signing_key.serialize_der()).into(),
+        )
+        .map_err(|_| invalid("TLS config"))?;
+    std::fs::write(dir.join("server.der"), cert.as_ref())?;
+    Ok(TlsAcceptor::from(Arc::new(conf)))
+}
+async fn read(io: &mut (impl AsyncRead + Unpin)) -> Result<V> {
+    let len = io.read_u32().await? as usize;
+    if len > MAX || len == 0 {
+        fail!("frame size")
+    }
+    let mut buf = vec![0; len];
+    io.read_exact(&mut buf).await?;
+    Ok(serde_json::from_slice(&buf)?)
+}
+async fn send(io: &mut (impl AsyncWrite + Unpin), v: &V) -> Result<()> {
+    let raw = serde_json::to_vec(v)?;
+    if raw.len() > MAX {
+        fail!("response too large")
+    }
+    io.write_u32(raw.len() as u32).await?;
+    io.write_all(&raw).await?;
+    io.flush().await?;
+    Ok(())
+}
+pub async fn login(db: Database, v: V) -> Result<Handle> {
+    static GATE: Semaphore = Semaphore::const_new(4);
+    let permit = GATE.try_acquire().map_err(|_| Error::Denied)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let session = db.login(text(&v, "user")?, text(&v, "password")?)?;
+        Ok(Arc::new(Mutex::new(session)))
+    })
+    .await
+    .map_err(|_| Error::Denied)?
+}
+pub async fn dispatch(h: Handle, q: V) -> Result<V> {
+    tokio::task::spawn_blocking(move || h.lock().map_err(|_| Error::Unknown)?.run(q))
+        .await
+        .map_err(|_| Error::Unknown)?
+}
+pub fn response(r: Result<V>) -> V {
+    match r {
+        Ok(v) => json!({"ok":v}),
+        Err(e) => {
+            json!({"error":match e{Error::Denied=>"DENIED",Error::Unknown=>"UNKNOWN",Error::Conflict=>"CONFLICT",_=>"INVALID"},"message":match e{Error::Io(_)|Error::Json(_)=>"invalid input or storage failure".to_string(),_=>e.to_string()}})
+        }
+    }
+}
+pub async fn accept(db: Database, listener: TcpListener, acceptor: TlsAcceptor) -> Result<()> {
+    let permits = Arc::new(Semaphore::new(128));
+    loop {
+        let (socket, _) = listener.accept().await?;
+        socket.set_nodelay(true)?;
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            continue;
+        };
+        let db = db.clone();
+        let acc = acceptor.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let Ok(Ok(mut io)) = timeout(TIMEOUT, acc.accept(socket)).await else {
+                return;
+            };
+            let Ok(Ok(auth)) = timeout(TIMEOUT, read(&mut io)).await else {
+                return;
+            };
+            if auth["version"] != 1 {
+                return;
+            }
+            let h = match login(db, auth).await {
+                Ok(h) => h,
+                Err(_) => {
+                    let _ = send(&mut io, &response(Err(Error::Denied))).await;
+                    return;
+                }
+            };
+            if send(&mut io, &json!({"ok":1})).await.is_err() {
+                return;
+            }
+            while let Ok(Ok(request)) = timeout(Duration::from_secs(300), read(&mut io)).await {
+                let mut value = response(dispatch(h.clone(), request["command"].clone()).await);
+                value["request"] = request["request"].clone();
+                if !matches!(timeout(TIMEOUT, send(&mut io, &value)).await, Ok(Ok(()))) {
+                    break;
+                }
+            }
+        });
+    }
+}
+pub struct Client {
+    io: tokio_rustls::client::TlsStream<TcpStream>,
+    next: u64,
+    uncertain: bool,
+}
+impl Client {
+    pub async fn connect(
+        addr: SocketAddr,
+        certificate: Vec<u8>,
+        user: &str,
+        password: &str,
+    ) -> Result<Self> {
+        provider();
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(certificate))
+            .map_err(|_| invalid("certificate"))?;
+        let conf = rustls::ClientConfig::builder_with_provider(Arc::new(crypto()))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| invalid("TLS versions"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        timeout(TIMEOUT, async {
+            let tcp = TcpStream::connect(addr).await?;
+            tcp.set_nodelay(true)?;
+            let mut io = TlsConnector::from(Arc::new(conf))
+                .connect(
+                    ServerName::try_from("localhost").map_err(|_| invalid("name"))?,
+                    tcp,
+                )
+                .await?;
+            send(
+                &mut io,
+                &json!({"version":1,"user":user,"password":password}),
+            )
+            .await?;
+            if read(&mut io).await?["ok"] != 1 {
+                return Err(Error::Denied);
+            }
+            Ok(Client {
+                io,
+                next: 0,
+                uncertain: false,
+            })
+        })
+        .await
+        .map_err(|_| invalid("login timeout"))?
+    }
+    pub async fn run(&mut self, command: V) -> Result<V> {
+        if self.uncertain {
+            return Err(Error::Unknown);
+        }
+        self.uncertain = true;
+        self.next += 1;
+        let r = timeout(TIMEOUT, async {
+            send(
+                &mut self.io,
+                &json!({"request":self.next,"command":command}),
+            )
+            .await?;
+            read(&mut self.io).await
+        })
+        .await
+        .map_err(|_| Error::Unknown)?
+        .map_err(|_| Error::Unknown)?;
+        if r["request"] != self.next {
+            return Err(Error::Unknown);
+        }
+        self.uncertain = false;
+        match r["error"].as_str() {
+            None => Ok(r["ok"].clone()),
+            Some("DENIED") => Err(Error::Denied),
+            Some("CONFLICT") => Err(Error::Conflict),
+            Some("UNKNOWN") => Err(Error::Unknown),
+            _ => Err(invalid(r["message"].as_str().unwrap_or("request failed"))),
+        }
+    }
+    pub async fn get<T: serde::de::DeserializeOwned>(
+        &mut self,
+        table: &str,
+        id: V,
+    ) -> Result<Option<T>> {
+        Ok(serde_json::from_value(
+            self.run(json!({"op":"get","table":table,"id":id})).await?,
+        )?)
+    }
+    pub async fn sql(&mut self, sql: &str, params: V) -> Result<V> {
+        self.run(json!({"op":"sql","sql":sql,"params":params}))
+            .await
+    }
+}

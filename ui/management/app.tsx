@@ -1,0 +1,449 @@
+import React, { useState, useEffect, FormEvent } from "react";
+import { createRoot } from "react-dom/client";
+type Data = Record<string, any>;
+const pages = [
+  "Query",
+  "Users",
+  "Approvals",
+  "Webhooks",
+  "Deliveries",
+  "Activity",
+  "MCP",
+];
+const ops: Record<string, string> = {
+  Users: "users",
+  Approvals: "plans",
+  Webhooks: "hooks",
+  Deliveries: "deliveries",
+  Activity: "audit",
+  MCP: "list",
+};
+const Brand = () => (
+  <h1>
+    <svg viewBox="0 0 34 28" aria-hidden="true">
+      <path d="M1 15h7l5-12 7 22 5-15 3 5h5" />
+    </svg>{" "}
+    PulseDB
+  </h1>
+);
+function Grid({ value }: { value: any }) {
+  const rows = Array.isArray(value) ? value : [value];
+  if (!rows.length) return <p>No rows returned</p>;
+  if (!rows.every((x) => x && typeof x === "object"))
+    return <pre>{JSON.stringify(value, null, 2)}</pre>;
+  const fields = Array.from(new Set(rows.flatMap((r) => Object.keys(r))));
+  return (
+    <div className="scroll">
+      <table>
+        <thead>
+          <tr>
+            {fields.map((c) => (
+              <th key={c}>{c}</th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r, i) => (
+            <tr key={i}>
+              {fields.map((c) => (
+                <td key={c}>
+                  {r[c] == null ? (
+                    <em>NULL</em>
+                  ) : typeof r[c] === "object" ? (
+                    <details>
+                      <summary>JSON</summary>
+                      <pre>{JSON.stringify(r[c], null, 2)}</pre>
+                    </details>
+                  ) : (
+                    String(r[c])
+                  )}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+async function request(path: string, body: Data, token = "") {
+  const r = await fetch(path, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer " + token,
+    },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok)
+    throw Error(
+      r.status === 401
+        ? "Sign in again or verify your credentials."
+        : "Request failed (" + r.status + ")",
+    );
+  const v = await r.json();
+  if (v.error) throw Error(v.message);
+  return v;
+}
+function App() {
+  const [token, setToken] = useState(""),
+    [username, user] = useState("admin"),
+    [err, error] = useState(""),
+    [busy, loading] = useState(false);
+  const [page, show] = useState("Query"),
+    [tables, list] = useState<string[]>([]),
+    [table, select] = useState(""),
+    [Filter, filter] = useState("");
+  const [sql, edit] = useState("SHOW TABLES"),
+    [params, bind] = useState("{}"),
+    [result, set] = useState<any>(null),
+    [stats, metrics] = useState<Data>({}),
+    [time, timing] = useState(0),
+    [schema, describe] = useState<Data>({});
+  const api = async (q: Data) => (await request("/api", q, token)).ok;
+  async function work(f: () => Promise<void>) {
+    if (busy) return;
+    loading(true);
+    error("");
+    try {
+      await f();
+    } catch (e) {
+      error((e as Error).message);
+    } finally {
+      loading(false);
+    }
+  }
+  function login(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const password = new FormData(e.currentTarget).get("password");
+    work(async () => {
+      const v = await request("/login", { user: username, password });
+      setToken(v.token);
+    });
+  }
+  async function refresh() {
+    list(await api({ op: "list" }));
+    metrics(await api({ op: "stats" }).catch(() => ({})));
+  }
+  useEffect(() => {
+    if (token)
+      work(async () => {
+        await refresh();
+        set(await api({ op: "list" }));
+      });
+  }, [token]);
+  function run(text = sql, op = "sql") {
+    work(async () => {
+      const start = performance.now();
+      set(null);
+      const v = await api({ op, sql: text, params: JSON.parse(params) });
+      timing(performance.now() - start);
+      set(v);
+      await refresh();
+    });
+  }
+  function open(next: string) {
+    if (busy) return;
+    show(next);
+    set(null);
+    if (next === "Query") {
+      work(refresh);
+      return;
+    }
+    work(async () => {
+      set(await api({ op: ops[next] }));
+      await refresh();
+    });
+  }
+  function browse(t: string) {
+    if (busy) return;
+    select(t);
+    show("Query");
+    const q = "SELECT * FROM " + t + " LIMIT 100";
+    edit(q);
+    bind("{}");
+    set(null);
+    describe({});
+    work(async () => {
+      describe(await api({ op: "describe", table: t }));
+      const start = performance.now();
+      set(await api({ op: "sql", sql: q }));
+      timing(performance.now() - start);
+    });
+  }
+  function action(q: Data) {
+    work(async () => {
+      await api(q);
+      set(await api({ op: ops[page] }));
+      await refresh();
+    });
+  }
+  function submit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const f = Object.fromEntries(new FormData(e.currentTarget));
+    action(
+      page === "Users"
+        ? f
+        : {
+            ...f,
+            op: "hook",
+            below: f.below || null,
+            contains: f.contains || undefined,
+            destination: "fixture",
+          },
+    );
+    e.currentTarget.reset();
+  }
+  if (!token)
+    return (
+      <main className="login">
+        <form onSubmit={login}>
+          <Brand />
+          <h2>Local console</h2>
+          <p>{location.host}</p>
+          <label>
+            Database user
+            <input
+              autoComplete="username"
+              value={username}
+              required
+              onChange={(e) => user(e.target.value)}
+            />
+          </label>
+          <label>
+            Password
+            <input
+              required
+              autoFocus
+              type="password"
+              autoComplete="current-password"
+              name="password"
+            />
+          </label>
+          {err && <p role="alert">{err}</p>}
+          <button disabled={busy} className="primary">
+            {busy ? "Connecting…" : "Sign in →"}
+          </button>
+        </form>
+      </main>
+    );
+  const entries = Object.entries((result || {}) as Record<string, Data>);
+  return (
+    <>
+      <header>
+        <Brand />
+        <span className="connection">● &nbsp; {location.host}</span>
+        <div className="spacer" />
+        <span>{username}</span>
+        <button
+          onClick={() => {
+            api({ op: "logout" })
+              .catch(() => {})
+              .finally(() => location.reload());
+          }}
+        >
+          Sign out
+        </button>
+      </header>
+      <main className="workspace">
+        <aside>
+          <div className="label">
+            Explorer
+            <button onClick={() => work(refresh)} aria-label="Refresh tables">
+              ↻
+            </button>
+          </div>
+          <input
+            placeholder="Filter tables"
+            value={Filter}
+            onChange={(e) => filter(e.target.value)}
+          />
+          {[...new Set(tables.map((t) => t.split(".")[0]))].map((db) => (
+            <details open key={db}>
+              <summary>{db}</summary>
+              {tables
+                .filter(
+                  (t) =>
+                    t.startsWith(db + ".") && t.includes(Filter.toLowerCase()),
+                )
+                .map((t) => (
+                  <button
+                    key={t}
+                    className={t === table ? "active" : ""}
+                    onClick={() => browse(t)}
+                  >
+                    <i>⊞</i>
+                    {t.split(".")[1]}
+                  </button>
+                ))}
+            </details>
+          ))}
+        </aside>
+        <article>
+          <nav>
+            {pages.map((p) => (
+              <button
+                key={p}
+                className={page === p ? "active" : ""}
+                onClick={() => open(p)}
+              >
+                {p}
+              </button>
+            ))}
+          </nav>
+          <section>
+            <div className="bar">
+              <h2>{page === "Query" ? table || "SQL workspace" : page}</h2>
+              <div className="spacer" />
+              {busy ? (
+                <span>Working…</span>
+              ) : (
+                <button onClick={() => open(page)}>Refresh</button>
+              )}
+            </div>
+            {page === "Query" && (
+              <>
+                <textarea
+                  aria-label="SQL"
+                  spellCheck={false}
+                  value={sql}
+                  onChange={(e) => edit(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (!busy && e.ctrlKey && e.key === "Enter") run();
+                  }}
+                />
+                <div className="bar">
+                  <input
+                    aria-label="Parameters"
+                    value={params}
+                    onChange={(e) => bind(e.target.value)}
+                    title="JSON parameters"
+                  />
+                  <button disabled={busy} onClick={() => run("EXPLAIN " + sql)}>
+                    Explain
+                  </button>
+                  <button
+                    disabled={busy}
+                    className="primary"
+                    onClick={() => run()}
+                  >
+                    ▶ &nbsp; Run SQL
+                  </button>
+                </div>
+                {schema.pk && (
+                  <details>
+                    <summary>Schema and relationships</summary>
+                    <pre>{JSON.stringify(schema, null, 2)}</pre>
+                  </details>
+                )}
+                <div className="label">
+                  Results{" "}
+                  <span>
+                    {Array.isArray(result) ? result.length + " rows · " : ""}
+                    {time.toFixed(1)} ms
+                  </span>
+                </div>
+              </>
+            )}
+            {page === "MCP" && (
+              <>
+                <p>Streamable HTTP</p>
+                <code>{location.origin}/mcp</code>
+                <p>
+                  Authenticate via /login and send the returned bearer token.
+                  Use a scoped database identity. Destructive actions require
+                  independent approval.
+                </p>
+                <h3>Visible tables</h3>
+              </>
+            )}
+            {page === "Users" && (
+              <form className="bar" onSubmit={submit}>
+                <select name="op">
+                  <option>grant</option>
+                  <option>deny</option>
+                  <option>revoke</option>
+                </select>
+                <input name="user" placeholder="User" required />
+                <input name="scope" placeholder="retail.*" required />
+                <select name="level">
+                  <option>R</option>
+                  <option>RW</option>
+                  <option>WRITE</option>
+                </select>
+                <button className="primary">Apply</button>
+              </form>
+            )}
+            {page === "Webhooks" && (
+              <>
+                <p>After insert · Approved local test receiver</p>
+                <form className="bar" onSubmit={submit}>
+                  <input required name="name" placeholder="Hook name" />
+                  <select name="table">
+                    {tables.map((t) => (
+                      <option key={t}>{t}</option>
+                    ))}
+                  </select>
+                  <input name="contains" placeholder="Name contains" />
+                  <input
+                    name="below"
+                    type="number"
+                    step="0.01"
+                    placeholder="Price below"
+                  />
+                  <button className="primary">Create</button>
+                </form>
+              </>
+            )}
+            {err && <p role="alert">{err}</p>}
+            {result !== null &&
+              (["Webhooks", "Approvals", "Deliveries"].includes(page) ? (
+                entries.length === 0 ? (
+                  <p>No entries</p>
+                ) : (
+                  entries.map(([key, v]) => (
+                    <div className="entry" key={key}>
+                      <h3>{key}</h3>
+                      <Grid value={v} />
+                      {page === "Approvals" &&
+                        !v.used &&
+                        !v.approved &&
+                        v.requester !== username && (
+                          <button
+                            onClick={() => action({ op: "approve", plan: key })}
+                          >
+                            Approve exact plan
+                          </button>
+                        )}
+                      {page === "Webhooks" && (
+                        <button
+                          onClick={() =>
+                            action({
+                              op: v.enabled ? "pause" : "resume",
+                              name: key,
+                            })
+                          }
+                        >
+                          {v.enabled ? "Pause" : "Resume"}
+                        </button>
+                      )}
+                    </div>
+                  ))
+                )
+              ) : (
+                <Grid value={result} />
+              ))}
+          </section>
+        </article>
+      </main>
+      <footer>
+        {Object.entries(stats).map(([k, v]) => (
+          <span key={k}>
+            {k.replace("_", " ")} <b>{v.toLocaleString()}</b>
+          </span>
+        ))}
+      </footer>
+    </>
+  );
+}
+createRoot(document.getElementById("root")!).render(<App />);

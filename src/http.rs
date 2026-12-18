@@ -1,0 +1,262 @@
+use crate::{Database, Error, model::*, net::*};
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{Request, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use rmcp::{
+    ServerHandler, ServiceExt,
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    schemars, tool, tool_handler, tool_router,
+    transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    },
+};
+use serde_json::{Value as V, json};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+use tower::ServiceExt as _;
+
+#[derive(Clone)]
+struct Tools {
+    session: Handle,
+    tool_router: ToolRouter<Self>,
+}
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct Target {
+    table: String,
+}
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct Lookup {
+    table: String,
+    id: V,
+}
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct Plan {
+    plan: String,
+}
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+struct Sql {
+    sql: String,
+    params: Option<V>,
+}
+impl Tools {
+    fn new(session: Handle) -> Self {
+        Self {
+            session,
+            tool_router: Self::tool_router(),
+        }
+    }
+    async fn call(&self, q: V) -> String {
+        let r = response(dispatch(self.session.clone(), q).await).to_string();
+        if r.len() > 65536 {
+            json!({"error":"result limit, narrow the projection"}).to_string()
+        } else {
+            r
+        }
+    }
+}
+#[tool_router]
+impl Tools {
+    #[tool(description = "Discover authorized tables and collections as database.table names")]
+    async fn list_tables(&self) -> String {
+        self.call(json!({"op":"list"})).await
+    }
+    #[tool(description = "Get a table's keys, fields and visible foreign keys")]
+    async fn describe_table(&self, Parameters(p): Parameters<Target>) -> String {
+        self.call(json!({"op":"describe","table":p.table})).await
+    }
+    #[tool(description = "Fetch one authorized record by primary key")]
+    async fn get_record(&self, Parameters(p): Parameters<Lookup>) -> String {
+        self.call(json!({"op":"get","table":p.table,"id":p.id}))
+            .await
+    }
+    #[tool(
+        description = "List dependent keys reachable through cascade relationships, up to 100 rows"
+    )]
+    async fn get_record_tree(&self, Parameters(p): Parameters<Lookup>) -> String {
+        self.call(json!({"op":"tree","table":p.table,"id":p.id}))
+            .await
+    }
+    #[tool(description = "Read only SELECT using qualified table names and @parameter values")]
+    async fn execute_readonly_sql(&self, Parameters(p): Parameters<Sql>) -> String {
+        match crate::sql::parse(&p.sql, &p.params.unwrap_or_default()) {
+            Ok(q) if q["op"] == "select" || q["op"] == "explain" => self.call(q).await,
+            _ => json!({"error":"SELECT only"}).to_string(),
+        }
+    }
+    #[tool(description = "Preview an authorized cascade without changing data")]
+    async fn preview_delete(&self, Parameters(p): Parameters<Lookup>) -> String {
+        self.call(json!({"op":"preview","table":p.table,"id":p.id}))
+            .await
+    }
+    #[tool(description = "Request independent review of an exact cascade, no deletion")]
+    async fn submit_delete(&self, Parameters(p): Parameters<Lookup>) -> String {
+        self.call(json!({"op":"submit","table":p.table,"id":p.id}))
+            .await
+    }
+    #[tool(description = "Delete records atomically using an approved single-use plan")]
+    async fn execute_approved_delete(&self, Parameters(p): Parameters<Plan>) -> String {
+        self.call(json!({"op":"execute","plan":p.plan})).await
+    }
+}
+#[tool_handler(router=self.tool_router)]
+impl ServerHandler for Tools {}
+pub async fn stdio(db: Database, user: &str, pw: &str) -> crate::Result<()> {
+    let h = Arc::new(Mutex::new(db.login(user, pw)?.as_agent()));
+    Tools::new(h)
+        .serve(rmcp::transport::stdio())
+        .await
+        .map_err(|_| invalid("MCP connection"))?
+        .waiting()
+        .await
+        .map_err(|_| invalid("MCP shutdown"))?;
+    Ok(())
+}
+
+#[derive(Clone)]
+struct Web {
+    db: Database,
+    tokens: Arc<Mutex<HashMap<String, (u64, Handle)>>>,
+}
+impl Web {
+    fn auth(&self, headers: &HeaderMap) -> Option<Handle> {
+        let key = headers
+            .get("authorization")?
+            .to_str()
+            .ok()?
+            .strip_prefix("Bearer ")?;
+        self.tokens
+            .lock()
+            .ok()?
+            .get(key)
+            .filter(|(until, _)| *until > now())
+            .map(|(_, h)| h.clone())
+    }
+}
+async fn signin(State(web): State<Web>, Json(v): Json<V>) -> Response {
+    let Ok(h) = login(web.db, v).await else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let key = token();
+    let Ok(mut map) = web.tokens.lock() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    map.retain(|_, (end, _)| *end > now());
+    if map.len() >= 256 {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    map.insert(key.clone(), (now() + 3600, h));
+    Json(json!({"token":key})).into_response()
+}
+async fn api(State(web): State<Web>, headers: HeaderMap, Json(q): Json<V>) -> Response {
+    let Some(h) = web.auth(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if q["op"] == "logout" {
+        if let Some(key) = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            && let Ok(mut map) = web.tokens.lock()
+        {
+            map.remove(key);
+        }
+        return Json(json!({"ok":true})).into_response();
+    }
+    Json(response(dispatch(h, q).await)).into_response()
+}
+async fn mcp(State(web): State<Web>, req: Request) -> Response {
+    let Some(h) = web.auth(req.headers()) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(session) = tokio::task::spawn_blocking(move || {
+        h.lock().map_err(|_| Error::Denied).map(|s| s.fork_agent())
+    })
+    .await
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(s) = session else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let session = Arc::new(Mutex::new(s));
+    let service: StreamableHttpService<Tools, LocalSessionManager> = StreamableHttpService::new(
+        move || Ok(Tools::new(session.clone())),
+        Default::default(),
+        StreamableHttpServerConfig::default()
+            .with_stateful_mode(false)
+            .with_json_response(true),
+    );
+    match service.oneshot(req).await {
+        Ok(res) => res.map(Body::new),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+async fn local(req: Request, next: axum::middleware::Next) -> Response {
+    let host = req
+        .headers()
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if !matches!(host.split(':').next(), Some("localhost" | "127.0.0.1"))
+        || req
+            .headers()
+            .get("origin")
+            .is_some_and(|o| o != format!("http://{host}").as_str())
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let mut r = next.run(req).await;
+    r.headers_mut().insert(
+        "cache-control",
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    r.headers_mut().insert(
+        "content-security-policy",
+        axum::http::HeaderValue::from_static(
+            "default-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+        ),
+    );
+    r
+}
+pub fn router(db: Database) -> Router {
+    let app = Router::new()
+        .route("/login", post(signin))
+        .route("/api", post(api))
+        .route("/mcp", post(mcp))
+        .route("/health", get(|| async { "ready" }));
+    #[cfg(feature = "ui")]
+    let app = app
+        .route(
+            "/",
+            get(|| async { axum::response::Html(include_str!("../ui/management/index.html")) }),
+        )
+        .route(
+            "/app.js",
+            get(|| async {
+                (
+                    [("content-type", "text/javascript")],
+                    include_str!("../ui/management/dist/app.js"),
+                )
+            }),
+        )
+        .route(
+            "/style.css",
+            get(|| async {
+                (
+                    [("content-type", "text/css")],
+                    include_str!("../ui/management/style.css"),
+                )
+            }),
+        );
+    app.layer(axum::middleware::from_fn(local)).with_state(Web {
+        db,
+        tokens: Default::default(),
+    })
+}

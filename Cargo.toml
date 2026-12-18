@@ -1,0 +1,64 @@
+[workspace]
+resolver = "3"
+members = ["."]
+
+[package]
+name = "pulsedb"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[dependencies]
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+thiserror = "2"
+crc32fast = "1"
+argon2 = "0.5"
+rand = "0.8"
+sha2 = "0.10"
+hmac = { version = "0.12", optional = true }
+hex = "0.4"
+rust_decimal = "1"
+tempfile = "3"
+base64 = "0.22"
+tokio = { version = "1", features = ["full"], optional = true }
+axum = { version = "0.8", optional = true }
+rmcp = { version = "1", features = ["client", "server", "macros", "transport-io", "transport-child-process", "transport-streamable-http-server", "transport-streamable-http-client-reqwest"], optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"], optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+rcgen = { version = "0.14", optional = true }
+tower = { version = "0.5", features = ["util"], optional = true }
+
+[features]
+default = ["network"]
+network = ["dep:hmac", "dep:tokio", "dep:rmcp", "dep:axum", "dep:reqwest", "dep:tokio-rustls", "dep:rcgen", "dep:tower"]
+ui = ["network"]
+
+[[bin]]
+name = "pulsedb"
+path = "src/main.rs"
+required-features = ["network"]
+
+[[bin]]
+name = "pulsedb-cli"
+path = "src/cli.rs"
+required-features = ["network"]
+
+[dev-dependencies]
+criterion = "0.7"
+
+[[bin]]
+name = "pulsedb-bench"
+path = "src/bench.rs"
+required-features = ["network"]
+
+[[bench]]
+name = "read"
+harness = false
+
+[profile.dev]
+debug = 0
+[profile.test]
+debug = 0
+[profile.release]
+debug = 0

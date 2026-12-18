@@ -1,0 +1,7 @@
+Benchmarking embedded_product_42
+Benchmarking embedded_product_42: Warming up for 1.0000 s
+Benchmarking embedded_product_42: Collecting 10 samples in estimated 2.0002 s (351k iterations)
+Benchmarking embedded_product_42: Analyzing
+embedded_product_42     time:   [5.0201 µs 5.2175 µs 5.5327 µs]
+Found 1 outliers among 10 measurements (10.00%)
+  1 (10.00%) high mild

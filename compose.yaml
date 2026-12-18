@@ -1,0 +1,14 @@
+services:
+  database:
+    build: .
+    network_mode: none
+    volumes:
+      - store:/var/lib/pulsedb
+    stop_signal: SIGINT
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+volumes:
+  store: {}

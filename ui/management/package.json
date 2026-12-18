@@ -1,0 +1,18 @@
+{
+  "name": "pulsedb-console",
+  "private": true,
+  "scripts": {
+    "build": "tsc --noEmit && esbuild app.tsx --bundle --platform=browser --minify --outfile=dist/app.js"
+  },
+  "dependencies": {
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "esbuild": "^0.27.0",
+    "playwright-core": "^1.66.1",
+    "typescript": "^5.9"
+  }
+}

@@ -1,0 +1,394 @@
+use crate::{Error, Result, fail, storage::*};
+use argon2::{
+    Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
+    password_hash::{SaltString, rand_core::OsRng},
+};
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value as V, json};
+use std::{
+    collections::{BTreeMap as Map, BTreeSet as Set},
+    path::Path,
+    str::FromStr,
+    sync::Arc,
+};
+
+pub type Row = Map<String, V>;
+pub fn invalid(s: &str) -> Error {
+    Error::Invalid(s.into())
+}
+pub fn name(s: &str) -> Result<String> {
+    if s.len() > 100 || s.is_empty() || !s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+        fail!("invalid identifier")
+    }
+    Ok(s.to_ascii_lowercase())
+}
+pub fn table(db: &str, t: &str) -> Result<String> {
+    let (d, t) = t.split_once('.').unwrap_or((db, t));
+    Ok(format!("{}.{}", name(d)?, name(t)?))
+}
+pub fn text<'a>(v: &'a V, k: &str) -> Result<&'a str> {
+    v[k].as_str()
+        .ok_or_else(|| invalid(&format!("missing {k}")))
+}
+pub fn dec(v: &V) -> Option<Decimal> {
+    Decimal::from_str(
+        v.as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| v.to_string())
+            .as_str(),
+    )
+    .ok()
+}
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+pub fn token() -> String {
+    hex::encode(rand::random::<[u8; 32]>())
+}
+pub fn key(v: &V) -> Result<String> {
+    if !(v.is_i64() || v.is_u64() || v.is_string()) || v.to_string().len() > 1024 {
+        fail!("expected integer or string key")
+    }
+    Ok(v.to_string())
+}
+// Use a JSON tuple for composite keys to keep column boundaries unambiguous.
+fn index_key(r: &Row, columns: &str) -> Option<String> {
+    if !columns.contains(',') {
+        return r.get(columns).map(V::to_string);
+    }
+    let values = columns
+        .split(',')
+        .map(|c| r.get(c))
+        .collect::<Option<Vec<_>>>()?;
+    serde_json::to_string(&values).ok()
+}
+pub fn expand(dir: &Path, v: &V) -> Result<V> {
+    if let Some(id) = v.get("$pulse").and_then(V::as_str) {
+        Ok(serde_json::from_slice(&read_blob(dir, id)?)?)
+    } else {
+        Ok(v.clone())
+    }
+}
+pub fn external(dir: &Path, v: &V) -> Result<V> {
+    if v.get("$pulse").is_some() {
+        fail!("reserved field")
+    }
+    if v.is_object() || v.is_array() || v.as_str().is_some_and(|s| s.len() > 32768) {
+        let b = serde_json::to_vec(v)?;
+        if b.len() > 32768 {
+            return Ok(json!({"$pulse":save_blob(dir,&b)?,"bytes":b.len()}));
+        }
+    }
+    Ok(v.clone())
+}
+pub fn normalize(v: &V) -> Result<Row> {
+    let mut r = Row::new();
+    for (k, v) in v.as_object().ok_or_else(|| invalid("row expected"))? {
+        if r.insert(name(k)?, v.clone()).is_some() {
+            fail!("duplicate field")
+        }
+    }
+    Ok(r)
+}
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct User {
+    pub role: bool,
+    pub roles: Set<String>,
+    pub inherited: Map<String, u8>,
+    pub blocked: Map<String, u8>,
+    pub hash: String,
+    pub admin: bool,
+    pub ai: bool,
+    pub active: bool,
+    pub generation: u64,
+    pub rights: Map<String, u8>,
+    pub deny: Map<String, u8>,
+}
+impl User {
+    pub fn new(password: &str, admin: bool, ai: bool) -> Result<Self> {
+        if !(12..=256).contains(&password.len()) {
+            fail!("use 12-256 password bytes")
+        }
+        let hash = Argon2::default()
+            .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
+            .map_err(|_| invalid("hashing failed"))?
+            .to_string();
+        Ok(Self {
+            hash,
+            admin,
+            ai,
+            active: true,
+            generation: 1,
+            ..Default::default()
+        })
+    }
+    pub fn verify(&self, pw: &str) -> bool {
+        !self.role
+            && self.active
+            && pw.len() <= 256
+            && PasswordHash::new(&self.hash).is_ok_and(|hash| {
+                Argon2::default()
+                    .verify_password(pw.as_bytes(), &hash)
+                    .is_ok()
+            })
+    }
+    pub fn can(&self, t: &str, mask: u8) -> bool {
+        if !self.active {
+            return false;
+        }
+        if self.admin {
+            return true;
+        }
+        let db = t.split('.').next().unwrap_or_default();
+        let sum = |m: &Map<String, u8>| {
+            m.get(t).copied().unwrap_or(0) | m.get(&format!("{db}.*")).copied().unwrap_or(0)
+        };
+        (sum(&self.rights) | sum(&self.inherited)) & !(sum(&self.deny) | sum(&self.blocked)) & mask
+            == mask
+    }
+    pub fn check(&self, t: &str, m: u8) -> Result<()> {
+        if self.can(t, m) {
+            Ok(())
+        } else {
+            Err(Error::Denied)
+        }
+    }
+}
+pub const READ: u8 = 1;
+pub const INSERT: u8 = 2;
+pub const UPDATE: u8 = 4;
+pub const DELETE: u8 = 8;
+pub fn mask(level: &str) -> Result<u8> {
+    if level.contains(',') {
+        return level
+            .split(',')
+            .try_fold(0, |bits, part| mask(part).map(|v| bits | v));
+    }
+    Ok(match level.to_lowercase().as_str() {
+        "readonly" | "r" | "select" => READ,
+        "readwrite" | "rw" => 15,
+        "write" => 14,
+        "insert" => INSERT,
+        "update" => UPDATE,
+        "delete" => DELETE,
+        "all" => 31,
+        _ => fail!("unknown permission"),
+    })
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Schema {
+    #[serde(default)]
+    pub sizes: Map<String, (u32, u32)>,
+    pub pk: String,
+    pub fields: Map<String, String>,
+    pub required: Set<String>,
+    pub unique: Set<String>,
+    pub foreign: Vec<Foreign>,
+    pub collection: bool,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Foreign {
+    pub col: String,
+    pub parent: String,
+    pub target: String,
+    pub action: String,
+}
+pub type Index = Map<String, Set<String>>;
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct Table {
+    pub schema: Schema,
+    pub rows: Map<String, Arc<Row>>,
+    pub idx: Map<String, Index>,
+}
+impl Table {
+    pub fn new(schema: Schema) -> Self {
+        let mut t = Self {
+            schema,
+            ..Default::default()
+        };
+        for c in t
+            .schema
+            .foreign
+            .iter()
+            .map(|f| &f.col)
+            .chain(&t.schema.unique)
+        {
+            t.idx.entry(c.clone()).or_default();
+        }
+        t
+    }
+    pub fn lookup(&self, col: &str, val: &V) -> Vec<String> {
+        if col == self.schema.pk {
+            return key(val)
+                .ok()
+                .filter(|k| self.rows.contains_key(k))
+                .into_iter()
+                .collect();
+        }
+        self.idx
+            .get(col)
+            .and_then(|i| i.get(&val.to_string()))
+            .map(|s| s.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+    pub fn index(&mut self, c: &str) -> Result<()> {
+        if self.idx.contains_key(c) {
+            fail!("index exists")
+        }
+        let mut cols = Set::new();
+        for col in c.split(',') {
+            if name(col)? != col
+                || !cols.insert(col)
+                || !self.schema.collection && !self.schema.fields.contains_key(col)
+            {
+                fail!("invalid index column")
+            }
+        }
+        let mut idx = Index::new();
+        for (k, r) in &self.rows {
+            if let Some(v) = index_key(r, c) {
+                idx.entry(v).or_default().insert(k.clone());
+            }
+        }
+        self.idx.insert(c.into(), idx);
+        Ok(())
+    }
+    pub fn apply(&mut self, k: &str, patch: &Option<Row>) {
+        let old = self.rows.remove(k);
+        let new = patch.as_ref().map(|p| {
+            let mut r = old.as_deref().cloned().unwrap_or_default();
+            r.extend(p.clone());
+            Arc::new(r)
+        });
+        for (c, i) in &mut self.idx {
+            if let Some(x) = old.as_ref().and_then(|r| index_key(r, c))
+                && let Some(set) = i.get_mut(&x)
+            {
+                set.remove(k);
+                if set.is_empty() {
+                    i.remove(&x);
+                }
+            }
+            if let Some(v) = new.as_ref().and_then(|r| index_key(r, c)) {
+                i.entry(v).or_default().insert(k.into());
+            }
+        }
+        if let Some(r) = new {
+            self.rows.insert(k.into(), r);
+        }
+    }
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct State {
+    #[serde(default)]
+    pub receipts: Map<String, V>,
+    pub seq: u64,
+    pub dbs: Set<String>,
+    pub tables: Map<String, Arc<Table>>,
+    pub users: Map<String, User>,
+    pub hooks: Map<String, V>,
+    pub queue: Map<String, V>,
+    pub plans: Map<String, V>,
+    pub audit: Vec<V>,
+    pub events: Vec<Arc<V>>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub enum Change {
+    Receipt(String, V),
+    Database(String),
+    Create(String, Schema),
+    Index(String, String),
+    Write(String, String, Option<Row>),
+    Account(String, User),
+    Hook(String, V),
+    Delivery(String, V),
+    Plan(String, V),
+    Audit(V),
+    Event(V),
+}
+impl State {
+    fn memberships(&mut self) -> Result<()> {
+        let raw = self.users.clone();
+        for (key, user) in &mut self.users {
+            user.inherited.clear();
+            user.blocked.clear();
+            let mut pending = user.roles.iter().collect::<Vec<_>>();
+            let mut visited = Set::new();
+            while let Some(k) = pending.pop() {
+                if key == k {
+                    fail!("role cycle")
+                }
+                if !visited.insert(k) {
+                    continue;
+                }
+                let r = raw
+                    .get(k)
+                    .filter(|r| r.role)
+                    .ok_or_else(|| invalid("unknown role"))?;
+                if !r.active {
+                    continue;
+                }
+                for (s, m) in &r.rights {
+                    *user.inherited.entry(s.clone()).or_default() |= *m;
+                }
+                for (s, m) in &r.deny {
+                    *user.blocked.entry(s.clone()).or_default() |= *m;
+                }
+                pending.extend(r.roles.iter());
+            }
+        }
+        Ok(())
+    }
+    pub fn get(&self, t: &str) -> Result<&Table> {
+        self.tables
+            .get(t)
+            .map(Arc::as_ref)
+            .ok_or_else(|| invalid("unknown table"))
+    }
+    pub fn change(&mut self, c: &Change) -> Result<()> {
+        use Change::*;
+        match c {
+            Receipt(k, v) => {
+                self.receipts.insert(k.clone(), v.clone());
+            }
+            Database(d) => {
+                self.dbs.insert(d.clone());
+            }
+            Create(t, s) => {
+                self.tables
+                    .insert(t.clone(), Arc::new(Table::new(s.clone())));
+            }
+            Index(t, c) => {
+                Arc::make_mut(self.tables.get_mut(t).ok_or_else(|| invalid("table"))?).index(c)?
+            }
+            Write(t, k, p) => {
+                Arc::make_mut(self.tables.get_mut(t).ok_or_else(|| invalid("table"))?).apply(k, p)
+            }
+            Account(u, a) => {
+                self.users.insert(u.clone(), a.clone());
+                self.memberships()?;
+            }
+            Hook(k, h) => {
+                self.hooks.insert(k.clone(), h.clone());
+            }
+            Delivery(k, d) => {
+                self.queue.insert(k.clone(), d.clone());
+            }
+            Plan(k, p) => {
+                self.plans.insert(k.clone(), p.clone());
+            }
+            Audit(v) => {
+                self.audit.push(v.clone());
+            }
+            Event(v) => {
+                self.events.push(Arc::new(v.clone()));
+            }
+        }
+        Ok(())
+    }
+}

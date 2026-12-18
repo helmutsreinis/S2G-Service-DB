@@ -1,0 +1,391 @@
+#![cfg(feature = "network")]
+use axum::{Router, body::Bytes, http::HeaderMap, routing::post};
+use pulsedb::{
+    Database, demo,
+    net::{Client, provider},
+};
+use rmcp::{
+    ServiceExt,
+    model::CallToolRequestParams,
+    transport::{
+        StreamableHttpClientTransport, TokioChildProcess,
+        streamable_http_client::StreamableHttpClientTransportConfig,
+    },
+};
+use serde_json::{Value as V, json};
+use std::{path::Path, process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    net::TcpListener,
+    process::Command,
+    time::timeout,
+};
+
+type R<T> = Result<T, Box<dyn std::error::Error>>;
+fn binary() -> std::path::PathBuf {
+    std::env::var_os("PULSE_TEST_SERVER")
+        .map(Into::into)
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_pulsedb").into())
+}
+fn server() -> Command {
+    let mut c = Command::new(binary());
+    c.env_clear().env("PATH", "");
+    for key in [
+        "SystemRoot",
+        "TMP",
+        "TEMP",
+        "TMPDIR",
+        "HOME",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            c.env(key, value);
+        }
+    }
+    c
+}
+const PW: &str = "only-for-local-tests";
+const KEY: &str = "local-synthetic-key-for-test-receiver-000";
+fn args(t: &str, v: V) -> CallToolRequestParams {
+    CallToolRequestParams::new(t.to_owned()).with_arguments(v.as_object().unwrap().clone())
+}
+fn body(r: &rmcp::model::CallToolResult) -> V {
+    serde_json::from_str(&r.content[0].raw.as_text().unwrap().text).unwrap()
+}
+fn fixture(path: &Path) -> R<()> {
+    let db = Database::create(path, PW)?;
+    let mut admin = db.login("admin", PW)?;
+    demo::seed(&mut admin)?;
+    for (user, level, ai) in [("reader", "r", false), ("agent", "rw", true)] {
+        admin.run(json!({"op":"user","user":user,"ai":ai,"password":PW}))?;
+        admin.run(json!({"op":"grant","user":user,"level":level,"scope":"retail.*"}))?;
+    }
+    admin.sql("grant rw on retail.products to 'reader'", V::Null)?;
+    Ok(())
+}
+#[tokio::test]
+async fn stdio() -> R<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("store");
+    fixture(&dir)?;
+    let mut cmd = server();
+    cmd.arg("stdio")
+        .arg(dir)
+        .env("PULSE_USER", "reader")
+        .env("PULSE_PASSWORD", PW)
+        .kill_on_drop(true);
+    let client = timeout(
+        Duration::from_secs(30),
+        ().serve(TokioChildProcess::new(cmd)?),
+    )
+    .await??;
+    let tools = client.list_all_tools().await?;
+    assert!(tools.len() >= 8);
+    let result = body(
+        &client
+            .call_tool(args(
+                "get_record",
+                json!({"table":"retail.products","id":42}),
+            ))
+            .await?,
+    );
+    assert_eq!(result["ok"]["name"], "Atlas");
+    let denial = body(
+        &client
+            .call_tool(args(
+                "preview_delete",
+                json!({"table":"retail.customers","id":1}),
+            ))
+            .await?,
+    );
+    assert_eq!(denial["error"], "DENIED");
+    println!(
+        "stdio tools={} product={} denial={}",
+        tools.len(),
+        result,
+        denial
+    );
+    client.cancel().await?;
+    Ok(())
+}
+#[tokio::test]
+async fn retail_server() -> R<()> {
+    provider();
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("store");
+    fixture(&dir)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let receiver = listener.local_addr()?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+    let receiver_app = Router::new().route(
+        "/events",
+        post(move |h: HeaderMap, b: Bytes| async move {
+            assert!(pulsedb::verify_signature(
+                KEY.as_bytes(),
+                h["x-pulsedb-timestamp"].to_str().unwrap(),
+                h["idempotency-key"].to_str().unwrap(),
+                &b,
+                h["x-pulsedb-signature"].to_str().unwrap()
+            ));
+            tx.send(serde_json::from_slice::<V>(&b).unwrap())
+                .await
+                .unwrap();
+            "accepted"
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, receiver_app).await.unwrap() });
+    let mut child = server()
+        .arg("serve")
+        .arg(&dir)
+        .env("PULSE_FIXTURE_ADDR", receiver.to_string())
+        .env("PULSE_HOOK_KEY", KEY)
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let ready = timeout(
+        Duration::from_secs(20),
+        BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .next_line(),
+    )
+    .await??
+    .ok_or("no readiness")?;
+    let ready: V = serde_json::from_str(&ready)?;
+    let addr = ready["native"].as_str().unwrap().parse()?;
+    let cert = std::fs::read(dir.join("server.der"))?;
+    let mut admin = Client::connect(addr, cert.clone(), "admin", PW).await?;
+    let mut reader = Client::connect(addr, cert, "reader", PW).await?;
+    let cli = binary().with_file_name(format!("pulsedb-cli{}", std::env::consts::EXE_SUFFIX));
+    let cli_out = Command::new(cli)
+        .current_dir(tmp.path())
+        .env("PATH", "")
+        .env("PULSE_USER", "reader")
+        .env("PULSE_PASSWORD", PW)
+        .args([addr.to_string().as_str()])
+        .arg(dir.join("server.der"))
+        .arg("SELECT Name FROM retail.products WHERE id=42")
+        .output()
+        .await?;
+    assert!(cli_out.status.success(), "CLI failed {:?}", cli_out.stderr);
+    assert_eq!(
+        serde_json::from_slice::<V>(&cli_out.stdout)?,
+        json!([{"name":"Atlas"}])
+    );
+    reader
+        .sql(
+            "UPDATE retail.products SET sellprice=19.99 WHERE id=42",
+            V::Null,
+        )
+        .await?;
+    assert!(
+        reader
+            .sql("UPDATE retail.customers SET name='x' WHERE id=1", V::Null)
+            .await
+            .is_err()
+    );
+    admin.sql(demo::HOOK, V::Null).await?;
+    admin.sql("begin", V::Null).await?;
+    let insert =
+        "INSERT INTO Retail.Products (Id,Name,PurchasePrice) VALUES (@id,'Samsung Monitor',@p)";
+    admin.sql(insert, json!({"p":149.99,"id":80})).await?;
+    admin.sql("rollback", V::Null).await?;
+    admin.sql(insert, json!({"p":200,"id":81})).await?;
+    admin.sql(insert, json!({"p":149.99,"id":82})).await?;
+    let delivery = timeout(Duration::from_secs(10), rx.recv())
+        .await?
+        .ok_or("no webhook")?;
+    assert_eq!(delivery["current"]["id"], 82);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let d = admin.run(json!({"op":"deliveries"})).await.unwrap();
+            let m = d.as_object().unwrap();
+            assert_eq!(m.len(), 1);
+            if m.values().next().unwrap()["status"] == "delivered" {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(rx.try_recv().is_err());
+    let http = format!("http://{}", ready["http"].as_str().unwrap());
+    let web = reqwest::Client::builder().no_proxy().build()?;
+    #[cfg(feature = "ui")]
+    assert!(
+        web.get(&http)
+            .send()
+            .await?
+            .text()
+            .await?
+            .contains("PulseDB")
+    );
+    let auth: V = web
+        .post(format!("{http}/login"))
+        .json(&json!({"user":"agent","password":PW}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let token = auth["token"].as_str().unwrap();
+    let conf =
+        StreamableHttpClientTransportConfig::with_uri(format!("{http}/mcp")).auth_header(token);
+    let client = timeout(
+        Duration::from_secs(10),
+        ().serve(StreamableHttpClientTransport::from_config(conf)),
+    )
+    .await??;
+    let root = json!({"table":"retail.customers","id":1});
+    for (tool, q) in [
+        ("list_tables", json!({})),
+        ("describe_table", json!({"table":"retail.orders"})),
+        ("get_record", json!({"table":"retail.products","id":42})),
+        ("get_record_tree", root.clone()),
+    ] {
+        let result = body(&client.call_tool(args(tool, q)).await?);
+        assert!(result.get("ok").is_some(), "{result}");
+        println!("{tool} {result}");
+    }
+    let plan = body(&client.call_tool(args("submit_delete", root)).await?);
+    let id = plan["ok"]["plan"].as_str().ok_or("plan")?;
+    admin.run(json!({"op":"approve","plan":id})).await?;
+    let result = body(
+        &client
+            .call_tool(args("execute_approved_delete", json!({"plan":id})))
+            .await?,
+    );
+    assert_eq!(result["ok"]["deleted"], 9);
+    client.cancel().await?;
+    child.kill().await?;
+    task.abort();
+    let db = Database::open(&dir)?;
+    let mut s = db.login("reader", PW)?;
+    assert_eq!(
+        s.sql("select * from retail.customers", V::Null)?[0]["id"],
+        2
+    );
+    assert_eq!(
+        s.sql("select * from retail.products where id=42", V::Null)?[0]["sellprice"],
+        json!(19.99)
+    );
+    assert!(
+        s.sql("delete from retail.customers where id=2", V::Null)
+            .is_err()
+    );
+    let mut a = db.login("admin", PW)?;
+    assert_eq!(
+        a.run(json!({"op":"hooks"}))?["affordablesamsung"]["enabled"],
+        true
+    );
+    assert_eq!(
+        a.run(json!({"op":"deliveries"}))?[delivery["deliveryId"].as_str().unwrap()]["status"],
+        "delivered"
+    );
+    println!("recovered {} deleted=9 signed_deliveries=1", db.stats()?);
+    Ok(())
+}
+#[tokio::test]
+async fn retry_survives_restart() -> R<()> {
+    provider();
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("store");
+    fixture(&dir)?;
+    {
+        let db = Database::open(&dir)?;
+        let mut admin = db.login("admin", PW)?;
+        admin.sql(demo::HOOK, V::Null)?;
+        admin.sql(
+            "INSERT INTO retail.products(id,name,purchaseprice) VALUES (99,'Samsung Test',99.98)",
+            V::Null,
+        )?;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let receiver = listener.local_addr()?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+    let receiver_app = Router::new().route(
+        "/events",
+        post(move |h: HeaderMap, b: Bytes| async move {
+            let stamp = h["x-pulsedb-timestamp"].to_str().unwrap();
+            let id = h["idempotency-key"].to_str().unwrap();
+            let sig = h["x-pulsedb-signature"].to_str().unwrap();
+            let attempt = h["x-pulsedb-delivery-attempt"].to_str().unwrap();
+            assert!(pulsedb::verify_signature(
+                KEY.as_bytes(),
+                stamp,
+                id,
+                &b,
+                sig
+            ));
+            assert!(!pulsedb::verify_signature(
+                KEY.as_bytes(),
+                stamp,
+                id,
+                b"altered",
+                sig
+            ));
+            tx.send((id.to_string(), b)).await.unwrap();
+            if attempt == "1" {
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                axum::http::StatusCode::NO_CONTENT
+            }
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, receiver_app).await.unwrap() });
+    let mut first = None;
+    for attempt in 1..=2 {
+        let mut child = server()
+            .current_dir(tmp.path())
+            .arg("serve")
+            .arg(&dir)
+            .env("PULSE_FIXTURE_ADDR", receiver.to_string())
+            .env("PULSE_HOOK_KEY", KEY)
+            .kill_on_drop(true)
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let line = timeout(
+            Duration::from_secs(30),
+            BufReader::new(child.stdout.take().unwrap())
+                .lines()
+                .next_line(),
+        )
+        .await??
+        .ok_or("no readiness")?;
+        let ready: V = serde_json::from_str(&line)?;
+        let mut client = Client::connect(
+            ready["native"].as_str().unwrap().parse()?,
+            std::fs::read(dir.join("server.der"))?,
+            "admin",
+            PW,
+        )
+        .await?;
+        let msg = timeout(Duration::from_secs(15), rx.recv())
+            .await?
+            .ok_or("no webhook")?;
+        if let Some(prev) = &first {
+            assert_eq!(prev, &msg)
+        } else {
+            first = Some(msg.clone())
+        }
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let d = client.run(json!({"op":"deliveries"})).await.unwrap();
+                let status = &d[&msg.0];
+                if status["attempts"] == attempt {
+                    assert_eq!(
+                        status["status"],
+                        if attempt == 1 { "pending" } else { "delivered" }
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        child.kill().await?;
+    }
+    task.abort();
+    assert_eq!(Database::open(&dir)?.stats()?["pending"], 0);
+    Ok(())
+}

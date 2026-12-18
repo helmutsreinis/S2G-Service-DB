@@ -1,0 +1,147 @@
+use crate::{Error, Result, engine::Txn, fail, model::*, storage::digest};
+use serde_json::{Value as V, json};
+use std::collections::{BTreeMap as Map, BTreeSet as Set, VecDeque};
+
+impl Txn {
+    pub fn cascade(&mut self, q: &V) -> Result<V> {
+        let op = text(q, "op")?;
+        if op == "approve" {
+            if !self.user().admin || self.agent {
+                return Err(Error::Denied);
+            }
+            let id = text(q, "plan")?;
+            let mut p = self.s.plans.get(id).cloned().ok_or(Error::Denied)?;
+            if p["requester"] == self.actor
+                || p["expires"].as_u64().unwrap_or_default() < now()
+                || !p["approved"].is_null()
+                || p["used"] == true
+            {
+                return Err(Error::Denied);
+            }
+            p["approved"] = json!(self.actor);
+            self.put(Change::Plan(id.into(), p))?;
+            self.audit(op)?;
+            return Ok(json!(true));
+        }
+        let mut approved = None;
+        let (t, id) = if op == "execute" {
+            let code = text(q, "plan")?;
+            let p = self.s.plans.get(code).ok_or(Error::Denied)?;
+            if p["requester"] != self.actor
+                || p["used"] == true
+                || p["approved"].is_null()
+                || p["approved"] == self.actor
+                || p["expires"].as_u64().unwrap_or_default() < now()
+            {
+                return Err(Error::Denied);
+            }
+            approved = Some((code, p.clone()));
+            (text(p, "table")?.to_owned(), p["id"].clone())
+        } else {
+            (self.target(q)?, q["id"].clone())
+        };
+        let tree = op == "tree";
+        if self.agent && op == "delete" {
+            return Err(Error::Denied);
+        }
+        let need = if tree { READ } else { DELETE | READ };
+        self.user().check(&t, need)?;
+        let limit = q["budget"]
+            .as_u64()
+            .unwrap_or(if tree { 100 } else { 50000 })
+            .min(if tree { 1000 } else { 100000 }) as usize;
+        let root = (t.clone(), key(&id)?);
+        let mut queue = VecDeque::from([root]);
+        let mut seen = Set::new();
+        let mut pending = Vec::new();
+        let mut counts: Map<String, usize> = Map::new();
+        let mut sample = vec![];
+        let mut footprint = Vec::new();
+        while let Some((table, k)) = queue.pop_front() {
+            if !seen.insert((table.clone(), k.clone())) {
+                continue;
+            }
+            if seen.len() > limit {
+                fail!("cascade budget exceeded")
+            }
+            self.user().check(&table, need)?;
+            let tab = self.s.get(&table)?;
+            let row = tab.rows.get(&k).ok_or_else(|| invalid("missing root"))?;
+            let pk = &row[&tab.schema.pk];
+            *counts.entry(table.clone()).or_default() += 1;
+            if tree || sample.len() < 10 {
+                sample.push(json!({"table":table,"id":pk}));
+            }
+            footprint.push(table.to_string());
+            footprint.push(k.clone());
+            footprint.push(digest(&serde_json::to_vec(row)?));
+            for (ct, ch) in &self.s.tables {
+                for f in ch.schema.foreign.iter().filter(|f| f.parent == table) {
+                    for ck in ch.lookup(&f.col, pk) {
+                        if f.action == "cascade" {
+                            queue.push_back((ct.clone(), ck));
+                        } else if !tree {
+                            pending.push(((ct.clone(), ck), f));
+                        }
+                        if queue.len() + pending.len() > 500000 {
+                            fail!("edge budget exceeded")
+                        }
+                    }
+                }
+            }
+        }
+        if tree {
+            return Ok(json!({"counts":counts,"rows":sample}));
+        }
+        let mut updates: Map<(String, String), Row> = Map::new();
+        for (r, f) in pending {
+            if !seen.contains(&r) {
+                self.user().check(&r.0, UPDATE | READ)?;
+                if f.action == "restrict" {
+                    fail!("restricted by surviving reference")
+                }
+                updates.entry(r).or_default().insert(f.col.clone(), V::Null);
+            }
+        }
+        for ((tab, k), p) in &updates {
+            footprint.push(digest(&serde_json::to_vec(&(
+                tab,
+                k,
+                p,
+                &self.s.get(tab)?.rows[k],
+            ))?));
+        }
+        let schemas: Map<_, _> = self.s.tables.iter().map(|(k, v)| (k, &v.schema)).collect();
+        let fp = digest(&serde_json::to_vec(&(
+            &self.actor,
+            &footprint,
+            schemas,
+            self.user(),
+        ))?);
+        let mut result = json!({"table":t,"id":id,"counts":counts,"deleted":seen.len(),"updated":updates.len(),"sample":sample,"fingerprint":fp});
+        if op == "submit" {
+            let code = token();
+            result["expires"] = json!(now() + 300);
+            result["requester"] = json!(self.actor);
+            self.put(Change::Plan(code.clone(), result.clone()))?;
+            result["plan"] = json!(code);
+            self.audit(op)?;
+        } else if op == "execute" || op == "delete" {
+            if let Some((code, mut p)) = approved {
+                if p["fingerprint"] != fp {
+                    fail!("stale approval")
+                }
+                p["used"] = json!(true);
+                self.put(Change::Plan(code.into(), p))?;
+            }
+            for ((t, k), patch) in updates {
+                self.put(Change::Write(t, k, Some(patch)))?;
+            }
+            for (t, k) in seen {
+                self.put(Change::Write(t, k, None))?;
+            }
+            self.audit(op)?;
+        }
+        Ok(result)
+    }
+}

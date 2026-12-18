@@ -1,0 +1,73 @@
+import { chromium } from "playwright-core";
+import { spawn, execFileSync } from "node:child_process";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
+import assert from "node:assert/strict";
+const exe = resolve(process.argv[2] || "target/release/pulsedb");
+const root = realpathSync(tmpdir());
+const tmp = mkdtempSync(join(root, "pulsedb-browser-"));
+const dir = join(tmp, "synthetic");
+const pw = randomBytes(24).toString("hex");
+const opt = { env: { ...process.env, PULSE_PASSWORD: pw }, windowsHide: true };
+delete opt.env.PULSE_FIXTURE_ADDR;
+let server, browser;
+try {
+  for (const step of ["init", "seed"]) execFileSync(exe, [step, dir], opt);
+  server = spawn(exe, ["serve", dir], {
+    windowsHide: true,
+    env: { ...opt.env, PULSE_PASSWORD: "" },
+    stdio: ["ignore", "pipe", "inherit"],
+  });
+  const rl = createInterface({ input: server.stdout });
+  const [line] = await once(rl, "line", { signal: AbortSignal.timeout(10000) });
+  const url = "http://" + JSON.parse(line).http;
+  browser = await chromium.launch({
+    channel: process.env.BROWSER_CHANNEL || "chrome",
+    headless: true,
+  });
+  for (const width of [1340, 390]) {
+    const page = await browser.newPage({ viewport: { width, height: 900 } });
+    page.setDefaultTimeout(10000);
+    const errors = [];
+    page.on("pageerror", (err) => errors.push(err.message));
+    await page.goto(url);
+    await page.getByLabel("Password").fill(pw);
+    await page.getByRole("button", { name: /Sign in/ }).click();
+    await page.getByRole("button", { name: /products/ }).click();
+    await page.getByText("Atlas", { exact: true }).waitFor();
+    await page
+      .getByLabel("SQL", { exact: true })
+      .fill("select count(*) as total from retail.orders");
+    await page.getByRole("button", { name: /Run SQL/ }).click();
+    await page.getByRole("cell", { name: "3", exact: true }).waitFor();
+    await page.getByRole("button", { name: "Users", exact: true }).click();
+    await page.getByRole("cell", { name: "admin", exact: true }).waitFor();
+    assert.equal(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth > innerWidth,
+      ),
+      false,
+    );
+    assert.deepEqual(errors, []);
+    await page.getByRole("button", { name: "Sign out" }).click();
+    await page.getByLabel("Password").waitFor();
+    await page.close();
+    console.log("Browser smoke passed at " + width + "px");
+  }
+} finally {
+  if (browser) await browser.close();
+  if (server && server.exitCode === null) {
+    const exited = once(server, "exit");
+    server.kill();
+    await exited;
+  }
+  if (
+    dirname(realpathSync(tmp)) === root &&
+    tmp.startsWith(join(root, "pulsedb-browser-"))
+  )
+    rmSync(tmp, { recursive: true, force: true });
+}

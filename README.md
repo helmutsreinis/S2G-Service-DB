@@ -1,0 +1,115 @@
+# PulseDB
+
+PulseDB is a single-node Rust database prototype for relational records and JSON documents. It includes an embedded library, a TLS client and server, a terminal client, a browser console, an MCP server and a transactional webhook queue. It stores data in a directory you choose. It does not need .NET or a separate database service.
+
+**Use synthetic data on an isolated development machine.** The console and MCP HTTP transport use unencrypted loopback HTTP. Files contain plaintext records and password hashes. There is no network deployment profile. The storage format is experimental. See [implementation status](IMPLEMENTATION_STATUS.md) and [operating limits](docs/architecture.md).
+
+## Fastest demo
+
+Use a native Rust build environment with a C compiler and linker. On Windows x64 install the Visual Studio C++ build tools and Windows SDK. On Linux x86-64 install a C toolchain, libc development files and CA certificates. Use rustup with the pinned Rust 1.100.1 toolchain. Cargo fetches dependencies on the first run.
+
+From the project root in Windows Command Prompt run
+
+```bat
+scripts\demo.cmd
+```
+
+On Linux run
+
+```sh
+cargo test --locked --test protocol -- --nocapture
+```
+
+The test creates disposable stores, chooses free loopback ports and runs the real server, CLI, native client, both MCP transports and a signed HTTP receiver. It checks access decisions, an independently approved nine-row deletion, rollback, recovery after process termination and retry after a failed delivery. No credentials or browser setup are needed. The receiver lives in [tests/protocol.rs](tests/protocol.rs) and exits with the test. For a server-free Rust example run `cargo run --locked --no-default-features --example embedded`.
+
+## Build and package
+
+Install Node.js 22 and npm 10 or 11 for the browser build. The dependency versions and integrity hashes are pinned in [package-lock.json](ui/management/package-lock.json). The release scripts install those exact packages, type-check TypeScript, bundle React, check formatting, lint, test, compile the assets into the native server and rerun the protocol tests against the copied package. Use Cargo's default target directory.
+
+| Platform | Command in the repository root |
+| --- | --- |
+| Windows cmd.exe | `scripts\release.cmd` |
+| Linux | `sh scripts/release.sh` |
+
+Copy `target/package` to an empty directory on the same OS and architecture. The three executables run without Node.js, npm, Rust or a .NET runtime. The benchmark executable starts the sibling server. The console is available only when compiled with the `ui` feature. Run the independent browser check with installed Chrome using `node ui/management/smoke.mjs target/package/pulsedb.exe` on Windows or omit the .exe suffix on Linux. For Edge set `BROWSER_CHANNEL=msedge`.
+
+For individual checks, use these commands. On Windows run `call scripts\dev.cmd` first if using the optional workspace-local Rust installation.
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --workspace --release --locked
+cargo test --locked --no-default-features
+npm --prefix ui/management ci --ignore-scripts --no-audit --no-fund
+npm --prefix ui/management run build
+cargo build --locked --workspace --release --features ui --bins
+cargo test --locked --workspace --features ui
+```
+
+## Run the console
+
+Choose a **new** directory on a local disk and a unique password of 12–256 bytes. Use an account with private access to the directory. Provide `PULSE_PASSWORD` through your shell or secret manager. Do not pass passwords as command arguments. Initialization refuses an existing directory. Seeding is a one-time transaction. Rerun only the serve command on subsequent starts.
+
+In Windows Command Prompt with `PULSE_PASSWORD` already set, run
+
+```bat
+cd target\package
+set "PULSE_USER=admin"
+set "STORE=retail-%RANDOM%-%RANDOM%.db"
+pulsedb init "%STORE%" && pulsedb seed "%STORE%" && pulsedb serve "%STORE%"
+```
+
+In Linux Bash run
+
+```bash
+cd target/package
+umask 077
+export PULSE_USER=admin
+read -rsp 'Admin password ' PULSE_PASSWORD && echo
+export PULSE_PASSWORD
+export STORE="$(mktemp -d)/retail.db"
+./pulsedb init "$STORE" && ./pulsedb seed "$STORE" && ./pulsedb serve "$STORE"
+```
+
+Keep the directory path for later. The server prints a JSON line with `native` and `http` addresses. Open `http://` followed by the printed HTTP address. Sign in as `admin`. Choose **products** in the explorer or run a query with Ctrl+Enter. The server itself requires no bootstrap password at startup. Clear the variable from unnecessary processes.
+
+Open a second terminal in the package directory, supply the same `PULSE_USER`, `PULSE_PASSWORD` and `STORE`, then use the printed native address. In cmd.exe use
+
+```bat
+set /p NATIVE=Native address from startup line
+pulsedb-cli "%NATIVE%" "%STORE%\server.der" "SELECT * FROM Retail.Products"
+pulsedb-cli "%NATIVE%" "%STORE%\server.der"
+```
+
+In Bash use
+
+```bash
+read -rp 'Native address from startup line ' NATIVE
+./pulsedb-cli "$NATIVE" "$STORE/server.der" "SELECT * FROM Retail.Products"
+./pulsedb-cli "$NATIVE" "$STORE/server.der"
+```
+
+The CLI takes one SQL statement or JSON command per line. Type `.quit` to exit. Try these against the seeded store.
+
+```sql
+USE Retail
+SHOW TABLES
+SELECT c.Name, SUM(o.Total) AS Revenue FROM Customers c JOIN Orders o ON c.Id = o.CustomerId WHERE o.Status = 'Completed' GROUP BY c.Name ORDER BY Revenue DESC
+EXPLAIN DELETE FROM Customers WHERE Id = 1
+```
+
+The total is 39.99. The preview reports nine dependent and root records combined. No rows are removed by EXPLAIN. For JSON parameters paste this into the CLI after selecting Retail.
+
+```json
+{"op":"sql","sql":"SELECT Id, Name FROM Customers WHERE Metadata.address.country = @country","params":{"country":"LV"}}
+```
+
+Stop the server with Ctrl+C after finishing active requests. It stops accepting work without a full client drain. Uncommitted sessions are lost. Check the directory offline with `pulsedb check PATH`, then use `pulsedb serve PATH` to reopen it. Each start generates a new public certificate file and chooses new ports by default. Never copy a live directory as a backup.
+
+## Further checks
+
+* [Operations and APIs](docs/operations.md) covers permissions, CLI commands, MCP, the receiver, recovery, Docker and troubleshooting.
+* [Design and on-disk format](docs/architecture.md) covers isolation, authorization, relationships and crash boundaries.
+* [Measurements](benchmarks/README.md) lists the workloads and raw results. Run `target/package/pulsedb-bench 10000 200 4 5 256` for the four-client smoke run. Use backslashes on Windows.
+* Run `cargo test --locked --test invariants`, `cargo test --locked --lib patch_restart` and `cargo test --locked --test protocol retry_survives_restart` for focused checks. Only test-created stores are deliberately damaged or terminated.
