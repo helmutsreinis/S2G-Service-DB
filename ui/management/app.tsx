@@ -28,13 +28,14 @@ const Brand = () => (
     PulseDB
   </h1>
 );
-function WriteReport({ report, busy, checkpoint, inspect }: {
+function WriteReport({ report, busy, checkpoint, reclaim, inspect }: {
   report: Data;
   busy: boolean;
   checkpoint: () => void;
+  reclaim: (apply: boolean) => void;
   inspect: () => void;
 }) {
-  const { options, writes: w, halted, checkpoint: cp, snapshots, memory, pages } = report;
+  const { options, writes: w, halted, checkpoint: cp, snapshots, memory, pages, reclamation } = report;
   const avg = (n: number, count: number) =>
     count
       ? (n / count).toLocaleString(undefined, { maximumFractionDigits: 2 })
@@ -127,7 +128,33 @@ function WriteReport({ report, busy, checkpoint, inspect }: {
             {" "}{cp.copied_bytes.toLocaleString()} log bytes copied during rotation.</p>
         </>
       ) : <p>No checkpoint has been created since startup.</p>}
-      <p>Each new checkpoint uses additional disk space. Earlier generations are retained.</p>
+      <h3>Checkpoint cleanup</h3>
+      <p>Keep the newest two checkpoints, all pages they need and files held by readers.
+        {" "}Cleanup checks the files again before deleting eligible generations.</p>
+      <button disabled={busy || halted || snapshots.checkpoints > 0}
+        onClick={() => reclaim(false)}>Preview reclamation</button>
+      {reclamation && <>
+        <p role="status">{reclamation.applied
+          ? `Removed ${reclamation.removed_bytes.toLocaleString()} bytes.`
+          : `Eligible for cleanup · ${reclamation.eligible_bytes.toLocaleString()} bytes.`}
+          {" "}Readers hold {reclamation.pinned_bytes.toLocaleString()} bytes.
+          {" "}Older dependencies use {reclamation.dependency_bytes.toLocaleString()} bytes.
+          {reclamation.more && " More generations remain for a later pass."}</p>
+        {!reclamation.applied && reclamation.retiring + reclamation.eligible_files > 0 &&
+          <button disabled={busy || halted || snapshots.checkpoints > 0}
+            onClick={() => reclaim(true)}>Retire old checkpoints and delete eligible files</button>}
+      </>}
+      <h3>Storage limits</h3>
+      <p>Temporary disk covers row spill files and index runs.
+        {" "}Metadata covers recent row and index keys and page directories.</p>
+      {(["temp", "metadata"] as const).map(key => {
+        const usage = pages[key];
+        return <p key={key}><strong>{key === "temp" ? "Temporary disk" : "Metadata"}</strong>
+          {" "}· {usage.used_bytes.toLocaleString()} bytes in use
+          {" "}· {usage.limit_bytes == null ? "No limit" : usage.limit_bytes.toLocaleString() + " byte limit"}
+          {" "}· {usage.peak_bytes.toLocaleString()} bytes peak
+          {" "}· {usage.rejected.toLocaleString()} denied allocations</p>;
+      })}
       <h3>Rows and indexes</h3>
       <dl>
         <div><dt>Checkpoint pages</dt><dd>{pages.directory_pages.toLocaleString()}</dd></div>
@@ -143,7 +170,7 @@ function WriteReport({ report, busy, checkpoint, inspect }: {
       </dl>
       <p>Page cache uses {pages.cached_bytes.toLocaleString()} of {pages.options.cache_bytes.toLocaleString()} bytes.
         {" "}Recent rows use {pages.dirty_bytes.toLocaleString()} of {pages.options.dirty_bytes.toLocaleString()} encoded bytes.
-        {" "}Temporary files hold {pages.scratch_bytes.toLocaleString()} bytes.</p>
+        {" "}Row spill files hold {pages.scratch_bytes.toLocaleString()} bytes.</p>
       <h3>Cache and index builds</h3>
       <dl>
         <div><dt>Index cache</dt><dd>{avg(pages.index_cache.cached_bytes, 1024)} KiB</dd></div>
@@ -575,6 +602,10 @@ function App() {
             {page === "Writes" && result && (
               <WriteReport report={result} busy={busy}
                 checkpoint={() => action({ op: "checkpoint" })}
+                reclaim={apply => work(async () => {
+                  const reclamation = await api({ op: "reclaim", apply });
+                  set({ ...(await api({ op: "write_stats" })), reclamation });
+                })}
                 inspect={() => work(async () => {
                   const memory = await api({ op: "memory_stats" });
                   set({ ...(await api({ op: "write_stats" })), memory });

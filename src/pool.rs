@@ -119,6 +119,9 @@ impl Cache {
 
 #[derive(Default)]
 pub(crate) struct Pool {
+    segments: Mutex<BTreeMap<String, Weak<crate::pages::Segment>>>,
+    pub metadata: Arc<crate::budget::Budget>,
+    pub temp: crate::budget::Budget,
     pub options: PageOptions,
     cache: Mutex<Cache>,
     next_file: AtomicU64,
@@ -185,16 +188,19 @@ pub(crate) struct IndexScratch {
     pub bytes: u64,
 }
 impl IndexScratch {
-    pub fn grow(&mut self, n: u64) {
+    pub fn grow(&mut self, n: u64) -> Result<()> {
+        self.pool.temp.take_disk(n)?;
         let b = &self.pool.builds;
         self.bytes += n;
         let live = b.live.fetch_add(n, Relaxed) + n;
         b.peak.fetch_max(live, Relaxed);
         b.written.fetch_add(n, Relaxed);
+        Ok(())
     }
     pub fn trim(&mut self, end: u64) {
         let b = &self.pool.builds;
         let n = self.bytes - end;
+        self.pool.temp.release(n);
         self.bytes = end;
         b.live.fetch_sub(n, Relaxed);
         b.reclaimed.fetch_add(n, Relaxed);
@@ -211,10 +217,24 @@ impl IndexScratch {
 }
 impl Drop for IndexScratch {
     fn drop(&mut self) {
+        self.pool.temp.release(self.bytes);
         self.pool.builds.live.fetch_sub(self.bytes, Relaxed);
     }
 }
 impl Pool {
+    pub fn track(&self, files: &BTreeMap<String, Arc<crate::pages::Segment>>) -> Result<()> {
+        let mut live = self.segments.lock().map_err(|_| Error::Unknown)?;
+        live.retain(|_, s| s.strong_count() != 0);
+        for (k, v) in files {
+            live.insert(k.clone(), Arc::downgrade(v));
+        }
+        Ok(())
+    }
+    pub fn pinned(&self) -> Result<std::collections::BTreeSet<String>> {
+        let mut live = self.segments.lock().map_err(|_| Error::Unknown)?;
+        live.retain(|_, s| s.strong_count() != 0);
+        Ok(live.keys().cloned().collect())
+    }
     pub fn sorter(&self) -> Result<SortPermit<'_>> {
         let b = &self.builds;
         let mut gate = b.gate.lock().map_err(|_| Error::Unknown)?;
@@ -242,20 +262,27 @@ impl Pool {
     pub fn rebuild(&self) {
         self.builds.rebuilds.fetch_add(1, Relaxed);
     }
-    pub fn index_scratch(self: &Arc<Self>, bytes: u64) -> IndexScratch {
+    pub fn index_scratch(self: &Arc<Self>, bytes: u64) -> Result<IndexScratch> {
+        self.temp.take_disk(bytes)?;
         let b = &self.builds;
         let live = b.live.fetch_add(bytes, Relaxed) + bytes;
         b.peak.fetch_max(live, Relaxed);
         if bytes != 0 {
             b.hits.fetch_add(1, Relaxed);
         }
-        IndexScratch {
+        Ok(IndexScratch {
             pool: self.clone(),
             bytes,
-        }
+        })
     }
+    #[cfg(test)]
     pub fn new(options: PageOptions) -> Arc<Self> {
+        Self::limited(options, Default::default())
+    }
+    pub fn limited(options: PageOptions, limits: crate::StorageLimits) -> Arc<Self> {
         Arc::new(Self {
+            temp: crate::budget::Budget::new(limits.temp_bytes),
+            metadata: Arc::new(crate::budget::Budget::new(limits.metadata_bytes)),
             options,
             ..Default::default()
         })
@@ -297,6 +324,7 @@ impl Pool {
             json!({"options": self.options, "cached_bytes":r.bytes+i.bytes, "blocks":r.blocks.len()+i.blocks.len(),
           "hits":r.hits+i.hits,"misses":r.misses+i.misses,"evictions":r.evictions+i.evictions,
           "row_cache":r.stats(),"index_cache":i.stats(),
+          "temp":self.temp.stats(),"metadata":self.metadata.stats(),
           "index_build":{"runs":b.runs.load(Relaxed),"merges":b.merges.load(Relaxed),
               "max_active":SORTERS,"active":g.active,"peak_active":g.peak,
               "waiting":g.waiting,"waits":g.waits,
@@ -343,10 +371,12 @@ impl Pool {
             };
             let mut f = scratch.file.lock().map_err(|_| Error::Unknown)?;
             let start = f.seek(SeekFrom::End(0))?;
-            f.write_all(&bytes)?;
-            drop(f);
+            self.temp.take_disk(size.0)?;
             scratch.size.fetch_add(size.0, Relaxed);
             self.scratch_live.fetch_add(size.0, Relaxed);
+            // Conservatively retain the reservation even on a partial write.
+            f.write_all(&bytes)?;
+            drop(f);
             self.spilled.fetch_add(size.0, Relaxed);
             Source::Cold(scratch, start, crc32fast::hash(&bytes))
         };
@@ -361,6 +391,7 @@ struct Scratch {
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
+        self.pool.temp.release(self.size.load(Relaxed));
         self.pool
             .scratch_live
             .fetch_sub(self.size.load(Relaxed), Relaxed);

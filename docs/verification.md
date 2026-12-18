@@ -1,21 +1,21 @@
 # Native release verification
 
-Tested 19 December 2026 with synthetic stores. Seven additional checks exercise partial run truncation, sorter admission, commit and checkpoint failures, cache damage, interrupted builds and snapshot changes. Counts describe distinct passing tests on each platform. The embedded run exercises shared tests again without the five protocol cases or the standalone load driver's scheduling test.
+Tested 19 December 2026 with synthetic stores. Ten additional tests exercise the dictionary codec, projected JSON keys, quota failures, network errors, snapshot lifetimes and online cleanup. Counts describe distinct passing tests on each platform. The embedded run exercises shared tests again without the six protocol cases or the standalone load driver's scheduling test.
 
 | Check | Windows x64 | Ubuntu 24.04 x86-64 on WSL |
 | --- | --- | --- |
 | Rust 1.100.1, formatting and Clippy with warnings denied | Passed | Passed |
 | TypeScript check and production bundle with locked dependencies | Node 22.15.1, npm 11 | Node 22.22.2, npm 10 |
 | Native server, CLI and benchmark executable | Passed | Passed |
-| Console build suite and separate packaged protocol checks | 65 passed, 0 failed | 65 passed, 0 failed |
-| Tests with default features disabled | 59 passed, 0 failed | 59 passed, 0 failed |
+| Console build suite and separate packaged protocol checks | 75 passed, 0 failed | 75 passed, 0 failed |
+| Tests with default features disabled | 68 passed, 0 failed | 68 passed, 0 failed |
 | Embedded example with default features disabled | Passed | Passed |
 | Standalone stdio and Streamable HTTP MCP clients | Passed | Passed |
-| Browser sign-in, browse, SQL, write timing, checkpoint creation, page reuse, cache allocation, temporary index counters, sorter waits, recovery counts, retention, snapshot inspection, users, sign-out | Chrome at 1340 and 390 px | Browser unverified |
+| Browser sign-in, browse, SQL, write timing, checkpoint creation, page reuse, cache allocation, temporary index counters, sorter waits, recovery counts, storage limits, cleanup preview and apply, retention, snapshot inspection, users, sign-out | Chrome at 1340 and 390 px | Browser unverified |
 | Offline init, seed, checkpoint, backup, restore, check with empty PATH | Passed | Passed |
 | Opt-in log benchmark, ignored by ordinary test runs | Ran separately | Ran separately |
 
-TypeScript checks and production bundle builds ran on both platforms. The updated bundles were byte-identical. The final builds used fresh source copies and cached compiler artifacts on both platforms. Ubuntu used a separate Rust installation. The five protocol tests also ran against copies of just the three executables outside the source tree. These are development machines, not newly provisioned OS images. No .NET executable is part of the build scripts or runtime. The Linux server linked the system loader, libc, libm and libgcc_s. Child servers and CLI queries ran with an empty PATH. The console is served from the bundled assets. Browser automation itself requires Node.js and Chrome.
+TypeScript checks and production bundle builds ran on both platforms. The updated bundles were byte-identical. The final builds used fresh source copies and cached compiler artifacts on both platforms. Ubuntu used a separate Rust installation. The six protocol tests also ran against copies of just the three executables outside the source tree. These are development machines, not newly provisioned OS images. No .NET executable is part of the build scripts or runtime. The Linux server linked the system loader, libc, libm and libgcc_s. Child servers and CLI queries ran with an empty PATH. The console is served from the bundled assets. Browser automation itself requires Node.js and Chrome.
 
 ## Reproduce the final suite
 
@@ -36,7 +36,9 @@ PULSE_TEST_SERVER="$PWD/target/package/pulsedb" cargo test --locked --workspace 
 
 The native protocol test checks that ordinary users and administrators in explicit transactions cannot trigger a checkpoint. It then uses an administrator to publish a checkpoint, writes another row over TLS, terminates the child and verifies the recovered sequence. The scheduled driver checks the full event count and changed keys after each run. Its unit test covers scheduling arithmetic and percentile ranks.
 
-A two-way Windows compatibility check paired this release with [4595800](https://github.com/helmutsreinis/S2G-Service-DB/commit/45958009536130f9eb3bf82b1486d487b09c8d5a). In each direction the first server committed 100 rows, checkpointed, built an index over 1,800-byte labels and changed a label over TLS. The second server reopened the uncheckpointed index and returned the changed row. The previous binary ignored the additional audit fields. The current reader reported a rebuild on the older WAL. Backup and restore made independent PC04 generations without PR01 files. Both executables verified each restored fixture. The test disabled the row and page budgets and cleared PATH in child processes.
+A two-way Windows compatibility check paired this release with [4a167b4](https://github.com/helmutsreinis/S2G-Service-DB/commit/4a167b40fa7832d7eb6da6efdcaf6ae776071294). Both directions used 100 deterministic varied labels of about 1,800 bytes, a checkpoint, index creation and a later update. The older server rebuilt the PR02 file from the WAL. The current reader reused PR01. Each checked the updated row through the native client. Both verified restored stores and the previous release verified the final PC04 checkpoint without the cache. Child processes had an empty PATH. Separate standalone trials on Windows and Ubuntu set both row and cache budgets to zero, temporary space to 8 MiB and metadata to 2 MiB. Both verified all 16 seed records after checkpoint, backup and restore.
+
+An earlier Windows compatibility check paired the PR01 release with [4595800](https://github.com/helmutsreinis/S2G-Service-DB/commit/45958009536130f9eb3bf82b1486d487b09c8d5a). In each direction the first server committed 100 rows, checkpointed, built an index over 1,800-byte labels and changed a label over TLS. The second server reopened the uncheckpointed index and returned the changed row. The previous binary ignored the additional audit fields. The current reader reported a rebuild on the older WAL. Backup and restore made independent PC04 generations without PR01 files. Both executables verified each restored fixture. The test disabled the row and page budgets and cleared PATH in child processes.
 
 The previous Windows compatibility check read a PC04 store created by f12924c, compacted it to a new directory and verified the compacted fixture with both executables. This checks the 16-row seed. Larger and partially rewritten layouts are covered by engine tests. The separate Windows migration check used 8252df2 to initialize, seed and checkpoint the 16-row fixture. With both page budgets at zero and PATH empty, the new server checked the store, compacted it to PC04 and checked the result. The prior executable rejected that manifest. The test also initialized a fresh store and verified multiple starts, backup and restore. Keep a backup made by the previous executable before upgrading.
 
@@ -45,6 +47,12 @@ The packaged protocol regression verifies both the five-table counts and the rec
 Two further recovery tests use six writers issuing 144 distinct mutations and duplicate retries, then check every row and the committed event count after restart. Separate file-damage checks reject a corrupt external value and an invalid checkpoint. These are deliberately scoped tests. Real power loss, actual volume exhaustion, hostile inputs, clean-machine installation and sustained resource limits have not been qualified. There is no optional C# project to test. Docker and Compose were unavailable.
 
 The coordinator tests hold the writer lock and queue jobs deterministically. They cover same-group duplicate receipts, uniqueness conflicts, splitting a group at a byte boundary, and withholding a dependent rejection if the sync outcome is unknown. The storage tests inject a partial final frame, simulate a sync failure, interrupt after successful synchronization, and interrupt either side of manifest publication. Fault injection is compiled only for unit tests. The sync simulation skips the flush after writing a complete frame. It cannot predict which bytes would survive a real device failure.
+
+## Quotas and online checkpoint cleanup
+
+The [storage tests](../tests/storage_limits.rs) verify that denied writes leave sequence, rows and events unchanged, private builds share one quota, rollback releases files and a tighter restart budget preserves an existing PR02 cache. They also exercise corruption recovery, an old reader across rotations, read-only and agent restrictions, a damaged retained manifest, WAL and segment, and two passes over 68 checkpoints. The protocol case checks both quota errors and a denied cleanup request through TLS.
+
+A fault test commits another write and injects an error after retirement markers are published. Reopening must preserve the write, finish cleanup and report zero bytes on the next pass. The [online cleanup experiment](../benchmarks/limits.md) verifies a current reader and an old reader during reclamation, file length changes, quota peaks and restart integrity.
 
 ## Indexed reads and builds
 
@@ -72,7 +80,7 @@ Run the focused checks from the workspace root.
 cargo test --locked --lib engine::faults
 cargo test --locked --test checkpoints
 cargo test --locked --test pages --test incremental --test history --test index_access
-cargo test --locked --test run_recovery
+cargo test --locked --test run_recovery --test storage_limits
 cargo test --locked --lib index_build
 cargo test --locked --lib checkpoint_retires
 cargo test --locked --lib storage::checkpoint

@@ -60,7 +60,7 @@ fn decode<T: serde::de::DeserializeOwned>(file: &mut File, len: u64) -> Result<T
     }
 }
 
-fn checked_file(path: &Path, expected: &str) -> Result<File> {
+pub(super) fn checked_file(path: &Path, expected: &str) -> Result<File> {
     let mut file = File::open(path)?;
     // Preserve fail-closed open on corruption anywhere in a committed file.
     let mut hash = Sha256::new();
@@ -92,7 +92,7 @@ pub(super) fn read_segment(
         state.pool = pool;
         for table in state.tables.values_mut() {
             let table = Arc::make_mut(table);
-            table.import_indexes(state.seq)?;
+            table.import_indexes(state.seq, &state.pool)?;
             let old = table
                 .legacy_rows
                 .take()
@@ -117,7 +117,8 @@ pub(super) fn read_segment(
     file.seek(SeekFrom::Start(start))?;
     let legacy = version == "PC03";
     let (mut state, layout): (State, Layout) = if legacy {
-        let (state, rows): (State, Directory) = decode(&mut file, size)?;
+        let (state, rows): (State, Directory) =
+            pages::decode_directory(&pool, || decode(&mut file, size))?;
         (
             state,
             Layout {
@@ -126,7 +127,7 @@ pub(super) fn read_segment(
             },
         )
     } else {
-        decode(&mut file, size)?
+        pages::decode_directory(&pool, || decode(&mut file, size))?
     };
     if layout.depth > pages::MAX_DEPTH || layout.parents.len() > layout.depth as usize {
         fail!("invalid segment dependencies")
@@ -175,6 +176,7 @@ pub(crate) struct CheckpointStats {
 }
 
 pub(crate) struct Checkpoint {
+    head: String,
     pub pages: PageStats,
     pub view: State,
     seq: u64,
@@ -241,9 +243,11 @@ impl Checkpoint {
         let wal_guard = TempPath::try_from_path(path)?;
         wal.write_all(MAGIC)?;
         let mut manifest = NamedTempFile::new_in(dir)?;
-        write!(manifest, "PC04 {prefix} {digest}")?;
+        let head = format!("PC04 {prefix} {digest}");
+        manifest.write_all(head.as_bytes())?;
         manifest.as_file().sync_all()?;
         Ok(Self {
+            head,
             pages: plan.stats,
             seq: s.seq,
             view,
@@ -301,6 +305,7 @@ impl Checkpoint {
             std::process::exit(87);
         }
         log.activate(self.wal, latest)?;
+        log.head = Some(self.head);
         log.poisoned = false;
         Ok(())
     }

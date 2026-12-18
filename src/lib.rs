@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+mod budget;
+pub use budget::StorageLimits;
 mod commit;
 pub use commit::CommitOptions;
 mod engine;
@@ -26,6 +28,10 @@ pub mod net;
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("temporary disk quota exceeded")]
+    TempLimit,
+    #[error("metadata quota exceeded")]
+    MetadataLimit,
     #[error("{0}")]
     Invalid(String),
     #[error("denied")]

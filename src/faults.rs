@@ -19,6 +19,37 @@ fn insert(id: i32, label: &str) -> V {
 }
 
 #[test]
+fn interrupted_retirement_resumes_after_reopen() -> Result<()> {
+    let (dir, db, mut s) = store(Default::default())?;
+    for id in 1..=12 {
+        s.run(insert(id, &format!("value{id}")))?;
+        s.checkpoint()?;
+    }
+    let path = dir.path().join("store");
+    let plan = Reclaim::capture(&db.0.log.lock().unwrap())?;
+    let pinned = db.snapshot().pool.pinned()?;
+    let bytes = s.reclaim(false)?["eligible_bytes"].as_u64().unwrap();
+    assert!(bytes > 0);
+    let result = plan.run(
+        &path,
+        &pinned,
+        true,
+        || Ok(()),
+        || {
+            s.run(insert(13, "later"))?;
+            Err(Error::Unknown)
+        },
+    );
+    assert!(matches!(result, Err(Error::Unknown)));
+    drop((s, db));
+    let db = Database::open(&path)?;
+    let s = db.login("admin", PW)?;
+    assert_eq!(s.reclaim(true)?["removed_bytes"], bytes);
+    assert_eq!(s.reclaim(true)?["removed_bytes"], 0);
+    assert_eq!(s.integrity()?["rows"], 13);
+    Ok(())
+}
+#[test]
 fn unknown_outcome_requires_reopen_and_safe_retry() -> Result<()> {
     for fault in [Fault::PartialFrame, Fault::SyncError, Fault::AfterSync] {
         let partial = matches!(fault, Fault::PartialFrame);
@@ -104,6 +135,7 @@ fn checkpoint_carries_commits_from_both_logs() -> Result<()> {
         let seq = admin.checkpoint_inner(
             || {
                 assert!(writer.checkpoint().is_err());
+                assert!(writer.reclaim(true).is_err());
                 assert_eq!(db.write_stats()?["snapshots"]["checkpoints"], 1);
                 for id in 0..8 {
                     let id = id + pass * 10;

@@ -1,6 +1,9 @@
 #[path = "checkpoint.rs"]
 mod checkpoint;
+#[path = "reclaim.rs"]
+mod reclaim;
 pub(crate) use checkpoint::{CHUNK, Checkpoint, CheckpointStats};
+pub(crate) use reclaim::Reclaim;
 
 use crate::{
     Error, Result,
@@ -31,6 +34,7 @@ use std::{
 const MAGIC: &[u8; 8] = b"PULSE01\0";
 pub(crate) const MAX: usize = 16 << 20;
 pub(crate) struct Log {
+    pub head: Option<String>,
     owner: Option<File>,
     pub readonly: bool,
     wal: File,
@@ -93,6 +97,7 @@ impl Log {
         }
         let bytes = wal.metadata()?.len();
         Ok(Self {
+            head: None,
             owner: None,
             readonly,
             wal,
@@ -175,6 +180,7 @@ impl Log {
             fail!("invalid generation WAL")
         }
         self.activate(wal, seq)?;
+        self.head = Some(manifest);
         Ok(state)
     }
     pub fn replay<T: DeserializeOwned>(

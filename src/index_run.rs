@@ -1,6 +1,6 @@
 //! Disposable sorted runs. A large committed index can reuse its final run
 //! on restart. The WAL always contains the complete logical CREATE INDEX.
-//! PR01 files are optional and are never referenced by a PC04 manifest.
+//! PR01 and PR02 files are optional and never referenced by a PC04 manifest.
 use super::*;
 use crate::model::Change;
 use serde_json::{Value, json};
@@ -17,6 +17,7 @@ const SUFFIX: &str = ".pidx";
 const NONCE: usize = 24;
 const MAX_DIRECTORY: u64 = 256 << 20;
 const MAGIC: &[u8; 4] = b"PR01";
+const DICTIONARY: &[u8; 4] = b"PR02";
 
 #[derive(Serialize, Deserialize)]
 struct Hint {
@@ -52,21 +53,46 @@ impl Run {
 }
 
 struct Output {
+    denied: bool,
     file: File,
     hash: Option<Sha256>,
     usage: crate::pool::IndexScratch,
 }
 impl Write for Output {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        let n = self.file.write(data)?;
+        self.usage.grow(data.len() as u64).map_err(|e| {
+            self.denied = true;
+            std::io::Error::other(e)
+        })?;
+        self.file.write_all(data)?;
         if let Some(hash) = &mut self.hash {
-            hash.update(&data[..n]);
+            hash.update(data);
         }
-        self.usage.grow(n as u64);
-        Ok(n)
+        Ok(data.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
         self.file.flush()
+    }
+}
+impl Output {
+    fn append(&mut self, bytes: &[u8]) -> Result<()> {
+        let r = self.write_all(bytes);
+        if self.denied {
+            return Err(Error::TempLimit);
+        }
+        Ok(r?)
+    }
+    fn directory(&mut self, pages: &[Page]) -> Result<()> {
+        let result = (|| -> Result<()> {
+            let mut writer = BufWriter::with_capacity(TARGET, &mut *self);
+            serde_json::to_writer(&mut writer, pages)?;
+            writer.flush()?;
+            Ok(())
+        })();
+        if self.denied {
+            return Err(Error::TempLimit);
+        }
+        result
     }
 }
 
@@ -99,9 +125,10 @@ pub(super) fn write(
         None => (tempfile::tempfile()?, None),
     };
     let mut out = Output {
+        denied: false,
         file,
         hash: pending.as_ref().map(|_| Sha256::new()),
-        usage: pool.index_scratch(0),
+        usage: pool.index_scratch(0)?,
     };
     let target = if last_run { TARGET } else { TARGET / 2 };
     // Initial batches arrive in descending order. Preserve ascending keys
@@ -142,17 +169,9 @@ pub(super) fn write(
             continue;
         }
         let length = raw.len() as u32;
-        pages.push(Page {
-            file: String::new(),
-            offset: out.usage.bytes,
-            length,
-            count,
-            last: key,
-            crc: crc32fast::hash(&raw),
-        });
         logical += length as u64;
         // Bound codec workspace and never store a block larger than its input.
-        let mut bytes = raw.as_slice();
+        let mut compressed = 0;
         if skip_codec > 0 {
             skip_codec -= 1;
         } else if raw.len() <= 2 * TARGET {
@@ -163,10 +182,28 @@ pub(super) fn write(
             if n * 20 >= raw.len() * 19 {
                 skip_codec = 15;
             } else {
-                bytes = &packed[..n];
+                compressed = n;
             }
         }
-        out.write_all(bytes)?;
+        let dictionary =
+            compressed == 0 && raw.len() <= 2 * TARGET && alphabet::pack(&raw, &mut packed);
+        pages.push(Page {
+            charge: Page::reserve(pool, &key)?,
+            packed: dictionary,
+            file: String::new(),
+            offset: out.usage.bytes,
+            length,
+            count,
+            last: key,
+            crc: crc32fast::hash(&raw),
+        });
+        if dictionary {
+            out.append(&packed)?;
+        } else if compressed != 0 {
+            out.append(&packed[..compressed])?;
+        } else {
+            out.append(&raw)?;
+        }
         raw.clear();
         count = 0;
     }
@@ -175,13 +212,14 @@ pub(super) fn write(
     }
     let end = out.usage.bytes;
     let hint = if let Some(path) = &pending {
-        let mut writer = BufWriter::with_capacity(TARGET, &mut out);
-        serde_json::to_writer(&mut writer, &pages)?;
-        writer.flush()?;
-        drop(writer);
+        out.directory(&pages)?;
         let size = out.usage.bytes - end;
-        out.write_all(&size.to_le_bytes())?;
-        out.write_all(MAGIC)?;
+        out.append(&size.to_le_bytes())?;
+        out.append(if pages.iter().any(|p| p.packed) {
+            DICTIONARY
+        } else {
+            MAGIC
+        })?;
         if size <= MAX_DIRECTORY {
             Some(Hint {
                 file: path
@@ -286,15 +324,25 @@ fn reopen(dir: &Path, hint: Hint, pool: &Arc<Pool>, seq: u64) -> Result<Rows> {
     file.read_exact(&mut size)?;
     file.read_exact(&mut format)?;
     let size = u64::from_le_bytes(size);
-    if &format != MAGIC || size > MAX_DIRECTORY || size >= hint.bytes - 12 {
+    if (&format != MAGIC && &format != DICTIONARY)
+        || size > MAX_DIRECTORY
+        || size >= hint.bytes - 12
+    {
         fail!("invalid run footer")
     }
     let end = hint.bytes - 12 - size;
     file.seek(SeekFrom::Start(end))?;
-    let pages = serde_json::from_reader(BufReader::new((&mut file).take(size)))?;
+    let pages: Vec<Page> = decode_directory(pool, || {
+        Ok(serde_json::from_reader(BufReader::new(
+            (&mut file).take(size),
+        ))?)
+    })?;
+    if pages.iter().any(|p| p.packed) != (&format == DICTIONARY) {
+        fail!("wrong index codec")
+    }
     let segment = Segment::open(file, pool.clone(), seq, String::new(), end)?;
     let run = Run {
-        usage: pool.index_scratch(hint.bytes),
+        usage: pool.index_scratch(hint.bytes)?,
         backwards: false,
         hint: Some(hint),
         pending: Mutex::new(None),
@@ -379,7 +427,11 @@ impl State {
                 if info["table"] == *t
                     && info["columns"] == *c
                     && let Ok(hint) = serde_json::from_value(info["run"].clone())
-                    && let Ok(idx) = reopen(dir, hint, &self.pool, seq)
+                    && let Some(idx) = match reopen(dir, hint, &self.pool, seq) {
+                        Ok(idx) => Some(idx),
+                        Err(e @ (Error::TempLimit | Error::MetadataLimit)) => return Err(e),
+                        Err(_) => None,
+                    }
                     && info["entries"] == idx.len()
                     && idx.len() <= self.get(t)?.rows.len()
                 {

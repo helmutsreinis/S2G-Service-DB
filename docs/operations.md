@@ -89,12 +89,22 @@ Retention removes records from the current view. Existing snapshots, older check
 
 ### Row memory and temporary space
 
-Set these optional process variables before starting the server or an offline command. Use nonnegative integer byte counts. Defaults apply independently per database handle.
+Set these optional process variables before starting the server or an offline command. Use nonnegative integer byte counts. Limits are shared by all sessions of the same open database.
 
 | Setting | Default | Scope | Effect of zero |
 | --- | ---: | --- | --- |
 | `PULSE_CACHE_BYTES` | 8388608 | Immutable row and index pages and offset arrays cached for point reads and equality probes | Bypass cache admission |
 | `PULSE_DIRTY_BYTES` | 33554432 | Encoded size of recent row versions held in memory across tables and snapshots | Spill every new body |
+| `PULSE_TEMP_BYTES` | Unlimited | Combined live row spills, intermediate index files and final runs, including recovered caches | Refuse scratch growth and nonempty run reuse |
+| `PULSE_METADATA_BYTES` | Unlimited | Accounted row and index overlay versions, tombstones and sparse page directories | Refuse new keys and directory entries |
+
+Set byte counts as unsigned decimal integers before opening a store. These limits are per open database, shared by its sessions and independent across stores. They are not persisted. An invalid value fails startup. Embedded Rust callers can supply `StorageLimits { temp_bytes: Some(8 << 20), metadata_bytes: Some(2 << 20) }` after `PageOptions` in `Database::create_with_limits`, `open_with_limits` or `inspect_with_limits`. Use `None` for no ceiling. See [a working example](../examples/storage_limits.rs).
+
+**Writes → Storage limits** and `write_stats.pages` show `temp` and `metadata`. Each reports `limit_bytes` (null if unlimited), `used_bytes`, `peak_bytes` and `rejected` since open. A rejected reservation returns `TEMP_LIMIT` or `METADATA_LIMIT` on the native protocol. No mutation is published for a failed statement. Recheck transaction state before retrying. These errors during recovery stop the open. Increase the budget and reopen the same directory. Allow space for log replay and an index rebuild if a cache is lost.
+
+Temporary accounting uses file lengths. Row spill chunks can retain discarded versions until their last reader exits. Failed writes can conservatively keep a reservation until close. The budget excludes orphan files, filesystem overhead, WAL, durable payloads, checkpoints including staging files, and backup destinations. Check both volumes for free space.
+
+Metadata accounting charges a retained key and version header per overlay entry and a high key, directory header and generation allowance per page. Shared versions keep their charge until their last reference is gone. Checkpoint construction needs space for both directories at once. Allow headroom before importing and checkpointing. Catalog decoding, sort buffers, tree nodes, allocator overhead, cached rows, events, pending work, requests and results have separate costs. Monitor RSS as well. If a checkpoint exceeds the limit, release old transactions or reopen with more headroom.
 
 Embedded Rust callers can pass `PageOptions { cache_bytes, dirty_bytes }` to `Database::create_with_pages`, `open_with_pages` or `inspect_with_pages`. These settings do not change WAL sync or the on-disk format. To exercise a small budget, run the [embedded example](../examples/paged.rs) using the [Linux limit command](../benchmarks/paging.md).
 
@@ -178,9 +188,19 @@ The worker expects 2xx. Transport errors, 408, 429 and 5xx retry after 5, 30, 12
 
 ## Checkpoint while serving
 
-Sign in with a human administrator account outside an explicit transaction. Use **Writes → Create checkpoint** or send `{"op":"checkpoint"}` in the CLI. The response gives the snapshot sequence. Repeating at the same sequence reuses the active generation. Another checkpoint in progress returns a busy error. Earlier generation files remain on disk. Check free space first. **Never delete or copy individual generations.** An incremental checkpoint can depend on several earlier segments. Use backup or compact for a self-contained copy.
+Sign in with a human administrator account outside an explicit transaction. Use **Writes → Create checkpoint** or send `{"op":"checkpoint"}` in the CLI. The response gives the snapshot sequence. Repeating at the same sequence reuses the active generation. Another checkpoint or cleanup in progress returns a busy error. Earlier generation files remain on disk until explicit reclamation. Check free space first. **Never delete or copy individual generations.** An incremental checkpoint can depend on several earlier segments. Use backup or compact for a self-contained copy.
 
 Foreground writes can commit while the snapshot is serialized. They are copied into the new generation before publication. The last tail sync and manifest switch still hold the writer lock. Use `{"op":"write_stats"}` to see the last successful rotation since open. The checkpoint fields include snapshot and publication sequences, elapsed and cumulative writer-lock nanoseconds, segment bytes, total duplicated log bytes and bytes copied under the final lock. Before the first rotation these fields are zero. Within `checkpoint.pages`, `written_pages` counts newly emitted pages and `index_bytes` counts their index data. The `reused_pages`, `reused_bytes` and `source_files` fields measure direct references to prior files. A depth of zero indicates a full generation. At depth seven the following rotation consolidates everything, so reserve space and time for a full copy. Every generation writes the entire directory and catalog. See the [incremental results](../benchmarks/indexes.md).
+
+### Online checkpoint cleanup
+
+1. Keep a verified independent backup. Run `{"op":"reclaim"}` in the native client or choose **Writes → Preview reclamation**. Inspection allows preview only. Both operations require a human administrator outside a transaction.
+2. Review `retiring`, `eligible_files` and `eligible_bytes`. The two latest published checkpoints stay active. `dependency_bytes` covers older generations those checkpoints still use. `pinned_bytes` covers other files held by live views. A pass can retire manifests and free zero bytes.
+3. Use `{"op":"reclaim","apply":true}` or the explicit delete button to run a fresh check and remove eligible files. The preview does not lock the selection. Check `removed_bytes`, then repeat the preview if `more` is true or after readers close. Up to 64 additional active manifests retire per pass. Cleanup can also finish previous retirements.
+
+Ordinary reads and writes can continue. Checkpoint rotation and a second cleanup are excluded during verification and deletion. Full segment hashes and WAL checks can cause substantial I/O. Both retained roots must be PC04 when there are two or more checkpoints. Older stores may need two new checkpoints at distinct sequences. A failed or interrupted pass can leave retired markers for a later pass. Investigate checksum errors and verify a backup before retrying. There is no automatic fallback to an earlier log.
+
+The initial `pulse.wal`, external payloads and stray files without a valid retirement manifest stay in place. Use offline compaction to discard historical payloads in a new directory. Cleanup provides no secure erasure or power-loss guarantee. See [the recovery rules](architecture.md#online-reclamation).
 
 ### Inspect snapshot memory
 

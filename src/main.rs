@@ -17,15 +17,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(v) = env::var_os("PULSE_DIRTY_BYTES") {
         pages.dirty_bytes = v.to_string_lossy().parse()?;
     }
+    let quota = |name: &str| {
+        env::var_os(name)
+            .map(|s| s.to_string_lossy().parse::<u64>())
+            .transpose()
+    };
+    let limits = pulsedb::StorageLimits {
+        temp_bytes: quota("PULSE_TEMP_BYTES")?,
+        metadata_bytes: quota("PULSE_METADATA_BYTES")?,
+    };
     if command == "init" {
-        Database::create_with_pages(&dir, &password()?, pages)?;
+        Database::create_with_limits(&dir, &password()?, pages, limits)?;
         println!("Initialized");
         return Ok(());
     }
     let db = if matches!(command.as_str(), "check" | "backup" | "restore" | "compact") {
-        Database::inspect_with_pages(&dir, pages)?
+        Database::inspect_with_limits(&dir, pages, limits)?
     } else {
-        Database::open_with_pages(&dir, pages)?
+        Database::open_with_limits(&dir, pages, limits)?
     };
     match command.as_str() {
         "seed" => {

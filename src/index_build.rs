@@ -1,11 +1,68 @@
 //! Build a secondary index from an existing snapshot. Keep small indexes
 //! in the overlay. Sort larger inputs in bounded batches and merge private
-//! runs. The WAL may identify an optional PR01 cache. A checkpoint never
+//! runs. The WAL may identify an optional PR01 or PR02 cache. A checkpoint never
 //! references these files.
 use super::*;
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use std::{cmp::Reverse, collections::BinaryHeap};
 
+// Project a single field while scanning immutable rows. Keep the ordinary
+// JSON value encoding, including null, escapes and exact numeric tokens.
+struct Column<'a>(&'a str);
+impl<'de> DeserializeSeed<'de> for Column<'_> {
+    type Value = bool;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<bool, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+impl Visitor<'_> for Column<'_> {
+    type Value = bool;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("column name")
+    }
+    fn visit_str<E: serde::de::Error>(self, s: &str) -> std::result::Result<bool, E> {
+        Ok(self.0 == s)
+    }
+}
+struct Projection<'a>(&'a str);
+impl<'de> Visitor<'de> for Projection<'_> {
+    type Value = Option<String>;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("record")
+    }
+    fn visit_map<A: MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<Self::Value, A::Error> {
+        let mut key = None;
+        while let Some(selected) = map.next_key_seed(Column(self.0))? {
+            if selected {
+                key = Some(map.next_value::<serde_json::Value>()?.to_string());
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(key)
+    }
+}
+fn projected(bytes: &[u8], column: &str) -> Result<Option<String>> {
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    let result = (&mut decoder).deserialize_map(Projection(column))?;
+    decoder.end()?;
+    Ok(result)
+}
+
 const MAX_KEYS: usize = 32768;
+#[test]
+fn projected_keys_match_full_json() -> Result<()> {
+    let bytes = r#"{"x":"\u03c0雪\"\n","y":null,"n":0.00120,"a":[1,{"object":true}],"wide":123456789012345678901234567890}"#.as_bytes();
+    let row: Record = serde_json::from_slice(bytes)?;
+    for name in ["x", "y", "n", "a", "missing", "wide"] {
+        assert_eq!(projected(bytes, name)?, crate::model::index_key(&row, name));
+    }
+    assert!(projected(br#"{"x":0} junk"#, "x").is_err());
+    Ok(())
+}
 const KEY_BYTES: usize = (2 << 20) - MAX_KEYS * size_of::<(u32, u32)>();
 const FAN_IN: usize = 32;
 
@@ -68,18 +125,18 @@ impl Batch {
 }
 
 impl Rows {
-    pub fn build_index(
-        &self,
-        seq: u64,
-        pool: &Arc<Pool>,
-        value: impl Fn(&Record) -> Option<String>,
-    ) -> Result<Rows> {
+    pub fn build_index(&self, seq: u64, pool: &Arc<Pool>, columns: &str) -> Result<Rows> {
         let mut permit = pool.sorter()?;
         let batch = &mut permit.batch;
         let mut levels: Vec<Vec<Rows>> = Vec::new();
-        for row in self.iter() {
-            let (pk, _, record) = row?;
-            let Some(v) = value(&record) else { continue };
+        let single = !columns.contains(',');
+        for row in self.entries() {
+            let (pk, _, row) = row?;
+            let value = match row {
+                RowRef::Disk(block, i) if single => projected(block.frame(i).2, columns)?,
+                other => crate::model::index_key(other.read()?.as_ref(), columns),
+            };
+            let Some(v) = value else { continue };
             let size = v.len() + 1 + pk.len();
             if size > MAX_INDEX {
                 fail!("index key too large")
@@ -110,7 +167,7 @@ impl Rows {
                     let (v, pk) = batch.data[a as usize..b as usize]
                         .split_once('\0')
                         .ok_or_else(|| invalid("invalid membership"))?;
-                    result.member(v, pk, true, seq)?;
+                    result.member(v, pk, true, seq, pool)?;
                 }
                 return Ok(result);
             }

@@ -67,7 +67,11 @@ impl Binder<'_> {
                 .get(&page.file)
                 .ok_or_else(|| invalid("unknown page source"))?;
             let min = if index { 7 } else { (HEADER + 3) as u32 };
-            if page.length as usize > MAX_INDEX + TARGET + HEADER
+            if page.charge.is_none() {
+                page.charge = Page::reserve(&source.pool, &page.last)?;
+            }
+            if page.packed
+                || page.length as usize > MAX_INDEX + TARGET + HEADER
                 || page.count == 0
                 || page.count > page.length / min
                 || page.last.is_empty()
@@ -109,6 +113,7 @@ pub(crate) fn attach(
     legacy: bool,
 ) -> Result<()> {
     let end = files[current].end;
+    s.pool.track(&files)?;
     let mut binder = Binder {
         files: Arc::new(files),
         current,
@@ -127,7 +132,7 @@ pub(crate) fn attach(
             false,
         )?;
         if legacy {
-            table.import_indexes(s.seq)?;
+            table.import_indexes(s.seq, &s.pool)?;
         } else {
             if table.legacy_idx.is_some() {
                 fail!("unexpected inline indexes")
@@ -178,6 +183,7 @@ pub(crate) struct Plan {
 }
 
 struct Builder<'a, W> {
+    pool: &'a Pool,
     plan: Plan,
     out: &'a mut W,
     buf: Vec<u8>,
@@ -211,6 +217,8 @@ impl<W: Write> Builder<'_, W> {
         }
         let length = u32::try_from(self.buf.len()).map_err(|_| invalid("page too large"))?;
         pages.push(Page {
+            charge: Page::reserve(self.pool, &last)?,
+            packed: false,
             file: String::new(),
             offset: self.plan.offset,
             length,
@@ -295,7 +303,10 @@ impl<W: Write> Builder<'_, W> {
                     self.write_range(&mut pages, rows.range(low, high, i..i + 1, true), index)?;
                 } else {
                     self.reuse(base, page);
-                    pages.push(page.clone());
+                    pages.push(Page {
+                        charge: Page::reserve(self.pool, &page.last)?,
+                        ..page.clone()
+                    });
                 }
                 low = Excluded(page.last.clone());
             }
@@ -312,6 +323,7 @@ impl<W: Write> Builder<'_, W> {
 
 pub(crate) fn write_pages(s: &State, out: &mut impl Write, incremental: bool) -> Result<Plan> {
     let mut w = Builder {
+        pool: &s.pool,
         plan: Plan::default(),
         out,
         index_target: 16 << 10,

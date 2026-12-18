@@ -4,11 +4,17 @@ PulseDB is a single-node Rust database prototype for relational records and JSON
 
 **Use synthetic data on an isolated development machine.** The console and MCP HTTP transport use unencrypted loopback HTTP. Files contain plaintext records and password hashes. There is no network deployment profile. The storage format is experimental. See [implementation status](IMPLEMENTATION_STATUS.md) and [operating limits](docs/architecture.md).
 
+### Storage limits and checkpoint cleanup
+
+Set `PULSE_TEMP_BYTES` to cap active row spills and index runs per store. Set `PULSE_METADATA_BYTES` to cap accounted overlay keys and page directories. Both are optional. The **Writes** panel shows live use, peaks and refused allocations. Leave room for the next checkpoint and for readers holding old versions. These controls cover only part of process memory and disk usage.
+
+Administrators can preview [online checkpoint cleanup](docs/operations.md#online-checkpoint-cleanup) in **Writes** or send `{"op":"reclaim"}` in the CLI. Applying cleanup is a separate action. The engine keeps two recovery generations, their dependencies and files pinned by readers. A [reproducible test](examples/storage_limits.rs) runs with a 2 MiB metadata budget and an 8 MiB temporary disk budget.
+
 ### Index creation and recovery
 
 PulseDB admits two active sorts per store. They can reuse memory between waiting requests and release consumed portions of temporary files during a merge. A large committed index keeps its verified final run until the next checkpoint. A missing or damaged run at startup triggers a rebuild from the logged definition. The WAL and checkpoint formats remain unchanged.
 
-On 65,536 repetitive wide keys, median peak temporary space fell from 67.75 to 2.08 MiB and pre-checkpoint reopen time fell from 364 to 47 ms. With less compressible keys, peak temporary space fell 45% and creation took 30% longer. Eight simultaneous requests used 37% less additional resident memory and finished 7% later. See [measurements and reproduction commands](benchmarks/runs.md).
+With 32,768 varied uppercase keys, a page dictionary and single-column scans reduced median build time from 117 to 106 ms and peak temporary space from 9.26 to 7.24 MiB. Eight overlapping requests used 24% less peak temporary space. Sampled resident memory rose slightly. See the [measurements, limitations and commands](benchmarks/limits.md) and the [earlier run format comparison](benchmarks/runs.md).
 
 Keep free space in the store and the OS temporary directory. The [operating guide](docs/operations.md#row-memory-and-temporary-space) explains the counters on **Writes**, the reserved cache names and when to checkpoint.
 

@@ -12,6 +12,7 @@ node_modules/
 *.seg
 pulse-index-*.pidx
 *.active
+gen-*.retired
 *.db/
 .run/
 ui/management/dist/

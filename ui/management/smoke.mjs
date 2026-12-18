@@ -16,7 +16,7 @@ const opt = { env: { ...process.env, PULSE_PASSWORD: pw }, windowsHide: true };
 delete opt.env.PULSE_FIXTURE_ADDR;
 let server, browser;
 try {
-  for (const step of ["init", "seed"]) execFileSync(exe, [step, dir], opt);
+  for (const step of ["init", "seed", "checkpoint"]) execFileSync(exe, [step, dir], opt);
   server = spawn(exe, ["serve", dir], {
     windowsHide: true,
     env: { ...opt.env, PULSE_PASSWORD: "" },
@@ -71,6 +71,17 @@ try {
     await page.getByText(/Merges released/).waitFor();
     await page.getByText(/builds waited for a slot/).waitFor();
     await page.getByText(/pages written,/).waitFor();
+    await page.getByText("Storage limits", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "Preview reclamation" }).click();
+    await page.getByText(/Eligible for cleanup/).waitFor();
+    const apply = page.getByRole("button", { name: /Retire old checkpoints/ });
+    if (width === 390) {
+      await apply.click();
+      await page.getByText(/Removed [\d,]+ bytes/).waitFor();
+      await page.getByRole("button", { name: "Preview reclamation" }).click();
+      await page.getByText(/Eligible for cleanup · 0 bytes/).waitFor();
+    }
+    assert.equal(await apply.count(), 0);
     await page.getByRole("button", { name: "Inspect memory" }).click();
     await page.getByText(/superseded rows/).waitFor();
     await page.getByText("Change events", { exact: true }).waitFor();

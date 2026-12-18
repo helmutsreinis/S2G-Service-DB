@@ -20,9 +20,16 @@ pub(crate) const MAX_ROW: usize = 32 << 20;
 const MAX_INDEX: usize = MAX_ROW + 2048;
 const TARGET: usize = 64 << 10;
 const HEADER: usize = 14;
+#[path = "alphabet.rs"]
+mod alphabet;
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub(crate) struct Page {
+    #[serde(skip)]
+    charge: Option<Arc<crate::budget::Lease>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    packed: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     file: String,
     offset: u64,
@@ -30,6 +37,64 @@ pub(crate) struct Page {
     count: u32,
     last: String,
     crc: u32,
+}
+impl Page {
+    // Include a generation stem even for local pages, so binding a staged
+    // layout never needs more space than writing it reserved.
+    fn reserve(pool: &Pool, last: &str) -> Result<Option<Arc<crate::budget::Lease>>> {
+        Ok(Some(pool.metadata.metadata(Self::cost(last))?))
+    }
+    fn cost(last: &str) -> usize {
+        size_of::<Page>() + 48 + last.len()
+    }
+}
+
+// Serde builds nested maps and vectors before binding a directory. Reserve
+// each entry during synchronous decode so a small quota can stop a large
+// catalog early. Scope the store to this decoder, including on unwind.
+struct DecodeBudget {
+    budget: Arc<crate::budget::Budget>,
+    denied: bool,
+}
+thread_local! {
+    static DECODER: std::cell::RefCell<Option<DecodeBudget>> = const { std::cell::RefCell::new(None) };
+}
+pub(crate) fn decode_directory<T>(pool: &Pool, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    struct Restore(Option<DecodeBudget>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DECODER.replace(self.0.take());
+        }
+    }
+    let _guard = Restore(DECODER.replace(Some(DecodeBudget {
+        budget: pool.metadata.clone(),
+        denied: false,
+    })));
+    let result = f();
+    if DECODER.with_borrow(|slot| slot.as_ref().is_some_and(|d| d.denied)) {
+        return Err(Error::MetadataLimit);
+    }
+    result
+}
+impl Serialize for Page {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        Page::serialize(self, s)
+    }
+}
+impl<'de> Deserialize<'de> for Page {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let mut page = Page::deserialize(d)?;
+        DECODER.with_borrow_mut(|slot| {
+            let scope = slot
+                .as_mut()
+                .ok_or_else(|| serde::de::Error::custom("unscoped page directory"))?;
+            page.charge = Some(scope.budget.metadata(Page::cost(&page.last)).map_err(|e| {
+                scope.denied = true;
+                serde::de::Error::custom(e)
+            })?);
+            Ok(page)
+        })
+    }
 }
 pub(crate) type Directory = BTreeMap<String, Vec<Page>>;
 pub(crate) struct Segment {
@@ -171,7 +236,13 @@ impl Base {
             file.seek(SeekFrom::Start(page.offset))?;
             file.read_exact(&mut data)?;
             drop(file);
-            if stored < page.length as usize {
+            if page.packed {
+                let mut raw = vec![0; page.length as usize];
+                if !alphabet::unpack(&data, &mut raw) {
+                    fail!("invalid dictionary page")
+                }
+                data = raw;
+            } else if stored < page.length as usize {
                 let mut raw = vec![0; page.length as usize];
                 if lz4_flex::block::decompress_into(&data, &mut raw).ok() != Some(raw.len()) {
                     fail!("invalid compressed index page")
@@ -207,6 +278,7 @@ enum Payload {
 }
 #[derive(Clone)]
 struct Version {
+    _charge: Arc<crate::budget::Lease>,
     seq: u64,
     body: Option<Payload>,
 }
@@ -310,11 +382,15 @@ impl Rows {
         seq: u64,
         pool: &Arc<Pool>,
     ) -> Result<()> {
+        let _charge = pool
+            .metadata
+            .metadata(size_of::<(String, Version)>() + key.len())?;
         let body = new.map(|r| pool.store(r)).transpose()?.map(Payload::Record);
         self.len = self.len - usize::from(old) + usize::from(body.is_some());
         // Retain every deletion through the next switch, even for an insert
         // made after the last checkpoint. A checkpoint may include the insert.
-        self.delta.insert(key.into(), Version { seq, body });
+        self.delta
+            .insert(key.into(), Version { seq, body, _charge });
         Ok(())
     }
     pub fn iter(&self) -> impl Iterator<Item = Result<Item>> + '_ {
@@ -325,11 +401,21 @@ impl Rows {
     }
     // Serialized JSON cannot contain an unescaped NUL. Each pair sorts by
     // value, then by the original primary key, including string quotes.
-    pub fn member(&mut self, value: &str, pk: &str, add: bool, seq: u64) -> Result<()> {
+    pub fn member(
+        &mut self,
+        value: &str,
+        pk: &str,
+        add: bool,
+        seq: u64,
+        pool: &Pool,
+    ) -> Result<()> {
         let key = format!("{value}\0{pk}");
         if key.len() > MAX_INDEX {
             fail!("index key too large")
         }
+        let _charge = pool
+            .metadata
+            .metadata(size_of::<(String, Version)>() + key.len())?;
         if add {
             self.len += 1;
         } else {
@@ -339,7 +425,7 @@ impl Rows {
                 .ok_or_else(|| invalid("missing membership"))?;
         }
         let body = add.then_some(Payload::Member);
-        self.delta.insert(key, Version { seq, body });
+        self.delta.insert(key, Version { seq, body, _charge });
         Ok(())
     }
     pub fn members(&self, value: String) -> impl Iterator<Item = Result<String>> + '_ {
@@ -509,7 +595,7 @@ mod tests {
         };
         let mut table = Table::new(Schema::default());
         let mut idx = Rows::default();
-        idx.member("1", "7", true, 1)?;
+        idx.member("1", "7", true, 1, &state.pool)?;
         table.idx.insert("x".into(), idx);
         state.tables.insert("d.t".into(), Arc::new(table));
         let mut data = Vec::new();

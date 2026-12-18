@@ -85,7 +85,7 @@ pub fn response(r: Result<V>) -> V {
     match r {
         Ok(v) => json!({"ok":v}),
         Err(e) => {
-            json!({"error":match e{Error::Denied=>"DENIED",Error::Unknown=>"UNKNOWN",Error::Conflict=>"CONFLICT",Error::CursorExpired=>"CURSOR_EXPIRED",Error::ReceiptExpired=>"RECEIPT_EXPIRED",_=>"INVALID"},"message":match e{Error::Io(_)|Error::Json(_)=>"invalid input or storage failure".to_string(),_=>e.to_string()}})
+            json!({"error":match e{Error::TempLimit=>"TEMP_LIMIT",Error::MetadataLimit=>"METADATA_LIMIT",Error::Denied=>"DENIED",Error::Unknown=>"UNKNOWN",Error::Conflict=>"CONFLICT",Error::CursorExpired=>"CURSOR_EXPIRED",Error::ReceiptExpired=>"RECEIPT_EXPIRED",_=>"INVALID"},"message":match e{Error::Io(_)|Error::Json(_)=>"invalid input or storage failure".to_string(),_=>e.to_string()}})
         }
     }
 }
@@ -201,6 +201,8 @@ impl Client {
         self.uncertain = false;
         match r["error"].as_str() {
             None => Ok(r["ok"].clone()),
+            Some("TEMP_LIMIT") => Err(Error::TempLimit),
+            Some("METADATA_LIMIT") => Err(Error::MetadataLimit),
             Some("DENIED") => Err(Error::Denied),
             Some("CONFLICT") => Err(Error::Conflict),
             Some("RECEIPT_EXPIRED") => Err(Error::ReceiptExpired),

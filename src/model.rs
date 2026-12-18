@@ -58,7 +58,7 @@ pub fn key(v: &V) -> Result<String> {
     Ok(v.to_string())
 }
 // Use a JSON tuple for composite keys to keep column boundaries unambiguous.
-fn index_key(r: &Record, columns: &str) -> Option<String> {
+pub(crate) fn index_key(r: &Record, columns: &str) -> Option<String> {
     if !columns.contains(',') {
         return r.get(columns).map(V::to_string);
     }
@@ -232,7 +232,7 @@ impl Table {
         }
         t
     }
-    pub fn import_indexes(&mut self, seq: u64) -> Result<()> {
+    pub fn import_indexes(&mut self, seq: u64, pool: &crate::pool::Pool) -> Result<()> {
         for (columns, buckets) in self
             .legacy_idx
             .take()
@@ -244,7 +244,7 @@ impl Table {
                     fail!("empty index bucket")
                 }
                 for k in keys {
-                    idx.member(&value, &k, true, seq)?;
+                    idx.member(&value, &k, true, seq, pool)?;
                 }
             }
             self.idx.insert(columns, idx);
@@ -288,7 +288,7 @@ impl Table {
         }
         let idx = match prepared {
             Some(idx) => idx,
-            None => self.rows.build_index(seq, pool, |row| index_key(row, c))?,
+            None => self.rows.build_index(seq, pool, c)?,
         };
         self.idx.insert(c.into(), idx);
         Ok(())
@@ -315,10 +315,10 @@ impl Table {
             let next = new.as_ref().and_then(|r| index_key(r, c));
             if previous != next {
                 if let Some(v) = previous {
-                    i.member(&v, k, false, seq)?;
+                    i.member(&v, k, false, seq, pool)?;
                 }
                 if let Some(v) = next {
-                    i.member(&v, k, true, seq)?;
+                    i.member(&v, k, true, seq, pool)?;
                 }
             }
         }

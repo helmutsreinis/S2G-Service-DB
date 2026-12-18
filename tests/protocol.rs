@@ -458,6 +458,63 @@ async fn retry_survives_restart() -> R<()> {
     Ok(())
 }
 #[tokio::test]
+async fn wire_storage_limits_and_cleanup_rights() -> R<()> {
+    provider();
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("store");
+    let db = Database::create(&dir, PW)?;
+    let mut s = db.login("admin", PW)?;
+    s.sql("create database d", V::Null)?;
+    s.sql("create table d.t (id int primary key)", V::Null)?;
+    s.run(json!({"op":"user","user":"reader","password":PW}))?;
+    drop((s, db));
+    for (variable, key) in [
+        ("PULSE_TEMP_BYTES", "temp"),
+        ("PULSE_METADATA_BYTES", "metadata"),
+    ] {
+        let mut child = server()
+            .arg("serve")
+            .arg(&dir)
+            .env(variable, "0")
+            .env("PULSE_DIRTY_BYTES", "0")
+            .kill_on_drop(true)
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let line = timeout(
+            Duration::from_secs(30),
+            BufReader::new(child.stdout.take().unwrap())
+                .lines()
+                .next_line(),
+        )
+        .await??
+        .ok_or("no readiness")?;
+        let ready: V = serde_json::from_str(&line)?;
+        let addr = ready["native"].as_str().unwrap().parse()?;
+        let cert = std::fs::read(dir.join("server.der"))?;
+        let mut admin = Client::connect(addr, cert.clone(), "admin", PW).await?;
+        let mut reader = Client::connect(addr, cert, "reader", PW).await?;
+        assert!(matches!(
+            reader.run(json!({"op":"reclaim","apply":true})).await,
+            Err(pulsedb::Error::Denied)
+        ));
+        assert_eq!(admin.run(json!({"op":"reclaim"})).await?["applied"], false);
+        let result = admin
+            .run(json!({"op":"insert","table":"d.t","row":{"id":1}}))
+            .await;
+        assert!(matches!(
+            (key, result),
+            ("temp", Err(pulsedb::Error::TempLimit))
+                | ("metadata", Err(pulsedb::Error::MetadataLimit))
+        ));
+        let stats = admin.run(json!({"op":"write_stats"})).await?;
+        assert_eq!(stats["pages"][key]["limit_bytes"], 0);
+        assert_eq!(stats["pages"][key]["rejected"], 1);
+        child.kill().await?;
+    }
+    assert_eq!(Database::open(dir)?.stats()?["rows"], 0);
+    Ok(())
+}
+#[tokio::test]
 async fn wire_reports_writes_and_expired_consumers() -> R<()> {
     provider();
     let tmp = tempfile::tempdir()?;

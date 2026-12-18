@@ -98,11 +98,19 @@ impl Database {
         password: &str,
         options: PageOptions,
     ) -> Result<Self> {
+        Self::create_with_limits(path, password, options, Default::default())
+    }
+    pub fn create_with_limits(
+        path: impl AsRef<Path>,
+        password: &str,
+        options: PageOptions,
+        limits: crate::StorageLimits,
+    ) -> Result<Self> {
         let admin = User::new(password, true, false)?;
         let mut log = Log::open(path.as_ref(), true)?;
         let changes = vec![Change::Account("admin".into(), admin)];
         let mut s = State {
-            pool: Pool::new(options),
+            pool: Pool::limited(options, limits),
             ..Default::default()
         };
         s.change(&changes[0])?;
@@ -113,17 +121,36 @@ impl Database {
         Self::open_with_pages(path, PageOptions::default())
     }
     pub fn open_with_pages(path: impl AsRef<Path>, options: PageOptions) -> Result<Self> {
-        Self::open_inner(path.as_ref(), false, options)
+        Self::open_with_limits(path, options, Default::default())
+    }
+    pub fn open_with_limits(
+        path: impl AsRef<Path>,
+        options: PageOptions,
+        limits: crate::StorageLimits,
+    ) -> Result<Self> {
+        Self::open_inner(path.as_ref(), false, options, limits)
     }
     pub fn inspect(path: impl AsRef<Path>) -> Result<Self> {
         Self::inspect_with_pages(path, PageOptions::default())
     }
     pub fn inspect_with_pages(path: impl AsRef<Path>, options: PageOptions) -> Result<Self> {
-        Self::open_inner(path.as_ref(), true, options)
+        Self::inspect_with_limits(path, options, Default::default())
     }
-    fn open_inner(path: &Path, readonly: bool, options: PageOptions) -> Result<Self> {
+    pub fn inspect_with_limits(
+        path: impl AsRef<Path>,
+        options: PageOptions,
+        limits: crate::StorageLimits,
+    ) -> Result<Self> {
+        Self::open_inner(path.as_ref(), true, options, limits)
+    }
+    fn open_inner(
+        path: &Path,
+        readonly: bool,
+        options: PageOptions,
+        limits: crate::StorageLimits,
+    ) -> Result<Self> {
         let mut log = Log::access(path, false, readonly)?;
-        let mut s = log.load_checkpoint(Pool::new(options))?;
+        let mut s = log.load_checkpoint(Pool::limited(options, limits))?;
         log.replay(|c: Vec<Change>, seq| s.replay_frame(&c, path, seq))?;
         if !s.users.contains_key("admin") {
             fail!("bootstrap missing")
@@ -512,6 +539,36 @@ impl Session {
     pub fn checkpoint(&self) -> Result<u64> {
         self.checkpoint_inner(|| Ok(()), || Ok(()))
     }
+    /// Inspect or retire superseded checkpoints while reads and writes continue.
+    pub fn reclaim(&self, apply: bool) -> Result<V> {
+        let state = self.authorized_admin()?;
+        let inner = &self.db.0;
+        if apply && inner.readonly {
+            fail!("read-only inspection")
+        }
+        let _guard = inner
+            .checkpoint
+            .try_lock()
+            .map_err(|_| invalid("checkpoint busy"))?;
+        let plan = {
+            let log = inner.log.lock().map_err(|_| Error::Unknown)?;
+            Reclaim::capture(&log)?
+        };
+        let pinned = state.pool.pinned()?;
+        plan.run(
+            &inner.dir,
+            &pinned,
+            apply,
+            || {
+                self.authorized_admin()?;
+                if inner.log.lock().map_err(|_| Error::Unknown)?.poisoned {
+                    return Err(Error::Unknown);
+                }
+                Ok(())
+            },
+            || Ok(()),
+        )
+    }
     fn checkpoint_inner(
         &self,
         after_cut: impl FnOnce() -> Result<()>,
@@ -787,6 +844,7 @@ impl Session {
                     | "get"
                     | "list"
                     | "describe"
+                    | "reclaim"
                     | "explain"
                     | "tree"
                     | "stats"
@@ -880,6 +938,12 @@ impl Session {
                 self.db.0.snapshots.inspect(&current)
             }
             "checkpoint" => Ok(json!({"seq": self.checkpoint()?})),
+            "reclaim" => self.reclaim(match q.get("apply") {
+                None => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| invalid("apply must be boolean"))?,
+            }),
             "write_stats" if u.admin && !self.agent => self.db.write_stats(),
             _ => {
                 let open = self.tx.is_some();
