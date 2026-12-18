@@ -1,6 +1,6 @@
 # Measurements
 
-See [disk indexes, history limits and incremental checkpoints](indexes.md) for the latest trials, [paged recovery and memory limits](paging.md) for PC03, [concurrent checkpoints](checkpoints.md) for log rotation and [durable write experiments](writes.md) for commit timings, grouping and benchmark arguments. The measurements below describe the first release.
+See [lookup latency, cache use, index builds and joins](lookups.md) for the latest trials, [disk indexes, history limits and incremental checkpoints](indexes.md) for the initial PC04 comparison, [paged recovery and memory limits](paging.md) for PC03, [concurrent checkpoints](checkpoints.md) for log rotation and [durable write experiments](writes.md) for commit timings, grouping and benchmark arguments. The measurements below describe the first release.
 
 These are short synthetic smoke runs, not capacity estimates. The development host ran Windows x64 build 26300 on an AMD Ryzen 5 3600 with six cores, twelve hardware threads and about 32 GiB of RAM. Both client and server used the same host. Rust 1.100.1, optimized release binaries, temporary local files, sync before reply and loopback TLS were used. The Ubuntu 24.04 WSL run shares this hardware. Disk caches were not flushed between tests.
 

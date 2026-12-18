@@ -1,17 +1,17 @@
 # Native release verification
 
-Tested 18–19 December 2026. All tests use synthetic stores. Eleven additional tests cover index encoding, PC03 migration, incremental checkpoints, corruption detection and history limits. Counts describe distinct passing tests on each platform, including the mixed-change test added in a follow-up run of the incremental suite in both configurations. The embedded run exercises the shared tests again without the five network cases or the standalone load driver's scheduling test.
+Tested 19 December 2026 with synthetic stores. Five additional checks exercise index-only queries, active and idle cache entries, indexed joins, temporary runs and corrupt scratch data. Counts describe distinct passing tests on each platform. The embedded run exercises shared tests again without the five protocol cases or the standalone load driver's scheduling test.
 
 | Check | Windows x64 | Ubuntu 24.04 x86-64 on WSL |
 | --- | --- | --- |
 | Rust 1.100.1, formatting and Clippy with warnings denied | Passed | Passed |
 | TypeScript check and production bundle with locked dependencies | Node 22.15.1, npm 11 | Node 22.22.2, npm 10 |
 | Native server, CLI and benchmark executable | Passed | Passed |
-| Console build suite and separate packaged protocol checks | 53 passed, 0 failed | 53 passed, 0 failed |
-| Tests with default features disabled | 47 passed, 0 failed | 47 passed, 0 failed |
+| Console build suite and separate packaged protocol checks | 58 passed, 0 failed | 58 passed, 0 failed |
+| Tests with default features disabled | 52 passed, 0 failed | 52 passed, 0 failed |
 | Embedded example with default features disabled | Passed | Passed |
 | Standalone stdio and Streamable HTTP MCP clients | Passed | Passed |
-| Browser sign-in, browse, SQL, write timing, checkpoint creation, page reuse, indexes, retention, snapshot inspection, users, sign-out | Chrome at 1340 and 390 px | Browser unverified |
+| Browser sign-in, browse, SQL, write timing, checkpoint creation, page reuse, cache allocation, temporary index counters, retention, snapshot inspection, users, sign-out | Chrome at 1340 and 390 px | Browser unverified |
 | Offline init, seed, checkpoint, backup, restore, check with empty PATH | Passed | Passed |
 | Opt-in log benchmark, ignored by ordinary test runs | Ran separately | Ran separately |
 
@@ -36,13 +36,19 @@ PULSE_TEST_SERVER="$PWD/target/package/pulsedb" cargo test --locked --workspace 
 
 The native protocol test checks that ordinary users and administrators in explicit transactions cannot trigger a checkpoint. It then uses an administrator to publish a checkpoint, writes another row over TLS, terminates the child and verifies the recovered sequence. The scheduled driver checks the full event count and changed keys after each run. Its unit test covers scheduling arithmetic and percentile ranks.
 
-The Windows migration check used 8252df2 to initialize, seed and checkpoint the 16-row fixture. With both page budgets at zero and PATH empty, the new server checked the store, compacted it to PC04 and checked the result. The prior executable rejected that manifest. The test also initialized a fresh store and verified multiple starts, backup and restore. Keep a backup made by the previous executable before upgrading.
+The Windows compatibility check read a PC04 store created by f12924c, compacted it to a new directory and verified the compacted fixture with both executables. This checks the 16-row seed. Larger and partially rewritten layouts are covered by engine tests. The separate Windows migration check used 8252df2 to initialize, seed and checkpoint the 16-row fixture. With both page budgets at zero and PATH empty, the new server checked the store, compacted it to PC04 and checked the result. The prior executable rejected that manifest. The test also initialized a fresh store and verified multiple starts, backup and restore. Keep a backup made by the previous executable before upgrading.
 
 The packaged protocol regression verifies both the five-table counts and the recovered keys. Customer 1, address 401, orders 11 and 12, items 101–103 and payments 301–302 are gone. Customer 2, order 13, item 104 and shared product 42 remain. The test reads the base64 attachment via MCP before the delete and checks the full set of deletion events after termination. The retry case forces a 503, terminates the child and verifies the repeated request with the original ID, payload and a valid signature.
 
 Two further recovery tests use six writers issuing 144 distinct mutations and duplicate retries, then check every row and the committed event count after restart. Separate file-damage checks reject a corrupt external value and an invalid checkpoint. These are deliberately scoped tests. Real power loss, actual volume exhaustion, hostile inputs, clean-machine installation and sustained resource limits have not been qualified. There is no optional C# project to test. Docker and Compose were unavailable.
 
 The coordinator tests hold the writer lock and queue jobs deterministically. They cover same-group duplicate receipts, uniqueness conflicts, splitting a group at a byte boundary, and withholding a dependent rejection if the sync outcome is unknown. The storage tests inject a partial final frame, simulate a sync failure, interrupt after successful synchronization, and interrupt either side of manifest publication. Fault injection is compiled only for unit tests. The sync simulation skips the flush after writing a complete frame. It cannot predict which bytes would survive a real device failure.
+
+## Indexed reads and builds
+
+The [access tests](../tests/index_access.rs) check a covering composite index with aliases, aggregation, additional predicates, embedded zeros, Unicode keys, old snapshots and row-fetch fallback. The cache pressure test shows that recent index pages survive a burst of row reads and become eligible for eviction once idle. The join test uses more than one million potential pairs with fan-out, nulls and unmatched left rows. It covers both operand orders and a large externalized string.
+
+A separate test builds and rolls back an index on 900 existing rows, commits the definition, mutates records and rebuilds from the WAL. It verifies an older reader can retain its temporary files across checkpoint publication. After that reader closes, temporary index bytes fall to zero. A unit test damages one of eight sorted runs and verifies the merge fails and releases its files. The [constrained Linux trial](../benchmarks/lookups.md#index-larger-than-the-process-limit) exercises multiple merge levels and validates all 270,336 rows.
 
 ## Checkpoint regression coverage
 
@@ -59,7 +65,8 @@ Run the focused checks from the workspace root.
 ```sh
 cargo test --locked --lib engine::faults
 cargo test --locked --test checkpoints
-cargo test --locked --test pages --test incremental --test history
+cargo test --locked --test pages --test incremental --test history --test index_access
+cargo test --locked --lib damaged_scratch
 cargo test --locked --lib storage::checkpoint
 cargo test --locked --no-default-features --lib subprocess_manifest_switch
 ```

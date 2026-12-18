@@ -63,6 +63,9 @@ try {
     await page.getByText(/Page cache uses/).waitFor();
     await page.getByText("Index pages", { exact: true }).waitFor();
     await page.getByText("History retention", { exact: true }).waitFor();
+    await page.getByText("Index cache", { exact: true }).waitFor();
+    await page.getByText("Row misses", { exact: true }).waitFor();
+    await page.getByText(/Temporary indexes use/).waitFor();
     await page.getByText(/pages written,/).waitFor();
     await page.getByRole("button", { name: "Inspect memory" }).click();
     await page.getByText(/superseded rows/).waitFor();

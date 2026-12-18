@@ -144,6 +144,17 @@ function WriteReport({ report, busy, checkpoint, inspect }: {
       <p>Page cache uses {pages.cached_bytes.toLocaleString()} of {pages.options.cache_bytes.toLocaleString()} bytes.
         {" "}Recent rows use {pages.dirty_bytes.toLocaleString()} of {pages.options.dirty_bytes.toLocaleString()} encoded bytes.
         {" "}Temporary files hold {pages.scratch_bytes.toLocaleString()} bytes.</p>
+      <h3>Cache and index builds</h3>
+      <dl>
+        <div><dt>Index cache</dt><dd>{avg(pages.index_cache.cached_bytes, 1024)} KiB</dd></div>
+        <div><dt>Row cache</dt><dd>{avg(pages.row_cache.cached_bytes, 1024)} KiB</dd></div>
+        <div><dt>Index misses</dt><dd>{pages.index_cache.misses.toLocaleString()}</dd></div>
+        <div><dt>Row misses</dt><dd>{pages.row_cache.misses.toLocaleString()}</dd></div>
+      </dl>
+      <p>Index builds have written {pages.index_build.runs.toLocaleString()} sorted runs and
+        {" "}{pages.index_build.merges.toLocaleString()} merges since startup.
+        {" "}Temporary indexes use {pages.index_build.scratch_bytes.toLocaleString()} bytes
+        {" "}with a peak of {pages.index_build.peak_scratch_bytes.toLocaleString()} bytes.</p>
       <h3>History retention</h3>
       <p>Change event limit · {report.history.max_events?.toLocaleString() ?? "Unlimited"}.
         {" "}Receipt limit · {report.history.limits?.max_receipts.toLocaleString() ?? "Unlimited"}.

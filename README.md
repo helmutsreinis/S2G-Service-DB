@@ -4,11 +4,17 @@ PulseDB is a single-node Rust database prototype for relational records and JSON
 
 **Use synthetic data on an isolated development machine.** The console and MCP HTTP transport use unencrypted loopback HTTP. Files contain plaintext records and password hashes. There is no network deployment profile. The storage format is experimental. See [implementation status](IMPLEMENTATION_STATUS.md) and [operating limits](docs/architecture.md).
 
+### Indexed reads and index creation
+
+PulseDB can return fields directly from a secondary index and use a primary or secondary index for equality joins. Use `EXPLAIN SELECT` to see `covering` and `join_access`. In [the indexed-read trials](benchmarks/lookups.md), 4,096 ID lookups took 30 ms at the median, down from 199 ms. Lookups that also fetched a row column took 108 ms, down from 209 ms.
+
+Large `CREATE INDEX` operations sort in batches and merge temporary files. With 65,536 wide keys, resident memory after creation fell from 78.75 to 6.75 MiB. The build took 45% longer. Allow space in the OS temporary directory and checkpoint after creating a large index. The [operating guide](docs/operations.md#row-memory-and-temporary-space) explains cache and scratch counters.
+
 ### Checkpoints and memory
 
-Rows and secondary indexes share a bounded page cache. In the [Linux index experiment](benchmarks/indexes.md), PulseDB built, reopened and verified a 139.7 MiB unique index with a 128 MiB process address-space limit. In a separate workload, checkpoints after 64 adjacent updates wrote 297,420 bytes instead of 40,784,451 bytes at the median. Indexed point queries took longer. The [earlier row experiment](benchmarks/paging.md) used a 1.01 GiB checkpoint.
+Rows and secondary indexes share a bounded page cache. In the [earlier Linux index experiment](benchmarks/indexes.md), PulseDB built, reopened and verified a 139.7 MiB unique index with a 128 MiB process address-space limit. In a separate workload, checkpoints after 64 adjacent updates wrote 297,420 bytes instead of 40,784,451 bytes at the median. These results predate the current lookup optimizations. The [earlier row experiment](benchmarks/paging.md) used a 1.01 GiB checkpoint.
 
-Open **Writes** to create a checkpoint and inspect page reuse, index size in entries, cache use, scratch space, snapshots and history limits. Recent row bodies can spill. The directory, pending keys, initial index construction and retained metadata still require memory. Set [history limits](docs/operations.md#history-limits-and-safe-retries) only after upgrading retry clients. [Operating limits](docs/operations.md#row-memory-and-temporary-space) explain import and temporary storage budgets.
+Open **Writes** to create a checkpoint and inspect page reuse, index size in entries, cache use, scratch space, snapshots and history limits. Recent row bodies can spill. The directory, pending keys, merge buffers and retained metadata still require memory. Set [history limits](docs/operations.md#history-limits-and-safe-retries) only after upgrading retry clients. [Operating limits](docs/operations.md#row-memory-and-temporary-space) explain import and temporary storage budgets.
 
 **Format upgrade** — New checkpoints, backups and compacted copies use PC04. This release reads PC01 through PC03. Older binaries reject PC04. Keep a verified pre-upgrade backup and use a fresh destination for migration. An incremental checkpoint can reference earlier segments. Never remove individual files from a live store.
 

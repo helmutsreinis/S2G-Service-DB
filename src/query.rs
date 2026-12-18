@@ -1,7 +1,74 @@
 use crate::{Result, engine::Txn, fail, model::*};
 use rust_decimal::Decimal;
 use serde_json::{Value as V, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
+
+type Records<'a> = Box<dyn Iterator<Item = Result<Arc<Record>>> + 'a>;
+
+#[derive(PartialEq)]
+enum Domain {
+    Integer,
+    Text,
+    Boolean,
+}
+fn domain(ty: Option<&String>) -> Option<Domain> {
+    match ty.map(String::as_str) {
+        Some("int" | "bigint") => Some(Domain::Integer),
+        Some("boolean" | "bool") => Some(Domain::Boolean),
+        Some("varchar" | "text" | "uuid" | "date" | "datetime" | "timestamp") => Some(Domain::Text),
+        _ => None,
+    }
+}
+fn exact(ty: Option<&String>, value: &V) -> bool {
+    match domain(ty) {
+        Some(Domain::Integer) => value.is_i64(),
+        Some(Domain::Boolean) => value.is_boolean(),
+        // Externalized strings use a different on-disk equality key.
+        Some(Domain::Text) => value.as_str().is_some_and(|s| s.len() <= 32768),
+        None => false,
+    }
+}
+
+fn probe<'a>(tab: &'a Table, column: &str, value: &V) -> Result<Records<'a>> {
+    if column == tab.schema.pk {
+        let hit = match key(value) {
+            Ok(k) => tab.rows.get(&k)?,
+            Err(_) => None,
+        };
+        return Ok(Box::new(hit.into_iter().map(Ok)));
+    }
+    let keys = tab.lookup(column, value)?;
+    Ok(Box::new(keys.map(|k| {
+        tab.rows
+            .get(&k?)?
+            .ok_or_else(|| invalid("missing index row"))
+    })))
+}
+
+// A bound secondary key carries the exact typed values of all its columns.
+// The membership suffix carries the primary key, including JSON string escapes.
+fn covered<'a>(
+    tab: &'a Table,
+    columns: &str,
+    value: &V,
+    equality: &BTreeMap<String, &V>,
+) -> Result<Records<'a>> {
+    let keys = tab.lookup(columns, value)?;
+    let mut bound = Row::new();
+    for col in columns.split(',') {
+        let v = equality
+            .get(col)
+            .ok_or_else(|| invalid("missing index binding"))?;
+        bound.insert(col.into(), (*v).clone());
+    }
+    let template = Record::from(bound);
+    Ok(Box::new(keys.map(move |key| {
+        let id: V = serde_json::from_str(&key?)?;
+        let delta = Row::from([(tab.schema.pk.clone(), id)]);
+        Ok(Arc::new(Record::patch(Some(&template), &delta)))
+    })))
+}
+
 fn cmp(a: &V, b: &V) -> std::cmp::Ordering {
     if a.is_number()
         && b.is_number()
@@ -91,6 +158,8 @@ impl Txn {
             .as_array()
             .cloned()
             .unwrap_or_else(|| vec![json!({"col":"*","as":"*","fn":""})]);
+        let mut needed = Vec::new();
+        let mut wildcard = false;
         let mut aggregate = false;
         for c in &cols {
             let k = text(c, "col")?;
@@ -101,8 +170,10 @@ impl Txn {
             }
             aggregate |= !f.is_empty();
             if k != "*" {
-                resolve(k)?;
-            } else if !matches!(f, "" | "count") {
+                needed.push(resolve(k)?.1);
+            } else if f.is_empty() {
+                wildcard = true;
+            } else if f != "count" {
                 fail!("unexpected *")
             }
         }
@@ -111,6 +182,7 @@ impl Txn {
         for pred in &filters {
             let f = pred[0].as_str().ok_or_else(|| invalid("filter"))?;
             let (right, c) = resolve(f)?;
+            needed.push(c.clone());
             if !matches!(
                 pred[1].as_str(),
                 Some("=" | "!=" | "<>" | "<" | ">" | "<=" | ">=" | "is")
@@ -120,15 +192,7 @@ impl Txn {
             if !right && pred[1] == "=" {
                 let v = &pred[2];
                 // Probe only when serialized equality agrees with SQL comparison.
-                let exact = match tab.schema.fields.get(&c).map(String::as_str) {
-                    Some("int" | "bigint") => v.is_i64(),
-                    Some("boolean" | "bool") => v.is_boolean(),
-                    Some("varchar" | "text" | "uuid" | "date" | "datetime" | "timestamp") => {
-                        v.as_str().is_some_and(|s| s.len() <= 32768)
-                    }
-                    _ => false,
-                };
-                if exact {
+                if exact(tab.schema.fields.get(&c), v) {
                     equality.insert(c, v);
                 }
             }
@@ -155,7 +219,7 @@ impl Txn {
         };
         let group = q["group"].as_array().cloned().unwrap_or_default();
         for g in &group {
-            resolve(g.as_str().ok_or_else(|| invalid("group"))?)?;
+            needed.push(resolve(g.as_str().ok_or_else(|| invalid("group"))?)?.1);
         }
         if aggregate || !group.is_empty() {
             for c in &cols {
@@ -164,22 +228,48 @@ impl Txn {
                 }
             }
         }
+        // Secondary equality probes encode both the exact bound JSON values
+        // and the primary key. Use these only when they cover every input.
+        // Predicates, grouping, ordering and result limits still run below.
+        let pk = &tab.schema.pk;
+        let covering = !wildcard
+            && join.is_none()
+            && index.as_ref().is_some_and(|(columns, _)| {
+                columns != pk
+                    && needed
+                        .iter()
+                        .all(|field| field == pk || columns.split(',').any(|c| c == field))
+            });
+        // Resolve aliases in either ON operand order. Only use an index
+        // when both sides compare in the same exact scalar domain.
+        let mut join_key = None;
+        if let Some(other) = join {
+            let mut first = resolve(text(j, "a")?)?;
+            let mut second = resolve(text(j, "b")?)?;
+            if first.0 {
+                std::mem::swap(&mut first, &mut second);
+            }
+            let left = domain(tab.schema.fields.get(&first.1));
+            if !first.0
+                && second.0
+                && left.is_some()
+                && left == domain(other.schema.fields.get(&second.1))
+                && (other.schema.pk == second.1 || other.idx.contains_key(&second.1))
+            {
+                join_key = Some((first.1, second.1));
+            }
+        }
         if q["op"] == "explain" {
+            let join_access = join.map(|_| join_key.as_ref().map_or("scan", |(_, c)| c.as_str()));
             return Ok(
-                json!({"access":index.as_ref().map(|(c,_)|c.as_str()).unwrap_or("scan"),"join":join.is_some(),"group":group}),
+                json!({"access":index.as_ref().map(|(c,_)|c.as_str()).unwrap_or("scan"),"join":join.is_some(),"join_access":join_access,"group":group,"covering":covering}),
             );
         }
-        let rows: Box<dyn Iterator<Item = Result<std::sync::Arc<Record>>> + '_> =
-            if let Some((c, v)) = index {
-                let keys = tab.lookup(&c, &v)?;
-                Box::new(keys.map(|k| {
-                    tab.rows
-                        .get(&k?)?
-                        .ok_or_else(|| invalid("missing index row"))
-                }))
-            } else {
-                Box::new(tab.rows.values())
-            };
+        let rows: Records<'_> = match index {
+            Some((c, v)) if covering => covered(tab, &c, &v, &equality)?,
+            Some((c, v)) => probe(tab, &c, &v)?,
+            None => Box::new(tab.rows.values()),
+        };
         let mut groups = BTreeMap::<String, Vec<(V, u64)>>::new();
         if aggregate && group.is_empty() {
             groups.insert("[]".into(), vec![(V::Null, 0); cols.len()]);
@@ -203,7 +293,20 @@ impl Txn {
             }
             let r = &*r?;
             // Stream the inner side. A broad join cannot pin all matching pages.
-            let mut inner = join.map(|other| other.rows.values());
+            let mut inner: Option<Records<'_>> = match (join, &join_key) {
+                (Some(other), Some((outer, col))) => {
+                    let v = self.field(r, outer)?;
+                    Some(if v.is_null() {
+                        Box::new(std::iter::empty())
+                    } else if exact(other.schema.fields.get(col), &v) {
+                        probe(other, col, &v)?
+                    } else {
+                        Box::new(other.rows.values())
+                    })
+                }
+                (Some(other), None) => Some(Box::new(other.rows.values())),
+                (None, _) => None,
+            };
             let mut matched = false;
             'outer: loop {
                 let other = if let Some(row) = inner.as_mut().and_then(Iterator::next) {

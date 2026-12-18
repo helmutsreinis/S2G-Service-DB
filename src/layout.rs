@@ -92,6 +92,7 @@ impl Binder<'_> {
         Ok(Rows {
             base: Some(Arc::new(Base {
                 files: self.files.clone(),
+                scratch: None,
                 index,
                 pages,
             })),
@@ -180,6 +181,7 @@ struct Builder<'a, W> {
     plan: Plan,
     out: &'a mut W,
     buf: Vec<u8>,
+    index_target: usize,
 }
 impl<W: Write> Builder<'_, W> {
     fn reuse(&mut self, base: &Base, page: &Page) {
@@ -261,7 +263,14 @@ impl<W: Write> Builder<'_, W> {
             }
             last = key;
             count += 1;
-            if buf.len() >= TARGET {
+            // Shorter durable index pages reduce cold-probe reads. Avoid
+            // repeating very large high keys too often in the directory.
+            let target = if index && last.len() <= 1024 {
+                self.index_target
+            } else {
+                TARGET
+            };
+            if buf.len() >= target {
                 self.flush(pages, std::mem::take(&mut last), count, index)?;
                 count = 0;
             }
@@ -272,6 +281,7 @@ impl<W: Write> Builder<'_, W> {
         let mut pages = Vec::new();
         if self.plan.layout.depth != 0
             && let Some(base) = &rows.base
+            && base.scratch.is_none()
         {
             let mut low = Unbounded;
             for (i, page) in base.pages.iter().enumerate() {
@@ -300,10 +310,48 @@ impl<W: Write> Builder<'_, W> {
     }
 }
 
+// Use the same checked, sorted page representation for private scratch
+// runs. Their file is anonymous and closes with the last snapshot.
+pub(super) fn scratch_pages(
+    keys: impl Iterator<Item = Result<String>>,
+    pool: &Arc<Pool>,
+    seq: u64,
+    merge: bool,
+) -> Result<Rows> {
+    let mut file = tempfile::tempfile()?;
+    let mut writer = Builder {
+        plan: Plan::default(),
+        out: &mut file,
+        index_target: TARGET,
+        buf: Vec::with_capacity(TARGET),
+    };
+    let mut pages = Vec::new();
+    writer.write_range(
+        &mut pages,
+        keys.map(|entry| Ok((entry?, seq, RowRef::Member))),
+        true,
+    )?;
+    let len = pages.iter().map(|p| p.count as usize).sum();
+    let bytes = writer.plan.offset;
+    let segment = Segment::open(file, pool.clone(), seq, String::new(), bytes)?;
+    let base = Base {
+        files: Arc::new(Files::from([(String::new(), segment)])),
+        scratch: Some(pool.index_scratch(bytes, merge)),
+        index: true,
+        pages,
+    };
+    Ok(Rows {
+        base: Some(Arc::new(base)),
+        len,
+        ..Default::default()
+    })
+}
+
 pub(crate) fn write_pages(s: &State, out: &mut impl Write, incremental: bool) -> Result<Plan> {
     let mut w = Builder {
         plan: Plan::default(),
         out,
+        index_target: 16 << 10,
         buf: Vec::with_capacity(TARGET),
     };
     if incremental

@@ -81,6 +81,9 @@ Directory syncing is implemented on Unix. Windows uses file flushes. Tests exerc
 | PC02 added durable cursors and event retention | Clients can resume after a restart | An explicit retention policy can expire slow consumers |
 | PC03 keeps row pages outside the catalog | Recovery can defer decoding individual rows | Older servers reject new manifests and an uncached read must fetch a page |
 | PC04 moves ordered index entries into the page cache | Reopen needs only sparse high keys and the catalog | A cold lookup can read both an index and a row page |
+| Protect recently accessed index pages within the shared byte ceiling | Random row reads can displace an index that would fit by itself | A recent index can temporarily displace hot row pages |
+| Write smaller durable index pages and buffer checkpoint output | Reduce bytes read on a miss | Larger sparse directories and more page boundaries |
+| Sort large index builds in private runs | Avoid keeping every membership in a tree at once | Temporary disk space, merge work and potential rebuild on WAL replay |
 | Reference unchanged immutable pages directly | Small updates usually write less data | Older files remain necessary. Periodic full checkpoints still rewrite every page |
 | Make historical limits explicit and log the cutoff time | Deterministic eviction during replay | A slow consumer may need to resynchronize and old retries can require reconciliation |
 | Keep the full segment SHA-256 and add per-page CRC32 | Detect file damage at startup and again on page reads | Every open reads the entire file |
@@ -88,7 +91,7 @@ Directory syncing is implemented on Unix. Windows uses file flushes. Tests exerc
 
 ## PC04 pages and incremental checkpoints
 
-PC04 retains the PC03 row encoding. Starting at byte zero, the writer visits tables in name order. Within each table it emits new row pages first, then new membership pages by index name. A table has zero or more pages ordered by the UTF-8 bytes of the primary key's JSON representation. The directory stores a 64-bit offset, 32-bit length, 32-bit entry count, inclusive high key and CRC32 per page. These are JSON fields in the footer. A page closes at a 64 KiB target or the end of a rewritten range. A final entry can extend past the target. Each row has the following layout.
+PC04 retains the PC03 row encoding. Starting at byte zero, the writer visits tables in name order. Within each table it emits new row pages first, then new membership pages by index name. A table has zero or more pages ordered by the UTF-8 bytes of the primary key's JSON representation. The directory stores a 64-bit offset, 32-bit length, 32-bit entry count, inclusive high key and CRC32 per page. These are JSON fields in the footer. Rows and temporary runs target 64 KiB pages. Newly written durable index pages target 16 KiB for high keys up to 1,024 bytes. Larger high keys use the 64 KiB target to limit directory growth. Pages also close at the end of a rewritten range. The checkpoint writer buffers 128 KiB before hashing and writing. Existing PC04 pages remain valid and can be reused unchanged. A final entry can extend past the target. Each row has the following layout.
 
 | Byte range | Encoding |
 | --- | --- |
@@ -110,11 +113,27 @@ After seven successive incremental generations the next rotation writes a self-c
 
 Opening streams each digest with a 128 KiB buffer. Verification cost scales with the total size of referenced files, including obsolete pages inside those files. The loader decodes the catalog from a bounded slice up to 32 MiB and uses a buffered reader above that threshold. It rejects bad offsets, gaps, count bounds, invalid high keys and trailing data. A point read searches the directory, checks a page's CRC and frame bounds on a miss, then binary-searches the validated offsets and decodes the requested row. Scans bypass the cache, validate the underlying pages again and merge them with ordered recent changes. Inserts and updates supersede old frames, and tombstones hide deleted keys. A new checkpoint discards obsolete entries and can copy verified row bodies without decoding them again.
 
-Each database has a shared least-recently-used cache keyed by file identity and byte offset. The cache charges the encoded page and its frame offset array. A page too large for the cache can still be read. The recent-row budget charges encoded body lengths once per retained version. On overflow, new bodies go to CRC-protected temporary files that roll over at 16 MiB. The last reference releases each file. Only the WAL and published generations are authoritative during recovery. Opening even a read-only database may need temporary space to replay changes. A full temporary volume or a checksum error surfaces as a storage error.
+Each database shares one cache budget across row and index pages. Each class keeps a least-recently-used list keyed by file identity and byte offset. The cache charges encoded bytes and frame offsets. Pages too large to fit bypass admission. Either class can borrow all available capacity.
+
+When space is needed, the cache normally discards the oldest entry across both classes. While index pages occupy at most about two thirds of capacity, the cache favors them over row pages if their oldest entry was recently used. The recency window is eight times the current total block count. Lookups and admissions advance the clock. Idle indexes eventually lose protection. This heuristic does not reserve memory at startup.
+
+The recent-row budget charges encoded body lengths once per retained version. On overflow, new bodies go to CRC-protected temporary files that roll over at 16 MiB. The last reference releases each file. Only the WAL and published generations are authoritative during recovery. Opening even a read-only database may need temporary space to replay changes. A full temporary volume or a checksum error surfaces as a storage error.
 
 Checkpoints compare the persistent maps at the cut and during catch-up. They carry forward later row and index changes, new tables, new indexes and current metadata. Under the writer lock they include final changes and install the durable generation before swapping the view. Readers keep the old file alive. Row version comparisons use the stored sequence, so cache eviction and checkpoint rewrites preserve identity. Rewriting a value and then restoring it in another transaction still causes a conflict.
 
 The two byte budgets exclude allocator overhead, concurrently active reads, large rows and blobs being decoded, transaction buffers, query results, the catalog, recent index and row keys, index creation and historical metadata. See [operating limits](operations.md#row-memory-and-temporary-space) and the [address-space experiment](../benchmarks/paging.md).
+
+## Creating an index on a populated table
+
+[The builder](../src/index_build.rs) streams the transaction's row snapshot and encodes each membership using the existing PC04 key format. A build small enough to fit in 64 KiB of key data and occupied slots keeps the original in-memory overlay. Larger builds sort batches of at most 32,768 keys with a 2 MiB target for key data and slots. A single oversized key can fill a run on its own. The builder writes checksummed, anonymous temporary files. Eight runs at a given level merge into one at the next level. The final pass combines the remaining levels. Each merge holds one input page and one next key per run, plus output buffers. Input pages bypass the shared cache. Sparse directories, decoded rows, allocator overhead and concurrent builders have separate costs.
+
+The finished index enters the private table only after a successful build. Concurrent readers retain their earlier views. Later changes use the ordinary membership overlay. WAL replay reconstructs an uncheckpointed index from the logged definition and the snapshot at that point. A checkpoint, backup or compaction writes temporary index pages into a durable segment even when it can reuse the table's row pages. A manifest never points to temporary files. The last reference releases each scratch file. Readers can extend its lifetime across a checkpoint.
+
+## Query access paths
+
+A secondary equality probe can supply both the exact bound values and the primary key stored in each membership. If every projected, filtered and grouped field is available this way, the query builds a small record from the membership and skips the row page. This also covers `COUNT(*)`. The usual authorization, predicates, aggregation, ordering and result budgets still apply. A wildcard projection or join needs full records. Integrity checking independently reads the underlying data.
+
+For inner and left equality joins the executor can probe a primary or single-column secondary index on the right. It resolves the operand aliases in either order, verifies both tables' permissions and requires matching integer, boolean or text comparison semantics. A null left value has no match. Externalized text and unsupported comparisons use a scan. Candidate rows still pass through the equality check. The one-million-pair guard counts candidates visited by the chosen path.
 
 ## Isolation and access
 

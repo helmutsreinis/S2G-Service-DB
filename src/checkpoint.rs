@@ -193,7 +193,9 @@ impl Checkpoint {
         let prefix = format!("gen-{:020}-{:016x}", s.seq, rand::random::<u64>());
         let mut temp = NamedTempFile::new_in(dir)?;
         let mut segment = Segment::new(temp.as_file_mut());
-        let mut plan = pages::write_pages(s, &mut segment, incremental)?;
+        // Coalesce small index pages and the catalog before hashing and I/O.
+        let mut buffered = BufWriter::with_capacity(CHUNK, &mut segment);
+        let mut plan = pages::write_pages(s, &mut buffered, incremental)?;
         // An open handle may outlive its directory entry. Never knowingly
         // publish references to absent or truncated files. Reopen checks
         // full digests, including same-length damage.
@@ -203,11 +205,9 @@ impl Checkpoint {
             }
         }
         let offset = plan.offset;
-        {
-            let mut writer = BufWriter::with_capacity(CHUNK, &mut segment);
-            serde_json::to_writer(&mut writer, &(s, &plan.layout))?;
-            writer.flush()?;
-        }
+        serde_json::to_writer(&mut buffered, &(s, &plan.layout))?;
+        buffered.flush()?;
+        drop(buffered);
         let size = segment.bytes - offset;
         if size > LIMIT {
             fail!("checkpoint catalog exceeds 256 MiB")

@@ -1,0 +1,6 @@
+{"elapsed_us":466734,"join_access":"scan","page_read_bytes":19793280,"run":1,"verified":1000}
+{"elapsed_us":470927,"join_access":"scan","page_read_bytes":19793280,"run":2,"verified":1000}
+{"elapsed_us":453966,"join_access":"scan","page_read_bytes":19793280,"run":3,"verified":1000}
+{"elapsed_us":2266,"join_access":"parent","page_read_bytes":63510,"run":1,"verified":1000}
+{"elapsed_us":2353,"join_access":"parent","page_read_bytes":63510,"run":2,"verified":1000}
+{"elapsed_us":2257,"join_access":"parent","page_read_bytes":63510,"run":3,"verified":1000}

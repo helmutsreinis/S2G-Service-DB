@@ -267,7 +267,7 @@ impl Table {
         }
         Ok(Box::new(std::iter::empty()))
     }
-    pub fn index(&mut self, c: &str, seq: u64) -> Result<()> {
+    pub fn index(&mut self, c: &str, seq: u64, pool: &Arc<crate::pool::Pool>) -> Result<()> {
         if self.idx.contains_key(c) {
             fail!("index exists")
         }
@@ -280,13 +280,7 @@ impl Table {
                 fail!("invalid index column")
             }
         }
-        let mut idx = Index::default();
-        for entry in self.rows.iter() {
-            let (k, _, r) = entry?;
-            if let Some(v) = index_key(&r, c) {
-                idx.member(&v, &k, true, seq)?;
-            }
-        }
+        let idx = self.rows.build_index(seq, pool, |row| index_key(row, c))?;
         self.idx.insert(c.into(), idx);
         Ok(())
     }
@@ -459,7 +453,7 @@ impl State {
                     .insert(t.clone(), Arc::new(Table::new(s.clone())));
             }
             Index(t, c) => Arc::make_mut(self.tables.get_mut(t).ok_or_else(|| invalid("table"))?)
-                .index(c, self.seq + 1)?,
+                .index(c, self.seq + 1, &self.pool)?,
             Write(t, k, p) => Arc::make_mut(
                 self.tables.get_mut(t).ok_or_else(|| invalid("table"))?,
             )

@@ -43,6 +43,8 @@ pub(crate) struct Segment {
 }
 type Files = BTreeMap<String, Arc<Segment>>;
 struct Base {
+    // A sorted CREATE INDEX run is never a durable checkpoint dependency.
+    scratch: Option<crate::pool::IndexScratch>,
     files: Arc<Files>,
     index: bool,
     pages: Vec<Page>,
@@ -67,7 +69,7 @@ impl Block {
         if crc32fast::hash(&data) != page.crc {
             fail!("page checksum mismatch at {}", page.offset)
         }
-        let mut offsets = Vec::new();
+        let mut offsets = Vec::with_capacity(page.count as usize);
         let mut pos = 0;
         let mut previous = lower;
         while pos < data.len() {
@@ -121,7 +123,7 @@ impl Block {
             index,
         })
     }
-    fn key(&self, offset: u32) -> &str {
+    fn key_bytes(&self, offset: u32) -> &[u8] {
         let b = &self.data[offset as usize..];
         let (header, n) = if self.index {
             (4, u32::from_le_bytes(b[..4].try_into().unwrap()) as usize)
@@ -131,11 +133,12 @@ impl Block {
                 u16::from_le_bytes(b[..2].try_into().unwrap()) as usize,
             )
         };
-        std::str::from_utf8(&b[header..header + n]).unwrap()
+        &b[header..header + n]
     }
     fn frame(&self, index: usize) -> (&str, u64, &[u8]) {
         let start = self.offsets[index];
-        let key = self.key(start);
+        // parse validated every key before constructing this immutable block.
+        let key = std::str::from_utf8(self.key_bytes(start)).expect("validated key");
         if self.index {
             return (key, 0, &[]);
         }
@@ -152,7 +155,7 @@ impl Base {
     fn load(&self, i: usize, scan: bool) -> Result<Arc<Block>> {
         let page = &self.pages[i];
         let s = &self.files[&page.file];
-        s.pool.block((s.id, page.offset), scan, || {
+        s.pool.block((s.id, page.offset), self.index, scan, || {
             let mut data = vec![0; page.length as usize];
             let mut file = s.file.lock().map_err(|_| Error::Unknown)?;
             file.seek(SeekFrom::Start(page.offset))?;
@@ -173,7 +176,9 @@ impl Base {
             return Ok(None);
         }
         let block = self.load(i, false)?;
-        let j = block.offsets.partition_point(|pos| block.key(*pos) < key);
+        let j = block
+            .offsets
+            .partition_point(|pos| block.key_bytes(*pos) < key.as_bytes());
         Ok((j < block.offsets.len() && block.frame(j).0 == key).then_some((block, j)))
     }
 }
@@ -372,8 +377,12 @@ impl Rows {
                             Err(e) => return Some(Err(e)),
                         };
                         j = match &low {
-                            Included(k) => b.offsets.partition_point(|p| b.key(*p) < k.as_str()),
-                            Excluded(k) => b.offsets.partition_point(|p| b.key(*p) <= k.as_str()),
+                            Included(k) => b
+                                .offsets
+                                .partition_point(|p| b.key_bytes(*p) < k.as_bytes()),
+                            Excluded(k) => b
+                                .offsets
+                                .partition_point(|p| b.key_bytes(*p) <= k.as_bytes()),
                             Unbounded => 0,
                         };
                         if j == b.offsets.len() {
@@ -461,6 +470,8 @@ pub(crate) fn advance(staged: &mut State, old: &State, new: &State) -> Result<()
     Ok(())
 }
 
+#[path = "index_build.rs"]
+mod index_build;
 #[path = "layout.rs"]
 mod layout;
 pub(crate) use layout::{Layout, MAX_DEPTH, PageStats, attach, write_pages};
