@@ -109,6 +109,7 @@ Stop the server with Ctrl+C after finishing active requests. It stops accepting 
 
 ## Further checks
 
+* [Release verification](docs/verification.md) records the platform checks, test counts and known gaps.
 * [Operations and APIs](docs/operations.md) covers permissions, CLI commands, MCP, the receiver, recovery, Docker and troubleshooting.
 * [Design and on-disk format](docs/architecture.md) covers isolation, authorization, relationships and crash boundaries.
 * [Measurements](benchmarks/README.md) lists the workloads and raw results. Run `target/package/pulsedb-bench 10000 200 4 5 256` for the four-client smoke run. Use backslashes on Windows.

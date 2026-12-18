@@ -10,7 +10,11 @@ cargo test --locked --workspace --features ui || exit /b 1
 cargo build --locked --workspace --release --features ui --bins || exit /b 1
 if not exist target\package mkdir target\package
 for %%f in (pulsedb pulsedb-cli pulsedb-bench) do copy /y target\release\%%f.exe target\package\ >nul || exit /b 1
-copy /y README.md target\package\ >nul || exit /b 1
+for %%f in (README.md IMPLEMENTATION_STATUS.md) do copy /y %%f target\package\ >nul || exit /b 1
+if not exist target\package\docs mkdir target\package\docs
+if not exist target\package\benchmarks mkdir target\package\benchmarks
+copy /y docs\*.md target\package\docs\ >nul || exit /b 1
+for %%f in (benchmarks\*.md benchmarks\*.jsonl benchmarks\*.txt) do copy /y %%f target\package\benchmarks\ >nul || exit /b 1
 set "PULSE_TEST_SERVER=%CD%\target\package\pulsedb.exe"
 cargo test --locked --features ui --test protocol || exit /b 1
 echo Ready in target\package

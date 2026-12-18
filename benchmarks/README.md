@@ -4,16 +4,16 @@ These are short synthetic smoke runs, not capacity estimates. The development ho
 
 ## Windows native protocol
 
-[Grouped writer samples](windows-grouped.jsonl) cover three runs per workload. Each entry below is the median of that metric across three runs. Latencies use nearest-rank successful-request percentiles in microseconds. Throughput divides successful operations by total measured wall time. Every grouped run had zero conflicts and zero other errors.
+[Release samples](windows-release.jsonl) cover three runs per workload on the packaged Windows server from [26da01e](https://github.com/helmutsreinis/S2G-Service-DB/commit/26da01ed60bfbe5a0ca07dba9c11ea0b4a694f6c). The final run started after compilation completed. Across all twelve trials the driver completed 6,600 requests including 315 committed updates. Each entry below is the median of that metric across three runs. Latencies use nearest-rank successful-request percentiles in microseconds. Throughput divides successful operations by total measured wall time. Every grouped run had zero conflicts and zero other errors.
 
 | Rows | Clients | Requests total | Writes | Payload | ops/s | p50 µs | p95 µs | p99 µs | WAL growth in bytes | Replay ms |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 10,000 | 1 | 1,000 | 0% | 256 B | 5,444 | 174 | 229 | 364 | 0 | 84 |
-| 10,000 | 1 | 300 | 5% | 256 B | 2,297 | 172 | 1,168 | 5,359 | 2,599 | 83 |
-| 10,000 | 4 | 800 | 5% | 256 B | 6,625 | 192 | 1,148 | 8,875 | 6,946 | 88 |
-| 1,000 | 1 | 100 | 50% | 100 KiB | 633 | 376 | 3,184 | 3,334 | 8,576 | 12 |
+| 10,000 | 1 | 1,000 | 0% | 256 B | 5,986 | 156 | 194 | 305 | 0 | 65 |
+| 10,000 | 1 | 300 | 5% | 256 B | 2,436 | 160 | 654 | 5,070 | 2,599 | 73 |
+| 10,000 | 4 | 800 | 5% | 256 B | 7,145 | 174 | 542 | 8,901 | 6,946 | 73 |
+| 1,000 | 1 | 100 | 50% | 100 KiB | 628 | 558 | 3,203 | 3,848 | 8,576 | 12 |
 
-The [earlier optimistic writer](windows-baseline.jsonl) rejected 29 of 40 attempted updates in each four-client trial. It completed 771 of 800 requests. The grouped version completed all 800, including all 40 updates. The earlier version's higher successful-request rate and lower p99 do not represent the same number of durable writes. This is a correctness improvement with a measurable latency cost. The archives capture development stages. The earlier writer is no longer a selectable mode.
+The [earlier optimistic writer](windows-baseline.jsonl) rejected 29 of 40 attempted updates in each four-client trial. It completed 771 of 800 requests. The [first grouped version](windows-grouped.jsonl) and the packaged version each completed all 800, including all 40 updates. The earlier version's higher successful-request rate and lower p99 do not represent the same number of durable writes. This is a correctness improvement with a measurable latency cost. The archives capture development stages. The earlier writer is no longer a selectable mode.
 
 The [Linux WSL sample](linux-wsl-smoke.jsonl) exercised the packaged server during another build. It verified 800 completions including 40 committed updates. A single loaded-host sample cannot establish a platform comparison.
 
@@ -39,7 +39,7 @@ cargo test --release --no-default-features --lib --locked smoke_log -- --ignored
 cargo bench --locked --bench read -- --sample-size 10 --warm-up-time 1 --measurement-time 2 --noplot
 ```
 
-The [log-only run](log-smoke.txt) writes 200 sequential, individually synced JSON frames after ten warmups. The small object used 10,200 bytes in total and the full object used 20,492,200 bytes. This isolates framing and flush behavior without the engine, indexes or outbox. [Criterion](criterion.txt) measures a resident embedded product read on the tiny retail fixture. Its estimate was 5.22 µs during concurrent compilation. Neither is comparable to the TLS client measurements.
+The [log-only run](log-smoke.txt) writes 200 sequential, individually synced JSON frames after ten warmups. The small object used 10,200 bytes in total and the full object used 20,492,200 bytes. This isolates framing and flush behavior without the engine, indexes or outbox. The [WSL log-only run](linux-wsl-log.txt) used the same frame counts and ran during a separate build. [Criterion](criterion.txt) measures a resident embedded product read on the tiny retail fixture. Its estimate was 5.22 µs during concurrent compilation. Neither is comparable to the TLS client measurements.
 
 ## Next experiment
 

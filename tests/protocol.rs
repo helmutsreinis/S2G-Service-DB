@@ -236,7 +236,12 @@ async fn retail_server() -> R<()> {
         ().serve(StreamableHttpClientTransport::from_config(conf)),
     )
     .await??;
+    assert!(Database::open(&dir).is_err());
     let root = json!({"table":"retail.customers","id":1});
+    let counts = json!({
+        "retail.customers": 1, "retail.customeraddresses": 1, "retail.orders": 2,
+        "retail.payments": 2, "retail.orderitems": 3
+    });
     for (tool, q) in [
         ("list_tables", json!({})),
         ("describe_table", json!({"table":"retail.orders"})),
@@ -245,9 +250,41 @@ async fn retail_server() -> R<()> {
     ] {
         let result = body(&client.call_tool(args(tool, q)).await?);
         assert!(result.get("ok").is_some(), "{result}");
+        if tool == "get_record_tree" {
+            assert_eq!(result["ok"]["counts"], counts);
+        }
         println!("{tool} {result}");
     }
+    let read = body(
+        &client
+            .call_tool(args(
+                "execute_readonly_sql",
+                json!({
+                    "sql":"select attachment from retail.orders where id=@id","params":{"id":11}
+                }),
+            ))
+            .await?,
+    );
+    assert_eq!(read["ok"][0]["attachment"], "AP8=");
+    let rejected = body(
+        &client
+            .call_tool(args(
+                "execute_readonly_sql",
+                json!({
+                    "sql":"delete from retail.customers where id=1"
+                }),
+            ))
+            .await?,
+    );
+    assert!(rejected.get("error").is_some());
+    let preview = body(
+        &client
+            .call_tool(args("preview_delete", root.clone()))
+            .await?,
+    );
+    assert_eq!(preview["ok"]["counts"], counts);
     let plan = body(&client.call_tool(args("submit_delete", root)).await?);
+    assert_eq!(plan["ok"]["fingerprint"], preview["ok"]["fingerprint"]);
     let id = plan["ok"]["plan"].as_str().ok_or("plan")?;
     admin.run(json!({"op":"approve","plan":id})).await?;
     let result = body(
@@ -256,6 +293,7 @@ async fn retail_server() -> R<()> {
             .await?,
     );
     assert_eq!(result["ok"]["deleted"], 9);
+    assert_eq!(result["ok"]["counts"], counts);
     client.cancel().await?;
     child.kill().await?;
     task.abort();
@@ -282,6 +320,36 @@ async fn retail_server() -> R<()> {
         a.run(json!({"op":"deliveries"}))?[delivery["deliveryId"].as_str().unwrap()]["status"],
         "delivered"
     );
+    assert_eq!(a.integrity()?["rows"], 9);
+    assert_eq!(db.stats()?["pending"], 0);
+    for (table, deleted, surviving) in [
+        ("customers", vec![1], vec![2]),
+        ("orders", vec![11, 12], vec![13]),
+        ("orderitems", vec![101, 102, 103], vec![104]),
+        ("payments", vec![301, 302], vec![]),
+        ("customeraddresses", vec![401], vec![]),
+    ] {
+        let table = format!("retail.{table}");
+        let mut keys = s
+            .sql(&format!("select id from {table}"), V::Null)?
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect::<Vec<_>>();
+        keys.sort();
+        assert_eq!(keys, surviving);
+        let events = s.run(json!({"op":"changes","table":table}))?;
+        let mut deleted_keys = events
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["operation"] == "DELETE")
+            .map(|e| e["key"].as_i64().unwrap())
+            .collect::<Vec<_>>();
+        deleted_keys.sort();
+        assert_eq!(deleted_keys, deleted);
+    }
     println!("recovered {} deleted=9 signed_deliveries=1", db.stats()?);
     Ok(())
 }

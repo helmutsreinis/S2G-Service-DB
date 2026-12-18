@@ -1,0 +1,2 @@
+full=false ops=200 bytes=10200 ops_sec=156.3 p50_us=6107 p95_us=7483 p99_us=14805
+full=true ops=200 bytes=20492200 ops_sec=127.7 p50_us=7567 p95_us=9421 p99_us=14026

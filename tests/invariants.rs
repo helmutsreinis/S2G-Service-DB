@@ -271,3 +271,68 @@ fn composite_keys_and_document_patches() -> Result<()> {
     );
     Ok(())
 }
+#[test]
+fn denial_is_atomic_across_tables_and_collections() -> Result<()> {
+    let (_dir, db, mut admin) = setup()?;
+    admin.run(json!({"op":"user","user":"limited","password":PASS}))?;
+    for grant in [
+        "grant rw on retail.customers to limited",
+        "grant rw on retail.documents to limited",
+        "grant r on retail.customeraddresses to limited",
+    ] {
+        admin.sql(grant, V::Null)?;
+    }
+    let mut limited = db.login("limited", PASS)?;
+    let before = db.stats()?;
+    assert!(
+        limited
+            .sql("delete from retail.customers where id=1", V::Null)
+            .is_err()
+    );
+    assert_eq!(db.stats()?, before);
+    assert_eq!(
+        admin.sql("explain delete from customers where id=1", V::Null)?["deleted"],
+        9
+    );
+    assert!(
+        limited
+            .sql("select count(*) from retail.orders", V::Null)
+            .is_err()
+    );
+    assert!(
+        limited
+            .sql(
+                "select c.id from retail.customers c join retail.orders o on c.id=o.customerid",
+                V::Null
+            )
+            .is_err()
+    );
+    assert!(
+        limited
+            .run(json!({"op":"changes","table":"retail.orders"}))
+            .is_err()
+    );
+    assert!(limited.run(json!({"op":"hooks"})).is_err());
+    limited
+        .run(json!({"op":"insert","table":"retail.documents","row":{"id":2,"tags":["hello"]}}))?;
+    limited.run(
+        json!({"op":"patch","table":"retail.documents","id":2,"path":"tags/0","value":"world"}),
+    )?;
+    admin.sql("deny write on retail.documents to limited", V::Null)?;
+    assert!(
+        limited
+            .sql("delete from retail.documents where id=2", V::Null)
+            .is_err()
+    );
+    assert_eq!(
+        limited.run(json!({"op":"get","table":"retail.documents","id":2}))?["tags"][0],
+        "world"
+    );
+    admin.sql("alter user limited disable", V::Null)?;
+    assert!(limited.sql("show tables", V::Null).is_err());
+    assert!(db.login("limited", PASS).is_err());
+    admin.sql("alter user limited enable", V::Null)?;
+    assert!(limited.sql("show tables", V::Null).is_err());
+    db.login("limited", PASS)?.sql("show tables", V::Null)?;
+    Ok(())
+}
