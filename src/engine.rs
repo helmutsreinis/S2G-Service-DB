@@ -57,6 +57,8 @@ impl Drop for Handoff<'_> {
     }
 }
 struct Inner {
+    checkpoint: Mutex<()>,
+    snapshots: crate::snapshots::Registry,
     full: Condvar,
     options: CommitOptions,
     readonly: bool,
@@ -77,6 +79,7 @@ pub struct Session {
     agent: bool,
 }
 pub(crate) struct Txn {
+    pin: Option<crate::snapshots::Pin>,
     apply_ns: u64,
     pub base: Arc<State>,
     pub s: Arc<State>,
@@ -119,6 +122,8 @@ impl Database {
     }
     fn wrap(log: Log, s: State) -> Self {
         Self(Arc::new(Inner {
+            checkpoint: Mutex::new(()),
+            snapshots: Default::default(),
             readonly: log.readonly,
             full: Condvar::new(),
             options: CommitOptions::default(),
@@ -141,7 +146,8 @@ impl Database {
         let queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
         Ok(
             json!({"options":self.0.options,"writes":log.writes,"halted":log.poisoned,
-            "queue_depth":queue.jobs.len(),"peak_queue":queue.peak}),
+            "queue_depth":queue.jobs.len(),"peak_queue":queue.peak,
+            "checkpoint":log.checkpoint_stats,"snapshots":self.0.snapshots.summary()}),
         )
     }
     pub(crate) fn snapshot(&self) -> Arc<State> {
@@ -173,6 +179,7 @@ impl Database {
             return Ok(tx.s.seq);
         }
         let originals = tx.changes.len();
+        let before_events = tx.pin.as_ref().map(|pin| pin.staged());
         tx.events()?;
         let mut log = self.0.log.lock().map_err(|_| Error::Unknown)?;
         if log.poisoned {
@@ -180,6 +187,9 @@ impl Database {
         }
         if tx.s.seq != log.seq {
             tx.changes.truncate(originals);
+            if let (Some(pin), Some(bytes)) = (&tx.pin, before_events) {
+                pin.restore(bytes);
+            }
             tx.rebase_updates(self.snapshot())?;
             tx.events()?;
         }
@@ -192,6 +202,7 @@ impl Database {
     pub(crate) fn begin(&self, actor: String, db: String, agent: bool) -> Txn {
         let base = self.snapshot();
         Txn {
+            pin: None,
             actor,
             db,
             dir: self.0.dir.clone(),
@@ -382,6 +393,7 @@ impl Database {
             return Err(Error::Denied);
         }
         let mut tx = Txn {
+            pin: None,
             actor: w.actor.clone(),
             db: w.db.clone(),
             dir: self.0.dir.clone(),
@@ -464,15 +476,102 @@ impl Session {
         Ok(s)
     }
     pub fn checkpoint(&self) -> Result<u64> {
-        let mut log = self.db.0.log.lock().map_err(|_| Error::Unknown)?;
+        self.checkpoint_inner(|| Ok(()), || Ok(()))
+    }
+    fn checkpoint_inner(
+        &self,
+        after_cut: impl FnOnce() -> Result<()>,
+        before_switch: impl FnOnce() -> Result<()>,
+    ) -> Result<u64> {
+        self.authorized_admin()?;
+        let inner = &self.db.0;
+        // Only a checkpoint can change the active WAL path. A second request
+        // must not pin another snapshot waiting for the current one.
+        let _guard = inner
+            .checkpoint
+            .try_lock()
+            .map_err(|_| invalid("checkpoint busy"))?;
+        let started = Instant::now();
+        let lock = || inner.log.lock().map_err(|_| Error::Unknown);
+        let log = lock()?;
+        let begin = Instant::now();
+        if log.readonly || log.poisoned {
+            return Err(Error::Unknown);
+        }
         let state = self.authorized_admin()?;
-        if !log
+        if state.seq != log.seq {
+            return Err(Error::Unknown);
+        }
+        let offset = log.bytes;
+        let _pin = inner.snapshots.pin(&state, true);
+        drop(log);
+        let mut held = begin.elapsed();
+        if inner
             .dir
             .join(format!("gen-{:020}.active", state.seq))
-            .exists()
+            .try_exists()?
         {
-            log.checkpoint(&state)?;
+            return Ok(state.seq);
         }
+        after_cut()?;
+        let mut stage = Checkpoint::stage(&inner.dir, &state)?;
+        let mut buf = vec![0; CHUNK];
+        let mut through = offset;
+        let mut hook = Some(before_switch);
+        // Copy immutable committed bytes in bounded pieces. The current WAL
+        // remains authoritative until the new continuation is complete.
+        let (mut log, begin) = loop {
+            if through - offset > 512 << 20 {
+                fail!("checkpoint cannot keep up with writes")
+            }
+            let mut log = lock()?;
+            let begin = Instant::now();
+            let len = log.read_committed(through, &mut buf)?;
+            #[cfg(test)]
+            {
+                stage.disk_full = matches!(log.fault, Some(Fault::ContinuationFull));
+            }
+            drop(log);
+            held += begin.elapsed();
+            stage.append(&buf[..len])?;
+            through += len as u64;
+            if len == CHUNK {
+                continue;
+            }
+            stage.sync_files(&inner.dir)?;
+            if let Some(f) = hook.take() {
+                f()?;
+            }
+            let log = lock()?;
+            let begin = Instant::now();
+            if log.poisoned || log.bytes < through {
+                return Err(Error::Unknown);
+            }
+            if log.bytes - through <= CHUNK as u64 {
+                break (log, begin);
+            }
+            drop(log);
+            held += begin.elapsed();
+        };
+        self.authorized_admin()?;
+        let (end, latest) = (log.bytes, log.seq);
+        if end != through {
+            let len = log.read_committed(through, &mut buf)?;
+            stage.append(&buf[..len])?;
+            stage.sync_files(&inner.dir)?;
+        }
+        let segment_bytes = stage.segment_bytes;
+        stage.install(&mut log, latest)?;
+        log.checkpoint_stats = CheckpointStats {
+            seq: state.seq,
+            published_seq: latest,
+            elapsed_ns: nanos(started.elapsed()),
+            lock_ns: nanos(held + begin.elapsed()),
+            segment_bytes,
+            copied_bytes: end - offset,
+            final_copy_bytes: end - through,
+        };
+        drop(log);
         Ok(state.seq)
     }
     pub fn integrity(&self) -> Result<V> {
@@ -484,10 +583,7 @@ impl Session {
         let mut checked = std::collections::BTreeSet::new();
         let mut rows = 0;
         for tab in state.tables.values() {
-            let mut rebuilt = Table::new(tab.schema.clone());
-            for c in tab.idx.keys() {
-                rebuilt.idx.entry(c.clone()).or_default();
-            }
+            tab.verify_indexes()?;
             for (k, r) in &tab.rows {
                 if key(r
                     .get(&tab.schema.pk)
@@ -504,7 +600,7 @@ impl Session {
                         fail!("orphan foreign key")
                     }
                 }
-                for v in r.values() {
+                for (_, v) in r.iter() {
                     if v.get("$pulse").is_some() {
                         let id = text(v, "$pulse")?;
                         if checked.insert(id) {
@@ -513,11 +609,7 @@ impl Session {
                         payloads += 1;
                     }
                 }
-                rebuilt.apply(k, &Some((**r).clone()));
                 rows += 1;
-            }
-            if tab.idx != rebuilt.idx {
-                fail!("index mismatch")
             }
         }
         let mut bytes = 0u64;
@@ -582,7 +674,7 @@ impl Session {
         let mut copied = std::collections::BTreeSet::new();
         for tab in state.tables.values() {
             for r in tab.rows.values() {
-                for v in r.values() {
+                for (_, v) in r.iter() {
                     if let Some(id) = v.get("$pulse").and_then(V::as_str)
                         && copied.insert(id)
                     {
@@ -676,6 +768,7 @@ impl Session {
             fail!("operation requires autocommit")
         }
         let make = || Txn {
+            pin: None,
             base: current.clone(),
             s: current.clone(),
             actor: self.actor.clone(),
@@ -690,7 +783,9 @@ impl Session {
                 if self.tx.is_some() {
                     fail!("transaction active")
                 }
-                self.tx = Some(make());
+                let mut tx = make();
+                tx.pin = Some(self.db.0.snapshots.pin(&current, false));
+                self.tx = Some(tx);
                 Ok(json!(true))
             }
             "commit" => {
@@ -716,6 +811,10 @@ impl Session {
                 Ok(json!(true))
             }
             "stats" if u.admin => self.db.stats(),
+            "memory_stats" => {
+                let current = self.authorized_admin()?;
+                self.db.0.snapshots.inspect(&current)
+            }
             "checkpoint" => Ok(json!({"seq": self.checkpoint()?})),
             "write_stats" if u.admin && !self.agent => self.db.write_stats(),
             _ => {
@@ -771,8 +870,11 @@ impl Txn {
         &self.base.users[&self.actor]
     }
     pub fn put(&mut self, c: Change) -> Result<()> {
-        if self.changes.len() > 200000 {
+        if self.changes.len() >= 200000 {
             fail!("transaction limit")
+        }
+        if let Some(pin) = &self.pin {
+            pin.charge(&c)?;
         }
         let start = matches!(c, Change::Write(..)).then(Instant::now);
         Arc::make_mut(&mut self.s).change(&c)?;
@@ -1095,7 +1197,7 @@ impl Txn {
         self.audit(op)?;
         Ok(json!(true))
     }
-    pub fn project(&self, row: &Row, fields: &V) -> Result<V> {
+    pub fn project(&self, row: &Record, fields: &V) -> Result<V> {
         let mut r = Row::new();
         if let Some(fields) = fields.as_array() {
             for c in fields {
@@ -1103,13 +1205,13 @@ impl Txn {
                 r.insert(c.into(), self.field(row, c)?);
             }
         } else {
-            for (c, v) in row {
-                r.insert(c.clone(), expand(&self.dir, v)?);
+            for (c, v) in row.iter() {
+                r.insert(c.to_owned(), expand(&self.dir, v)?);
             }
         }
         Ok(json!(r))
     }
-    pub fn field(&self, row: &Row, c: &str) -> Result<V> {
+    pub fn field(&self, row: &Record, c: &str) -> Result<V> {
         let mut parts = c.split('.');
         let Some(value) = row.get(&parts.next().unwrap_or_default().to_lowercase()) else {
             return Ok(V::Null);

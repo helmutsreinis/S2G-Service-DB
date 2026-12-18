@@ -13,6 +13,40 @@ use tokio::{
 };
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+// Sample only the child server, never the load generator. Disconnecting the
+// control channel on error also stops the sampler.
+fn sample_rss(pid: u32) -> R<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<Value>)> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut system = System::new()?;
+    let pid = Pid::from_u32(pid);
+    let mut read = move || {
+        let _ = system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing().with_memory(),
+        );
+        system.process(pid).map(|p| p.memory()).filter(|v| *v > 0)
+    };
+    let initial = read().ok_or("server memory unavailable")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let task = std::thread::spawn(move || {
+        let mut peak = initial;
+        let mut samples = 1u64;
+        loop {
+            let stop = rx.recv_timeout(Duration::from_millis(10));
+            let current = read();
+            if let Some(bytes) = current {
+                peak = peak.max(bytes);
+                samples += 1;
+            }
+            if !matches!(stop, Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                return json!({"initial":initial,"peak":peak,"last":current,"samples":samples});
+            }
+        }
+    });
+    Ok((tx, task))
+}
+
 // Each request has a permanent position on a shared timeline. A connection
 // falling behind never moves later deadlines or drops scheduled requests.
 fn slot(ordinal: usize, rate: usize) -> Duration {
@@ -43,16 +77,18 @@ async fn main() -> R<()> {
     );
     let (group, wait, indexed, hot) = (opt(5, 32), opt(6, 0), opt(7, 0), opt(8, 0));
     let (rate, checkpoint) = (opt(9, 0), opt(10, 0));
-    if args.len() > 11
+    let reader = opt(11, 0);
+    if args.len() > 12
         || !(1..=128).contains(&group)
         || wait > 5000
         || indexed > 1
         || hot > 1
         || rate > 1_000_000
         || checkpoint > 1
+        || reader > 1
     {
         return Err(
-            "optional arguments: group 1..128, wait_us 0..5000, indexed 0/1, hot 0/1, requests/s 0..1000000, midpoint checkpoint 0/1".into(),
+            "optional arguments: group 1..128, wait_us 0..5000, indexed 0/1, hot 0/1, requests/s 0..1000000, midpoint checkpoint 0/1, pinned reader 0/1".into(),
         );
     }
     if !(1..=100000).contains(&n)
@@ -68,8 +104,10 @@ async fn main() -> R<()> {
     if rate > 0 && (count > 1_000_000 || count > 120 * rate) {
         return Err("paced runs allow at most 1M scheduled requests and 120 s of arrivals".into());
     }
-    if checkpoint == 1 && (rate == 0 || clients == 128) {
-        return Err("checkpoint requires paced arrivals and a spare connection".into());
+    if checkpoint == 1 && rate == 0 || clients + checkpoint + reader > 128 {
+        return Err(
+            "checkpoints require a rate. Reserve one socket per checkpoint and reader".into(),
+        );
     }
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path().join("bench");
@@ -199,8 +237,22 @@ async fn main() -> R<()> {
             )
         }));
     }
+    let read = json!({"op":"get","table":"bench.orders","id":0,"select":["status"]});
+    let mut pinned = if reader == 1 {
+        let mut c = Client::connect(addr, cert.clone(), "admin", &pw).await?;
+        c.sql("begin", Value::Null).await?;
+        assert_eq!(c.run(read.clone()).await?["status"], "new");
+        Some(c)
+    } else {
+        None
+    };
     let check_client = if checkpoint == 1 {
         Some(Client::connect(addr, cert, "admin", &pw).await?)
+    } else {
+        None
+    };
+    let monitor = if env::var("PULSE_BENCH_RSS").as_deref() == Ok("1") {
+        Some(sample_rss(child.id().ok_or("missing server PID")?)?)
     } else {
         None
     };
@@ -239,6 +291,19 @@ async fn main() -> R<()> {
         .ok_or("no client")?
         .run(json!({"op":"write_stats"}))
         .await?;
+    let rss = if let Some((stop, handle)) = monitor {
+        stop.send(())?;
+        Some(handle.join().map_err(|_| "memory sampler failed")?)
+    } else {
+        None
+    };
+    if let Some(c) = pinned.as_mut() {
+        assert_eq!(c.run(read.clone()).await?["status"], "new");
+        c.sql("rollback", Value::Null).await?;
+        if writes > 0 {
+            assert_ne!(c.run(read).await?["status"], "new");
+        }
+    }
     assert_eq!(profile["writes"]["frames"], updates);
     times.sort_unstable();
     scheduled.sort_unstable();
@@ -265,7 +330,13 @@ async fn main() -> R<()> {
     let recovery_ms = restart.elapsed().as_millis();
     assert_eq!(db.stats()?["rows"], n);
     assert_eq!(db.stats()?["events"], n + updates);
-    assert_eq!(profile["writes"]["bytes"], bytes);
+    // A concurrent checkpoint copies frames committed after its snapshot.
+    // They remain in the previous generation as well.
+    let copied = profile["checkpoint"]["copied_bytes"].as_u64().unwrap_or(0);
+    assert_eq!(
+        profile["writes"]["bytes"].as_u64().ok_or("write bytes")? + copied,
+        bytes
+    );
     let mut verify = db.login("admin", &pw)?;
     assert_eq!(verify.integrity()?["rows"], n);
     // Verify every changed key against the set of possible last writers.
@@ -303,6 +374,8 @@ async fn main() -> R<()> {
             "scheduled_p95_us":percentile(&scheduled,950),"scheduled_p99_us":percentile(&scheduled,990),
             "scheduled_p999_us":percentile(&scheduled,999), "dispatch_p99_us":percentile(&delays,990),
             "peak_queue":profile["peak_queue"],"checkpoint":checkpoint_result,
+            "checkpoint_stats":profile["checkpoint"],"rss_bytes":rss,"pinned_reader":reader,
+            "snapshots":profile["snapshots"],
             "segment_bytes":segment_bytes,"wal_growth":bytes,
             "startup_ms":startup_ms,"replay_ms":recovery_ms
         })

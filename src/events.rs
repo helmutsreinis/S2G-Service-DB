@@ -178,7 +178,13 @@ impl Txn {
                 _ => "UPDATE",
             };
             let id = format!("{}-{i}", self.s.seq + 1);
-            let event = json!({"eventId":id,"seq":self.s.seq+1,"operation":op,"table":t,"key":serde_json::from_str::<V>(&k)?});
+            let event = std::sync::Arc::new(RowEvent {
+                id: id.clone(),
+                seq: self.s.seq + 1,
+                operation: op.into(),
+                table: t.clone(),
+                key: serde_json::from_str(&k)?,
+            });
             self.put(Change::Event(event.clone()))?;
             if op != "INSERT" {
                 continue;
@@ -202,7 +208,7 @@ impl Txn {
                     continue;
                 }
                 let delivery = format!("{n}-{id}");
-                let mut body = event.clone();
+                let mut body = serde_json::to_value(&event)?;
                 body["deliveryId"] = json!(delivery);
                 body["webhookId"] = json!(n);
                 body["current"] = self.project(&row, &h["fields"])?;

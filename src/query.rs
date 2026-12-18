@@ -76,7 +76,7 @@ impl Txn {
             }
             Ok((right, field.into()))
         };
-        let field = |r: &Row, other: Option<&Row>, col: &str| -> Result<V> {
+        let field = |r: &Record, other: Option<&Record>, col: &str| -> Result<V> {
             let (right, c) = resolve(col)?;
             if right {
                 match other {
@@ -169,7 +169,7 @@ impl Txn {
                 json!({"access":index.as_ref().map(|(c,_)|c.as_str()).unwrap_or("scan"),"join":join.is_some(),"group":group}),
             );
         }
-        let rows: Box<dyn Iterator<Item = &Row> + '_> = if let Some((c, v)) = index {
+        let rows: Box<dyn Iterator<Item = &Record> + '_> = if let Some((c, v)) = index {
             let keys = tab.lookup(&c, &v);
             Box::new(
                 keys.into_iter()
@@ -199,7 +199,7 @@ impl Txn {
             if unordered && output.len() >= max {
                 break;
             }
-            let others: Vec<Option<&Row>> = if let Some(other) = join {
+            let others: Vec<Option<&Record>> = if let Some(other) = join {
                 let mut v = vec![];
                 for o in other.rows.values() {
                     work += 1;

@@ -28,8 +28,13 @@ const Brand = () => (
     PulseDB
   </h1>
 );
-function WriteReport({ report }: { report: Data }) {
-  const { options, writes: w, halted } = report;
+function WriteReport({ report, busy, checkpoint, inspect }: {
+  report: Data;
+  busy: boolean;
+  checkpoint: () => void;
+  inspect: () => void;
+}) {
+  const { options, writes: w, halted, checkpoint: cp, snapshots, memory } = report;
   const avg = (n: number, count: number) =>
     count
       ? (n / count).toLocaleString(undefined, { maximumFractionDigits: 2 })
@@ -102,6 +107,49 @@ function WriteReport({ report }: { report: Data }) {
         Largest observed group · {w.peak_group} writes. WAL growth ·{" "}
         {w.bytes.toLocaleString()} bytes.
       </p>
+      <div className="report-heading">
+        <h3>Checkpoints</h3>
+        <button disabled={busy || halted || snapshots.checkpoints > 0}
+          onClick={checkpoint}>Create checkpoint</button>
+      </div>
+      {cp.seq ? (
+        <>
+          <dl>
+            <div><dt>Snapshot sequence</dt><dd>{cp.seq.toLocaleString()}</dd></div>
+            <div><dt>Elapsed</dt><dd>{avg(cp.elapsed_ns, 1e6)} ms</dd></div>
+            <div><dt>Writer lock held</dt><dd>{avg(cp.lock_ns, 1e6)} ms</dd></div>
+            <div><dt>Segment size</dt><dd>{avg(cp.segment_bytes, 1024)} KiB</dd></div>
+          </dl>
+          <p role="status">Last checkpoint published through sequence {cp.published_seq.toLocaleString()}.
+            {" "}{cp.copied_bytes.toLocaleString()} log bytes copied during rotation.</p>
+        </>
+      ) : <p>No checkpoint has been created since startup.</p>}
+      <p>Each new checkpoint uses additional disk space. Earlier generations are retained.</p>
+      <div className="report-heading">
+        <h3>Snapshots and queue</h3>
+        <button disabled={busy} onClick={inspect}>Inspect memory</button>
+      </div>
+      <dl>
+        <div><dt>Transactions</dt><dd>{snapshots.transactions}</dd></div>
+        <div><dt>Oldest snapshot</dt><dd>{snapshots.oldest_seq ?? "—"}</dd></div>
+        <div><dt>Writers waiting</dt><dd>{report.queue_depth}</dd></div>
+        <div><dt>Peak queue</dt><dd>{report.peak_queue}</dd></div>
+      </dl>
+      <p>Uncommitted log data · {snapshots.staged_bytes.toLocaleString()} bytes across open transactions.</p>
+      {memory ? (
+        <>
+          <p role="status">At sequence {memory.compared_seq.toLocaleString()}, the oldest snapshot
+            held {memory.oldest_changed_rows.toLocaleString()} superseded rows
+            {" "}({memory.oldest_changed_row_bytes.toLocaleString()} serialized bytes).
+            Shared fields can reduce physical memory use.</p>
+          <dl>
+            <div><dt>Change events</dt><dd>{memory.retained_events.toLocaleString()}</dd></div>
+            <div><dt>Receipts</dt><dd>{memory.receipts.toLocaleString()}</dd></div>
+            <div><dt>Delivery records</dt><dd>{memory.deliveries.toLocaleString()}</dd></div>
+            <div><dt>Audit entries</dt><dd>{memory.audit_entries.toLocaleString()}</dd></div>
+          </dl>
+        </>
+      ) : <p>Inspection compares the oldest snapshot with current rows. Large tables can take time to scan.</p>}
     </div>
   );
 }
@@ -475,7 +523,15 @@ function App() {
               </>
             )}
             {err && <p role="alert">{err}</p>}
-            {page === "Writes" && result && <WriteReport report={result} />}
+            {page === "Writes" && result && (
+              <WriteReport report={result} busy={busy}
+                checkpoint={() => action({ op: "checkpoint" })}
+                inspect={() => work(async () => {
+                  const memory = await api({ op: "memory_stats" });
+                  set({ ...(await api({ op: "write_stats" })), memory });
+                })}
+              />
+            )}
             {page !== "Writes" &&
               result !== null &&
               (["Webhooks", "Approvals", "Deliveries"].includes(page) ? (

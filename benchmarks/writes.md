@@ -1,5 +1,7 @@
 # Durable write experiments
 
+This report describes the write coordinator in [ca5631b](https://github.com/helmutsreinis/S2G-Service-DB/tree/ca5631b). See the [subsequent checkpoint and memory measurements](checkpoints.md) for the updated rotation algorithm and benchmark options.
+
 ## Results
 
 The largest measured change was on the 100,000-row store. Four concurrent TLS clients updating separate status fields completed a median of **700 updates/s**, up from **64**. The p99 fell from 73.29 ms to 9.31 ms. Each trial committed 200 updates and grew the WAL by 35,326 bytes. The sample is small and the host's flush time varied, so these figures are evidence about this workload only.
@@ -114,4 +116,4 @@ At 2,500 scheduled writes/s, both settings accumulated a backlog. With the defau
 
 The offline compaction test uses a replaced 90,000-byte string and two rows sharing the new value. The [Windows test record](compaction.json) counts 183,649 source bytes, 91,263 destination bytes and one historical blob left behind. The scan omits unrelated files. The source remains untouched, so this is a size comparison for a new copy. Peak space includes both directories. Reproduce with `cargo test --locked --test recovery offline_compaction -- --nocapture`.
 
-The next experiment should measure how long checkpoint serialization holds the writer lock and how much memory old snapshots retain. Compare lock duration and scheduled p99.9 latency with a design that serializes an immutable snapshot outside the writer lock and safely replays all intervening commits. Test interruption before and after each manifest change.
+The proposed follow-up was to measure how long checkpoint serialization holds the writer lock and how much memory old snapshots retain. The [follow-up](checkpoints.md) measures the revised implementation and tests interruption before and after the manifest change.

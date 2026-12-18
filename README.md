@@ -4,9 +4,13 @@ PulseDB is a single-node Rust database prototype for relational records and JSON
 
 **Use synthetic data on an isolated development machine.** The console and MCP HTTP transport use unencrypted loopback HTTP. Files contain plaintext records and password hashes. There is no network deployment profile. The storage format is experimental. See [implementation status](IMPLEMENTATION_STATUS.md) and [operating limits](docs/architecture.md).
 
+### Checkpoints and memory
+
+Open **Writes** in the administrator console to create an online checkpoint, compare total duration with time holding the writer lock and inspect active snapshots. Checkpoint serialization runs alongside normal writes. The current format still limits each checkpoint to 256 MiB. The [checkpoint and memory benchmarks](benchmarks/checkpoints.md) include a long-lived reader, scheduled latency, sampled server memory and recovery measurements.
+
 ### Write performance
 
-The [durable write experiments](benchmarks/writes.md) compare the previous release and the new shared snapshots on the same host. To inspect your own server, open **Writes** in the administrator console. It separates queue delay, row and index work, log encoding and file synchronization. [Operations](docs/operations.md) covers group settings, durable change consumers, online checkpoints and offline compaction. Run `pulsedb-bench 10000 150 8 100 256 32 0 0 0 500 1` from the package with the appropriate path prefix to [measure latency at 500 scheduled writes/s during a checkpoint](benchmarks/writes.md#scheduled-arrivals).
+The [durable write experiments](benchmarks/writes.md) compare earlier releases before and after the introduction of shared snapshots. To inspect your own server, open **Writes** in the administrator console. It separates queue delay, row and index work, log encoding and file synchronization. [Operations](docs/operations.md) covers group settings, durable change consumers, online checkpoints and offline compaction. Run `pulsedb-bench 10000 150 8 100 256 32 0 0 0 500 1` from the package with the appropriate path prefix to [measure latency at 500 scheduled writes/s during a checkpoint](benchmarks/writes.md#scheduled-arrivals).
 
 ## Fastest demo
 

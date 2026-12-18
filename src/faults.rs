@@ -47,6 +47,159 @@ fn unknown_outcome_requires_reopen_and_safe_retry() -> Result<()> {
 }
 
 #[test]
+fn checkpoint_carries_commits_from_both_logs() -> Result<()> {
+    let (dir, db, admin) = store(Default::default())?;
+    let mut writer = db.login("admin", PW)?;
+    let mut late = db.login("admin", PW)?;
+    for pass in 0..2 {
+        let before = db.stats()?["seq"].as_u64().unwrap();
+        let seq = admin.checkpoint_inner(
+            || {
+                assert!(writer.checkpoint().is_err());
+                assert_eq!(db.write_stats()?["snapshots"]["checkpoints"], 1);
+                for id in 0..8 {
+                    let id = id + pass * 10;
+                    let mut cmd = insert(id, &format!("item{id}"));
+                    cmd["row"]["body"] = json!("q".repeat(24000));
+                    writer.run(cmd)?;
+                }
+                Ok(())
+            },
+            || {
+                late.run(insert(pass * 10 + 9, &format!("late{pass}")))?;
+                Ok(())
+            },
+        )?;
+        assert_eq!(seq, before);
+        let stats = db.write_stats()?;
+        assert_eq!(stats["checkpoint"]["published_seq"], seq + 9);
+        assert!(stats["checkpoint"]["final_copy_bytes"].as_u64().unwrap() > 0);
+        assert!(stats["checkpoint"]["copied_bytes"].as_u64().unwrap() > 128 << 10);
+        assert_eq!(stats["snapshots"]["checkpoints"], 0);
+        writer.run(insert(pass * 10 + 8, &format!("tail{pass}")))?;
+    }
+    drop(late);
+    drop(writer);
+    drop(admin);
+    drop(db);
+    let db = Database::open(dir.path().join("store"))?;
+    assert_eq!(db.login("admin", PW)?.integrity()?["rows"], 20);
+    assert_eq!(db.stats()?["events"], 20);
+    Ok(())
+}
+#[test]
+fn subprocess_manifest_switch_replays_pending_deliveries() -> Result<()> {
+    // The parent owns the temporary directory. The test binary exits without
+    // unwinding, dropping file guards or performing an orderly shutdown.
+    const CHILD: &str = "PULSE_TEST_FRESH_CHECKPOINT_CHILD";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let db = Database::create(path, PW)?;
+        let mut s = db.login("admin", PW)?;
+        s.sql("create database test", V::Null)?;
+        s.sql(
+            "create table test.items (id int primary key, label text unique)",
+            V::Null,
+        )?;
+        s.run(json!({"op":"hook","name":"orders","table":"test.items","destination":"fixture"}))?;
+        s.run(insert(1, "initial"))?;
+        s.checkpoint()?;
+        s.run(insert(2, "snapshot"))?;
+        let mut writer = db.login("admin", PW)?;
+        db.0.log.lock().unwrap().fault =
+            Some(if std::env::var_os("PULSE_TEST_AFTER_SWITCH").is_some() {
+                Fault::ExitAfterManifest
+            } else {
+                Fault::ExitBeforeManifest
+            });
+        s.checkpoint_inner(
+            || Ok(()),
+            || {
+                writer.run(insert(3, "concurrent"))?;
+                Ok(())
+            },
+        )?;
+        panic!("checkpoint failpoint was not reached");
+    }
+    for after in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("fresh");
+        let mut child = std::process::Command::new(std::env::current_exe()?);
+        child
+            .args([
+                "--exact",
+                "engine::faults::subprocess_manifest_switch_replays_pending_deliveries",
+            ])
+            .env(CHILD, &path)
+            .env_remove("PULSE_TEST_AFTER_SWITCH");
+        if after {
+            child.env("PULSE_TEST_AFTER_SWITCH", "1");
+        }
+        let result = child.output()?;
+        assert_eq!(
+            result.status.code(),
+            Some(if after { 87 } else { 86 }),
+            "child failed: {}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        let manifests = std::fs::read_dir(&path)?
+            .filter(|e| {
+                e.as_ref()
+                    .is_ok_and(|f| f.path().extension().is_some_and(|s| s == "active"))
+            })
+            .count();
+        assert_eq!(manifests, if after { 2 } else { 1 });
+        let db = Database::open(&path)?;
+        let mut admin = db.login("admin", PW)?;
+        admin.run(insert(3, "concurrent"))?;
+        assert_eq!(admin.integrity()?["rows"], 3);
+        assert_eq!(db.stats()?["pending"], 3);
+        assert_eq!(db.stats()?["events"], 3);
+        admin.run(insert(4, "after"))?;
+        drop(admin);
+        drop(db);
+        let reopened = Database::inspect(&path)?;
+        assert_eq!(reopened.stats()?["pending"], 4);
+        assert_eq!(reopened.stats()?["events"], 4);
+    }
+    Ok(())
+}
+#[test]
+fn disk_full_in_continuation_leaves_original_log_appendable() -> Result<()> {
+    let (dir, db, admin) = store(Default::default())?;
+    let mut writer = db.login("admin", PW)?;
+    let path = dir.path().join("store");
+    db.0.log.lock().unwrap().fault = Some(Fault::ContinuationFull);
+    let result = admin.checkpoint_inner(
+        || {
+            writer.run(insert(1, "before"))?;
+            Ok(())
+        },
+        || Ok(()),
+    );
+    assert!(matches!(result,Err(Error::Io(e)) if e.kind()==std::io::ErrorKind::StorageFull));
+    assert!(!std::fs::read_dir(&path)?.any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("gen-")
+    }));
+    assert_eq!(db.write_stats()?["halted"], false);
+    db.0.log.lock().unwrap().fault = None;
+    writer.run(insert(2, "after"))?;
+    drop(writer);
+    drop(admin);
+    drop(db);
+    let db = Database::open(&path)?;
+    assert_eq!(db.stats()?["rows"], 2);
+    let admin = db.login("admin", PW)?;
+    admin.checkpoint()?;
+    drop(admin);
+    drop(db);
+    assert_eq!(Database::inspect(&path)?.stats()?["events"], 2);
+    Ok(())
+}
+#[test]
 fn checkpoint_switch_interruption_preserves_rows() -> Result<()> {
     for fault in [Fault::BeforeManifest, Fault::AfterManifest] {
         let (dir, db, mut s) = store(Default::default())?;
@@ -54,15 +207,26 @@ fn checkpoint_switch_interruption_preserves_rows() -> Result<()> {
         s.checkpoint()?;
         s.run(insert(2, "two"))?;
         db.0.log.lock().unwrap().fault = Some(fault);
-        assert!(matches!(s.checkpoint(), Err(Error::Unknown)));
+        let mut writer = db.login("admin", PW)?;
+        assert!(matches!(
+            s.checkpoint_inner(
+                || Ok(()),
+                || {
+                    writer.run(insert(4, "four"))?;
+                    Ok(())
+                }
+            ),
+            Err(Error::Unknown)
+        ));
+        drop(writer);
         assert!(matches!(s.run(insert(3, "three")), Err(Error::Unknown)));
         drop(s);
         drop(db);
         let db = Database::open(dir.path().join("store"))?;
         let mut s = db.login("admin", PW)?;
-        assert_eq!(s.integrity()?["rows"], 2);
+        assert_eq!(s.integrity()?["rows"], 3);
         s.run(insert(3, "three"))?;
-        assert_eq!(db.stats()?["rows"], 3);
+        assert_eq!(db.stats()?["rows"], 4);
     }
     Ok(())
 }

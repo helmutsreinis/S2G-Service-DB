@@ -39,10 +39,9 @@ impl State {
                     .events
                     .pop_front()
                     .ok_or_else(|| invalid("missing event"))?;
-                self.streams.trimmed.insert(
-                    text(&first, "table")?.into(),
-                    text(&first, "eventId")?.into(),
-                );
+                self.streams
+                    .trimmed
+                    .insert(first.table.clone(), first.id.clone());
             }
         }
         Ok(())
@@ -62,16 +61,11 @@ impl State {
                 return Err(Error::CursorExpired);
             }
         }
-        let found = self.events.binary_search_by_key(&target, |event| {
-            event["eventId"]
-                .as_str()
-                .and_then(|id| position(id).ok())
-                .unwrap_or_default()
-        });
+        let found = self
+            .events
+            .binary_search_by_key(&target, |event| position(&event.id).unwrap_or_default());
         match (found, cursor) {
-            (Ok(i), Some(c)) if self.events[i]["table"] == t && self.events[i]["eventId"] == c => {
-                Ok(i + 1)
-            }
+            (Ok(i), Some(c)) if self.events[i].table == t && self.events[i].id == c => Ok(i + 1),
             (Err(i), None) => Ok(i),
             _ => fail!("unknown cursor"),
         }
@@ -166,7 +160,7 @@ impl Txn {
         };
         let events = (start..self.s.events.len())
             .map(|i| &self.s.events[i])
-            .filter(|e| e["table"] == t);
+            .filter(|e| e.table == t);
         if op == "consumer_status" {
             return Ok(
                 json!({"cursor":saved,"lag":events.count(),"max_events":self.s.streams.limit}),

@@ -15,6 +15,7 @@ use std::{
 };
 
 pub type Row = Map<String, V>;
+pub(crate) use crate::record::Record;
 pub fn invalid(s: &str) -> Error {
     Error::Invalid(s.into())
 }
@@ -57,7 +58,7 @@ pub fn key(v: &V) -> Result<String> {
     Ok(v.to_string())
 }
 // Use a JSON tuple for composite keys to keep column boundaries unambiguous.
-fn index_key(r: &Row, columns: &str) -> Option<String> {
+fn index_key(r: &Record, columns: &str) -> Option<String> {
     if !columns.contains(',') {
         return r.get(columns).map(V::to_string);
     }
@@ -205,7 +206,7 @@ pub type Index = OrdMap<String, OrdSet<String>>;
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Table {
     pub schema: Schema,
-    pub rows: OrdMap<String, Arc<Row>>,
+    pub rows: OrdMap<String, Arc<Record>>,
     pub idx: Map<String, Index>,
 }
 impl Table {
@@ -263,11 +264,9 @@ impl Table {
     }
     pub fn apply(&mut self, k: &str, patch: &Option<Row>) {
         let old = self.rows.get(k);
-        let new = patch.as_ref().map(|p| {
-            let mut r = old.map(|r| (**r).clone()).unwrap_or_default();
-            r.extend(p.clone());
-            Arc::new(r)
-        });
+        let new = patch
+            .as_ref()
+            .map(|p| Arc::new(Record::patch(old.map(Arc::as_ref), p)));
         for (c, i) in &mut self.idx {
             // Skip unrelated indexes before formatting any keys.
             if let (Some(_), Some(delta)) = (old, patch)
@@ -293,6 +292,50 @@ impl Table {
             self.rows.remove(k);
         }
     }
+    // Verify every expected membership, then count actual memberships.
+    // This detects extras without constructing a duplicate table or index.
+    pub fn verify_indexes(&self) -> Result<()> {
+        for col in self
+            .schema
+            .foreign
+            .iter()
+            .map(|f| &f.col)
+            .chain(&self.schema.unique)
+        {
+            if !self.idx.contains_key(col) {
+                fail!("missing constraint index")
+            }
+        }
+        for (columns, idx) in &self.idx {
+            let mut expected = 0usize;
+            for (key, row) in &self.rows {
+                if let Some(value) = index_key(row, columns) {
+                    if !idx.get(&value).is_some_and(|set| set.contains(key)) {
+                        fail!("index mismatch")
+                    }
+                    expected += 1;
+                }
+            }
+            if idx.values().any(|set| set.is_empty())
+                || idx.values().map(|s| s.len()).sum::<usize>() != expected
+            {
+                fail!("index mismatch")
+            }
+        }
+        Ok(())
+    }
+}
+
+// Preserve the original JSON field names, order and value types on disk.
+// Avoid a five-field JSON tree and repeated field names per retained event.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RowEvent {
+    #[serde(rename = "eventId")]
+    pub id: String,
+    pub key: V,
+    pub operation: String,
+    pub seq: u64,
+    pub table: String,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct State {
@@ -308,7 +351,7 @@ pub struct State {
     pub queue: OrdMap<String, Arc<V>>,
     pub plans: OrdMap<String, V>,
     pub audit: Vector<Arc<V>>,
-    pub events: Vector<Arc<V>>,
+    pub events: Vector<Arc<RowEvent>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Change {
@@ -322,7 +365,7 @@ pub enum Change {
     Delivery(String, V),
     Plan(String, V),
     Audit(V),
-    Event(V),
+    Event(Arc<RowEvent>),
     Cursor(String, String),
     Retain(u64),
 }
@@ -401,7 +444,7 @@ impl State {
                 self.audit.push_back(Arc::new(v.clone()));
             }
             Event(v) => {
-                self.events.push_back(Arc::new(v.clone()));
+                self.events.push_back(v.clone());
                 self.trim_events()?;
             }
             Cursor(k, v) => {

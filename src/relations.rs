@@ -67,7 +67,9 @@ impl Txn {
             self.user().check(&table, need)?;
             let tab = self.s.get(&table)?;
             let row = tab.rows.get(&k).ok_or_else(|| invalid("missing root"))?;
-            let pk = &row[&tab.schema.pk];
+            let pk = row
+                .get(&tab.schema.pk)
+                .ok_or_else(|| invalid("missing primary key"))?;
             *counts.entry(table.clone()).or_default() += 1;
             if tree || sample.len() < 10 {
                 sample.push(json!({"table":table,"id":pk}));

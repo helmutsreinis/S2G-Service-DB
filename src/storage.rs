@@ -1,3 +1,7 @@
+#[path = "checkpoint.rs"]
+mod checkpoint;
+pub(crate) use checkpoint::{CHUNK, Checkpoint, CheckpointStats};
+
 use crate::{
     Error, Result,
     commit::{WriteStats, nanos},
@@ -12,6 +16,9 @@ pub(crate) enum Fault {
     AfterSync,
     BeforeManifest,
     AfterManifest,
+    ContinuationFull,
+    ExitBeforeManifest,
+    ExitAfterManifest,
 }
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -22,11 +29,12 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"PULSE01\0";
-const MAX: usize = 16 << 20;
+pub(crate) const MAX: usize = 16 << 20;
 pub(crate) struct Log {
     owner: Option<File>,
     pub readonly: bool,
     wal: File,
+    pub checkpoint_stats: CheckpointStats,
     pub dir: PathBuf,
     pub seq: u64,
     pub bytes: u64,
@@ -72,6 +80,7 @@ impl Log {
             owner: None,
             readonly,
             wal,
+            checkpoint_stats: CheckpointStats::default(),
             dir: path.into(),
             seq: 0,
             bytes,
@@ -90,56 +99,6 @@ impl Log {
         }
         self.seq = seq;
         self.bytes = bytes;
-        Ok(())
-    }
-    // A generation is considered published only after the manifest appears.
-    // Earlier files are retained so interrupted publication never overwrites a recovery point.
-    pub fn checkpoint(&mut self, s: &crate::model::State) -> Result<()> {
-        if self.readonly || self.poisoned {
-            return Err(Error::Unknown);
-        }
-        let prefix = format!("gen-{:020}-{:016x}", s.seq, rand::random::<u64>());
-        let body = serde_json::to_vec(s)?;
-        if body.len() > 256 << 20 {
-            fail!("checkpoint exceeds 256 MiB")
-        }
-        let mut segment = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(self.dir.join(format!("{prefix}.seg")))?;
-        segment.write_all(&body)?;
-        segment.sync_all()?;
-        let mut next = OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .open(self.dir.join(format!("{prefix}.wal")))?;
-        next.write_all(MAGIC)?;
-        next.sync_all()?;
-        sync_dir(&self.dir)?;
-        let mut manifest = tempfile::NamedTempFile::new_in(&self.dir)?;
-        write!(
-            manifest,
-            "{} {prefix} {}",
-            s.manifest_version(),
-            digest(&body)
-        )?;
-        manifest.as_file().sync_all()?;
-        self.poisoned = true;
-        #[cfg(test)]
-        if matches!(self.fault, Some(Fault::BeforeManifest)) {
-            return Err(Error::Unknown);
-        }
-        manifest
-            .persist_noclobber(self.dir.join(format!("gen-{:020}.active", s.seq)))
-            .map_err(|e| e.error)?;
-        sync_dir(&self.dir)?;
-        #[cfg(test)]
-        if matches!(self.fault, Some(Fault::AfterManifest)) {
-            return Err(Error::Unknown);
-        }
-        self.activate(next, s.seq)?;
-        self.poisoned = false;
         Ok(())
     }
     pub fn load_checkpoint(&mut self) -> Result<crate::model::State> {
@@ -174,14 +133,7 @@ impl Log {
             fail!("invalid manifest")
         }
         let prefix = pieces[1];
-        let mut bytes = Vec::new();
-        File::open(self.dir.join(format!("{prefix}.seg")))?
-            .take((256 << 20) + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > 256 << 20 || digest(&bytes) != pieces[2] {
-            fail!("checkpoint checksum mismatch")
-        }
-        let state: crate::model::State = serde_json::from_slice(&bytes)?;
+        let state = checkpoint::read_segment(&self.dir.join(format!("{prefix}.seg")), pieces[2])?;
         if state.manifest_version() != pieces[0] {
             fail!("checkpoint version mismatch")
         }

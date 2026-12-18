@@ -5,11 +5,13 @@ mod engine;
 mod events;
 mod model;
 mod relations;
+mod snapshots;
 mod storage;
 mod streams;
 #[cfg(feature = "network")]
 pub use events::{dispatch_fixture, verify_signature};
 mod query;
+mod record;
 mod sql;
 pub use engine::{Database, Session};
 pub mod demo;

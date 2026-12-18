@@ -57,6 +57,11 @@ try {
       await page.locator(".writes dd").first().innerText(),
       width === 1340 ? "1" : "2",
     );
+    await page.getByRole("button", { name: "Create checkpoint" }).click();
+    await page.getByText(/Last checkpoint published through sequence/).waitFor();
+    await page.getByRole("button", { name: "Inspect memory" }).click();
+    await page.getByText(/superseded rows/).waitFor();
+    await page.getByText("Change events", { exact: true }).waitFor();
     assert.equal(
       await page.evaluate(
         () => document.documentElement.scrollWidth > innerWidth,

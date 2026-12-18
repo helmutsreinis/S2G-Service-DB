@@ -119,7 +119,15 @@ The worker expects 2xx. Transport errors, 408, 429 and 5xx retry after 5, 30, 12
 
 ## Checkpoint while serving
 
-Sign in with a human administrator account outside an explicit transaction and send `{"op":"checkpoint"}` in the CLI. The response includes the durable sequence. Repeating at the same sequence reuses the active generation. This operation holds the writer lock during serialization, file sync and manifest publication. It can delay other clients. Earlier generation files remain on disk. Check free space first. For high write loads, measure the effect with the [paced workload](../benchmarks/writes.md#scheduled-arrivals).
+Sign in with a human administrator account outside an explicit transaction. Use **Writes → Create checkpoint** or send `{"op":"checkpoint"}` in the CLI. The response gives the snapshot sequence. Repeating at the same sequence reuses the active generation. Another checkpoint in progress returns a busy error. Earlier generation files remain on disk. Check free space first.
+
+Foreground writes can commit while the snapshot is serialized. They are copied into the new generation before publication. The last tail sync and manifest switch still hold the writer lock. Use `{"op":"write_stats"}` to see the last successful rotation since open. The checkpoint fields include snapshot and publication sequences, elapsed and cumulative writer-lock nanoseconds, segment bytes, total duplicated log bytes and bytes copied under the final lock. No rotation since open reports zeroes. See the [checkpoint experiments](../benchmarks/checkpoints.md).
+
+### Inspect snapshot memory
+
+Use **Writes → Inspect memory** or send `{"op":"memory_stats"}` as a human administrator outside a transaction. The scan counts changed or removed rows retained by the oldest registered view compared with the current one. Bytes are the logical JSON sizes of those old rows. Shared cells are included and external values count only their references. This figure excludes the allocator, indexes, transient operations and changes pinned only by other transactions. The scan briefly retains the views it measures and can take time on large tables.
+
+The inexpensive `snapshots` section of `write_stats` reports open explicit transactions, active checkpoints, oldest sequence and age in milliseconds, and staged WAL bytes. Finish idle transactions to release old versions. A staged change that would cross the 16 MiB transaction body limit aborts the transaction. Split larger imports into smaller transactions if separate commits are acceptable.
 
 ## Offline maintenance
 
