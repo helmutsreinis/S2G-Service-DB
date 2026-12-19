@@ -227,7 +227,10 @@ async fn local(req: Request, next: axum::middleware::Next) -> Response {
 }
 pub fn router(db: Database) -> Router {
     let app = Router::new()
-        .route("/login", post(signin))
+        .route(
+            "/login",
+            post(signin).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route("/api", post(api))
         .route("/mcp", post(mcp))
         .route("/health", get(|| async { "ready" }));

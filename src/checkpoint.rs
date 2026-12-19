@@ -92,7 +92,7 @@ pub(super) fn read_segment(
 ) -> Result<State> {
     let mut file = checked_file(path, expected)?;
     let len = file.metadata()?.len();
-    if !matches!(version, "PC03" | "PC04") {
+    if !matches!(version, "PC03" | "PC04" | "PC05") {
         file.rewind()?;
         let mut state: State = decode(&mut file, len)?;
         state.pool = pool;
@@ -135,6 +135,9 @@ pub(super) fn read_segment(
     } else {
         pages::decode_directory(&pool, || decode(&mut file, size))?
     };
+    if (version == "PC05") == state.procedures.is_empty() {
+        fail!("procedure catalog version mismatch")
+    }
     if layout.depth > pages::MAX_DEPTH || layout.parents.len() > layout.depth as usize {
         fail!("invalid segment dependencies")
     }
@@ -221,7 +224,14 @@ impl Checkpoint {
             fail!("checkpoint catalog exceeds 256 MiB")
         }
         segment.write_all(&size.to_le_bytes())?;
-        segment.write_all(b"PC04")?;
+        // Old readers would silently discard an unknown catalog field when
+        // rewriting a checkpoint. Mark procedure-bearing generations explicitly.
+        let version = if s.procedures.is_empty() {
+            "PC04"
+        } else {
+            "PC05"
+        };
+        segment.write_all(version.as_bytes())?;
         segment.file.sync_all()?;
         let segment_bytes = segment.bytes;
         let digest = hex::encode(segment.hash.finalize());
@@ -249,7 +259,7 @@ impl Checkpoint {
         let wal_guard = TempPath::try_from_path(path)?;
         wal.write_all(MAGIC)?;
         let mut manifest = NamedTempFile::new_in(dir)?;
-        let head = format!("PC04 {prefix} {digest}");
+        let head = format!("{version} {prefix} {digest}");
         manifest.write_all(head.as_bytes())?;
         manifest.as_file().sync_all()?;
         Ok(Self {

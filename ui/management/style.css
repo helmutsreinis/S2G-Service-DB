@@ -298,6 +298,19 @@ tr:hover td {
 em {
   color: #8292a8;
 }
+.procedure {
+  overflow-wrap: anywhere;
+}
+.procedure li {
+  padding: 5px 0;
+  line-height: 1.6;
+}
+.procedure strong {
+  color: var(--green);
+}
+.procedure li div, .procedure p {
+  color: var(--dim);
+}
 .entry {
   margin: 16px 0;
   padding: 16px;

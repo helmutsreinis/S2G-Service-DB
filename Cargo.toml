@@ -63,6 +63,10 @@ harness = false
 name = "pipeline_tls"
 required-features = ["network"]
 
+[[example]]
+name = "sustained"
+required-features = ["network"]
+
 [profile.dev]
 debug = 0
 [profile.test]

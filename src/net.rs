@@ -47,8 +47,11 @@ pub fn tls(dir: &Path) -> Result<TlsAcceptor> {
     Ok(TlsAcceptor::from(Arc::new(conf)))
 }
 async fn read(io: &mut (impl AsyncRead + Unpin)) -> Result<V> {
+    read_bounded(io, MAX).await
+}
+async fn read_bounded(io: &mut (impl AsyncRead + Unpin), limit: usize) -> Result<V> {
     let len = io.read_u32().await? as usize;
-    if len > MAX || len == 0 {
+    if len > limit || len == 0 {
         fail!("frame size")
     }
     let mut buf = vec![0; len];
@@ -109,7 +112,7 @@ pub async fn accept(db: Database, listener: TcpListener, acceptor: TlsAcceptor) 
             let Ok(Ok(mut io)) = timeout(TIMEOUT, acc.accept(socket)).await else {
                 return;
             };
-            let Ok(Ok(auth)) = timeout(TIMEOUT, read(&mut io)).await else {
+            let Ok(Ok(auth)) = timeout(TIMEOUT, read_bounded(&mut io, 4096)).await else {
                 return;
             };
             if auth["version"] != 1 {

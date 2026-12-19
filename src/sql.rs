@@ -125,6 +125,41 @@ impl Parser<'_> {
             "begin" | "rollback" | "commit" => json!({"op":op}),
             "use" => json!({"op":"use","database":self.next()?}),
             "create" => return self.create(),
+            "drop" => {
+                self.need("procedure")?;
+                json!({"op":"drop_procedure","name":self.next()?})
+            }
+            "call" => {
+                let id = self.next()?;
+                self.need("(")?;
+                let mut args = vec![];
+                let mut budget = crate::commit::JsonBudget(65536);
+                loop {
+                    if args.len() >= 16 {
+                        fail!("too many arguments")
+                    }
+                    let v = self.val()?;
+                    serde_json::to_writer(&mut budget, &v)
+                        .map_err(|_| invalid("procedure size limit"))?;
+                    args.push(v);
+                    if !self.eat(",") {
+                        break;
+                    }
+                }
+                self.need(")")?;
+                json!({"op":"call","name":id,"args":args})
+            }
+            "grant" | "revoke"
+                if self.peek() == "execute"
+                    && self.words.get(self.pos + 1).is_some_and(|s| s == "on") =>
+            {
+                self.need("execute")?;
+                self.need("on")?;
+                self.need("procedure")?;
+                let id = self.next()?;
+                self.need(if op == "grant" { "to" } else { "from" })?;
+                json!({"op":format!("{op}_execute"),"name":id,"user":self.next()?.trim_start_matches('\'')})
+            }
             "grant" | "deny" | "revoke" => {
                 let denial = op == "revoke" && self.eat("deny");
                 let level = self.list()?.join(",");
@@ -216,7 +251,10 @@ impl Parser<'_> {
             "alter" => {
                 self.need("user")?;
                 let user = self.next()?.trim_start_matches('\'').to_string();
-                if self.eat("identified") {
+                if self.eat("revoke") {
+                    self.need("sessions")?;
+                    json!({"op":"revoke_sessions","user":user})
+                } else if self.eat("identified") {
                     self.need("by")?;
                     if !self.peek().starts_with('@') {
                         fail!("bind password")
@@ -238,6 +276,11 @@ impl Parser<'_> {
                 self.need("for")?;
                 json!({"op":"grants","user":self.next()?.trim_start_matches('\'')})
             }
+            "show" if self.eat("procedures") => json!({"op":"procedures"}),
+            "describe" => {
+                self.need("procedure")?;
+                json!({"op":"describe_procedure","name":self.next()?})
+            }
             "show" => {
                 json!({"op":match self.next()?.as_str(){"users"=>"users","webhooks"=>"hooks","tables"=>"list",_=>fail!("unsupported SHOW")}})
             }
@@ -254,6 +297,7 @@ impl Parser<'_> {
         let kind = self.next()?;
         let t = self.next()?;
         Ok(match kind.as_str() {
+            "procedure" => return self.procedure(t),
             "role" => json!({"op":"role","user":t}),
             "database" => json!({"op":"database","name":t}),
             "collection" => json!({"op":"collection","table":t}),
@@ -414,6 +458,69 @@ impl Parser<'_> {
         } else {
             Ok(Some(name(&self.next()?)?))
         }
+    }
+    // Parse a deliberately closed grammar. The catalog checks names, binding,
+    // schema and limits also for direct structured definitions.
+    fn procedure(&mut self, id: String) -> Result<V> {
+        self.need("(")?;
+        let params = self.list()?;
+        self.need(")")?;
+        self.need("as")?;
+        self.need("begin")?;
+        let mut steps = vec![];
+        while !self.eat("end") {
+            if steps.len() >= 8 {
+                fail!("too many procedure steps")
+            }
+            let kind = self.next()?;
+            let (table, columns, values) = match kind.as_str() {
+                "select" => {
+                    let cols = self.list()?;
+                    self.need("from")?;
+                    (self.next()?, cols, vec![])
+                }
+                "insert" => {
+                    self.need("into")?;
+                    let t = self.next()?;
+                    self.need("(")?;
+                    let cols = self.list()?;
+                    self.need(")")?;
+                    self.need("values")?;
+                    self.need("(")?;
+                    let vals = self.list()?;
+                    self.need(")")?;
+                    (t, cols, vals)
+                }
+                "update" => {
+                    let t = self.next()?;
+                    self.need("set")?;
+                    let (mut cols, mut vals) = (vec![], vec![]);
+                    loop {
+                        cols.push(self.next()?);
+                        self.need("=")?;
+                        vals.push(self.next()?);
+                        if !self.eat(",") {
+                            break;
+                        }
+                    }
+                    (t, cols, vals)
+                }
+                _ => fail!("unsupported procedure step"),
+            };
+            let key = if kind == "insert" {
+                None
+            } else {
+                self.need("where")?;
+                let col = self.next()?;
+                self.need("=")?;
+                Some([col, self.next()?])
+            };
+            self.need(";")?;
+            steps.push(
+                json!({"kind":kind,"table":table,"columns":columns,"values":values,"key":key}),
+            );
+        }
+        Ok(json!({"op":"create_procedure","name":id,"definition":{"params":params,"steps":steps}}))
     }
     fn select(&mut self, explain: bool) -> Result<V> {
         let mut cols = vec![];

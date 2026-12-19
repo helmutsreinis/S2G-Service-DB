@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 type Data = Record<string, any>;
 const pages = [
   "Query",
+  "Procedures",
   "Users",
   "Approvals",
   "Webhooks",
@@ -12,6 +13,7 @@ const pages = [
   "MCP",
 ];
 const ops: Record<string, string> = {
+  Procedures: "procedures",
   Users: "users",
   Approvals: "plans",
   Webhooks: "hooks",
@@ -432,7 +434,7 @@ function App() {
       return;
     }
     work(async () => {
-      set(await api({ op: ops[next] }));
+      set(await api({ op: ops[next], details: next === "Procedures" || undefined }));
       await refresh();
     });
   }
@@ -677,6 +679,43 @@ function App() {
               </>
             )}
             {err && <p role="alert">{err}</p>}
+            {page === "Procedures" && result && (
+              <>
+                <p>Calls use the caller’s table permissions. Each call commits all steps together.</p>
+                {entries.length === 0 && <p>No procedures yet. Use CREATE PROCEDURE in Query to add one.</p>}
+                {entries.map(([key, p]) => {
+                  const params: string[] = p.definition.params;
+                  const call = `CALL ${key}(${params.join(", ")})`;
+                  return (
+                    <div className="entry procedure" key={key}>
+                      <div className="bar">
+                        <h3>{key}</h3>
+                        <div className="spacer" />
+                        <button disabled={busy} onClick={() => {
+                          select("");
+                          describe({});
+                          edit(call);
+                          bind(JSON.stringify(Object.fromEntries(params.map(k => [k.slice(1), null]))));
+                          open("Query");
+                        }}>Prepare call</button>
+                      </div>
+                      <code>{call}</code>
+                      <ol>
+                        {p.definition.steps.map((s: Data, i: number) => (
+                          <li key={i}>
+                            <strong>{s.kind.toUpperCase()}</strong> {s.table}
+                            <div>{s.columns.map((c: string, j: number) =>
+                              s.values[j] ? `${c} = ${s.values[j]}` : c).join(", ")}
+                              {s.key && ` WHERE ${s.key[0]} = ${s.key[1]}`}</div>
+                          </li>
+                        ))}
+                      </ol>
+                      <p>Execution grants · {p.accounts.join(", ") || "Admin only"}</p>
+                    </div>
+                  );
+                })}
+              </>
+            )}
             {page === "Writes" && result && (
               <WriteReport report={result} busy={busy}
                 checkpoint={() => action({ op: "checkpoint" })}
@@ -690,7 +729,7 @@ function App() {
                 })}
               />
             )}
-            {page !== "Writes" &&
+            {page !== "Writes" && page !== "Procedures" &&
               result !== null &&
               (["Webhooks", "Approvals", "Deliveries"].includes(page) ? (
                 entries.length === 0 ? (

@@ -243,7 +243,7 @@ fn marker(dir: &Path, seq: u64, retired: bool, expected: Option<&str>) -> Result
     let [version, stem, hash] = parts.as_slice() else {
         fail!("invalid retirement manifest")
     };
-    if !matches!(*version, "PC01" | "PC02" | "PC03" | "PC04")
+    if !matches!(*version, "PC01" | "PC02" | "PC03" | "PC04" | "PC05")
         || generation(stem)? != seq
         || hash.len() != 64
         || !hash.bytes().all(|b| b.is_ascii_hexdigit())
@@ -286,8 +286,8 @@ fn protect(
     let path = dir.join(format!("{}.seg", m.stem));
     let bytes = regular(&path)?.ok_or_else(|| invalid("missing retained segment"))?;
     let mut f = io.retained(&path, &m.stem, &m.digest, keep, sweep)?;
-    if m.format != "PC04" {
-        fail!("reclamation requires two PC04 checkpoints")
+    if !matches!(m.format.as_str(), "PC04" | "PC05") {
+        fail!("reclamation requires two PC04 or PC05 checkpoints")
     }
     f.seek(SeekFrom::End(-12))?;
     let mut tail = [0; 12];
@@ -297,7 +297,7 @@ fn protect(
             .try_into()
             .map_err(|_| invalid("catalog length"))?,
     );
-    if &tail[8..] != b"PC04" || len > 256 << 20 || len > bytes.saturating_sub(12) {
+    if &tail[8..] != m.format.as_bytes() || len > 256 << 20 || len > bytes.saturating_sub(12) {
         fail!("invalid retained segment")
     }
     f.seek(SeekFrom::Start(bytes - 12 - len))?;

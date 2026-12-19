@@ -52,7 +52,7 @@ fn multirow_insert_is_one_atomic_frame_and_validates_every_row() -> Result<()> {
 }
 
 #[test]
-fn routine_ddl_and_calls_are_rejected_without_side_effects() -> Result<()> {
+fn unsupported_routine_forms_are_rejected_without_side_effects() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let db = Database::create(tmp.path().join("store"), PASSWORD)?;
     let mut s = db.login("admin", PASSWORD)?;

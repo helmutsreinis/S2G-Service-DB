@@ -71,6 +71,7 @@ impl Drop for Handoff<'_> {
     }
 }
 struct Inner {
+    logins: crate::login::Logins,
     checkpoint: Mutex<()>,
     maintenance: crate::maintenance::Maintenance,
     snapshots: crate::snapshots::Registry,
@@ -168,6 +169,7 @@ impl Database {
         let mut log = Log::access(path, false, readonly)?;
         let mut s = log.load_checkpoint(Pool::limited(options, limits))?;
         log.replay(|c: Vec<Change>, seq| s.replay_frame(&c, path, seq))?;
+        s.validate_procedures()?;
         if !s.users.contains_key("admin") {
             fail!("bootstrap missing")
         }
@@ -179,6 +181,7 @@ impl Database {
             let _ = s.pool.run_dir.set(log.dir.clone());
         }
         Self(Arc::new(Inner {
+            logins: Default::default(),
             checkpoint: Mutex::new(()),
             maintenance: Default::default(),
             snapshots: Default::default(),
@@ -242,10 +245,22 @@ impl Database {
             .clone()
     }
     pub fn login(&self, user: &str, password: &str) -> Result<Session> {
-        let user = name(user)?;
+        let user = name(user).map_err(|_| Error::Denied)?;
         let s = self.snapshot();
-        let u = s.users.get(&user).ok_or(Error::Denied)?;
-        if !u.verify(password) {
+        let candidate = s.users.get(&user).filter(|u| u.active && !u.role);
+        // Use the existing bootstrap verifier for absent/disabled accounts.
+        // Its result can never authorize a missing principal.
+        self.0.logins.check(&user, || {
+            let verifier = candidate.or_else(|| s.users.get("admin"));
+            verifier.is_some_and(|u| u.verify(password)) && candidate.is_some()
+        })?;
+        let u = candidate.ok_or(Error::Denied)?;
+        if self
+            .snapshot()
+            .users
+            .get(&user)
+            .is_none_or(|current| !current.active || current.generation != u.generation)
+        {
             return Err(Error::Denied);
         }
         Ok(Session {
@@ -963,6 +978,8 @@ impl Session {
                     | "grants"
                     | "users"
                     | "plans"
+                    | "procedures"
+                    | "describe_procedure"
             )
         {
             fail!("read-only inspection")
@@ -991,6 +1008,12 @@ impl Session {
             && matches!(
                 op,
                 "approve"
+                    | "revoke_sessions"
+                    | "call"
+                    | "create_procedure"
+                    | "drop_procedure"
+                    | "grant_execute"
+                    | "revoke_execute"
                     | "execute"
                     | "submit"
                     | "ack_changes"
@@ -1165,6 +1188,8 @@ impl Txn {
             return Err(Error::Denied);
         }
         match op {
+            "procedures" | "describe_procedure" | "call" | "create_procedure"
+            | "drop_procedure" | "grant_execute" | "revoke_execute" => self.procedure(q),
             "list" => Ok(json!(
                 self.s
                     .tables
@@ -1368,7 +1393,7 @@ impl Txn {
                 self.put(Change::Index(t, c))?
             }
             "role" | "member" | "unmember" | "user" | "grant" | "deny" | "revoke" | "enable"
-            | "disable" | "password" => {
+            | "disable" | "password" | "revoke_sessions" => {
                 let k = name(text(q, "user")?)?;
                 let u = if op == "role" {
                     if self.s.users.contains_key(&k) {
@@ -1392,6 +1417,15 @@ impl Txn {
                         .cloned()
                         .ok_or_else(|| invalid("unknown user"))?;
                     match op {
+                        "revoke_sessions" => {
+                            if u.role {
+                                fail!("expected account")
+                            }
+                            u.generation = u
+                                .generation
+                                .checked_add(1)
+                                .ok_or_else(|| invalid("session generation exhausted"))?;
+                        }
                         "member" | "unmember" => {
                             let role = name(text(q, "role")?)?;
                             if op == "member" {

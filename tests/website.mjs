@@ -51,7 +51,7 @@ try {
   await assert.rejects(denied.product(42), /DENIED/);
   await denied.close();
   await setup("GRANT R ON Retail.Products TO catalog_reader");
-  await post("/api", {op: "logout"}, token);
+  await setup("CREATE PROCEDURE retail.find_product(@key) AS BEGIN SELECT id,name FROM retail.products WHERE id=@key; END");
   const readerLogin = await post("/login", {user: options.user, password});
   for (const sql of [
     "SELECT id FROM retail.customers WHERE id=1",
@@ -65,9 +65,19 @@ try {
   assert.deepEqual(await catalog.product(42), {id: 42, name: "Atlas"});
   assert.equal(await catalog.product(43), null);
   await assert.rejects(catalog.product("not an integer"), TypeError);
+  await assert.rejects(catalog.productViaProcedure(42), /DENIED/);
+  await setup("GRANT EXECUTE ON PROCEDURE retail.find_product TO catalog_reader");
+  assert.deepEqual(await catalog.productViaProcedure(42), {id: 42, name: "Atlas"});
+  assert.equal(await catalog.productViaProcedure(43), null);
+  await assert.rejects(catalog.productViaProcedure("42"), TypeError);
+  await setup("REVOKE EXECUTE ON PROCEDURE retail.find_product FROM catalog_reader");
+  await assert.rejects(catalog.productViaProcedure(42), /DENIED/);
+  await setup("ALTER USER catalog_reader REVOKE SESSIONS");
+  await assert.rejects(catalog.product(42), /DENIED/);
+  await post("/api", {op: "logout"}, token);
   await catalog.close();
   await assert.rejects(catalog.product(42), /HTTP 401/);
-  console.log("Website example passed access denial, scoped read, missing ID, input validation and sign-out");
+  console.log("Website example passed scoped reads, procedure grants, input checks, session revocation and sign-out");
 } finally {
   if (server?.pid && server.exitCode === null && server.signalCode === null) {
     const exited = once(server, "exit");

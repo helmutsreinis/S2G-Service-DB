@@ -120,6 +120,23 @@ try {
     await page.getByRole("button", { name: "Refresh", exact: true }).waitFor();
     await page.getByRole("button", { name: "Users", exact: true }).click();
     await page.getByRole("cell", { name: "admin", exact: true }).waitFor();
+    await page.getByRole("button", { name: "Query", exact: true }).click();
+    const sql = page.getByLabel("SQL", { exact: true });
+    const run = page.getByRole("button", { name: /Run SQL/ });
+    if (width === 1340) {
+      await sql.fill("CREATE PROCEDURE retail.find(@item) AS BEGIN SELECT id,name FROM retail.products WHERE id=@item; END");
+      await run.click();
+      await page.getByText("true", {exact:true}).waitFor();
+    }
+    await page.getByRole("button", { name: "Procedures", exact: true }).click();
+    await page.getByText("Execution grants · Admin only").waitFor();
+    await page.getByText("id, name WHERE id = @item").waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    await page.getByRole("button", { name: "Prepare call" }).click();
+    assert.equal(await sql.inputValue(), "CALL retail.find(@item)");
+    await page.getByLabel("Parameters").fill('{"item":42}');
+    await run.click();
+    await page.getByRole("cell", {name:"Atlas",exact:true}).waitFor();
     assert.equal(
       await page.evaluate(
         () => document.documentElement.scrollWidth > innerWidth,

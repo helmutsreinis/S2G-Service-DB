@@ -6,13 +6,21 @@ PulseDB is a single-node Rust database prototype for relational records and JSON
 
 For a website backend, see [connecting a website](docs/operations.md#connecting-a-website) for the native Rust client and a server-side Node.js example with a read-only product account.
 
+### Restricted procedures and session controls
+
+Use [restricted stored procedures](docs/operations.md#restricted-stored-procedures) to combine parameterized inserts, primary-key updates and a final point read in one transaction. In the console, **Procedures** lists steps and grants. **Prepare call** opens the editor. Callers need an execution grant and the corresponding table rights. Agent sessions cannot call procedures. User-defined functions and arbitrary scripts remain unsupported.
+
+[Login limits](docs/operations.md#login-limits-and-revocation) apply across sessions of the same store. An administrator can run `ALTER USER editor REVOKE SESSIONS` to invalidate an account’s existing sessions.
+
 ### Writing and scheduling work across stores
 
-Use [independent writes in one request](docs/operations.md#independent-writes-in-one-request) to share a WAL sync across ready commands. Check each outcome. For an atomic insert, use `INSERT ... VALUES (...), (...)` or `insert_many`. SQL supports bound parameters and built-in aggregates. Stored procedures and user-defined functions are unavailable.
+Use [independent writes in one request](docs/operations.md#independent-writes-in-one-request) to share a WAL sync across ready commands. Check each outcome. For an atomic insert, use `INSERT ... VALUES (...), (...)` or `insert_many`. SQL supports bound parameters and built-in aggregates.
+
+For [automatic pipeline sizing](docs/operations.md#automatic-pipeline-sizing), pass a `WritePipeline` and your ready commands to `write_ready` on an embedded session or TLS client. Check all outcomes and advance by the returned length. The [sustained-load report](benchmarks/auto.md) compares adaptive batches and fixed caps with concurrent reads and repeated checkpoints.
 
 Stores configured with a shared maintenance directory queue checkpoints and cleanup in registration order. [Adaptive blob batches](docs/operations.md#adaptive-blob-batches) can adjust how many names to inspect next using the time spent on the preceding page. Fixed batches remain the default.
 
-In the [three-store trials](benchmarks/fair.md), the largest lead dropped from twelve maintenance passes to one. With evenly spaced arrivals at 500 updates/s, the previous serial build delivered 249 updates/s, the updated serial build delivered 206 and the opt-in pipeline delivered 497. Across [10,800 updates](benchmarks/fair.md#longer-write-trace), the updated build delivered 248–258 updates/s serially and 499.7–499.9 with pipelining. Adaptive cleanup shortened the longest paced call at the cost of more total cleanup time.
+In the [earlier three-store trials](benchmarks/fair.md), the largest lead dropped from twelve maintenance passes to one. With evenly spaced arrivals at 500 updates/s, the previous serial build delivered 249 updates/s, the updated serial build delivered 206 and the opt-in pipeline delivered 497. Across [10,800 updates](benchmarks/fair.md#longer-write-trace), the updated build delivered 248–258 updates/s serially and 499.7–499.9 with pipelining. Adaptive cleanup shortened the longest paced call at the cost of more total cleanup time.
 
 ### Blob writes and maintenance
 
@@ -62,7 +70,7 @@ Rows and secondary indexes share a bounded page cache. In the [earlier Linux ind
 
 Open **Writes** to create a checkpoint and inspect page reuse, index size in entries, cache use, scratch space, snapshots and history limits. Recent row bodies can spill. The directory, pending keys, merge buffers and retained metadata still require memory. Set [history limits](docs/operations.md#history-limits-and-safe-retries) only after upgrading retry clients. [Operating limits](docs/operations.md#row-memory-and-temporary-space) explain import and temporary storage budgets.
 
-**Format upgrade** — New checkpoints, backups and compacted copies use PC04. This release reads PC01 through PC03. Binaries predating PC04 reject that format. Keep a verified pre-upgrade backup and use a fresh destination for migration. An incremental checkpoint can reference earlier segments. Never remove individual files from a live store.
+**Format upgrade** — This release reads PC01 through PC05. New checkpoints, backups and compacted copies use PC04 without procedures and PC05 when a procedure exists. Upgrade every reader before creating the first procedure. The previous binary rejects both the new procedure WAL records and PC05 manifests. Keep a verified pre-upgrade backup and use a fresh destination for migration. An incremental checkpoint can reference earlier segments. Never remove individual files from a live store.
 
 ### Write performance
 
@@ -170,6 +178,53 @@ The total is 39.99. The preview reports nine dependent and root records combined
 ```
 
 Stop the server with Ctrl+C after finishing active requests. It stops accepting work without a full client drain. Uncommitted sessions are lost. Check the directory offline with `pulsedb check PATH`, then use `pulsedb serve PATH` to reopen it. Each start generates a new public certificate file and chooses new ports by default. Never copy a live directory as a backup.
+
+### Explore a larger synthetic store
+
+The [market example](examples/market.mjs) creates **6,001 records in 13 tables and collections** across `market` and `fulfillment`. This is a separate demo. Start with a new store using the steps above and omit the `seed` command. Run `init` once and then `serve`. From a second terminal in the package directory, supply the same private `PULSE_PASSWORD` and use the numeric HTTP port from that server.
+
+Windows Command Prompt
+
+```bat
+set /p PULSE_HTTP_PORT=Demo HTTP port
+node examples\market.mjs
+```
+
+Linux Bash
+
+```bash
+read -rp 'Demo HTTP port ' PULSE_HTTP_PORT
+PULSE_HTTP_PORT="$PULSE_HTTP_PORT" node examples/market.mjs
+```
+
+Use Node 22 on the same host. The generator checks for an empty table list, inserts the linked data in one transaction, creates indexes and procedures and checkpoints the store. A failure during post-import setup can leave an initialized store. Use a fresh directory for another import. On subsequent starts just run `serve` on the existing directory.
+
+Open the console and run this query to see orders with their customers and nested delivery details.
+
+```sql
+SELECT o.id AS order_id, c.name AS customer, c.city AS city, o.status AS status, o.total AS eur, o.placed AS placed, o.channel AS channel, o.delivery AS delivery
+FROM market.orders o JOIN market.customers c ON o.customerid = c.id
+ORDER BY order_id DESC LIMIT 100
+```
+
+Expand **JSON** to see parcel tracking and the delivery window. In **Procedures**, select **Prepare call** for one of the three admin-only examples. Replace the parameters in Query with the matching JSON below, then select **Run SQL**.
+
+| Procedure | Parameters | Result |
+| --- | --- | --- |
+| `market.find_order` | `{"orderid":12480}` | Order total, status and delivery details |
+| `market.customer_profile` | `{"customerid":60}` | Customer name, city and nested profile for order 12480 |
+| `fulfillment.job_status` | `{"job":480}` | Order reference, job state and workflow context |
+
+You can also follow order 12480 through the sample with one command at a time.
+
+```sql
+CALL market.find_order(12480)
+CALL market.customer_profile(60)
+SELECT * FROM market.items WHERE orderid=12480
+SELECT content FROM market.receipts WHERE id=12480
+CALL fulfillment.job_status(480)
+SELECT * FROM fulfillment.steps WHERE jobid=480
+```
 
 ## Further checks
 

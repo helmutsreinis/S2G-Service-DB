@@ -1,24 +1,41 @@
 # Native release verification
 
-Tested 19 December 2026 with synthetic stores. Twelve new tests cover batch feedback, previews, crashes on either side of the cleanup barrier, queue order, stale tickets after process exit, unexpected files, split pipelines, forced sync failure, concurrent leader handoff, invalid envelopes, atomic multirow inserts and rejection of unsupported routine syntax. The protocol suite checks per-command access denials inside an otherwise successful pipeline. Counts describe distinct passing tests on each platform. The embedded run exercises shared tests again without the six protocol cases or the standalone load driver's scheduling test.
+Tested 19 December 2026 with synthetic stores. Ten new tests cover adaptive write sizes, JSON byte limits, login throttling, explicit session revocation, restricted procedure execution, permission changes, audit redaction, atomic rollback, WAL and checkpoint recovery, and a cross-transport login and procedure workflow. Counts describe distinct passing tests on each platform. The embedded run exercises shared tests again without the seven protocol cases or the standalone load driver's scheduling test.
 
 | Check | Windows x64 | Ubuntu 24.04 x86-64 on WSL |
 | --- | --- | --- |
 | Rust 1.100.1, formatting and Clippy with warnings denied | Passed | Passed |
 | TypeScript check and production bundle with locked dependencies | Node 22.15.1, npm 11 | Node 22.22.2, npm 10 |
 | Native server, CLI and benchmark executable | Passed | Passed |
-| Console build suite | 120 passed, 0 failed | 120 passed, 0 failed |
-| Default protocol demo | 6 passed | 6 passed |
-| Six protocol cases repeated against standalone release binaries | 6 passed | 6 passed |
-| Tests with default features disabled | 113 passed, 0 failed | 113 passed, 0 failed |
+| Console build suite | 130 passed, 0 failed | 130 passed, 0 failed |
+| Default protocol demo | 7 passed | 7 passed |
+| Seven protocol cases repeated against standalone release binaries | 7 passed | 7 passed |
+| Tests with default features disabled | 122 passed, 0 failed | 122 passed, 0 failed |
 | Embedded example with default features disabled | Passed | Passed |
 | Standalone stdio and Streamable HTTP MCP clients | Passed | Passed |
 | Node.js website example using a read-only product account | Passed | Passed |
-| Browser sign-in, browse, SQL, write timing, checkpoint creation, page reuse, cache allocation, temporary index counters, sorter waits, recovery counts, storage limits, blob selection, pacing, reference summaries, WAL and directory counters, blob barriers, directory merge counts, shared disk coordination, peak queue position, adaptive pacing and pause limits, adaptive blob batch size, cleanup preview and apply, retention, snapshot inspection, users, sign-out | Chrome at 1340 and 390 px | Browser unverified |
+| Node.js market example with 6,001 rows and three procedures | Passed | Passed |
+| Browser sign-in, browse, SQL, procedure inspection and call preparation, write timing, checkpoint creation, page reuse, cache allocation, temporary index counters, sorter waits, recovery counts, storage limits, blob selection, pacing, reference summaries, WAL and directory counters, blob barriers, directory merge counts, shared disk coordination, peak queue position, adaptive pacing and pause limits, adaptive blob batch size, cleanup preview and apply, retention, snapshot inspection, users, sign-out | Chrome at 1340 and 390 px | Browser unverified |
 | Offline init, seed, checkpoint, backup, restore, check with empty PATH | Passed | Passed |
 | Opt-in log benchmark, ignored by ordinary test runs | Ran separately | Ran separately |
 
-TypeScript checks and production bundle builds ran on both platforms. The updated bundles were byte-identical. The final builds used fresh source copies and cached compiler artifacts on both platforms. Ubuntu used a separate Rust installation. The six protocol tests also ran against copies of just the three executables outside the source tree. These are development machines, not newly provisioned OS images. No .NET executable is part of the build scripts or runtime. The Linux server linked the system loader, libc, libm and libgcc_s. Child servers and CLI queries ran with an empty PATH. The console is served from the bundled assets. Browser automation itself requires Node.js and Chrome.
+TypeScript checks and production bundle builds ran on both platforms. The updated bundles were byte-identical. The final builds used fresh source copies and cached compiler artifacts on both platforms. Ubuntu used a separate Rust installation. The seven protocol tests also ran against copies of just the three executables outside the source tree. These are development machines, not newly provisioned OS images. No .NET executable is part of the build scripts or runtime. The Linux server linked the system loader, libc, libm and libgcc_s. Child servers and CLI queries ran with an empty PATH. The console is served from the bundled assets. Browser automation itself requires Node.js and Chrome.
+
+## Current checks
+
+On Windows and Ubuntu, [86724ac](https://github.com/helmutsreinis/S2G-Service-DB/commit/86724ac38aff0a2fc06c7f2d44791ca9fd7f69a4) created a PC04 store. The new server opened the store and created and called a two-step procedure. The old executable rejected the new Procedure WAL variant before checkpointing. After checkpointing it rejected the PC05 manifest, including both the backup and the restored directory. The new server read the updated value, listed and called the procedure and verified the data in all three directories. A separate seed, checkpoint, backup and restore kept all sixteen rows. The child processes ran with an empty PATH. Keep a backup from the original release before enabling procedures.
+
+Run `cargo test --locked --test procedures` to check transaction rollback, caller permissions, grants, revocation, undeclared bindings, malformed definitions, audit redaction, catalog recovery and retries of sized writes. Run `cargo test --locked --lib pipeline::tests` and `cargo test --locked --lib login::tests` to check sizing behavior, message budgets, shared login windows and slot expiry. Run `cargo test --locked --test protocol scoped_procedure` for the HTTP and TLS case. Four incorrect HTTP attempts and one incorrect native attempt exhaust one normalized account’s window. Both transports reject a subsequent login. A new process starts with an empty window.
+
+The Chrome check created a point-read procedure in Query, inspected the stored steps and grants in Procedures, prepared its call, bound a key and checked the result at both viewport widths. The [Node.js website test](../tests/website.mjs) checked direct and procedure reads, a missing key, invalid input, denial of a product write and a customer read, granting and revoking execution on an open session, invalidating that session and signing out. It ran on both platforms separately from Cargo.
+
+The [market test](../tests/market.mjs) initializes a fresh store, refuses to seed it twice, joins orders to customers and checks a nested receipt against the order lines and payment. It also checks procedure results, terminates the child server and verifies all 6,001 rows in 13 tables and collections on reopen. Run `node tests/market.mjs target/release/pulsedb` with Node.js 22, adding `.exe` on Windows. The initial import tried to duplicate an index that a foreign key had already created. Removing the redundant definition fixed the import on a fresh store.
+
+The [sustained trials](../benchmarks/auto.md) use the optimized native driver. Each successful run validates the per-update results, group and frame counts, reads and recovered final tags. The first development build needed an explicit percentile argument type. Clippy also requested the integer multiple check in the schedule. Both issues were corrected before release testing.
+
+After observing the timing-only policy shrink batches under sustained load, we updated the client and the example to account for waiting commands. Both platforms repeated formatting, Clippy, the complete console and embedded suites, five procedure tests and seven protocol tests, with the latter seven using the same standalone release servers as the first pass. The follow-up measurements used the rebuilt release driver. Server code was unchanged.
+
+## Earlier checks
 
 On Windows and Ubuntu, [2250e2a](https://github.com/helmutsreinis/S2G-Service-DB/commit/2250e2a5a20964fbe44a80c6e9e8b83e40a427af) and the updated server each created a store with sixteen committed 40 KiB payloads. The updated writer inserted two rows in one parameterized SQL statement and fourteen with a pipeline, then repeated the pipeline with unchanged operation IDs and checked the same receipts. The other executable recovered every value from the WAL over TLS, made two checkpoints and rolled back sixteen additional inserts. The updated collector reopened between pages, reused the cursor and deleted exactly sixteen orphan files. Both executables verified the original and restored directories with sixteen live files and zero historical files. A separate seed, checkpoint, backup and restore kept all sixteen demo rows. The child processes ran with an empty PATH, shared admission, a 5 ms pacing target, 1 MiB page cache and zero dirty budget.
 
@@ -26,7 +43,6 @@ Run `cargo test --locked --test transactions` for the SQL and pipeline cases. Ru
 
 The [website test](../tests/website.mjs) starts a separate server with its own seed data. It first verifies that the new account cannot read a product. After a table-level read grant, the account can fetch a product but cannot change its name or read customer data. The example returns only the ID and name, handles a missing key, rejects a non-integer ID and receives HTTP 401 after sign-out. This test runs separately from Cargo. See [website setup](operations.md#connecting-a-website).
 
-## Earlier checks
 
 The Windows [ac0fd68](https://github.com/helmutsreinis/S2G-Service-DB/commit/ac0fd6852c66cbd717cc0f2ceec17ca2b95558c7) compatibility fixture ran in both directions. Each server wrote 100 long mixed labels, checkpointed, built an index and updated a key. The other server used the existing PR02 run without a rebuild and checked that key over TLS. Both checked a restored backup. The earlier executable then verified the new PC04 generation and found the second updated key after online cleanup. The offline checks on both platforms used an empty PATH, shared admission and a 5 ms adaptive target, zero page and dirty budgets and limits of 8 MiB for scratch and 2 MiB for metadata. Both the original and restored directories passed integrity checks on 16 rows.
 

@@ -394,6 +394,8 @@ pub struct State {
     pub dbs: Set<String>,
     pub tables: Map<String, Arc<Table>>,
     pub users: Arc<Map<String, User>>,
+    #[serde(default, skip_serializing_if = "OrdMap::is_empty")]
+    pub procedures: OrdMap<String, Arc<crate::procedure::Procedure>>,
     pub hooks: OrdMap<String, V>,
     pub queue: OrdMap<String, Arc<V>>,
     pub plans: OrdMap<String, V>,
@@ -408,6 +410,7 @@ pub enum Change {
     Index(String, String),
     Write(String, String, Option<Row>),
     Account(String, User),
+    Procedure(String, Option<crate::procedure::Procedure>),
     Hook(String, V),
     Delivery(String, V),
     Plan(String, V),
@@ -487,6 +490,18 @@ impl State {
             Account(u, a) => {
                 Arc::make_mut(&mut self.users).insert(u.clone(), a.clone());
                 self.memberships()?;
+            }
+            Procedure(id, Some(p)) => {
+                if self.procedures.len() >= 128 && !self.procedures.contains_key(id) {
+                    fail!("procedure capacity reached")
+                }
+                p.validate(id, self)?;
+                self.procedures.insert(id.clone(), Arc::new(p.clone()));
+            }
+            Procedure(id, None) => {
+                if self.procedures.remove(id).is_none() {
+                    fail!("unknown procedure")
+                }
             }
             Hook(k, h) => {
                 self.hooks.insert(k.clone(), h.clone());

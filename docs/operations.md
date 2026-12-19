@@ -6,6 +6,18 @@
 
 Local HTTP accepts Host localhost or 127.0.0.1. Browser Origin must match. GET /health returns ready. POST /login accepts a JSON object with user and password. Send the returned token as an Authorization Bearer header on POST /api and /mcp. POST /api returns an object with ok or error. Log out with the logout operation. Credentials should be provided by a private client, never embedded in URLs, scripts, transcripts or connection profiles. The management console stores its token in memory. HTTP is for a trusted local machine only.
 
+### Login limits and revocation
+
+The native and HTTP login messages have a 4 KiB limit. The embedded engine tracks failures and in-flight verification attempts in a shared 30-second window for each open store. Five reservations for a normalized account or 64 across the store block another verification until a slot is free. A successful login releases only its own slot. Timeouts use the local monotonic clock. The counters clear when the store closes. Four password checks at a time are admitted by the network layer. Unknown and inactive accounts use the bootstrap verifier for a dummy check and receive the same denial as a wrong password.
+
+Administrators can invalidate an account’s existing sessions without changing its password.
+
+```sql
+ALTER USER editor REVOKE SESSIONS
+```
+
+The equivalent command is `{"op":"revoke_sessions","user":"editor"}`. It must run outside a transaction. The new account generation is durable. Existing sessions fail subsequent commands, including commits of staged transactions. Reconnect with the current credentials to start a new session. This does not cancel already running commands or forcibly close sockets. A revoked HTTP token can still occupy a slot until logout or expiry. Use disable or password rotation if credentials might have been disclosed. The rate window can also temporarily block legitimate users. Keep the listeners local.
+
 ### Connecting a website
 
 Keep the database on the development host. The browser calls the website's own backend. Have the backend authorize the visitor and execute a specific operation such as fetching one product by ID. Keep database credentials, tokens and arbitrary SQL out of the browser. The console and database listeners are local development tools.
@@ -32,7 +44,16 @@ try {
 
 The example binds an integer ID and returns only the product ID and name, or `null` if missing. The account's read grant covers the whole table. Column selection limits this example's response only. Scope any session reuse to the same trusted identity and close it on shutdown. Sessions expire after an hour. This example has no pool or automatic renewal.
 
-Run `node tests/website.mjs target/release/pulsedb` (append `.exe` on Windows) to start an isolated test server, set up the reader and check access before and after the grant. The test also checks sign-out and invalid input.
+To use `await catalog.productViaProcedure(42)`, an administrator must also run these commands on the seeded example store.
+
+```sql
+CREATE PROCEDURE retail.find_product(@key) AS BEGIN SELECT id,name FROM retail.products WHERE id=@key; END
+GRANT EXECUTE ON PROCEDURE retail.find_product TO catalog_reader
+```
+
+The call still requires read access on the products table. It also writes an audit entry. The example verifies the returned ID and projects the two public fields again before handing them to the application.
+
+Run `node tests/website.mjs target/release/pulsedb` (append `.exe` on Windows) to start an isolated test server, set up the reader and check access before and after the grants. The test also checks revocation, sign-out and invalid input.
 
 ## Query and command surface
 
@@ -50,7 +71,7 @@ Use qualified database.table names or select a database with USE. Identifiers ar
 
 The default read limit is 1,000 rows and the maximum is 10,000. The join budget is one million candidate pairs. The planner probes primary and fully constrained composite indexes for selected equality-compatible types. Other predicates can scan. There are no optimizer statistics, subqueries, unions, OR expressions, range scans or MySQL protocol compatibility.
 
-**Stored routines are unsupported.** PulseDB has built-in aggregates, bound parameters, explicit transactions and a declarative after-insert webhook. It has no stored SQL bodies, user-defined functions, procedural triggers or persistent prepared statements. The [SQL tests](../tests/transactions.rs) check that `CREATE PROCEDURE`, `CREATE FUNCTION`, `CALL` and `EXEC` fail without changing the store. The internal `execute` operation consumes an approved deletion plan. It cannot invoke SQL routines.
+[Restricted stored procedures](#restricted-stored-procedures) support explicit grants, one atomic call and an optional final point read. User-defined functions, procedural triggers, `EXEC` and persistent prepared statements are unavailable. The internal `execute` operation consumes an approved deletion plan.
 
 Use `EXPLAIN SELECT` to see the outer `access` path. A true `covering` flag means a secondary equality index can supply all required fields. `join_access` gives the inner index columns, `scan` or null for a query without a join. An index probe can still fall back to a scan for a large externalized string. For example, on a fresh retail fixture try the following as an administrator.
 
@@ -90,6 +111,54 @@ In the CLI pass a structured command on one line to bind the parameters.
 
 An autocommit multirow insert returns `{"ids":[1,2]}` and commits once. A single VALUES tuple keeps the original `{"id":1}` response. The structured equivalent is `{"op":"insert_many","table":"sample.parts","rows":[{"id":1,"label":"red"},{"id":2,"label":"blue"}]}`. The structured operation accepts one operation ID for the entire mutation. Rows are checked in order and can refer to parents inserted earlier in the statement. A failed constraint cancels the whole statement. An execution error inside an explicit transaction discards the transaction. A parse error occurs before execution. Limits include 1,024 tuples, 16 MiB for expanded SQL column/value pairs, the existing SQL token and frame limits and the transaction's encoded WAL limit. Multirow inserts require a non-agent session.
 
+### Restricted stored procedures
+
+A procedure is a named sequence of parameterized operations in one database. All steps run under the caller’s rights and commit together. Successful calls record an audit entry, including calls that only read a row. A failed step discards the entire call. Use an ordinary query for inspection without writes.
+
+On a seeded store, an administrator can create this example in **Query**. The CLI reads one command per line, so put the complete definition on one line.
+
+```sql
+CREATE PROCEDURE retail.rename_product(@item,@title) AS BEGIN UPDATE retail.products SET name=@title WHERE id=@item; SELECT id,name FROM retail.products WHERE id=@item; END
+SHOW PROCEDURES
+DESCRIBE PROCEDURE retail.rename_product
+```
+
+With a separate existing user named `editor`, the administrator can issue these two grants. A read-only catalog account should stay read-only.
+
+```sql
+GRANT SELECT,UPDATE ON retail.products TO editor
+GRANT EXECUTE ON PROCEDURE retail.rename_product TO editor
+```
+
+The editor can now use a bound call. Either of the following single-line commands performs a real update on product 42.
+
+```json
+{"op":"sql","sql":"CALL retail.rename_product(@id,@label)","params":{"id":42,"label":"Atlas blue"}}
+{"op":"call","name":"retail.rename_product","args":[42,"Atlas blue"]}
+```
+
+Arguments match declared parameters by position. Responses are ordered by step. This example returns `[{"id":42},{"id":42,"name":"Atlas blue"}]`. A projection of a missing key yields `null`. Inserts and updates return an ID. Calls do not accept operation IDs. After an uncertain response, reconcile the committed state before resubmitting.
+
+Administrators can inspect the **Procedures** tab, see the stored columns and keys, and use **Prepare call** to fill the SQL editor. Replace the null placeholders before running. Only administrators can view the catalog or create, drop and grant procedures. To withdraw access and remove this example, run
+
+```sql
+REVOKE EXECUTE ON PROCEDURE retail.rename_product FROM editor
+DROP PROCEDURE retail.rename_product
+```
+
+A grant is specific to one ordinary account. It does not confer any table privileges. Every call checks the grant and effective rights for every step before starting. An update requires SELECT and UPDATE, a projection requires SELECT and an insert requires INSERT. Inherited table denials still apply. Administrators may call directly. Agent and MCP sessions cannot call procedures. Dropping and recreating a procedure removes its old grants. Revoking execution leaves independent table rights intact.
+
+| Restriction | Limit |
+| --- | --- |
+| Names and schema | Fully qualified `database.name` for the procedure and every table. Relational tables in one database only. Use lowercase identifiers in structured requests. |
+| Definition | 1–16 distinct `@parameters`, all used. 1–8 statements, each ending in a semicolon. Up to 16 distinct fields per statement. 16 KiB serialized definition. |
+| Steps | One-row INSERT with explicit columns and key, UPDATE by primary key, optional final SELECT of explicit fields by primary key. Use parameters for every value and key. |
+| Calls | 1–16 scalar values, up to 64 KiB encoded arguments. Table types and constraints apply. Results limited to 1 MiB encoded. The existing transaction and frame limits also apply. |
+| Catalog | 128 procedures per store, 64 explicit grantees per procedure. Catalog, calls and grants share the WAL and checkpoint path. |
+| Excluded operations | Dynamic SQL, arbitrary code, expressions, loops, nested calls, DDL inside a body, deletes, collection access, user-defined functions and definer privileges. Calls and changes require autocommit. |
+
+Procedure definitions store validated operations and parameter references. The audit entry records actor, name, action, sequence and time, plus the grantee for a grant change. Argument values can appear in the data, WAL and delivery payloads. Do not pass credentials as procedure arguments. See [procedure tests](../tests/procedures.rs) and [upgrade notes](../README.md#checkpoints-and-memory).
+
 ### Independent writes in one request
 
 For applications with several independent commands ready, pass `write_pipeline` to `Session::run`, the native client or the CLI. This example updates the preceding rows.
@@ -104,6 +173,30 @@ Only structured `insert`, `update` and `patch` members are accepted, from 1 to 3
 
 Use distinct operation IDs per member, plus `operation_seq` when required by history limits. After a disconnect, timeout or `UNKNOWN`, reconcile each outcome before retrying with unchanged IDs and inputs. A receipt covers a committed mutation. A previously rejected command can have a different result on retry. One pipeline contributes one foreground latency sample and each member occupies a separate queue slot.
 
+### Automatic pipeline sizing
+
+Use one `pulsedb::WritePipeline` per producer with either `Session::write_ready` or `net::Client::write_ready`. The client sends a single prefix of the supplied ready commands. It never waits for more arrivals or retries on its own. An application can add newly arrived work to the remaining queue after each reply.
+
+```rust
+use pulsedb::{Result, WritePipeline, net::Client};
+use serde_json::Value;
+
+async fn submit(client: &mut Client, sizing: &mut WritePipeline, ready: &[Value])
+    -> Result<Vec<Value>>
+{
+    client.write_ready(sizing, ready).await
+}
+```
+
+Start with `WritePipeline::default()` for a 20 ms target, initial limit 4 and cap 32. For a different policy use `WritePipeline::adaptive(16, 10)?` or `WritePipeline::fixed(16)?`. Caps range from 1 to 32. Targets range from 1 to 1,000 ms. The controller measures preparation through the complete response, excluding prior time in the application queue. At most 4 MiB minus 256 bytes of serialized member data is selected. If the first command cannot fit, no command is sent.
+
+* Inspect each item and advance by the **reply length**. An item containing `error` also consumed a position. A later member can succeed.
+* `sizing.limit()` reports the next maximum. `sizing.attempted()` reports the selected prefix for the last attempted call. Keep that input until the outcome is known. After a lost reply or cancelled in-flight call, discard the connection and reconcile each possibly submitted operation before retrying. The unselected suffix remains unsent.
+* Pass the ready queue or at least one extra ready command beyond `sizing.limit()` when available. If a batch reaches that limit and more work is waiting, a successful reply doubles the next limit up to the cap, even after a slow sync. The extra command stays queued.
+* Without that backlog signal, a full batch at or below 75% of the target doubles the limit up to the cap. Two consecutive over-target replies halve it, rounded up. Rejections and uncertain replies halve it immediately, even with a backlog. These rules apply to adaptive sizing. The target cannot bound a disk stall.
+
+See [the scheduled Rust driver](../examples/sustained.rs) and [the measured comparison](../benchmarks/auto.md).
+
 ### Consumer positions
 
 A consumer is scoped to the signed-in user and qualified table. Fetch a page, process it, then acknowledge its last event ID. The following requests show the shape. Replace the sample cursor with an eventId actually returned for this table.
@@ -114,7 +207,7 @@ A consumer is scoped to the signed-in user and qualified table. Fetch a page, pr
 {"op":"consumer_status","table":"retail.orders","consumer":"billing"}
 ```
 
-A repeated acknowledgement is idempotent. Moving backwards is rejected. Each account can persist up to 256 table and consumer pairs. Polling does not advance the position. Repeated polls can redeliver records, so process effects idempotently. Status counts remaining retained events for this table. It scans the remaining history. Acknowledgements require read permission and autocommit. Acknowledgements and retention use WAL changes introduced alongside PC02. New checkpoints use PC04.
+A repeated acknowledgement is idempotent. Moving backwards is rejected. Each account can persist up to 256 table and consumer pairs. Polling does not advance the position. Repeated polls can redeliver records, so process effects idempotently. Status counts remaining retained events for this table. It scans the remaining history. Acknowledgements require read permission and autocommit. Acknowledgements and retention use WAL changes introduced alongside PC02. New checkpoints use PC04 or PC05.
 
 By default events are kept indefinitely. To set a store-wide count limit, an administrator must explicitly accept cursor expiration. The limit applies across all tables and can split a transaction's retained events. It does not remove pending deliveries or shrink old WAL files. A valid limit is between 1 and 10,000,000.
 
@@ -182,9 +275,9 @@ Keep the OS temporary directory private and on a volume with enough space for sp
 
 An index can be created before or after a bulk import. Checkpoint periodically while importing to bound pending keys. Keep room on both the temporary volume for intermediate merges and the database volume for the final run and next checkpoint. Compressibility varies. Several input and output files can coexist. Each committed large index can keep one plaintext-equivalent `pulse-index-*.pidx` cache in the store. Reserve that naming pattern for the engine. A writable restart cleans abandoned files in that namespace. Keep the whole directory private.
 
-On restart, PulseDB verifies a matching cache and reuses its sorted pages. A cache miss or failed digest check causes an automatic rebuild from the logged definition. The fallback needs temporary space and can recur on the next restart. Run a checkpoint after bulk builds to persist the index in PC04 and retire the cache. If disk space runs out, restore free space and retry with the original WAL and generations intact. Never edit or remove files while a store is open. See [measurements for both repetitive and varied keys](../benchmarks/runs.md).
+On restart, PulseDB verifies a matching cache and reuses its sorted pages. A cache miss or failed digest check causes an automatic rebuild from the logged definition. The fallback needs temporary space and can recur on the next restart. Run a checkpoint after bulk builds to persist the index in PC04 or PC05 and retire the cache. If disk space runs out, restore free space and retry with the original WAL and generations intact. Never edit or remove files while a store is open. See [measurements for both repetitive and varied keys](../benchmarks/runs.md).
 
-The server still needs memory for sparse directories, recent row and membership keys, sort batches, catalog data, retained history, request and result buffers, and in-flight reads. See [measurements and reproduction commands](../benchmarks/lookups.md). A row is limited to 32 MiB encoded and a WAL transaction to 16 MiB. The checkpoint catalog including the page directory is limited to 256 MiB. A store with too much metadata can exhaust memory or fail to checkpoint. Old PC01 and PC02 files require eager legacy row decoding. PC01 through PC03 load legacy indexes into memory. To migrate while preserving the original, stop the old server, retain its verified backup and use the new `compact` command with a fresh destination. Check the destination before switching over. Older executables reject PC04 and do not support the new history commands in the WAL.
+The server still needs memory for sparse directories, recent row and membership keys, sort batches, catalog data, retained history, request and result buffers, and in-flight reads. See [measurements and reproduction commands](../benchmarks/lookups.md). A row is limited to 32 MiB encoded and a WAL transaction to 16 MiB. The checkpoint catalog including the page directory is limited to 256 MiB. A store with too much metadata can exhaust memory or fail to checkpoint. Old PC01 and PC02 files require eager legacy row decoding. PC01 through PC03 load legacy indexes into memory. To migrate while preserving the original, stop the old server, retain its verified backup and use the new `compact` command with a fresh destination. Check the destination before switching over. Executables predating PC04 reject that format. Creating a procedure also requires a reader supporting its WAL change and PC05.
 
 ### Write timing and tuning
 
@@ -233,6 +326,28 @@ R grants read access. RW grants read, insert, update and delete. WRITE covers on
 Tool responses are JSON text limited to 64 KiB. Only a separate administrator in the console or the native API can approve a pending plan. Normal MCP identities are read-only. There is no unrestricted SQL or webhook configuration tool. Resources, prompts and delegated authorization are pending.
 
 ## Local signed webhook
+
+The **Webhooks** tab creates a trigger. The table dropdown belongs to the new hook form. Existing hooks appear below it with their own table and pause control. An enabled hook can collect events even when the server has no sender. Check the startup JSON for `"fixture":true`. With `false`, matching inserts enter **Deliveries** as pending and remain there until dispatch is enabled.
+
+| Setting | What this build supports |
+| --- | --- |
+| Trigger | New committed inserts only. Existing rows are skipped. The optional filters require columns named `name` and `purchaseprice`. Leave both blank on `market.receipts`. |
+| URL | All enabled hooks share the server's one loopback receiver. For `PULSE_FIXTURE_ADDR=127.0.0.1:9000`, the target is `http://127.0.0.1:9000/events`. The console port belongs to PulseDB. Use a separate port for the receiver. |
+| Method and query | Fixed `POST /events` with no query string. Filters select rows and do not become URL parameters. |
+| Headers | PulseDB sends `Content-Type: application/json`, `Idempotency-Key`, `X-PulseDB-Timestamp`, `X-PulseDB-Signature`, `X-PulseDB-Delivery-Attempt`, `X-PulseDB-Event-Id` and `X-PulseDB-Webhook-Id`. There is no custom header field. |
+| API integration | A separate local receiver can verify the signature, select allowed fields and make its own request using a configured URL, method, headers and query parameters. Keep API credentials in the receiver. PulseDB only observes the receiver's response. |
+
+For example, after configuring your receiver to use the same private signing key, start a separate initialized test store from PowerShell 7. Supply the key through the process environment. Check where the receiver sends data before enabling it, since this can also dispatch previously queued payloads.
+
+```powershell
+if ([string]::IsNullOrEmpty($env:PULSE_HOOK_KEY) -or [Text.Encoding]::UTF8.GetByteCount($env:PULSE_HOOK_KEY) -lt 32) {
+    throw "Set PULSE_HOOK_KEY to the receiver's private signing key first"
+}
+$env:PULSE_FIXTURE_ADDR = '127.0.0.1:9000'
+.\target\release\pulsedb.exe serve .\data\hook-demo
+```
+
+In a fresh store populated by the market example, create a hook on `market.receipts` and submit a new receipt through the application. Open **Deliveries** and refresh. A successful response changes the status to `delivered`. No receiver is started by the console. To test the complete flow with a disposable receiver instead, run the protocol test below.
 
 The complete receiver and retry simulation run with `cargo test --locked --test protocol retry_survives_restart -- --nocapture`. For manual operation start your own isolated listener on a free loopback port accepting POST /events. Pass its numeric host and port in PULSE_FIXTURE_ADDR and a randomly generated secret of at least 32 bytes in PULSE_HOOK_KEY to both server and receiver as needed. Leave these variables unset to prevent outbound requests. No user-supplied URLs, redirects or proxies are used. Register the example once as administrator.
 
@@ -300,7 +415,7 @@ Inspect `write_stats.blob_directory` or **Writes → Blob commits**. `barriers`,
 2. Review `retiring`, `eligible_files` and `eligible_bytes`. The two latest published checkpoints stay active. `dependency_bytes` covers older generations those checkpoints still use. `pinned_bytes` covers other files held by live views. A pass can retire manifests and free zero bytes.
 3. Use `{"op":"reclaim","apply":true}` or the explicit delete button to run a fresh check and remove eligible files. The preview does not lock the selection. Check `removed_bytes`, then repeat the preview if `more` is true or after readers close. Up to 64 additional active manifests retire per pass. Cleanup can also finish previous retirements.
 
-Ordinary reads and writes can continue. Checkpoint rotation and a second cleanup are excluded during verification and deletion. Full segment hashes and WAL checks can cause substantial I/O. Both retained roots must be PC04 when there are two or more checkpoints. Older stores may need two new checkpoints at distinct sequences. A failed or interrupted pass can leave retired markers for a later pass. Investigate checksum errors and verify a backup before retrying. There is no automatic fallback to an earlier log.
+Ordinary reads and writes can continue. Checkpoint rotation and a second cleanup are excluded during verification and deletion. Full segment hashes and WAL checks can cause substantial I/O. Both retained roots must be PC04 or PC05 when there are two or more checkpoints. Older stores may need two new checkpoints at distinct sequences. A failed or interrupted pass can leave retired markers for a later pass. Investigate checksum errors and verify a backup before retrying. There is no automatic fallback to an earlier log.
 
 The initial `pulse.wal` and unmatched generation files stay in place. The normal cleanup command leaves external values untouched. Cleanup provides no secure erasure or power-loss guarantee. See [the recovery rules](architecture.md#online-reclamation).
 
@@ -330,7 +445,7 @@ This is an explicit request to clean both generations and payloads. Embedded cal
 
 The nested `blobs` report lists names examined, references found, eligible files, eligible bytes and bytes removed. The top-level byte and file totals already include them. The default batch covers 128 names and `max_blobs` accepts 1–1024. If `blobs.next_after` contains a string, pass it as `after_blob` for the next preview and corresponding apply, or use **Preview next blob batch**. This cursor is a filename boundary, not a snapshot. Later runs should start again at the beginning to pick up additions and released references.
 
-When `blobs.protected_writes` is positive, cleanup skipped files touched by overlapping writers. Other files can still be removed and the cursor can advance. Run a fresh sweep after the writers finish to revisit skipped names. If `blobs.deferred` is set, finish the outstanding generations, wait for an old reader or staged blob write to end, or retry after competing payload writes stop. At least two valid PC04 recovery points are required. A value present only in an old page of a retained parent or an overwritten log entry can stay until later rotations. `historical_blobs` in the integrity report means absent from current rows. That count can include protected files. For an independent copy containing only live payloads use offline compaction.
+When `blobs.protected_writes` is positive, cleanup skipped files touched by overlapping writers. Other files can still be removed and the cursor can advance. Run a fresh sweep after the writers finish to revisit skipped names. If `blobs.deferred` is set, finish the outstanding generations, wait for an old reader or staged blob write to end, or retry after competing payload writes stop. At least two valid PC04 or PC05 recovery points are required. A value present only in an old page of a retained parent or an overwritten log entry can stay until later rotations. `historical_blobs` in the integrity report means absent from current rows. That count can include protected files. For an independent copy containing only live payloads use offline compaction.
 
 #### Adaptive blob batches
 

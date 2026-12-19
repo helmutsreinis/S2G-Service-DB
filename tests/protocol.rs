@@ -531,6 +531,116 @@ async fn wire_storage_limits_and_cleanup_rights() -> R<()> {
     Ok(())
 }
 #[tokio::test]
+async fn scoped_procedure_revocation_and_login_limits() -> R<()> {
+    provider();
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("store");
+    fixture(&dir)?;
+    let mut child = server()
+        .arg("serve")
+        .arg(&dir)
+        .env("PULSE_GROUP_MAX", "8")
+        .env("PULSE_GROUP_BYTES", "65536")
+        .env("PULSE_GROUP_WAIT_US", "0")
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let line = timeout(
+        Duration::from_secs(30),
+        BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .next_line(),
+    )
+    .await??
+    .ok_or("no readiness")?;
+    let ready: V = serde_json::from_str(&line)?;
+    let addr = ready["native"].as_str().unwrap().parse()?;
+    let cert = std::fs::read(dir.join("server.der"))?;
+    let mut admin = Client::connect(addr, cert.clone(), "admin", PW).await?;
+    let mut reader = Client::connect(addr, cert.clone(), "reader", PW).await?;
+    let http = format!("http://{}", ready["http"].as_str().unwrap());
+    let web = reqwest::Client::builder().no_proxy().build()?;
+    let authenticate = |pw: &str| {
+        web.post(format!("{http}/login"))
+            .json(&json!({"user":"reader","password":pw}))
+    };
+    let auth: V = authenticate(PW)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let request = || {
+        web.post(format!("{http}/api"))
+            .bearer_auth(auth["token"].as_str().unwrap())
+            .json(&json!({"op":"call","name":"retail.fetch","args":[42]}))
+    };
+    admin.sql("create procedure retail.fetch(@k) as begin select id,name from retail.products where id=@k; end",V::Null).await?;
+    assert_eq!(
+        request().send().await?.json::<V>().await?["error"],
+        "DENIED"
+    );
+    admin
+        .sql("grant execute on procedure retail.fetch to reader", V::Null)
+        .await?;
+    assert_eq!(
+        reader
+            .sql("call retail.fetch(@key)", json!({"key":42}))
+            .await?[0]["name"],
+        "Atlas"
+    );
+    assert_eq!(
+        request().send().await?.json::<V>().await?["ok"][0]["id"],
+        42
+    );
+    let mut sizing = pulsedb::WritePipeline::default();
+    let mut items =
+        vec![json!({"op":"update","table":"retail.products","id":42,"row":{"name":"Atlas"}}); 6];
+    items[1]["table"] = json!("retail.customers");
+    let result = reader.write_ready(&mut sizing, &items).await?;
+    assert_eq!(result.len(), 4);
+    assert_eq!(result[1]["error"], "DENIED");
+    assert_eq!(sizing.limit(), 2);
+    admin
+        .sql("alter user reader revoke sessions", V::Null)
+        .await?;
+    assert_eq!(
+        request().send().await?.json::<V>().await?["error"],
+        "DENIED"
+    );
+    assert!(matches!(
+        reader.sql("call retail.fetch(42)", V::Null).await,
+        Err(pulsedb::Error::Denied)
+    ));
+    assert_eq!(authenticate(&"x".repeat(5000)).send().await?.status(), 413);
+    let marker = "synthetic-wrong-password";
+    for _ in 0..4 {
+        let response = authenticate(marker).send().await?;
+        assert_eq!(response.status(), 401);
+        assert!(!response.text().await?.contains(marker));
+    }
+    assert!(matches!(
+        Client::connect(addr, cert.clone(), "READER", marker).await,
+        Err(pulsedb::Error::Denied)
+    ));
+    assert_eq!(authenticate(PW).send().await?.status(), 401);
+    assert!(matches!(
+        Client::connect(addr, cert, "reader", PW).await,
+        Err(pulsedb::Error::Denied)
+    ));
+    let audit = admin.run(json!({"op":"audit"})).await?;
+    assert!(!audit.to_string().contains(marker));
+    assert!(!audit.to_string().contains(PW));
+    child.kill().await?;
+    let db = Database::open(&dir)?;
+    assert_eq!(
+        db.login("reader", PW)?
+            .sql("call retail.fetch(42)", V::Null)?[0]["id"],
+        42
+    );
+    Ok(())
+}
+#[tokio::test]
 async fn wire_reports_writes_and_expired_consumers() -> R<()> {
     provider();
     let tmp = tempfile::tempdir()?;

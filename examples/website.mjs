@@ -30,6 +30,17 @@ export async function connectCatalog({port, user, password}) {
       }, token);
       return ok[0] ?? null;
     },
+    async productViaProcedure(id) {
+      if (!Number.isSafeInteger(id)) throw new TypeError("Expected integer product ID");
+      const {ok} = await post("/api", {
+        op: "call", name: "retail.find_product", args: [id],
+      }, token);
+      if (ok[0] === null) return null;
+      if (ok.length !== 1 || ok[0]?.id !== id || typeof ok[0].name !== "string") {
+        throw new Error("Unexpected product response");
+      }
+      return {id, name: ok[0].name};
+    },
     async close() {
       await post("/api", {op: "logout"}, token);
     },
