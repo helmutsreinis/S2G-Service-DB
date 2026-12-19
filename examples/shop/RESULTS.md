@@ -1,4 +1,60 @@
-# Results: sample shop on PulseDB `4023056`
+# Results: sample shop on PulseDB `de4c67e`
+
+Three runs of `node tests/shop.mjs target/release/pulsedb.exe` on 2026-12-20: atomic checkout, transaction checkout (`SHOP_CHECKOUT=transaction`), atomic again. Windows 11 x64 (build 26300), Node.js 22.15.1, release build with Rust 1.100.1. All 14 scenarios passed in all three runs with no start retries and no flaky failures. One run per configuration per column: indicative, not a benchmark.
+
+## Checkout on `de4c67e`
+
+Milliseconds at the HTTP client. Ranges cover the four maintenance and audit-export configurations and, for the atomic path, both runs.
+
+| Measure | Transaction path | Atomic path |
+| --- | --- | --- |
+| Native requests: one item / two items / sold-out answer | 9 / 11 / 5 | 1 / 1 / 1 |
+| Serial single-item checkout p50 / p95 | 21.9 / 26.4 ms | 5.6 / 6.0 ms |
+| Burst 100 for 10, all buyers p50 / p95 | 517 to 696 / 740 to 961 | 180 to 204 / 264 to 301 |
+| Burst, the 10 winners p50 / p95 | 216 to 292 / 335 to 481 | 85 to 113 / 96 to 119 |
+| Burst, native requests | 810 to 830 | 100 |
+| 60 two-item carts p50 / p95 | 542 / 687 | 65 to 70 / 112 to 124 |
+| Sustained 240 orders p50 / p95 | 332 to 420 / 840 to 1,181 | 39 to 43 / 42 to 60 |
+| Sustained orders per second | 49 to 58 | 520 to 595 |
+| `CONFLICT` retries, sustained | 210 to 229 | 0 |
+
+## Reads
+
+Point `get` of one row, one reader every 5 ms, from `node examples/shop/read-latency.mjs target/release/pulsedb.exe`:
+
+| Case | Read p50 / p95 / p99 (ms) | WAL flushes per read |
+| --- | --- | ---: |
+| No column policy in the store, idle | 0.77 / 1.00 / 1.22 | 0 |
+| No policy, next to about 717 writes/s | 0.28 / 0.51 / 0.70 | not measured |
+| Policy active, unrestricted reader, idle | 3.58 / 4.06 / 5.20 | 1 |
+| Policy active, unrestricted reader, next to writers | 5.55 / 6.50 / 11.63 | not measured |
+| Policy active, column-restricted reader, idle | 3.51 / 3.84 / 5.61 | 1 |
+| Policy active, column-restricted reader, next to writers | 5.49 / 6.32 / 8.90 | not measured |
+
+Catalogue load during the shop workloads (three audited statements): p50 17 to 22 ms on both paths. Each burst contains one load of 75 to 115 ms. See FINDINGS #23 and #24.
+
+## Restart behaviour on `de4c67e`
+
+| Scenario | Database down | What a visitor saw |
+| --- | ---: | --- |
+| Graceful restart | 69 to 71 ms | Nothing in the two atomic runs. In the transaction run, three checkouts and one receipt slower than 250 ms. |
+| `kill -9` and restart | 73 to 75 ms, 208 ms once | Nothing in the atomic runs. One slow checkout and one slow receipt in the 208 ms case. |
+| Graceful stop, database held down 1.5 s | 1.6 to 1.8 s | One checkout held and then placed, one receipt 503, catalogue served from the snapshot. |
+
+Engine start: 35 to 67 ms, 201 ms once. No order lost or duplicated. The stable-identity scenario passed in all three runs.
+
+## Reading the numbers
+
+- **The guard diagnostics more than halved the sold-out burst** by removing two reads per refusal.
+- **Reads, not writes, are now the slow operation** once a column policy exists: about 0.3 to 0.8 ms without one, 3.5 to 5.5 ms with one, because each read syncs alone.
+- **Write throughput per process is bounded by the driver's four sessions** (about 720 single inserts per second, 520 to 595 orders per second).
+- **Maintenance is still not meaningfully exercised on the atomic path:** the sustained run lasts under half a second and no rotation occurred in most runs. The transaction-path run saw 7 or 8 rotations with no error.
+
+---
+
+The sections below are the previous assessment, kept for comparison.
+
+# Previous results: PulseDB `4023056`
 
 Runs of `node tests/shop.mjs target/release/pulsedb.exe` on 2026-12-19 and 2026-12-20. Windows 11 x64 (build 26300), Node.js 22.15.1, release build with Rust 1.100.1, stores in the system temp directory. Previous assessment: `62df25d`.
 
