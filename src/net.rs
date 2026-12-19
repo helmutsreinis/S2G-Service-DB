@@ -85,17 +85,7 @@ pub fn response(r: Result<V>) -> V {
     match r {
         Ok(v) => json!({"ok":v}),
         Err(e) => {
-            let code = match e {
-                Error::MaintenanceBusy => "MAINTENANCE_BUSY",
-                Error::TempLimit => "TEMP_LIMIT",
-                Error::MetadataLimit => "METADATA_LIMIT",
-                Error::Denied => "DENIED",
-                Error::Unknown => "UNKNOWN",
-                Error::Conflict => "CONFLICT",
-                Error::CursorExpired => "CURSOR_EXPIRED",
-                Error::ReceiptExpired => "RECEIPT_EXPIRED",
-                _ => "INVALID",
-            };
+            let code = e.code();
             let message = match e {
                 Error::Io(_) | Error::Json(_) => "invalid input or storage failure".to_string(),
                 _ => e.to_string(),

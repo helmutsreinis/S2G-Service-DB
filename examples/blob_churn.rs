@@ -1,6 +1,6 @@
 //! Measure directory traffic with real external writes, rolled-back payloads
 //! and optional short files that stress enumeration without inflating the data.
-use pulsedb::{Database, PageOptions, ReclaimOptions, Result, Session};
+use pulsedb::{Database, PageOptions, Result, Session};
 use serde_json::{Value as V, json};
 use sha2::{Digest, Sha256};
 use std::{fs, time::Instant};
@@ -13,11 +13,22 @@ fn insert(s: &mut Session, id: usize) -> Result<()> {
 
 fn main() -> Result<()> {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "batch".into());
+    let target: Option<u32> = std::env::args()
+        .nth(2)
+        .map(|s| s.parse().expect("target ms"))
+        .filter(|v| *v != 0);
+    let rate: Option<u32> = std::env::args()
+        .nth(3)
+        .map(|s| s.parse().expect("MiB/s"))
+        .filter(|v| *v != 0);
     let (live, dead, extra, batch, writers) = match mode.as_str() {
         "batch" => (128, 128, 0, 4, 0),
+        "batch8" => (128, 128, 0, 8, 0),
         "batch32" => (128, 128, 0, 32, 0),
+        "batch128" => (128, 128, 0, 128, 0),
+        "busy" => (128, 128, 4096, 128, 32),
         "churn" => (64, 64, 32768, 256, 64),
-        _ => pulsedb::fail!("expected batch, batch32 or churn"),
+        _ => pulsedb::fail!("expected batch, batch8, batch32, batch128, busy or churn"),
     };
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("store");
@@ -53,12 +64,12 @@ fn main() -> Result<()> {
         let name = hex::encode(Sha256::digest(format!("marker-{n}")));
         fs::File::create_new(path.join(name))?;
     }
-    let mut opts = ReclaimOptions {
-        apply: true,
-        blobs: true,
-        max_blobs: batch,
-        ..Default::default()
-    };
+    let mut opts =
+        json!({"op":"reclaim","apply":true,"blobs":true,"max_blobs":batch,"io_mib_per_sec":rate});
+    if let Some(ms) = target {
+        opts["blob_target_ms"] = json!(ms);
+    }
+    let mut limits = Vec::new();
     let mut completed = 0;
     let mut removed = 0;
     let mut deferred = 0;
@@ -79,7 +90,7 @@ fn main() -> Result<()> {
         let (r, us) = std::thread::scope(|scope| -> Result<_> {
             let handle = concurrent.then(|| scope.spawn(|| write(&mut writer)));
             let t = Instant::now();
-            let report = s.reclaim_with_options(opts.clone())?;
+            let report = s.run(opts.clone())?;
             let elapsed = t.elapsed().as_micros() as u64;
             if let Some(h) = handle {
                 writer_us.push(h.join().unwrap()?);
@@ -88,6 +99,7 @@ fn main() -> Result<()> {
         })?;
         completed = writer_us.len();
         times.push(us);
+        limits.push(r["blobs"]["batch_limit"].as_u64().unwrap_or(batch));
         for key in [
             "verified_bytes",
             "directory_entries",
@@ -116,8 +128,8 @@ fn main() -> Result<()> {
         let Some(next) = r["blobs"]["next_after"].as_str() else {
             break;
         };
-        assert!(opts.after_blob.as_deref().is_none_or(|a| a < next));
-        opts.after_blob = Some(next.into());
+        assert!(opts["after_blob"].as_str().is_none_or(|a| a < next));
+        opts["after_blob"] = json!(next);
     }
     let wall = start.elapsed().as_micros();
     assert_eq!(removed as usize, dead);
@@ -132,6 +144,7 @@ fn main() -> Result<()> {
     println!(
         "{}",
         json!({"mode":mode,"live":live,"removed":removed,"extra":extra,"batch":batch,
+        "target_ms":target,"rate_mib_s":rate,"batch_limits":limits,
         "insert_us":insert_us,"write_sync":writes,"calls":times.len(),"deferred":deferred,
         "cleanup_us":times.iter().sum::<u64>(),"wall_us":wall,"io":io,"page_us":times,"writer_us":writer_us,
         "verified_rows":live+writers})

@@ -59,6 +59,10 @@ required-features = ["network"]
 name = "read"
 harness = false
 
+[[example]]
+name = "pipeline_tls"
+required-features = ["network"]
+
 [profile.dev]
 debug = 0
 [profile.test]

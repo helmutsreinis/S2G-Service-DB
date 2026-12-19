@@ -4,6 +4,61 @@ use std::thread;
 const PW: &str = "isolated fixture only";
 
 #[test]
+fn adaptive_cleanup_crashes_on_both_sides_of_the_final_sync() -> Result<()> {
+    const CHILD: &str = "PULSE_TEST_EXIT_BLOB_CLEANUP_SYNC";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let db = Database::open(path)?;
+        let stage = std::env::var("PULSE_CLEANUP_STAGE")
+            .unwrap()
+            .parse()
+            .unwrap();
+        db.snapshot()
+            .pool
+            .blobs
+            .exit_at_cleanup
+            .store(stage, std::sync::atomic::Ordering::Relaxed);
+        db.login("admin", PW)?
+            .run(json!({"op":"reclaim","apply":true,"blobs":true,"blob_target_ms":25}))?;
+        panic!("missing cleanup interruption");
+    }
+    for stage in [1, 2] {
+        let (dir, db, mut s) = store(Default::default())?;
+        let cmd = |id| {
+            json!({"op":"insert","table":"test.items","row":{
+            "id":id,"label":format!("blob{id}"),"body":format!("{id}{}","q".repeat(33000))}})
+        };
+        for id in 1..=2 {
+            s.run(cmd(id))?;
+            s.checkpoint()?;
+        }
+        s.sql("begin", V::Null)?;
+        for id in 3..=18 {
+            s.run(cmd(id))?;
+        }
+        s.sql("rollback", V::Null)?;
+        drop((db, s));
+        let path = dir.path().join("store");
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "engine::faults::adaptive_cleanup_crashes_on_both_sides_of_the_final_sync",
+            ])
+            .env(CHILD, &path)
+            .env("PULSE_CLEANUP_STAGE", stage.to_string())
+            .output()?;
+        assert_eq!(result.status.code(), Some(76 + stage));
+        let db = Database::open(&path)?;
+        let mut s = db.login("admin", PW)?;
+        let check = s.integrity()?;
+        assert_eq!(check["live_blobs"], 2);
+        assert!((8..=10).contains(&check["historical_blobs"].as_u64().unwrap()));
+        s.run(json!({"op":"reclaim","apply":true,"blobs":true}))?;
+        assert_eq!(s.integrity()?["historical_blobs"], 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn maintenance_permit_survives_neighbor_exit() -> Result<()> {
     const CHILD: &str = "PULSE_TEST_EXIT_WHILE_CHECKPOINTING";
     if let Some(dir) = std::env::var_os(CHILD) {
@@ -696,6 +751,36 @@ fn together(db: &Database, first: V, second: V) -> [Result<V>; 2] {
     drop(log);
     let [a, b] = jobs.try_into().unwrap();
     [a.join().unwrap(), b.join().unwrap()]
+}
+
+#[test]
+fn pipeline_withholds_every_split_after_uncertain_sync() -> Result<()> {
+    let (dir, db, mut s) = store(CommitOptions {
+        max_group: 2,
+        ..Default::default()
+    })?;
+    let commands: Vec<_> = (1..=5)
+        .map(|id| insert(id, &format!("batch{id}")))
+        .collect();
+    let q = json!({"op":"write_pipeline","commands":commands});
+    db.0.log.lock().unwrap().fault = Some(Fault::AfterSync);
+    let r = s.run(q.clone())?;
+    assert_eq!(r, json!(vec![json!({"error":"UNKNOWN"}); 5]));
+    assert_eq!(db.write_stats()?["queue_depth"], 0);
+    drop((db, s));
+    let db = Database::open(dir.path().join("store"))?;
+    assert_eq!(db.stats()?["rows"], 2);
+    let retry = db.login("admin", PW)?.run(q)?;
+    assert!(
+        retry
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v.get("ok").is_some())
+    );
+    assert_eq!(db.stats()?["rows"], 5);
+    assert_eq!(db.stats()?["events"], 5);
+    Ok(())
 }
 
 #[test]

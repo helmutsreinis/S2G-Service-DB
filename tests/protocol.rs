@@ -587,6 +587,17 @@ async fn wire_reports_writes_and_expired_consumers() -> R<()> {
     assert_eq!(profile["peak_queue"], 1);
     assert_eq!(profile["queue_depth"], 0);
     assert_eq!(profile["halted"], false);
+    let pipeline = json!({"op":"write_pipeline","commands":[
+        {"op":"insert","table":"retail.products","row":{"id":54}},
+        {"op":"insert","table":"retail.customers","row":{"id":100}},
+        {"op":"update","table":"retail.products","id":54,"row":{"name":"Ready"}}]});
+    assert_eq!(
+        reader.run(pipeline).await?,
+        json!([{"ok":{"id":54}},{"error":"DENIED"},{"ok":{"id":54}}])
+    );
+    let writes = admin.run(json!({"op":"write_stats"})).await?;
+    assert_eq!(writes["writes"]["frames"], 6);
+    assert_eq!(writes["writes"]["groups"], 5);
     let checkpoint = json!({"op":"checkpoint"});
     assert!(matches!(
         reader.run(checkpoint.clone()).await,

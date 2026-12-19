@@ -12,6 +12,7 @@ node_modules/
 *.seg
 pulse-index-*.pidx
 pulse-maintenance.lock
+pulse-maintenance.queue/
 *.active
 gen-*.retired
 *.db/

@@ -80,14 +80,17 @@ try {
     await page.getByText(/pages? written,/).waitFor();
     await page.getByText("Storage limits", { exact: true }).waitFor();
     await page.getByText(/Coordination enabled/).waitFor();
+    await page.getByText("Peak jobs ahead").waitFor();
     await page.getByText(/Adaptive pacing targets 5 ms/).waitFor();
     await page.getByText(/Blob commits/).waitFor();
     await page.getByText("Pauses limited").waitFor();
     await page.getByLabel("Include unused blobs").check();
+    await page.getByLabel(/Adapt blob batches/).check();
     await page.getByLabel(/Pace checks/).check();
     await page.getByRole("button", { name: "Preview reclamation" }).click();
     await page.getByText(/Eligible for cleanup/).waitFor();
     await page.getByText(/Blobs examined/).waitFor();
+    await page.getByText(/Batch limit · 8 names/).waitFor();
     await page.getByText(/Blob summaries/).waitFor();
     await page.getByText(/WAL verification/).waitFor();
     await page.getByText(/Directory scans/).waitFor();

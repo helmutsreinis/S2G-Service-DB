@@ -20,6 +20,10 @@ pub(crate) struct Maintenance {
     waits: AtomicU64,
     timeouts: AtomicU64,
     wait_us: AtomicU64,
+    max_wait_us: AtomicU64,
+    queued: AtomicBool,
+    ahead: AtomicU64,
+    peak_ahead: AtomicU64,
     waiting: AtomicBool,
     active: AtomicBool,
 }
@@ -36,10 +40,12 @@ impl Drop for Permit<'_> {
 struct Waiting<'a>(&'a Maintenance, Instant);
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
+        let us = self.1.elapsed().as_micros() as u64;
         self.0.waiting.store(false, Relaxed);
-        self.0
-            .wait_us
-            .fetch_add(self.1.elapsed().as_micros() as u64, Relaxed);
+        self.0.queued.store(false, Relaxed);
+        self.0.ahead.store(0, Relaxed);
+        self.0.wait_us.fetch_add(us, Relaxed);
+        self.0.max_wait_us.fetch_max(us, Relaxed);
     }
 }
 
@@ -54,20 +60,74 @@ fn open(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+fn ready(file: &File) -> Result<bool> {
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
+fn ensure_lock(path: &Path) -> Result<()> {
+    match File::create_new(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => open(path).map(drop),
+        Err(e) => Err(e.into()),
+    }
+}
+
+// Registration is serialized, but never hold the registry lock while
+// waiting for the disk. Each ticket depends on exactly the earlier live
+// tickets. Handles pin their identity even if a stale name is removed.
+// The OS releases a dead process's locks without clocks or leases.
+const SLOTS: usize = 128;
+fn predecessors(dir: &Path) -> Result<Vec<File>> {
+    let mut prior = Vec::new();
+    let mut stale = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == "gate" {
+            continue;
+        }
+        if !name
+            .to_str()
+            .and_then(|s| s.strip_prefix("wait-"))
+            .is_some_and(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+            || prior.len() + stale.len() >= SLOTS
+        {
+            fail!("unexpected maintenance queue contents")
+        }
+        let file = open(&entry.path())?;
+        if ready(&file)? {
+            stale.push(entry.path());
+        } else {
+            prior.push(file);
+        }
+    }
+    for name in stale {
+        fs::remove_file(name)?;
+    }
+    Ok(prior)
+}
+
 impl Maintenance {
     pub fn coordinate(&mut self, dir: &Path, wait_ms: u64) -> Result<()> {
         if wait_ms > 20000 || dir.as_os_str().is_empty() {
             fail!("invalid maintenance directory or wait limit")
         }
-        let path = fs::canonicalize(dir)?.join("pulse-maintenance.lock");
-        match File::create_new(&path) {
-            Ok(_) => (),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                open(&path)?;
-            }
+        let dir = fs::canonicalize(dir)?;
+        ensure_lock(&dir.join("pulse-maintenance.lock"))?;
+        let queue = dir.join("pulse-maintenance.queue");
+        match fs::create_dir(&queue) {
+            Ok(()) => (),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    && queue.symlink_metadata()?.is_dir() => {}
             Err(e) => return Err(e.into()),
         }
-        self.file = Some(path);
+        ensure_lock(&queue.join("gate"))?;
+        self.file = Some(dir);
         self.timeout = Duration::from_millis(wait_ms);
         Ok(())
     }
@@ -102,33 +162,72 @@ impl Maintenance {
             }
         })
     }
+    fn acquire(&self, dir: &Path) -> Result<File> {
+        let start = Instant::now();
+        let queue = dir.join("pulse-maintenance.queue");
+        if !queue.symlink_metadata()?.is_dir() {
+            fail!("invalid maintenance queue")
+        }
+        let gate = open(&queue.join("gate"))?;
+        let disk = open(&dir.join("pulse-maintenance.lock"))?;
+        let mut waiting = None;
+        let mut pause = || -> Result<()> {
+            waiting.get_or_insert_with(|| {
+                self.waiting.store(true, Relaxed);
+                self.waits.fetch_add(1, Relaxed);
+                Waiting(self, start)
+            });
+            let left = self.timeout.saturating_sub(start.elapsed());
+            if !left.is_zero() {
+                std::thread::sleep(left.min(Duration::from_millis(2)));
+            }
+            if start.elapsed() >= self.timeout {
+                return Err(Error::MaintenanceBusy);
+            }
+            Ok(())
+        };
+        while !ready(&gate)? {
+            pause()?;
+        }
+        let mut prior = predecessors(&queue)?;
+        if prior.is_empty() && ready(&disk)? {
+            return Ok(disk);
+        }
+        if prior.len() >= SLOTS || self.timeout.is_zero() {
+            return Err(Error::MaintenanceBusy);
+        }
+        let path = queue.join(format!("wait-{:032x}", rand::random::<u128>()));
+        let ticket = File::create_new(path)?;
+        ticket.try_lock().map_err(|_| Error::MaintenanceBusy)?;
+        self.peak_ahead.fetch_max(prior.len() as u64, Relaxed);
+        self.ahead.store(prior.len() as u64, Relaxed);
+        self.queued.store(true, Relaxed);
+        drop(gate);
+        loop {
+            pause()?;
+            while let Some(file) = prior.last() {
+                if !ready(file)? {
+                    break;
+                }
+                prior.pop();
+                self.ahead.store(prior.len() as u64, Relaxed);
+            }
+            if prior.is_empty() && ready(&disk)? {
+                // Release our ticket only after owning the compatible
+                // disk lock. The next registration prunes unlocked files.
+                return Ok(disk);
+            }
+        }
+    }
+
     pub fn enter(&self) -> Result<Permit<'_>> {
         self.attempts.fetch_add(1, Relaxed);
         let lock = if let Some(path) = &self.file {
-            let f = open(path)?;
-            let mut waiting = None;
-            let start = Instant::now();
-            loop {
-                match f.try_lock() {
-                    Ok(()) => break,
-                    Err(TryLockError::Error(e)) => return Err(e.into()),
-                    Err(TryLockError::WouldBlock) => (),
-                }
-                waiting.get_or_insert_with(|| {
-                    self.waiting.store(true, Relaxed);
-                    self.waits.fetch_add(1, Relaxed);
-                    Waiting(self, start)
-                });
-                let left = self.timeout.saturating_sub(start.elapsed());
-                if !left.is_zero() {
-                    std::thread::sleep(left.min(Duration::from_millis(5)));
-                }
-                if start.elapsed() >= self.timeout {
+            Some(self.acquire(path).inspect_err(|e| {
+                if matches!(e, Error::MaintenanceBusy) {
                     self.timeouts.fetch_add(1, Relaxed);
-                    return Err(Error::MaintenanceBusy);
                 }
-            }
-            Some(f)
+            })?)
         } else {
             None
         };
@@ -143,6 +242,8 @@ impl Maintenance {
             "adaptive":self.pressure.as_deref().map(Pressure::stats),
             "attempts":self.attempts.load(Relaxed),"waits":self.waits.load(Relaxed),
             "wait_us":self.wait_us.load(Relaxed),"timeouts":self.timeouts.load(Relaxed),
+            "queued":self.queued.load(Relaxed),"ahead":self.ahead.load(Relaxed),
+            "peak_ahead":self.peak_ahead.load(Relaxed),"max_wait_us":self.max_wait_us.load(Relaxed),
             "waiting":self.waiting.load(Relaxed),"active":self.active.load(Relaxed)})
     }
 }
@@ -256,6 +357,98 @@ impl Pacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shared(dir: &Path, wait: u64) -> Result<Maintenance> {
+        let mut m = Maintenance::default();
+        m.coordinate(dir, wait)?;
+        Ok(m)
+    }
+
+    fn wait_registered(m: &Maintenance) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !m.queued.load(Relaxed) {
+            assert!(Instant::now() < until, "ticket never registered");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn registered_stores_enter_in_order_even_if_the_holder_requeues() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let first = shared(root.path(), 10000)?;
+        let next = shared(root.path(), 10000)?;
+        let last = shared(root.path(), 10000)?;
+        let impatient = shared(root.path(), 10)?;
+        let order = std::sync::Mutex::new(Vec::new());
+        let run = |m: &Maintenance, n| -> Result<()> {
+            let _lock = m.enter()?;
+            order.lock().unwrap().push(n);
+            Ok(())
+        };
+        std::thread::scope(|scope| -> Result<()> {
+            let held = first.enter()?;
+            let second = scope.spawn(|| run(&next, 2));
+            wait_registered(&next);
+            assert!(matches!(impatient.enter(), Err(Error::MaintenanceBusy)));
+            assert!(!impatient.queued.load(Relaxed));
+            let third = scope.spawn(|| run(&last, 3));
+            wait_registered(&last);
+            assert_eq!(last.stats()["peak_ahead"], 1);
+            drop(held);
+            run(&first, 1)?;
+            second.join().unwrap()?;
+            third.join().unwrap()?;
+            Ok(())
+        })?;
+        assert_eq!(*order.lock().unwrap(), [2, 3, 1]);
+        assert_eq!(last.stats()["ahead"], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_crashed_queued_process_cannot_block_its_successor() -> Result<()> {
+        const CHILD: &str = "PULSE_TEST_EXIT_REGISTERED";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let m = Arc::new(shared(Path::new(&path), 10000)?);
+            let worker = m.clone();
+            std::thread::spawn(move || {
+                let _permit = worker.enter().unwrap();
+            });
+            wait_registered(&m);
+            std::process::exit(79);
+        }
+        let root = tempfile::tempdir()?;
+        let owner = shared(root.path(), 0)?;
+        let held = owner.enter()?;
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "maintenance::tests::a_crashed_queued_process_cannot_block_its_successor",
+            ])
+            .env(CHILD, root.path())
+            .output()?;
+        assert_eq!(result.status.code(), Some(79));
+        drop(held);
+        let _again = owner.enter()?;
+        assert_eq!(
+            fs::read_dir(root.path().join("pulse-maintenance.queue"))?.count(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unexpected_files_in_the_queue_are_never_removed() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let m = shared(root.path(), 0)?;
+        let path = root
+            .path()
+            .join("pulse-maintenance.queue/wait-012345678901234567890123456789ab");
+        fs::write(&path, b"unrelated")?;
+        assert!(m.enter().is_err());
+        assert_eq!(fs::read(path)?, b"unrelated");
+        Ok(())
+    }
 
     #[test]
     fn controller_responds_once_per_slow_sample_and_recovers() -> Result<()> {

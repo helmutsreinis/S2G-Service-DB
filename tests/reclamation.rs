@@ -42,6 +42,62 @@ fn roots(s: &mut Session) -> Result<()> {
 }
 
 #[test]
+fn adaptive_sweep_respects_the_cap_cursor_and_preview() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("store");
+    let (db, mut s) = setup(&path)?;
+    roots(&mut s)?;
+    for bad in [
+        json!({"op":"reclaim","blob_target_ms":10}),
+        json!({"op":"reclaim","blobs":true,"blob_target_ms":0}),
+        json!({"op":"reclaim","blobs":true,"blob_target_ms":1001}),
+    ] {
+        assert!(s.run(bad).is_err());
+    }
+    s.sql("begin", V::Null)?;
+    for id in 1..=49 {
+        insert(&mut s, id, &format!("{id}{}", "z".repeat(33000)))?;
+    }
+    s.sql("rollback", V::Null)?;
+    let mut opts = ReclaimOptions {
+        blobs: true,
+        blob_target_ms: Some(25),
+        max_blobs: 17,
+        ..Default::default()
+    };
+    let mut limit = 8;
+    let mut n = 0;
+    loop {
+        opts.apply = false;
+        let preview = s.reclaim_with_options(opts.clone())?;
+        assert_eq!(preview["blobs"]["batch_limit"], limit);
+        assert_eq!(preview["removed_bytes"], 0);
+        assert!(preview["blobs"]["next_batch_limit"].is_null());
+        opts.apply = true;
+        let page = s.reclaim_with_options(opts.clone())?;
+        assert_eq!(page["blobs"]["batch_limit"], limit);
+        assert_eq!(page["blobs"]["next_after"], preview["blobs"]["next_after"]);
+        let removed = page["blobs"]["eligible_files"].as_u64().unwrap();
+        assert!((1..=limit).contains(&removed));
+        n += removed;
+        let Some(cursor) = page["blobs"]["next_after"].as_str() else {
+            break;
+        };
+        opts.after_blob = Some(cursor.into());
+        limit = page["blobs"]["next_batch_limit"].as_u64().unwrap();
+        assert!((1..=17).contains(&limit));
+    }
+    assert_eq!(n, 49);
+    assert!(files(&path).is_empty());
+    drop((s, db));
+    let s = Database::open(&path)?.login("admin", PW)?;
+    opts.max_blobs = 3;
+    assert_eq!(s.reclaim_with_options(opts)?["blobs"]["batch_limit"], 3);
+    assert_eq!(s.integrity()?["rows"], 1);
+    Ok(())
+}
+
+#[test]
 fn old_view_shared_rows_and_both_logs_protect_external_data() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("store");

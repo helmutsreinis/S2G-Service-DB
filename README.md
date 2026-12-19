@@ -4,11 +4,21 @@ PulseDB is a single-node Rust database prototype for relational records and JSON
 
 **Use synthetic data on an isolated development machine.** The console and MCP HTTP transport use unencrypted loopback HTTP. Files contain plaintext records and password hashes. There is no network deployment profile. The storage format is experimental. See [implementation status](IMPLEMENTATION_STATUS.md) and [operating limits](docs/architecture.md).
 
+For a website backend, see [connecting a website](docs/operations.md#connecting-a-website) for the native Rust client and a server-side Node.js example with a read-only product account.
+
+### Writing and scheduling work across stores
+
+Use [independent writes in one request](docs/operations.md#independent-writes-in-one-request) to share a WAL sync across ready commands. Check each outcome. For an atomic insert, use `INSERT ... VALUES (...), (...)` or `insert_many`. SQL supports bound parameters and built-in aggregates. Stored procedures and user-defined functions are unavailable.
+
+Stores configured with a shared maintenance directory queue checkpoints and cleanup in registration order. [Adaptive blob batches](docs/operations.md#adaptive-blob-batches) can adjust how many names to inspect next using the time spent on the preceding page. Fixed batches remain the default.
+
+In the [three-store trials](benchmarks/fair.md), the largest lead dropped from twelve maintenance passes to one. With evenly spaced arrivals at 500 updates/s, the previous serial build delivered 249 updates/s, the updated serial build delivered 206 and the opt-in pipeline delivered 497. Across [10,800 updates](benchmarks/fair.md#longer-write-trace), the updated build delivered 248–258 updates/s serially and 499.7–499.9 with pipelining. Adaptive cleanup shortened the longest paced call at the cost of more total cleanup time.
+
 ### Blob writes and maintenance
 
 PulseDB syncs newly staged payload files individually and their directory once per transaction or commit group before WAL append. During cleanup, the collector can skip files touched by writers and keep processing unrelated names. A bounded journal lets it merge additions into the current directory window. See [directory synchronization](docs/operations.md#directory-synchronization-and-blob-commits) for durability assumptions and counters.
 
-In the [latest paired trials](benchmarks/flow.md), median cleanup time fell 43% at four names per page. A larger workload with 32,768 additional empty files and 64 concurrent or interleaved blob inserts needed seven directory walks, down from 38. Both workloads verified all live values after reopening. The longest four-name run was slower than the baseline.
+In [earlier paired trials](benchmarks/flow.md), median cleanup time fell 43% at four names per page. A larger workload with 32,768 additional empty files and 64 concurrent or interleaved blob inserts needed seven directory walks, down from 38. Both workloads verified all live values after reopening. The longest four-name run was slower than the baseline.
 
 ### Incremental verification and maintenance
 

@@ -2,6 +2,22 @@ use crate::{Result, fail};
 use serde::Serialize;
 use std::time::Duration;
 
+// Bound expanded parameters and pipelines without allocating a second
+// serialized copy of the complete request.
+pub(crate) struct JsonBudget(pub usize);
+impl std::io::Write for JsonBudget {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(buf.len())
+            .ok_or_else(|| std::io::Error::other("exceeded JSON budget"))?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Durable group commit controls. A single valid frame larger than the byte
 /// target is written alone. All configurations sync before publication.
 #[derive(Clone, Copy, Debug, Serialize)]

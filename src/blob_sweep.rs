@@ -17,6 +17,8 @@ pub(crate) struct Blobs {
     pub fail_sync: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub exit_after_sync: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub exit_at_cleanup: std::sync::atomic::AtomicU8,
     gate: Mutex<Gate>,
     pub(super) continuation: Mutex<Option<Continuation>>,
     pub(super) limit: usize,
@@ -154,6 +156,8 @@ pub(super) struct Report {
     pub requested: bool,
     pub deferred: Option<&'static str>,
     pub next_after: Option<String>,
+    pub batch_limit: Option<usize>,
+    pub next_batch_limit: Option<usize>,
     pub examined: usize,
     pub referenced: usize,
     pub protected_writes: usize,

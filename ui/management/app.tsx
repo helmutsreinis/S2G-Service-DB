@@ -41,8 +41,11 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect }: {
   const { options, writes: w, halted, checkpoint: cp, snapshots, memory, pages, maintenance } = report;
   const [blobs, includeBlobs] = useState(false);
   const [paced, pace] = useState(false);
-  const cleanup = { blobs, io_mib_per_sec: paced ? 128 : null, max_generations: paced ? 8 : 64 };
+  const [adaptive, adapt] = useState(false);
+  const cleanup = { blobs, blob_target_ms: blobs && adaptive ? 25 : null,
+    io_mib_per_sec: paced ? 128 : null, max_generations: paced ? 8 : 64 };
   const reclamation = report.cleanup?.blobs === blobs &&
+    report.cleanup?.blob_target_ms === cleanup.blob_target_ms &&
     report.cleanup?.io_mib_per_sec === cleanup.io_mib_per_sec ? report.reclamation : null;
   const cleanupBusy = busy || halted || snapshots.checkpoints > 0 || maintenance.waiting || maintenance.active;
   const avg = (n: number, count: number) =>
@@ -149,6 +152,8 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect }: {
           <div><dt>Waits</dt><dd>{maintenance.waits.toLocaleString()}</dd></div>
           <div><dt>Total wait</dt><dd>{avg(maintenance.wait_us,1000)} ms</dd></div>
           <div><dt>Timeouts</dt><dd>{maintenance.timeouts.toLocaleString()}</dd></div>
+          <div><dt>Peak jobs ahead</dt><dd>{maintenance.peak_ahead.toLocaleString()}</dd></div>
+          <div><dt>Longest wait</dt><dd>{avg(maintenance.max_wait_us,1000)} ms</dd></div>
         </dl>
       </> : <p>This store schedules checkpoints and cleanup independently.</p>}
       {maintenance.adaptive ? <>
@@ -169,6 +174,8 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect }: {
       <div className="cleanup-options">
         <label><input type="checkbox" checked={blobs} disabled={busy}
           onChange={event => includeBlobs(event.target.checked)} /> Include unused blobs</label>
+        {blobs && <label><input type="checkbox" checked={adaptive} disabled={busy}
+          onChange={event => adapt(event.target.checked)} /> Adapt blob batches to a 25 ms target, up to 128 names</label>}
         <label><input type="checkbox" checked={paced} disabled={busy}
           onChange={event => pace(event.target.checked)} /> Pace checks at 128 MiB/s and retire up to 8 checkpoints</label>
       </div>
@@ -197,6 +204,8 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect }: {
           {" "}{count(reclamation.io.directory_merged, "new name")} merged.
           {" "}{reclamation.io.directory_hits > 0 ? "Reused the next page of names." :
             `${reclamation.io.directory_entries.toLocaleString()} entries visited.`}</p>}
+        {blobs && <p>Batch limit · {count(reclamation.blobs.batch_limit,"name")}.
+          {reclamation.blobs.next_batch_limit && ` Next batch · ${count(reclamation.blobs.next_batch_limit,"name")}.`}</p>}
         {blobs && <p>Blobs examined · {reclamation.blobs.examined.toLocaleString()}.
           {" "}{reclamation.blobs.referenced.toLocaleString()} referenced.
           {reclamation.blobs.protected_writes > 0 &&

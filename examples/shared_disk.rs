@@ -54,21 +54,39 @@ fn traffic(
     start: Instant,
     interval: u64,
     updates: usize,
+    width: usize,
 ) -> Result<Vec<(u64, u64)>> {
     let mut v = Vec::new();
-    for i in 0..updates {
-        let when = start + Duration::from_millis(i as u64 * interval);
-        wait(when);
+    let due = |i: usize| start + Duration::from_millis(i as u64 * interval);
+    let command = |i: usize| json!({"op":"update","table":"d.t","id":id(i),"row":{"tag":i+1}});
+    while v.len() < updates {
+        let i = v.len();
+        wait(due(i));
         let begin = Instant::now();
-        s.sql(
-            "update d.t set tag=@n where id=@id",
-            json!({"n":i+1,"id":id(i)}),
-        )?;
+        // Never delay an on-time command to fill the group, or dispatch
+        // an update early. All members wait for the full response.
+        let mut end = i + 1;
+        while end < updates && end - i < width && due(end) <= begin {
+            end += 1;
+        }
+        if end == i + 1 {
+            s.run(command(i))?;
+        } else {
+            let replies = s.run(
+                json!({"op":"write_pipeline","commands":(i..end).map(command).collect::<Vec<_>>()}),
+            )?;
+            assert_eq!(replies.as_array().unwrap().len(), end - i);
+            for j in i..end {
+                assert_eq!(replies[j - i]["ok"]["id"], id(j));
+            }
+        }
         let done = Instant::now();
-        v.push((
-            (done - when).as_micros() as u64,
-            (done - begin).as_micros() as u64,
-        ));
+        for j in i..end {
+            v.push((
+                (done - due(j)).as_micros() as u64,
+                (done - begin).as_micros() as u64,
+            ));
+        }
     }
     Ok(v)
 }
@@ -114,6 +132,27 @@ fn main() -> Result<()> {
             _ => pulsedb::fail!("expected 1..4095 updates per store"),
         },
     };
+    let width = std::env::args()
+        .nth(4)
+        .map_or(1, |s| s.parse::<usize>().unwrap_or(0));
+    if !(1..=32).contains(&width) {
+        pulsedb::fail!("pipeline width 1..32")
+    }
+    let schedule = match std::env::args().nth(5).as_deref() {
+        Some("skew")
+            if interval.is_multiple_of(3)
+                && updates.is_multiple_of(2)
+                && updates * 3 / 2 < ROWS =>
+        {
+            [
+                (interval * 2 / 3, updates * 3 / 2),
+                (interval, updates),
+                (interval * 2, updates / 2),
+            ]
+        }
+        None | Some("even") => [(interval, updates); STORES],
+        _ => pulsedb::fail!("skew requires a multiple of 3 ms and even counts fitting all stores"),
+    };
     let tmp = tempfile::tempdir()?;
     let path = |i: usize| tmp.path().join(format!("store-{i}"));
     let pw = hex::encode(rand::random::<[u8; 32]>());
@@ -137,34 +176,38 @@ fn main() -> Result<()> {
     let mut scheduled = Vec::new();
     let mut service = Vec::new();
     let mut store_p99 = Vec::new();
-    let mut last = 0;
+    let mut elapsed = 0;
+    let mut syncs = Vec::new();
     let start = Instant::now() + Duration::from_millis(50);
     thread::scope(|scope| -> Result<()> {
         let mut jobs = Vec::new();
-        for (writer, admin, db) in stores {
+        for ((writer, admin, db), (gap, count)) in stores.into_iter().zip(schedule) {
             jobs.push((
-                scope.spawn(move || traffic(writer, start, interval, updates)),
+                db.clone(),
+                scope.spawn(move || traffic(writer, start, gap, count, width)),
                 scope.spawn(move || maintenance(db, admin, start)),
             ));
         }
-        for (writer, worker) in jobs {
+        for ((db, writer, worker), (gap, count)) in jobs.into_iter().zip(schedule) {
             let samples = writer.join().unwrap()?;
             store_p99.push(pct(samples.iter().map(|s| s.0).collect(), 99));
-            last = last.max(samples.last().unwrap().0);
+            elapsed = elapsed.max((count - 1) as u64 * gap * 1000 + samples.last().unwrap().0);
             for (s, r) in samples {
                 scheduled.push(s);
                 service.push(r);
             }
             results.push(worker.join().unwrap()?);
+            let stats = db.write_stats()?;
+            assert_eq!(stats["writes"]["frames"], count);
+            syncs.push(stats["writes"]["groups"].as_u64().unwrap());
         }
         Ok(())
     })?;
-    let elapsed = (updates - 1) as u64 * interval * 1000 + last;
-    for i in 0..STORES {
+    for (i, (_, count)) in schedule.into_iter().enumerate() {
         let db = Database::open_with_pages(path(i), OPTIONS)?;
         let mut s = db.login("admin", &pw)?;
         assert_eq!(s.integrity()?["rows"], ROWS);
-        for n in 0..updates {
+        for n in 0..count {
             assert_eq!(
                 s.sql("select tag from d.t where id=@id", json!({"id":id(n)}))?,
                 json!([{"tag":n+1}])
@@ -180,7 +223,7 @@ fn main() -> Result<()> {
     println!(
         "{}",
         json!({"shared":shared,"stores":STORES,"rows_per_store":ROWS,"updates":scheduled.len(),
-        "adaptive":adaptive,"interval_ms":interval,
+        "adaptive":adaptive,"interval_ms":interval,"schedule":schedule,"pipeline_width":width,"syncs":syncs,
         "offered_ops_s":1000.0*STORES as f64/interval as f64,"ops_s":scheduled.len() as f64*1e6/elapsed as f64,
         "scheduled_p50_us":pct(scheduled.clone(),50),"scheduled_p95_us":pct(scheduled.clone(),95),
         "scheduled_p99_us":pct(scheduled.clone(),99),"scheduled_max_us":pct(scheduled,100),

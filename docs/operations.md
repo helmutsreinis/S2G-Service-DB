@@ -6,6 +6,34 @@
 
 Local HTTP accepts Host localhost or 127.0.0.1. Browser Origin must match. GET /health returns ready. POST /login accepts a JSON object with user and password. Send the returned token as an Authorization Bearer header on POST /api and /mcp. POST /api returns an object with ok or error. Log out with the logout operation. Credentials should be provided by a private client, never embedded in URLs, scripts, transcripts or connection profiles. The management console stores its token in memory. HTTP is for a trusted local machine only.
 
+### Connecting a website
+
+Keep the database on the development host. The browser calls the website's own backend. Have the backend authorize the visitor and execute a specific operation such as fetching one product by ID. Keep database credentials, tokens and arbitrary SQL out of the browser. The console and database listeners are local development tools.
+
+* **Rust** uses [`pulsedb::net::Client`](../src/net.rs) with the default `network` feature. Connect with the native socket address, trusted `server.der` bytes, user and password. Use `client.sql(...)` with bound parameters or `client.get(...)` by primary key. See the [complete TLS example](../examples/pipeline_tls.rs) for connection setup. A Rust application can also own the store directly with the [embedded API](../examples/embedded.rs) when no server has it open.
+* **Node.js and Next.js** can use server-side `fetch` with the local HTTP API. This is a client example for a trusted development machine. It uses unencrypted loopback HTTP. PulseDB currently has no dedicated Node.js driver, Prisma connector, PostgreSQL or MySQL wire interface.
+
+The [Node.js example](../examples/website.mjs) needs Node 22 and no extra packages. Create a separate `catalog_reader` account with only `GRANT R ON Retail.Products TO catalog_reader` using the account instructions below. Supply its password privately and use the HTTP port printed by the server.
+
+```js
+import {connectCatalog} from "./examples/website.mjs";
+
+const catalog = await connectCatalog({
+  port: Number(process.env.PULSE_HTTP_PORT),
+  user: "catalog_reader",
+  password: process.env.PULSE_CATALOG_PASSWORD,
+});
+try {
+  console.log(await catalog.product(42));
+} finally {
+  await catalog.close();
+}
+```
+
+The example binds an integer ID and returns only the product ID and name, or `null` if missing. The account's read grant covers the whole table. Column selection limits this example's response only. Scope any session reuse to the same trusted identity and close it on shutdown. Sessions expire after an hour. This example has no pool or automatic renewal.
+
+Run `node tests/website.mjs target/release/pulsedb` (append `.exe` on Windows) to start an isolated test server, set up the reader and check access before and after the grant. The test also checks sign-out and invalid input.
+
 ## Query and command surface
 
 Use qualified database.table names or select a database with USE. Identifiers are case-insensitive ASCII letters, digits and underscore, up to 100 characters. Text literals use single quotes with doubled quotes inside. Bind values with @name and a JSON parameters object. Send one statement per request.
@@ -16,11 +44,13 @@ Use qualified database.table names or select a database with USE. Identifiers ar
 | Columns | INT, BIGINT, BOOL, BOOLEAN, DECIMAL up to 28 declared digits, DOUBLE, VARCHAR, TEXT, JSON, base64 BINARY and BLOB. DATE, DATETIME, TIMESTAMP and UUID are strings without semantic validation. |
 | Constraints | Single integer or string primary key, NOT NULL, single-field UNIQUE, single-field foreign key with ON DELETE CASCADE, RESTRICT or SET NULL. |
 | Reads | SELECT, dotted JSON fields, AS aliases, one inner or left equality join, WHERE comparisons joined by AND, IS NULL, IS NOT NULL, GROUP BY, COUNT, SUM, AVG, MIN, MAX, ORDER BY projected fields, LIMIT and EXPLAIN SELECT. Qualify both sides of a join and project explicit fields. |
-| Writes | Single-row INSERT, UPDATE and DELETE using primary-key equality, EXPLAIN DELETE, BEGIN, COMMIT and ROLLBACK. |
+| Writes | Single-row and multirow INSERT, UPDATE and DELETE using primary-key equality, EXPLAIN DELETE, BEGIN, COMMIT and ROLLBACK. |
 | Access | CREATE USER, ALTER USER, CREATE ROLE, GRANT, REVOKE, DENY, REVOKE DENY, SHOW USERS, SHOW GRANTS and SHOW EFFECTIVE PERMISSIONS. |
 | Delivery | CREATE WEBHOOK for the local destination, SHOW WEBHOOKS and structured pause and resume. |
 
-The default read limit is 1,000 rows and the maximum is 10,000. The join budget is one million candidate pairs. The planner probes primary and fully constrained composite indexes for selected equality-compatible types. Other predicates can scan. There are no optimizer statistics, subqueries, unions, OR expressions, range scans, stored procedures or MySQL protocol compatibility.
+The default read limit is 1,000 rows and the maximum is 10,000. The join budget is one million candidate pairs. The planner probes primary and fully constrained composite indexes for selected equality-compatible types. Other predicates can scan. There are no optimizer statistics, subqueries, unions, OR expressions, range scans or MySQL protocol compatibility.
+
+**Stored routines are unsupported.** PulseDB has built-in aggregates, bound parameters, explicit transactions and a declarative after-insert webhook. It has no stored SQL bodies, user-defined functions, procedural triggers or persistent prepared statements. The [SQL tests](../tests/transactions.rs) check that `CREATE PROCEDURE`, `CREATE FUNCTION`, `CALL` and `EXEC` fail without changing the store. The internal `execute` operation consumes an approved deletion plan. It cannot invoke SQL routines.
 
 Use `EXPLAIN SELECT` to see the outer `access` path. A true `covering` flag means a secondary equality index can supply all required fields. `join_access` gives the inner index columns, `scan` or null for a query without a join. An index probe can still fall back to a scan for a large externalized string. For example, on a fresh retail fixture try the following as an administrator.
 
@@ -41,6 +71,38 @@ These JSON lines work in a signed-in CLI. The first three create and update a sa
 ```
 
 Changes returns up to 1,000 committed key events with operation, table, key, seq and eventId. To continue, send the last eventId in the cursor field. Use after only for a complete sequence boundary. Multiple rows can share a sequence. Access is checked on every call. Manual cursors and durable consumers are supported.
+
+### Atomic multirow inserts
+
+The following statements work against a new disposable store. In the console set the parameters field to `{"a":"red","b":"blue"}` before the insert.
+
+```sql
+CREATE DATABASE sample
+CREATE TABLE sample.parts (id INT PRIMARY KEY, label TEXT UNIQUE)
+INSERT INTO sample.parts (id,label) VALUES (1,@a),(2,@b)
+```
+
+In the CLI pass a structured command on one line to bind the parameters.
+
+```json
+{"op":"sql","sql":"INSERT INTO sample.parts (id,label) VALUES (1,@a),(2,@b)","params":{"a":"red","b":"blue"}}
+```
+
+An autocommit multirow insert returns `{"ids":[1,2]}` and commits once. A single VALUES tuple keeps the original `{"id":1}` response. The structured equivalent is `{"op":"insert_many","table":"sample.parts","rows":[{"id":1,"label":"red"},{"id":2,"label":"blue"}]}`. The structured operation accepts one operation ID for the entire mutation. Rows are checked in order and can refer to parents inserted earlier in the statement. A failed constraint cancels the whole statement. An execution error inside an explicit transaction discards the transaction. A parse error occurs before execution. Limits include 1,024 tuples, 16 MiB for expanded SQL column/value pairs, the existing SQL token and frame limits and the transaction's encoded WAL limit. Multirow inserts require a non-agent session.
+
+### Independent writes in one request
+
+For applications with several independent commands ready, pass `write_pipeline` to `Session::run`, the native client or the CLI. This example updates the preceding rows.
+
+```json
+{"op":"write_pipeline","commands":[{"op":"update","table":"sample.parts","id":1,"row":{"label":"green"},"operation_id":"change-1"},{"op":"update","table":"sample.parts","id":2,"row":{"label":"orange"},"operation_id":"change-2"}]}
+```
+
+Check **each reply** in order. A result such as `[{"ok":{"id":1}},{"error":"DENIED"}]` means only the first succeeded. The CLI exit status covers delivery of the response. It can be zero when an item failed. Pipeline members are independent autocommits. A later valid member can commit after an earlier rejection. Use an explicit transaction for atomicity across commands.
+
+Only structured `insert`, `update` and `patch` members are accepted, from 1 to 32 at a time. The command array has a 4 MiB JSON budget and the complete native request must fit its 4 MiB frame. The outer object accepts only `op` and `commands`. Nested pipelines, session changes, SQL, maintenance and deletes are excluded. Explicit transactions, read-only handles and agent sessions cannot submit pipelines. Invalid envelopes or insufficient queue capacity reject the entire submission before admission.
+
+Use distinct operation IDs per member, plus `operation_seq` when required by history limits. After a disconnect, timeout or `UNKNOWN`, reconcile each outcome before retrying with unchanged IDs and inputs. A receipt covers a committed mutation. A previously rejected command can have a different result on retry. One pipeline contributes one foreground latency sample and each member occupies a separate queue slot.
 
 ### Consumer positions
 
@@ -196,6 +258,10 @@ Foreground writes can commit while the snapshot is serialized. They are copied i
 
 Stores run maintenance independently by default. To allow only one checkpoint or cleanup at a time across cooperating stores, point each process at **the same existing, private directory** on a local filesystem. Use a separate directory for each group. Keep it outside the database directories. The owner needs permission to create and open a zero-byte `pulse-maintenance.lock`. Do not replace or unlink this file while any participant is running. The operating system releases the lock on close or process exit. Network filesystems and untrusted directories are unsupported.
 
+PulseDB also creates a private `pulse-maintenance.queue` subdirectory. Reserve it for the engine. Its registration lock and up to 128 empty ticket files need create, read, write and delete access. A queued job waits for all earlier registered jobs. An interrupted or timed-out job releases its ticket, and subsequent registrations remove unlocked tickets. Every cleanup page and checkpoint must join separately. Already admitted jobs run to completion. The initial registration lock has no guaranteed arrival order. Earlier versions still honor the disk lock but can bypass the queue, so upgrade all cooperating processes for fairness.
+
+`write_stats.maintenance.queued` indicates registration. `ahead` counts earlier tickets that this request has yet to clear, excluding the disk holder. `peak_ahead` and `max_wait_us` record local peaks. The queue and admission wait are bounded. Timeouts and a full queue return `MAINTENANCE_BUSY`. See [turn order and overhead](../benchmarks/fair.md#maintenance-order).
+
 On Windows Command Prompt, set these before launching each server. Choose a directory you control.
 
 ```bat
@@ -265,6 +331,19 @@ This is an explicit request to clean both generations and payloads. Embedded cal
 The nested `blobs` report lists names examined, references found, eligible files, eligible bytes and bytes removed. The top-level byte and file totals already include them. The default batch covers 128 names and `max_blobs` accepts 1–1024. If `blobs.next_after` contains a string, pass it as `after_blob` for the next preview and corresponding apply, or use **Preview next blob batch**. This cursor is a filename boundary, not a snapshot. Later runs should start again at the beginning to pick up additions and released references.
 
 When `blobs.protected_writes` is positive, cleanup skipped files touched by overlapping writers. Other files can still be removed and the cursor can advance. Run a fresh sweep after the writers finish to revisit skipped names. If `blobs.deferred` is set, finish the outstanding generations, wait for an old reader or staged blob write to end, or retry after competing payload writes stop. At least two valid PC04 recovery points are required. A value present only in an old page of a retained parent or an overwritten log entry can stay until later rotations. `historical_blobs` in the integrity report means absent from current rows. That count can include protected files. For an independent copy containing only live payloads use offline compaction.
+
+#### Adaptive blob batches
+
+Set **Include unused blobs → Adapt blob batches** for a 25 ms target. The optional JSON field `blob_target_ms` accepts 1–1,000 ms with `blobs:true`. A Rust caller can use `ReclaimOptions { blobs: true, blob_target_ms: Some(25), ..Default::default() }`. For an exhaustive struct literal add `blob_target_ms: None` to retain fixed sizing.
+
+```json
+{"op":"reclaim","blobs":true,"max_blobs":128,"blob_target_ms":25}
+{"op":"reclaim","blobs":true,"max_blobs":128,"blob_target_ms":25,"apply":true}
+```
+
+The first page examines up to eight names. `max_blobs` remains a hard cap. Pass the applied page's `blobs.next_after` as `after_blob` and keep the target and verification rate unchanged. `blobs.batch_limit` reports the current limit. A successful apply with more names recommends `blobs.next_batch_limit` for that cursor. Previews never train the controller. A new sweep, invalidated continuation, restart or different target can reset the size. Between calls another maintenance operation can replace the hint. File selection is always rechecked.
+
+The target includes verification, pacing, removal and directory synchronization. It excludes shared admission and client overhead. A single scan, large file or flush can overrun it. Sizing does not control generation retirement. Fixed sizes remain available and can finish a sweep sooner. See [cleanup trials](../benchmarks/fair.md#cleanup).
 
 #### Reuse verified blob references
 

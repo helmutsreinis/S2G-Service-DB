@@ -37,6 +37,20 @@ struct Queue {
     jobs: VecDeque<Work>,
 }
 impl Queue {
+    fn push(&mut self, session: &Session, q: V) -> mpsc::Receiver<Notice> {
+        let (reply, rx) = mpsc::channel();
+        self.jobs.push_back(Work {
+            actor: session.actor.clone(),
+            db: session.selected.clone(),
+            agent: session.agent,
+            generation: session.generation,
+            expires: session.expires,
+            queued: Instant::now(),
+            q,
+            reply,
+        });
+        rx
+    }
     fn observe_depth(&mut self) {
         self.peak = self.peak.max(self.jobs.len());
     }
@@ -311,29 +325,62 @@ impl Database {
     // predecessors until their sync and publication have succeeded.
     fn grouped(&self, session: &Session, q: V) -> Result<V> {
         let _request = self.0.maintenance.foreground();
-        let (reply, rx) = mpsc::channel();
+        let mut queue = self.reserve(1)?;
+        let rx = queue.push(session, q);
+        let lead = self.admit(queue);
+        self.finish_write(rx, lead)
+    }
+    fn reserve(&self, count: usize) -> Result<std::sync::MutexGuard<'_, Queue>> {
+        let queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
+        if queue.jobs.len() + count > 128 {
+            fail!("writer queue full")
+        }
+        Ok(queue)
+    }
+    fn admit(&self, mut queue: std::sync::MutexGuard<'_, Queue>) -> bool {
+        queue.observe_depth();
         let options = self.0.options;
-        let lead = {
-            let mut queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
-            if queue.jobs.len() >= 128 {
-                fail!("writer queue full")
-            }
-            queue.jobs.push_back(Work {
-                actor: session.actor.clone(),
-                db: session.selected.clone(),
-                agent: session.agent,
-                generation: session.generation,
-                expires: session.expires,
-                queued: Instant::now(),
-                q,
-                reply,
-            });
-            queue.observe_depth();
-            if options.wait_us > 0 && queue.jobs.len() >= options.max_group {
-                self.0.full.notify_one();
-            }
-            !std::mem::replace(&mut queue.active, true)
+        if options.wait_us > 0 && queue.jobs.len() >= options.max_group {
+            self.0.full.notify_one();
+        }
+        !std::mem::replace(&mut queue.active, true)
+    }
+    // A pipeline occupies contiguous FIFO positions. Each frame has its
+    // own validation and outcome. Drain every receiver even after an error:
+    // a later one might inherit leadership after a group split.
+    fn pipeline(&self, session: &Session, mut q: V) -> Result<V> {
+        if session.agent || session.tx.is_some() {
+            return Err(Error::Denied);
+        }
+        let V::Array(commands) = q["commands"].take() else {
+            fail!("expected pipeline commands")
         };
+        if q.as_object().is_none_or(|o| o.len() != 2)
+            || !(1..=32).contains(&commands.len())
+            || commands
+                .iter()
+                .any(|c| !matches!(c["op"].as_str(), Some("insert" | "update" | "patch")))
+            || serde_json::to_writer(crate::commit::JsonBudget(4 << 20), &commands).is_err()
+        {
+            fail!("expected 1..32 insert, update or patch commands within 4 MiB")
+        }
+        let _request = self.0.maintenance.foreground();
+        let mut queue = self.reserve(commands.len())?;
+        let receivers: Vec<_> = commands
+            .into_iter()
+            .map(|q| queue.push(session, q))
+            .collect();
+        let lead = self.admit(queue);
+        let mut replies = Vec::with_capacity(receivers.len());
+        for (i, rx) in receivers.into_iter().enumerate() {
+            replies.push(match self.finish_write(rx, i == 0 && lead) {
+                Ok(v) => json!({"ok":v}),
+                Err(e) => json!({"error":e.code()}),
+            });
+        }
+        Ok(V::Array(replies))
+    }
+    fn finish_write(&self, rx: mpsc::Receiver<Notice>, lead: bool) -> Result<V> {
         if !lead {
             match rx.recv().map_err(|_| Error::Unknown)? {
                 Notice::Done(result) => return result,
@@ -920,10 +967,19 @@ impl Session {
         {
             fail!("read-only inspection")
         }
+        if op == "write_pipeline" {
+            return self.db.pipeline(self, q);
+        }
         if self.tx.is_none()
             && matches!(
                 op,
-                "insert" | "update" | "patch" | "delete" | "execute" | "ack_changes"
+                "insert"
+                    | "insert_many"
+                    | "update"
+                    | "patch"
+                    | "delete"
+                    | "execute"
+                    | "ack_changes"
             )
         {
             return self.db.grouped(self, q);
@@ -1134,6 +1190,21 @@ impl Txn {
             }
             "select" | "explain" => self.query(q),
             "insert" | "update" => self.write(q),
+            "insert_many" if !self.agent => {
+                let rows = q["rows"]
+                    .as_array()
+                    .filter(|rows| (1..=1024).contains(&rows.len()))
+                    .ok_or_else(|| invalid("insert requires 1..1024 rows"))?;
+                let table = self.target(q)?;
+                self.user().check(&table, INSERT)?;
+                let mut ids = Vec::with_capacity(rows.len());
+                for row in rows {
+                    ids.push(
+                        self.write(&json!({"op":"insert","table":table,"row":row}))?["id"].take(),
+                    );
+                }
+                Ok(json!({"ids":ids}))
+            }
             "patch" => {
                 let t = self.target(q)?;
                 self.user().check(&t, READ | UPDATE)?;

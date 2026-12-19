@@ -150,18 +150,41 @@ impl Parser<'_> {
                 let cols = self.list()?;
                 self.need(")")?;
                 self.need("values")?;
-                self.need("(")?;
-                let mut row = Row::new();
-                for (i, c) in cols.into_iter().enumerate() {
-                    if i > 0 {
-                        self.need(",")?
+                let mut rows = Vec::new();
+                let mut remaining = crate::commit::JsonBudget(crate::storage::MAX);
+                loop {
+                    if rows.len() == 1024 {
+                        fail!("at most 1024 rows per insert")
                     }
-                    if row.insert(c, self.val()?).is_some() {
-                        fail!("duplicate column")
+                    self.need("(")?;
+                    let mut row = serde_json::Map::new();
+                    for (i, c) in cols.iter().enumerate() {
+                        if i > 0 {
+                            self.need(",")?;
+                        }
+                        let value = self.val()?;
+                        // A single large bound value can occur many times
+                        // even when the SQL text itself is tiny.
+                        serde_json::to_writer(&mut remaining, &(c, &value))
+                            .map_err(|_| invalid("insert values too large"))?;
+                        if row.insert(c.clone(), value).is_some() {
+                            fail!("duplicate column")
+                        }
+                    }
+                    self.need(")")?;
+                    rows.push(V::Object(row));
+                    if !self.eat(",") {
+                        break;
                     }
                 }
-                self.need(")")?;
-                json!({"op":"insert","table":t,"row":row})
+                let mut q = json!({"op":"insert","table":t});
+                if rows.len() == 1 {
+                    q["row"] = rows.pop().unwrap();
+                } else {
+                    q["op"] = json!("insert_many");
+                    q["rows"] = V::Array(rows);
+                }
+                q
             }
             "update" => {
                 let t = self.next()?;

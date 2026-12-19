@@ -38,6 +38,9 @@ pub struct ReclaimOptions {
     pub max_generations: usize,
     /// Maximum number of hash names considered in one pass.
     pub max_blobs: usize,
+    /// Opt in to sizing consecutive blob pages by observed apply time.
+    /// max_blobs remains a hard ceiling, including the first pass.
+    pub blob_target_ms: Option<u32>,
     /// Average verification throughput target in MiB/s. None is unpaced.
     pub io_mib_per_sec: Option<u32>,
 }
@@ -49,6 +52,7 @@ impl Default for ReclaimOptions {
             after_blob: None,
             max_generations: BATCH,
             max_blobs: 128,
+            blob_target_ms: None,
             io_mib_per_sec: None,
         }
     }
@@ -57,6 +61,9 @@ impl ReclaimOptions {
     fn validate(&self) -> Result<()> {
         if !(1..=BATCH).contains(&self.max_generations)
             || !(1..=1024).contains(&self.max_blobs)
+            || self
+                .blob_target_ms
+                .is_some_and(|ms| !self.blobs || !(1..=1000).contains(&ms))
             || self
                 .after_blob
                 .as_ref()
@@ -320,7 +327,41 @@ struct Continuation {
     segments: Option<Arc<blob_refs::Summaries>>,
     logs: [Option<wal_verify::Proof>; 2],
     directory: Option<blob_directory::Window>,
+    hint: Option<BatchHint>,
 }
+
+// Only successful applies train the next page. A preview at the same
+// cursor must not make its matching apply grow. Never trust a hint for
+// liveness, authorization or detection of the end of the directory.
+struct BatchHint {
+    after: String,
+    target: u32,
+    rate: Option<u32>,
+    limit: usize,
+}
+
+fn next_limit(current: usize, cap: usize, target_us: u64, elapsed: u64, sync: u64) -> usize {
+    // Directory barriers have a fixed cost per batch. Estimate another
+    // page of variable work separately. Don't shrink to one name just
+    // because a slow device spent the whole budget in a single flush.
+    let work = elapsed.saturating_sub(sync);
+    if elapsed > target_us && work > target_us / 4 {
+        current.div_ceil(2)
+    } else if elapsed.saturating_add(work) <= target_us * 9 / 10 {
+        (current * 2).min(cap)
+    } else {
+        current
+    }
+}
+#[test]
+fn adaptive_pages_charge_variable_work_separately_from_sync() {
+    assert_eq!(next_limit(8, 24, 20000, 11500, 9500), 16);
+    assert_eq!(next_limit(16, 24, 20000, 5000, 0), 24);
+    assert_eq!(next_limit(16, 24, 20000, 20500, 20000), 16);
+    assert_eq!(next_limit(15, 24, 20000, 25000, 8000), 8);
+    assert_eq!(next_limit(1, 24, 20000, 25000, 0), 1);
+}
+
 pub(crate) struct Reclaim {
     pub pacer: Option<crate::maintenance::Pacer>,
     ticket: Option<wal_verify::Ticket>,
@@ -369,6 +410,22 @@ impl Reclaim {
             .map_err(|_| Error::Unknown)?
             .take()
             .unwrap_or_default();
+        let cap = self.options.max_blobs;
+        if let Some(target) = self.options.blob_target_ms {
+            self.options.max_blobs = cache
+                .hint
+                .as_ref()
+                .filter(|h| {
+                    self.options.after_blob.as_ref() == Some(&h.after)
+                        && h.target == target
+                        && h.rate == self.options.io_mib_per_sec
+                })
+                .map_or(8, |h| h.limit)
+                .min(cap);
+        }
+        if self.options.blobs {
+            sweep.report.batch_limit = Some(self.options.max_blobs);
+        }
         let blob_directory::Listing {
             mut roots,
             mut more,
@@ -541,9 +598,46 @@ impl Reclaim {
         }
         sweep.finish(payloads, apply, &authorize)?;
         if apply && (!plan.markers.is_empty() || sweep.report.removed_bytes > 0) {
+            #[cfg(test)]
+            if tracker
+                .exit_at_cleanup
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == 1
+            {
+                std::process::exit(77);
+            }
             io.sync(dir)?;
+            #[cfg(test)]
+            if tracker
+                .exit_at_cleanup
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == 2
+            {
+                std::process::exit(78);
+            }
         }
         if sweep.report.deferred.is_none() && retain {
+            if apply {
+                cache.hint = None;
+                if let (Some(target), Some(after)) =
+                    (self.options.blob_target_ms, &sweep.report.next_after)
+                {
+                    let limit = next_limit(
+                        self.options.max_blobs,
+                        cap,
+                        target as u64 * 1000,
+                        io.started.elapsed().as_micros() as u64,
+                        io.stats.directory_sync_us,
+                    );
+                    sweep.report.next_batch_limit = Some(limit);
+                    cache.hint = Some(BatchHint {
+                        after: after.clone(),
+                        target,
+                        rate: self.options.io_mib_per_sec,
+                        limit,
+                    });
+                }
+            }
             cache.segments = summaries;
             if plan.markers.is_empty() && !more {
                 cache.directory = window.and_then(|w| w.refresh(dir, sweep));

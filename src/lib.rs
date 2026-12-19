@@ -55,5 +55,21 @@ pub enum Error {
     #[error("invalid encoding: {0}")]
     Json(#[from] serde_json::Error),
 }
+impl Error {
+    /// Stable error class shared by native replies and per-write pipeline results.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::MaintenanceBusy => "MAINTENANCE_BUSY",
+            Self::TempLimit => "TEMP_LIMIT",
+            Self::MetadataLimit => "METADATA_LIMIT",
+            Self::Denied => "DENIED",
+            Self::Unknown => "UNKNOWN",
+            Self::Conflict => "CONFLICT",
+            Self::CursorExpired => "CURSOR_EXPIRED",
+            Self::ReceiptExpired => "RECEIPT_EXPIRED",
+            _ => "INVALID",
+        }
+    }
+}
 #[macro_export]
 macro_rules! fail{($($arg:tt)*)=>{return Err($crate::Error::Invalid(format!($($arg)*)))}}

@@ -13,8 +13,13 @@ for %%f in (pulsedb pulsedb-cli pulsedb-bench) do copy /y target\release\%%f.exe
 for %%f in (README.md IMPLEMENTATION_STATUS.md) do copy /y %%f target\package\ >nul || exit /b 1
 if not exist target\package\docs mkdir target\package\docs
 if not exist target\package\benchmarks mkdir target\package\benchmarks
+if not exist target\package\examples mkdir target\package\examples
+if not exist target\package\tests mkdir target\package\tests
+copy /y examples\website.mjs target\package\examples\ >nul || exit /b 1
+copy /y tests\website.mjs target\package\tests\ >nul || exit /b 1
 copy /y docs\*.md target\package\docs\ >nul || exit /b 1
 for %%f in (benchmarks\*.md benchmarks\compaction.json benchmarks\*.jsonl benchmarks\*.txt) do copy /y %%f target\package\benchmarks\ >nul || exit /b 1
 set "PULSE_TEST_SERVER=%CD%\target\package\pulsedb.exe"
 cargo test --locked --features ui --test protocol || exit /b 1
+node target\package\tests\website.mjs target\package\pulsedb.exe || exit /b 1
 echo Ready in target\package

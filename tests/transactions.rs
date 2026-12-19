@@ -3,6 +3,206 @@ use serde_json::{Value as V, json};
 const PASSWORD: &str = "only-for-isolated-tests";
 
 #[test]
+fn multirow_insert_is_one_atomic_frame_and_validates_every_row() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("store");
+    let db = Database::create(&path, PASSWORD)?;
+    let mut s = db.login("admin", PASSWORD)?;
+    s.sql("create database d", V::Null)?;
+    s.sql("create table d.t (id int primary key, label text unique, parent int, foreign key(parent) references t(id))",V::Null)?;
+    let start = db.stats()?["seq"].as_u64().unwrap();
+    for sql in [
+        "insert into d.t(id,label) values(1,'x'),(2,'x')",
+        "insert into d.t(id,label) values(1,'x'),(2)",
+        "insert into d.t(id,label) values(1,'x'),(2,'y'); delete from d.t where id=1",
+        "insert into d.t(id,label) values(1,'x'),(1,'y')",
+        "insert into d.t(id,parent) values(1,null),(2,9)",
+    ] {
+        assert!(s.sql(sql, V::Null).is_err());
+    }
+    let values = vec!["(1)"; 1025].join(",");
+    assert!(
+        s.sql(&format!("insert into d.t(id) values{values}"), V::Null)
+            .is_err()
+    );
+    assert_eq!(db.stats()?["seq"], start);
+    assert_eq!(db.stats()?["rows"], 0);
+    let add = "insert into d.t(id,label,parent) values(1,@a,null),(2,@b,1)";
+    let args = json!({"a":"alpha","b":"beta"});
+    s.sql("begin", V::Null)?;
+    s.sql(add, args.clone())?;
+    assert_eq!(
+        s.sql("select count(*) as n from d.t", V::Null)?,
+        json!([{"n":2}])
+    );
+    s.sql("rollback", V::Null)?;
+    assert_eq!(db.stats()?["rows"], 0);
+    assert_eq!(s.sql(add, args)?, json!({"ids":[1,2]}));
+    assert_eq!(db.stats()?["seq"], start + 1);
+    assert_eq!(db.write_stats()?["writes"]["frames"], 1);
+    drop((s, db));
+    let db = Database::open(&path)?;
+    assert_eq!(db.stats()?["events"], 2);
+    let mut s = db.login("admin", PASSWORD)?;
+    assert_eq!(
+        s.sql("select id from d.t where label='beta'", V::Null)?,
+        json!([{"id":2}])
+    );
+    Ok(())
+}
+
+#[test]
+fn routine_ddl_and_calls_are_rejected_without_side_effects() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = Database::create(tmp.path().join("store"), PASSWORD)?;
+    let mut s = db.login("admin", PASSWORD)?;
+    let before = db.stats()?;
+    for sql in [
+        "create procedure demo as select 1",
+        "create function demo(x int) returns int",
+        "call demo(1)",
+        "exec demo",
+    ] {
+        assert!(s.sql(sql, V::Null).is_err());
+    }
+    assert_eq!(db.stats()?, before);
+    Ok(())
+}
+
+#[test]
+fn concurrent_pipelines_hand_off_across_group_boundaries() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("store");
+    let db = Database::create(&path, PASSWORD)?.with_commit_options(CommitOptions {
+        max_group: 5,
+        ..Default::default()
+    })?;
+    let mut admin = db.login("admin", PASSWORD)?;
+    admin.sql("create database d", V::Null)?;
+    admin.sql(
+        "create table d.t (id int primary key, label text unique)",
+        V::Null,
+    )?;
+    let barrier = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| -> Result<()> {
+        let mut jobs = Vec::new();
+        let start = &barrier;
+        for i in 0..4 {
+            let mut session = db.login("admin", PASSWORD)?;
+            jobs.push(scope.spawn(move || -> Result<()> {
+                start.wait();
+                for page in 0..4 {
+                    let base = (i * 4 + page) * 12;
+                    let commands:Vec<_>=(base..base+12).map(|id|json!({
+                        "op":"insert","table":"d.t","row":{"id":id,"label":format!("row-{id}")},
+                        "operation_id":format!("item-{id}")
+                    })).collect();
+                    let batch = json!({"op":"write_pipeline","commands":commands});
+                    let replies = session.run(batch.clone())?;
+                    assert_eq!(session.run(batch)?, replies);
+                    let results = replies.as_array().unwrap();
+                    assert_eq!(results.len(), 12);
+                    for (j, result) in results.iter().enumerate() {
+                        assert_eq!(result["ok"]["id"], base + j);
+                    }
+                }
+                Ok(())
+            }));
+        }
+        for job in jobs {
+            job.join().unwrap()?;
+        }
+        Ok(())
+    })?;
+    let stats = db.write_stats()?;
+    assert_eq!(stats["writes"]["frames"], 192);
+    assert_eq!(stats["writes"]["peak_group"], 5);
+    assert_eq!(stats["queue_depth"], 0);
+    drop((admin, db));
+    let db = Database::open(path)?;
+    assert_eq!(db.stats()?["events"], 192);
+    assert_eq!(db.login("admin", PASSWORD)?.integrity()?["rows"], 192);
+    Ok(())
+}
+
+#[test]
+fn pipeline_splits_retries_rejections_and_reopen() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("store");
+    let db = Database::create(&path, PASSWORD)?.with_commit_options(CommitOptions {
+        max_group: 3,
+        max_bytes: 1024,
+        wait_us: 0,
+    })?;
+    let mut s = db.login("admin", PASSWORD)?;
+    s.sql("create database d", V::Null)?;
+    s.sql(
+        "create table d.t (id int primary key, label text unique, payload text)",
+        V::Null,
+    )?;
+    let start = db.stats()?["seq"].as_u64().unwrap();
+    let put = |id, label| json!({"op":"insert","table":"d.t","row":{"id":id,"label":label,"payload":"p".repeat(900)},"operation_id":format!("add-{id}")});
+    let cmd = json!({"op":"write_pipeline","commands":[put(1,"a"),put(1,"a"),put(2,"a"),put(3,"c"),
+        {"op":"update","table":"d.t","id":3,"row":{"label":"b"},"operation_id":"change"},put(4,"c")]});
+    let results = s.run(cmd.clone())?;
+    assert_eq!(
+        results,
+        json!([{"ok":{"id":1}},{"ok":{"id":1}},{"error":"INVALID"},
+        {"ok":{"id":3}},{"ok":{"id":3}},{"ok":{"id":4}}])
+    );
+    let stats = db.write_stats()?;
+    assert_eq!(stats["writes"]["frames"], 4);
+    assert_eq!(stats["writes"]["groups"], 4);
+    assert_eq!(stats["queue_depth"], 0);
+    assert_eq!(db.stats()?["seq"], start + 4);
+    drop((s, db));
+    let db = Database::open(&path)?;
+    let mut s = db.login("admin", PASSWORD)?;
+    assert_eq!(s.run(cmd)?, results);
+    assert_eq!(db.stats()?["seq"], start + 4);
+    assert_eq!(
+        s.sql("select label from d.t where id=3", V::Null)?,
+        json!([{"label":"b"}])
+    );
+    assert_eq!(s.integrity()?["rows"], 3);
+    Ok(())
+}
+
+#[test]
+fn pipeline_rejects_bad_envelopes_before_admission() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = Database::create(tmp.path().join("store"), PASSWORD)?;
+    let mut s = db.login("admin", PASSWORD)?;
+    s.sql("create database d", V::Null)?;
+    s.sql("create table d.t (id int primary key)", V::Null)?;
+    let add = json!({"op":"insert","table":"d.t","row":{"id":1}});
+    let run = |cmd: V| json!({"op":"write_pipeline","commands":cmd});
+    for bad in [
+        run(json!([])),
+        run(json!([add,{"op":"checkpoint"}])),
+        run(json!([add,{"op":"write_pipeline"}])),
+        run(json!(vec![&add; 33])),
+        run(json!([add,{"op":"insert","row":{"x":"x".repeat(4<<20)}}])),
+        json!({"op":"write_pipeline","commands":[add],"operation_id":"outer"}),
+    ] {
+        assert!(s.run(bad).is_err());
+    }
+    let envelope = run(json!([add]));
+    s.sql("begin", V::Null)?;
+    assert!(s.run(envelope.clone()).is_err());
+    s.sql("rollback", V::Null)?;
+    assert!(
+        db.login("admin", PASSWORD)?
+            .as_agent()
+            .run(envelope)
+            .is_err()
+    );
+    assert_eq!(db.stats()?["rows"], 0);
+    assert_eq!(db.write_stats()?["peak_queue"], 0);
+    Ok(())
+}
+
+#[test]
 fn independent_updates_merge_but_overlaps_and_dependencies_conflict() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = dir.path().join("store");
