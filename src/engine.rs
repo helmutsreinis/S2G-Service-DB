@@ -1270,6 +1270,7 @@ impl Session {
                     | "insert_many"
                     | "atomic"
                     | "decrement"
+                    | "increment"
                     | "update"
                     | "patch"
                     | "delete"
@@ -1469,8 +1470,8 @@ impl Txn {
         self.check_cancel()?;
         let op = text(q, "op")?;
         let admin = self.user().admin;
-        if q.get("by").is_some() && matches!(op, "update" | "decrement" | "delete") {
-            return self.indexed_mutation(q);
+        if q.get("by").is_some() && matches!(op, "update" | "decrement" | "increment" | "delete") {
+            return self.indexed_mutation(q, None);
         }
         if let Some(pk) = q["pk"].as_str() {
             let t = self.target(q)?;
@@ -1560,7 +1561,7 @@ impl Txn {
             }
             "select" | "explain" => self.query(q),
             "atomic" => self.atomic(q),
-            "decrement" => self.decrement(q),
+            "decrement" | "increment" => self.adjust_integer(q),
             "insert" | "update" => self.write(q),
             "insert_many" if !self.agent => {
                 let rows = q["rows"]
@@ -1961,7 +1962,8 @@ impl Txn {
         }
         Ok(value)
     }
-    fn decrement(&mut self, q: &V) -> Result<V> {
+    fn adjust_integer(&mut self, q: &V) -> Result<V> {
+        let op = text(q, "op")?;
         let t = self.target(q)?;
         let access = self.access(&t, READ | UPDATE)?;
         let tab = self.s.get(&t)?;
@@ -1975,7 +1977,7 @@ impl Txn {
                 Some("int" | "bigint")
             )
         {
-            fail!("decrement requires a non-key integer column")
+            fail!("adjustment requires a non-key integer column")
         }
         let amount = q["amount"]
             .as_i64()
@@ -1986,17 +1988,22 @@ impl Txn {
             .get(&key(&q["id"])?)?
             .filter(|row| access.visible(row))
             .and_then(|row| row.get(&col).and_then(V::as_i64));
-        let Some(value) = available.filter(|n| *n >= amount) else {
+        let Some(value) = available.filter(|n| op == "increment" || *n >= amount) else {
             // A failed guard reveals a read. Explicit transactions audit it
             // independently, even on rollback. Autocommit records it here.
             if self.pin.is_none() && self.base.policy.is_some() {
-                self.put(Change::Audit(
-                    json!({"action":"decrement","table":t,"affected":0}),
-                ))?;
+                self.put(Change::Audit(json!({"action":op,"table":t,"affected":0})))?;
             }
             return Ok(json!({"affected":0}));
         };
-        self.write(&json!({"op":"update","table":t,"id":q["id"],"row":{(col):value-amount}}))?;
+        let next = if op == "increment" {
+            value
+                .checked_add(amount)
+                .ok_or_else(|| invalid("integer overflow"))?
+        } else {
+            value - amount
+        };
+        self.write(&json!({"op":"update","table":t,"id":q["id"],"row":{(col):next}}))?;
         Ok(json!({"affected":1}))
     }
     fn write(&mut self, q: &V) -> Result<V> {

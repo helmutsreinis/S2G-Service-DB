@@ -237,11 +237,19 @@ export function createCheckout(
         });
         if (prior) return receipt(prior, quote, true);
       }
-      if (error.code === "GUARD_FAILED") throw await explain(quote);
+      if (error.code === "GUARD_FAILED") {
+        const n = quote.lines.length;
+        if (typeof error.missing === "boolean" && error.step >= 1 && error.step <= 2 * n) {
+          if (error.step <= n)
+            throw new Declined(error.missing ? "UNKNOWN_PRODUCT" : "PRICE_CHANGED");
+          throw new Declined(error.missing ? "NOT_STOCKED_HERE" : "OUT_OF_STOCK");
+        }
+        throw await explain(quote);
+      }
       throw error;
     }
   }
-  // GUARD_FAILED does not say which step refused. These reads only choose the
+  // Older servers omit the failing step. These reads only choose the
   // message for the buyer. Nothing is ever written on the strength of them.
   async function explain(quote) {
     const products = await db.getMany(

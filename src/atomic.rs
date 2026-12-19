@@ -28,7 +28,11 @@ impl Txn {
             fail!("operation_seq requires operation_id")
         }
         let mut writes = 0usize;
-        for cmd in commands {
+        for (step, cmd) in commands.iter().enumerate() {
+            let failed = || Error::GuardFailed {
+                step: Some(step),
+                missing: None,
+            };
             self.check_cancel()?;
             let op = text(cmd, "op")?;
             let allowed: &[&str] = match op {
@@ -36,13 +40,13 @@ impl Txn {
                 "insert" => &["op", "table", "row"],
                 "insert_many" => &["op", "table", "rows"],
                 "update" => &["op", "table", "id", "by", "row"],
-                "decrement" => &["op", "table", "id", "by", "column", "amount"],
+                "decrement" | "increment" => &["op", "table", "id", "by", "column", "amount"],
                 "delete" => &["op", "table", "id", "by", "budget"],
                 _ => fail!("unsupported atomic step"),
             };
             fields(cmd, allowed)?;
             if op == "guard" {
-                self.guard_row(cmd)?;
+                self.guard_row(cmd, step)?;
                 continue;
             }
             writes += if op == "insert_many" {
@@ -53,9 +57,13 @@ impl Txn {
             if writes > 1024 {
                 fail!("atomic batch exceeds 1024 input rows")
             }
-            let result = self.execute(cmd)?;
+            let result = if cmd.get("by").is_some() {
+                self.indexed_mutation(cmd, Some(step))?
+            } else {
+                self.execute(cmd)?
+            };
             if result["affected"] == 0 {
-                return Err(Error::GuardFailed);
+                return Err(failed());
             }
         }
         if writes == 0 {
@@ -64,7 +72,11 @@ impl Txn {
         Ok(json!({"applied":commands.len()}))
     }
 
-    fn guard_row(&mut self, q: &V) -> Result<()> {
+    fn guard_row(&mut self, q: &V, step: usize) -> Result<()> {
+        let failed = |missing| Error::GuardFailed {
+            step: Some(step),
+            missing: Some(missing),
+        };
         let t = self.target(q)?;
         let access = self.access(&t, READ)?;
         let tab = self.s.get(&t)?;
@@ -81,7 +93,7 @@ impl Txn {
             }
         }
         let id = if q.get("by").is_some() {
-            self.resolve_index(q, READ)?.ok_or(Error::GuardFailed)?
+            self.resolve_index(q, READ)?.ok_or_else(|| failed(true))?
         } else {
             access.read(&tab.schema.pk)?;
             q["id"].clone()
@@ -90,10 +102,10 @@ impl Txn {
             .rows
             .get(&key(&id)?)?
             .filter(|r| access.visible(r))
-            .ok_or(Error::GuardFailed)?;
+            .ok_or_else(|| failed(true))?;
         for (c, v) in equals {
             if self.field(&row, &c)? != v {
-                return Err(Error::GuardFailed);
+                return Err(failed(false));
             }
         }
         if self.base.policy.is_some() {
@@ -160,9 +172,12 @@ impl Txn {
         Ok(found)
     }
 
-    pub(super) fn indexed_mutation(&mut self, q: &V) -> Result<V> {
+    pub(super) fn indexed_mutation(&mut self, q: &V, step: Option<usize>) -> Result<V> {
         // An optimistic snapshot could miss a second matching row at commit.
-        if self.pin.is_some() || self.agent {
+        if self.pin.is_some() && !self.agent {
+            fail!("indexed mutations require autocommit or an atomic batch")
+        }
+        if self.agent {
             return Err(Error::Denied);
         }
         let op = text(q, "op")?;
@@ -171,7 +186,7 @@ impl Txn {
         let access = self.access(&t, READ | mask)?;
         match op {
             "delete" => access.full()?,
-            "decrement" => {
+            "decrement" | "increment" => {
                 let col = name(text(q, "column")?)?;
                 access.read(&col)?;
                 access.write(&col)?;
@@ -184,6 +199,12 @@ impl Txn {
             _ => fail!("unsupported index mutation"),
         }
         let Some(id) = self.resolve_index(q, mask)? else {
+            if step.is_some() {
+                return Err(Error::GuardFailed {
+                    step,
+                    missing: Some(true),
+                });
+            }
             if self.base.policy.is_some() {
                 self.put(Change::Audit(json!({"action":op,"table":t,"affected":0})))?;
             }
@@ -196,6 +217,12 @@ impl Txn {
             .remove("by");
         bound["id"] = id;
         let result = self.execute(&bound)?;
+        if step.is_some() && result["affected"] == 0 {
+            return Err(Error::GuardFailed {
+                step,
+                missing: Some(false),
+            });
+        }
         Ok(json!({"affected":result.get("affected").cloned().unwrap_or(json!(1))}))
     }
 }

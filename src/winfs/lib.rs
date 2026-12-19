@@ -48,6 +48,53 @@ pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Replace a public certificate while existing readers retain their old file.
+/// Never truncate the published file or follow a replacement source path.
+pub fn replace_open_public_file(source: &std::fs::File, target: &Path) -> io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FileRenameInfoEx, ReOpenFile, SetFileInformationByHandle,
+    };
+    let name = wide(&std::path::absolute(target)?)?;
+    let name_bytes = (name.len() - 1) * 2;
+    let size = size_of::<FILE_RENAME_INFO>() + name_bytes;
+    let len = u32::try_from(size).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: source stays live. ReOpenFile returns a new owned handle or INVALID_HANDLE_VALUE.
+    let handle = unsafe {
+        ReOpenFile(
+            source.as_raw_handle(),
+            DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: The new handle is owned exclusively here and closed once by File.
+    let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    // SAFETY: The zeroed, pointer-aligned buffer holds the header plus the UTF-16
+    // tail. The header includes one WCHAR for the terminator. The call is synchronous.
+    let ok = unsafe {
+        (*info).Anonymous.Flags = 1 | 2; // REPLACE_IF_EXISTS | POSIX_SEMANTICS
+        (*info).FileNameLength = name_bytes as u32;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
+            name.len(),
+        );
+        SetFileInformationByHandle(file.as_raw_handle(), FileRenameInfoEx, info.cast(), len)
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

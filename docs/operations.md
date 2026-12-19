@@ -6,7 +6,7 @@ See [tenant access and auditing](security.md) for tenant and column rules, scope
 
 `pulsedb serve PATH [native-port] [http-port]` binds both listeners to 127.0.0.1. Zero requests an available port. Use the printed addresses. Native TLS clients trust only the current `PATH/server.der` and check the localhost server name. Protect the file against substitution. The server accepts at most 128 native sockets. Authentication has four concurrent worker permits. A native frame has a four-byte big-endian size followed by at most 4 MiB of JSON. The first frame supplies version 1, user and password. Later frames pair a request number with a command. Use the [Rust client](../src/net.rs) for framing, timeout handling and typed `get`.
 
-By default the native server generates a fresh localhost identity on each launch. For stable pinning, provision a self-signed localhost server certificate with a localhost DNS subject alternative name and a matching unencrypted PKCS#8 private key. Set `PULSE_TLS_CERT_DER` and `PULSE_TLS_KEY_DER` to **paths** to those two DER files. Keep the key outside the store and source tree with access limited to the service account. Configure a fixed native port when reusing an existing pool. The server requires both files together and publishes its public certificate by atomic replacement. To rotate, stop the server, replace the pair, restart and distribute the new trusted pin. Recreate clients with the new pin. HTTP tokens still expire on restart.
+By default the native server generates a fresh localhost identity on each launch. For stable pinning, provision a self-signed localhost server certificate with a localhost DNS subject alternative name and a matching unencrypted PKCS#8 private key. Set `PULSE_TLS_CERT_DER` and `PULSE_TLS_KEY_DER` to **paths** to those two DER files. Keep the key outside the store and source tree with access limited to the service account. Configure a fixed native port when reusing an existing pool. The server requires both files together and publishes its public certificate by atomic replacement. To rotate, stop the server, replace the pair, restart and distribute the new trusted pin. Recreate clients with the new pin. HTTP tokens still expire on restart. On Windows, if normal replacement fails with access denied, the server tries POSIX replacement semantics on the open temporary certificate. Existing readers keep their previous snapshot. Filesystems or exclusive handles that block both methods still prevent startup. The server never truncates an active pin in place.
 
 Local HTTP accepts Host localhost or 127.0.0.1. Browser Origin must match. GET /health returns ready. POST /login accepts a JSON object with user and password. Send the returned token as an Authorization Bearer header on POST /api and /mcp. POST /api returns an object with ok or error. Log out with the logout operation. Credentials should be provided by a private client, never embedded in URLs, scripts, transcripts or connection profiles. The management console stores its token in memory. HTTP is for a trusted local machine only.
 
@@ -21,6 +21,12 @@ ALTER USER editor REVOKE SESSIONS
 ```
 
 The equivalent command is `{"op":"revoke_sessions","user":"editor"}`. It must run outside a transaction. The new account generation is durable. Existing sessions fail subsequent commands, including commits of staged transactions. Reconnect with the current credentials to start a new session. This does not cancel already running commands or forcibly close sockets. A revoked HTTP token can still occupy a slot until logout or expiry. Use disable or password rotation if credentials might have been disclosed. The rate window can also temporarily block legitimate users. Keep the listeners local.
+
+## Integer adjustments
+
+Use `UPDATE telemetry.counters SET samples=samples+@amount WHERE id=@id` or send `{"op":"increment","table":"telemetry.counters","id":4,"column":"samples","amount":3}`. The indexed form accepts a complete `by` key. A positive signed integer is required. The target must be a readable, writable non-key INT or BIGINT. A missing, invisible or null counter affects zero rows. Overflow rejects the entire write. Include a stable operation ID when retrying an adjustment.
+
+For a conditional state transition, put a guard on the expected state before the update in the same [atomic batch](#atomic-batches). For example, guard a job on `{"state":"ready"}` and update it to `{"state":"running"}`. Only one claimant can succeed while the state remains running.
 
 ## Guarded stock updates
 
@@ -125,7 +131,7 @@ Use qualified database.table names or select a database with USE. Identifiers ar
 | Catalog | CREATE DATABASE, USE, CREATE TABLE, CREATE COLLECTION, CREATE INDEX, SHOW TABLES |
 | Columns | INT, BIGINT, BOOL, BOOLEAN, DECIMAL up to 28 declared digits, DOUBLE, VARCHAR, TEXT, JSON, base64 BINARY and BLOB. DATE, DATETIME, TIMESTAMP and UUID are strings without semantic validation. |
 | Constraints | Single integer or string primary key, NOT NULL, single-field UNIQUE, single-field foreign key with ON DELETE CASCADE, RESTRICT or SET NULL. |
-| Reads | SELECT, dotted JSON fields, AS aliases, one inner or left equality join, WHERE comparisons joined by AND, IS NULL, IS NOT NULL, GROUP BY, COUNT, SUM, AVG, MIN, MAX, ORDER BY projected fields, LIMIT and EXPLAIN SELECT. Qualify both sides of a join and project explicit fields. |
+| Reads | SELECT, dotted JSON fields, AS aliases, one inner or left equality join, WHERE comparisons joined by AND, IN lists, IS NULL, IS NOT NULL, GROUP BY, COUNT, SUM, AVG, MIN, MAX, ORDER BY projected fields, LIMIT and EXPLAIN SELECT. Qualify both sides of a join and project explicit fields. |
 | Writes | Single-row and multirow INSERT, UPDATE and DELETE using primary-key or complete composite index equality, EXPLAIN DELETE, BEGIN, COMMIT and ROLLBACK. |
 | Access | CREATE USER, ALTER USER, CREATE ROLE, GRANT, REVOKE, DENY, REVOKE DENY, SHOW USERS, SHOW GRANTS and SHOW EFFECTIVE PERMISSIONS. |
 | Delivery | CREATE WEBHOOK for the local destination, SHOW WEBHOOKS and structured pause and resume. |
@@ -133,6 +139,10 @@ Use qualified database.table names or select a database with USE. Identifiers ar
 The default read limit is 1,000 rows and the maximum is 10,000. The join budget is one million candidate pairs. The planner probes primary and fully constrained composite indexes for selected equality-compatible types. Other predicates can scan. There are no optimizer statistics, subqueries, unions, OR expressions, range scans or MySQL protocol compatibility.
 
 [Restricted stored procedures](#restricted-stored-procedures) support explicit grants, one atomic call and an optional final point read. User-defined functions, procedural triggers, `EXEC` and persistent prepared statements are unavailable. The internal `execute` operation consumes an approved deletion plan.
+
+Use `SELECT id FROM telemetry.samples WHERE sensor IN (7, @second, 19) ORDER BY id` with 1–128 literals or scalar parameters per list. Bind integer, boolean or text values matching the column type, with strings up to 32 KiB. Duplicate keys produce no duplicate rows. Null never matches. Without ORDER BY the result order is unspecified.
+
+An indexed IN plan opens one probe at a time for distinct non-null keys. EXPLAIN shows the selected primary or single-column secondary index in `access` and the number of keys in `probes`. An existing equality plan takes precedence. Remaining conditions, visibility and limits still apply. Without an eligible index the engine checks membership during the scan.
 
 Use `EXPLAIN SELECT` to see the outer `access` path. A true `covering` flag means a secondary equality index can supply all required fields. `join_access` gives the inner index columns, `scan` or null for a query without a join. An index probe can still fall back to a scan for a large externalized string. For example, on a fresh retail fixture try the following as an administrator.
 
@@ -236,13 +246,13 @@ Submit a single command outside BEGIN. The writer evaluates steps in order, incl
 }
 ```
 
-A guard requires a visible row and equality on all 1–32 readable fields. A failed guard or a mutation reporting zero affected rows returns `GUARD_FAILED`. Any failure rolls back the batch and its outgoing events. Refusals can still be audited. A successful batch commits once, including any optional receipt. Use [receipt retention](#history-limits-and-safe-retries) and durable business IDs for lost responses. A timeout after submission can mean an unknown outcome.
+A guard requires a visible row and equality on all 1–32 readable fields. A failed guard or a mutation reporting zero affected rows returns `GUARD_FAILED`. The reply includes the zero-based `step` of the failed condition. For equality guards and indexed adjustments, `missing:true` means no visible row, including a tenant-hidden row. A visible mismatch yields `missing:false`. A primary-key arithmetic refusal can omit this field. Clients should tolerate absent details on earlier servers. Permission errors do not include a step or values. Any failure rolls back the batch and its outgoing events. Refusals can still be audited. A successful batch commits once, including any optional receipt. Use [receipt retention](#history-limits-and-safe-retries) and durable business IDs for lost responses. A timeout after submission can mean an unknown outcome.
 
-Send 1–64 steps with at least one mutation, up to 1,024 input rows and 4 MiB total, subject to transport and normal transaction limits. Supported mutations are `insert`, `insert_many`, `update`, `decrement` and `delete`. Normal row, column, cascade and webhook checks apply. No agents, nested transactions, SQL strings, per-step operation IDs or generated-ID substitution.
+Send 1–64 steps with at least one mutation, up to 1,024 input rows and 4 MiB total, subject to transport and normal transaction limits. Supported mutations are `insert`, `insert_many`, `update`, `decrement`, `increment` and `delete`. Normal row, column, cascade and webhook checks apply. No agents, nested transactions, SQL strings, per-step operation IDs or generated-ID substitution.
 
 ### Indexed mutations
 
-Use either `id` or `by` for guards, updates, decrements and deletes. Supply every indexed field in any order. Indexed mutations run in autocommit or an atomic batch. Explicit snapshot transactions cannot safely exclude a new matching row and reject this form.
+Use either `id` or `by` for guards, updates, increments, decrements and deletes. Supply every indexed field in any order. Indexed mutations run in autocommit or an atomic batch. Explicit snapshot transactions cannot safely exclude a new matching row and reject this form with INVALID.
 
 ```sql
 CREATE INDEX stock_location ON market.stock(productid,warehouseid)

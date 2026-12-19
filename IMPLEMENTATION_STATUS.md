@@ -51,6 +51,8 @@ The memory-resident catalog, uncheckpointed keys, pending deliveries and single 
 
 ## Latest verification
 
+[Typed operations](tests/typed_operations.rs) exercise checked integer increments, indexed membership queries, tenant visibility and TLS pin replacement. [Measurements](benchmarks/membership.md) cover the standalone engine and PR #1 workload. General expression updates, indexed range scans and composite membership probes remain open.
+
 [Atomic batches](docs/operations.md#atomic-batches) cover conditional checkout, composite mutations and rollback. See [recovery and permission tests](tests/atomic.rs), [mixed-cart measurements](benchmarks/atomic.md) and [restricted monitoring](docs/security.md#restricted-monitoring). Tenant-specific monitoring and general predicate writes remain open.
 
 [Scheduled maintenance and audit export](benchmarks/rotation.md) measurements cover the time and space costs of rotation, retirement and external publication. [Recovery tests](tests/automation.rs) and [format checks](tests/rotation.mjs) cover PC11, interrupted delivery, full queues, snapshots, backup copies and old readers. The [storefront](examples/storefront/README.md) uses separate accounts for catalogue reads and [transactional checkout](benchmarks/checkout-contention.md) through the [Node.js driver](drivers/node/README.md). Payments are simulated.

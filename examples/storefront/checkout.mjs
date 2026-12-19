@@ -133,6 +133,8 @@ async function settle(pool, { hub, lines, cart }, ids) {
         if (order) return [existing(order)];
       }
       if (error.code === "GUARD_FAILED") {
+        if (error.step >= 1 && error.step <= 2 * lines.length)
+          return [new Declined(error.step <= lines.length ? "PRICE_CHANGED" : "OUT_OF_STOCK")];
         // A fresh quote explains the decline. Never write based on this read.
         const prices = await pool.getMany(
           "market.products",

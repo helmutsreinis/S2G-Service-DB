@@ -39,7 +39,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("atomic condition not met")]
-    GuardFailed,
+    GuardFailed {
+        step: Option<usize>,
+        missing: Option<bool>,
+    },
     #[error("index matches multiple visible rows")]
     AmbiguousKey,
     #[error("login capacity busy, retry later")]
@@ -111,7 +114,7 @@ impl Error {
     /// Stable error class shared by native replies and per-write pipeline results.
     pub fn code(&self) -> &'static str {
         match self {
-            Self::GuardFailed => "GUARD_FAILED",
+            Self::GuardFailed { .. } => "GUARD_FAILED",
             Self::AmbiguousKey => "AMBIGUOUS_KEY",
             Self::LoginBusy => "LOGIN_BUSY",
             Self::DuplicateKey => "DUPLICATE_KEY",

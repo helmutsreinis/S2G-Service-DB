@@ -65,6 +65,7 @@ fn action(op: &str) -> &str {
         | "list"
         | "insert"
         | "decrement"
+        | "increment"
         | "update"
         | "insert_many"
         | "patch"
@@ -199,7 +200,7 @@ impl Session {
             q
         };
         let op = action(text(&q, "op")?).to_owned();
-        let read = (op == "decrement" && self.tx.is_some())
+        let read = (matches!(op.as_str(), "decrement" | "increment") && self.tx.is_some())
             || matches!(
                 op.as_str(),
                 "get"
@@ -276,7 +277,7 @@ impl Session {
                 Error::Invalid(_)
                 | Error::Json(_)
                 | Error::Conflict
-                | Error::GuardFailed
+                | Error::GuardFailed { .. }
                 | Error::AmbiguousKey
                 | Error::DuplicateKey
                 | Error::ForeignKey

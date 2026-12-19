@@ -1,6 +1,6 @@
 # Independent shop findings
 
-Baseline [62df25d](https://github.com/helmutsreinis/S2G-Service-DB/commit/62df25d), PC12, Windows 11 x64 release, Rust 1.100.1, Node 22.15.1. The shop used the stock driver and applied workarounds in application code. The shop and its test suite were not present in this checkout. Reported figures below come from that independent run. Local probes reproduced four refusals among twelve valid logins, integer rounding, duplicate errors and SQL limitations. The independent shop still needs a rerun against the changes below.
+Baseline [62df25d](https://github.com/helmutsreinis/S2G-Service-DB/commit/62df25d), PC12, Windows 11 x64 release, Rust 1.100.1, Node 22.15.1. The shop used the stock driver and applied workarounds in application code. The original assessment preceded the import of [Pickup Shop](../examples/shop/README.md) and its [acceptance suite](../tests/shop.mjs) in PR #1. Reported figures below come from that independent run. Local probes reproduced four refusals among twelve valid logins, integer rounding, duplicate errors and SQL limitations. See the [follow-up engine measurements](../benchmarks/membership.md) and [PR findings](../examples/shop/FINDINGS.md).
 
 | ID | Priority | Baseline finding and impact | Disposition |
 |---|---|---|---|
@@ -10,7 +10,7 @@ Baseline [62df25d](https://github.com/helmutsreinis/S2G-Service-DB/commit/62df25
 | 4 | P1 | UPDATE and DELETE require primary keys. Resolving product and location costs another read. | [Complete index keys](operations.md#indexed-mutations) target at most one visible match. Ambiguous changes fail. |
 | 5 | P0 | The Node driver read 9007199254740993 as 9007199254740992. | Parse unsafe integer tokens exactly and reject unsafe Number inputs. Use bigint for exact writes. |
 | 6 | P1 | Nine sequential native requests for one item, eleven for two. Warm single checkout p50 21.7 ms and p95 23.7 ms. | Forma uses one request on successful individual orders and retains business IDs for reconciliation. |
-| 7 | P3 | Missing LIKE, IN, OR, a second join, OFFSET and ordering on unprojected columns. Price ranges scan. | Open. Prioritize indexed lists, text search, keyset paging and joins. GROUP BY with COUNT and SUM worked. |
+| 7 | P3 | Missing LIKE, IN, OR, a second join, OFFSET and ordering on unprojected columns. Price ranges scan. | Bounded IN lists now use primary and single-column secondary indexes. Text search, keyset paging and extended joins remain open. GROUP BY with COUNT and SUM worked. |
 | 8 | P4 | The webhook idempotency header identifies delivery or batch. Payments need the business UUID. | Open. Keep delivery identity and deduplicate on the order ID in the payload. Evaluate a separate approved business key. |
 | 9 | P2 | Monitoring write_stats, delivery history and webhook workspace requires elevated access. The site holds an admin token. | [Observer access](security.md#restricted-monitoring) provides store-wide aggregates only. Tenant filtering remains open. |
 | 10 | P2 | Policy activation makes sensitive reads durable audit events. About 3,600 exported records in the 240-order run included background reads. | Open. Compare an equivalent baseline before attributing latency to audit. Keep denial and sensitive access records mandatory. |
@@ -19,7 +19,7 @@ Baseline [62df25d](https://github.com/helmutsreinis/S2G-Service-DB/commit/62df25
 | 13 | P4 | An existing hook needs replace true as well as a current revision. | Document the flag and clarify the error. |
 | 14 | Tuning | Five failures open the shared fixture circuit for 30 seconds. | Tune per destination. Test-only short cooldowns are unsuitable as general defaults. |
 | 15 | P4 | MCP refusals carried an error in text without the tool error flag. | Mark failed tool results with isError while preserving the JSON body. |
-| 16 | P2 | Four sessions hold a queue behind long transactions. The independent 100-buyer burst saw 700–800 ms p95. | [Mixed-cart checkout](../benchmarks/atomic.md) tested at concurrency 24. Repeat the independent 100-buyer workload. |
+| 16 | P2 | Four sessions hold a queue behind long transactions. The independent 100-buyer burst saw 700–800 ms p95. | [Mixed-cart checkout](../benchmarks/atomic.md) tested at concurrency 24. The independent 100-buyer workload now exercises structured guard errors. |
 
 ## Local follow-up checks
 

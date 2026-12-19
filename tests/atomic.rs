@@ -30,14 +30,26 @@ fn rollback_receipts_and_recovery() -> Result<()> {
     let seq = db.stats()?["seq"].as_u64().unwrap();
     let mut bad = batch(1);
     bad["commands"][2]["equals"]["qty"] = json!(99);
-    assert!(matches!(a.run(bad.clone()), Err(Error::GuardFailed)));
+    assert!(matches!(
+        a.run(bad.clone()),
+        Err(Error::GuardFailed {
+            step: Some(2),
+            missing: Some(false)
+        })
+    ));
     assert_eq!(db.stats()?["seq"], seq);
     assert_eq!(a.run(batch(1))?, json!({"applied":3}));
     assert_eq!(db.stats()?["seq"], seq + 1);
     assert!(a.run(bad).is_err());
     let mut shortage = batch(2);
     shortage["commands"][1]["by"]["hub"] = json!(2);
-    assert!(matches!(a.run(shortage), Err(Error::GuardFailed)));
+    assert!(matches!(
+        a.run(shortage),
+        Err(Error::GuardFailed {
+            step: Some(1),
+            missing: Some(false)
+        })
+    ));
     let mut invalid = batch(3);
     invalid["commands"][2] = json!({"op":"atomic","commands":[]});
     assert!(a.run(invalid).is_err());
@@ -118,7 +130,13 @@ fn guards_and_mutations_obey_scope_and_columns() -> Result<()> {
     q["commands"][1]["equals"] = json!({"secret":5});
     assert!(matches!(s.run(q.clone()), Err(Error::Denied)));
     q["commands"][1] = json!({"op":"guard","table":"d.stock","id":3,"equals":{"n":5}});
-    assert!(matches!(s.run(q), Err(Error::GuardFailed)));
+    assert!(matches!(
+        s.run(q),
+        Err(Error::GuardFailed {
+            step: Some(1),
+            missing: Some(true)
+        })
+    ));
     assert_eq!(
         a.sql("select n from d.stock where id=1", V::Null)?,
         json!([{"n":8}])

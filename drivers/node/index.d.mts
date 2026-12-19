@@ -2,6 +2,8 @@
 export class PulseError extends Error {
   constructor(code: string, message?: string, options?: ErrorOptions);
   code: string;
+  step?: number;
+  missing?: boolean;
 }
 
 export interface PoolOptions {
@@ -58,7 +60,7 @@ export type AtomicStep = { table: string } & (
   | { op: "insert"; row: Record<string, unknown> }
   | { op: "insert_many"; rows: readonly Record<string, unknown>[] }
   | ({ op: "update"; row: Record<string, unknown> } & Target)
-  | ({ op: "decrement"; column: string; amount: number | bigint } & Target)
+  | ({ op: "decrement" | "increment"; column: string; amount: number | bigint } & Target)
   | ({ op: "delete"; budget?: number } & Target)
 );
 export interface MonitorStats {

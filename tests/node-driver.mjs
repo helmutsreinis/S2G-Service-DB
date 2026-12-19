@@ -66,7 +66,7 @@ await withDemo(
             equals: { price: 1 },
           },
         ]),
-        { code: "GUARD_FAILED" },
+        { code: "GUARD_FAILED", step: 1, missing: false },
       );
       assert.equal(p.stats().connections, 1);
       assert.deepEqual(

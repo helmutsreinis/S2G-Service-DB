@@ -401,10 +401,11 @@ async function findings(ctx) {
       times.push(now() - start);
     }
     const twoItems = await requests(() => single.submit(order(3, [[23, 1], [24, 1]])));
-    // A sold-out answer: the batch, then the reads that explain the refusal.
+    // New servers identify the failing step in the batch response.
     const soldOut = await requests(() =>
       assert.rejects(single.submit(order(3, [[22, 1]])), { code: "OUT_OF_STOCK" }),
     );
+    if (m === "atomic") assert.equal(soldOut, 1);
     serial[m] = { oneItem, twoItems, soldOut, times: percentiles(times) };
     status[`round trips per checkout (${m})`] =
       `${oneItem} for one item, ${twoItems} for two items, ${soldOut} for a sold-out answer; ` +

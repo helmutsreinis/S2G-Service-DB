@@ -66,9 +66,15 @@ pub fn tls(dir: &Path) -> Result<TlsAcceptor> {
     let mut public = tempfile::NamedTempFile::new_in(dir)?;
     std::io::Write::write_all(&mut public, cert.as_ref())?;
     public.as_file().sync_all()?;
-    public
-        .persist(dir.join("server.der"))
-        .map_err(|e| e.error)?;
+    let target = dir.join("server.der");
+    if let Err(e) = public.persist(&target) {
+        #[cfg(windows)]
+        if e.error.kind() == std::io::ErrorKind::PermissionDenied {
+            pulsedb_winfs::replace_open_public_file(e.file.as_file(), &target)?;
+            return Ok(TlsAcceptor::from(Arc::new(conf)));
+        }
+        return Err(e.error.into());
+    }
     Ok(TlsAcceptor::from(Arc::new(conf)))
 }
 async fn read(io: &mut (impl AsyncRead + Unpin)) -> Result<V> {
@@ -139,7 +145,18 @@ pub fn response(r: Result<V>) -> V {
                 Error::Io(_) | Error::Json(_) => "invalid input or storage failure".to_string(),
                 _ => e.to_string(),
             };
-            json!({"error":code,"message":message})
+            let mut body = json!({"error":code,"message":message});
+            if let Error::GuardFailed {
+                step: Some(step),
+                missing,
+            } = e
+            {
+                if let Some(value) = missing {
+                    body["missing"] = json!(value);
+                }
+                body["step"] = json!(step);
+            }
+            body
         }
     }
 }
@@ -295,7 +312,10 @@ impl Client {
         self.uncertain = false;
         match r["error"].as_str() {
             None => Ok(r["ok"].clone()),
-            Some("GUARD_FAILED") => Err(Error::GuardFailed),
+            Some("GUARD_FAILED") => Err(Error::GuardFailed {
+                missing: r["missing"].as_bool(),
+                step: r["step"].as_u64().filter(|n| *n < 64).map(|n| n as usize),
+            }),
             Some("AMBIGUOUS_KEY") => Err(Error::AmbiguousKey),
             Some("LOGIN_BUSY") => Err(Error::LoginBusy),
             Some("DUPLICATE_KEY") => Err(Error::DuplicateKey),

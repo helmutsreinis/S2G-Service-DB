@@ -1,0 +1,6 @@
+{"input":16384,"iterations":60,"matches":32,"p50_us":42270,"p95_us":50783,"plan":{"access":"scan","covering":false,"group":[],"join":false,"join_access":null}}
+{"input":16384,"iterations":60,"matches":32,"p50_us":214,"p95_us":334,"plan":{"access":"sensor","covering":false,"group":[],"join":false,"join_access":null,"probes":4}}
+{"input":16384,"iterations":60,"matches":32,"p50_us":36354,"p95_us":39488,"plan":{"access":"scan","covering":false,"group":[],"join":false,"join_access":null}}
+{"input":16384,"iterations":60,"matches":32,"p50_us":174,"p95_us":214,"plan":{"access":"sensor","covering":false,"group":[],"join":false,"join_access":null,"probes":4}}
+{"input":16384,"iterations":60,"matches":32,"p50_us":37567,"p95_us":46738,"plan":{"access":"scan","covering":false,"group":[],"join":false,"join_access":null}}
+{"input":16384,"iterations":60,"matches":32,"p50_us":190,"p95_us":296,"plan":{"access":"sensor","covering":false,"group":[],"join":false,"join_access":null,"probes":4}}

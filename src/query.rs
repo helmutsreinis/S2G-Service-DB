@@ -88,6 +88,11 @@ fn test(a: &V, op: &str, b: &V) -> Result<bool> {
     if a.is_null() || b.is_null() {
         return Ok(false);
     }
+    if op == "in" {
+        return Ok(b
+            .as_array()
+            .is_some_and(|values| values.binary_search_by(|v| cmp(v, a)).is_ok()));
+    }
     let o = cmp(a, b);
     Ok(match op {
         "=" => o.is_eq(),
@@ -188,12 +193,37 @@ impl Txn {
                 }
             }
         }
-        let filters = q["where"].as_array().cloned().unwrap_or_default();
+        let mut filters = q["where"].as_array().cloned().unwrap_or_default();
         let mut equality = BTreeMap::new();
-        for pred in &filters {
+        let mut multi = None;
+        for (position, pred) in filters.iter_mut().enumerate() {
             let f = pred[0].as_str().ok_or_else(|| invalid("filter"))?;
             let (right, c) = resolve(f)?;
             needed.push(c.clone());
+            if pred[1] == "in" {
+                let schema = if right {
+                    &join.ok_or_else(|| invalid("alias"))?.schema
+                } else {
+                    &tab.schema
+                };
+                let ty = schema.fields.get(&c);
+                let values = pred
+                    .get_mut(2)
+                    .and_then(V::as_array_mut)
+                    .filter(|v| (1..=128).contains(&v.len()))
+                    .ok_or_else(|| invalid("IN requires 1..128 values"))?;
+                // In a WHERE conjunction, neither NULL nor UNKNOWN qualifies.
+                values.retain(|v| !v.is_null());
+                if domain(ty).is_none() || !values.iter().all(|v| exact(ty, v)) {
+                    fail!("IN requires exact scalar values matching the column")
+                }
+                values.sort_unstable_by(cmp);
+                values.dedup();
+                if !right && (c == tab.schema.pk || (multi.is_none() && tab.idx.contains_key(&c))) {
+                    multi = Some((c, position));
+                }
+                continue;
+            }
             if !matches!(
                 pred[1].as_str(),
                 Some("=" | "!=" | "<>" | "<" | ">" | "<=" | ">=" | "is")
@@ -271,16 +301,38 @@ impl Txn {
                 join_key = Some((first.1, second.1));
             }
         }
+        // Equality probes keep their existing covering path. Otherwise open
+        // just one exact range at a time, even for long membership lists.
+        if index.is_some() {
+            multi = None;
+        }
         if q["op"] == "explain" {
             let join_access = join.map(|_| join_key.as_ref().map_or("scan", |(_, c)| c.as_str()));
-            return Ok(
-                json!({"access":index.as_ref().map(|(c,_)|c.as_str()).unwrap_or("scan"),"join":join.is_some(),"join_access":join_access,"group":group,"covering":covering}),
-            );
+            let mut plan = json!({"access":index.as_ref().map(|(c,_)|c.as_str()).unwrap_or("scan"),"join":join.is_some(),"join_access":join_access,"group":group,"covering":covering});
+            if let Some((c, position)) = multi {
+                let values = filters[position][2]
+                    .as_array()
+                    .ok_or_else(|| invalid("IN values"))?;
+                plan["access"] = json!(c);
+                plan["probes"] = json!(values.len());
+            }
+            return Ok(plan);
         }
         let rows: Records<'_> = match index {
             Some((c, v)) if covering => covered(tab, &c, &v, &equality)?,
             Some((c, v)) => probe(tab, &c, &v)?,
-            None => Box::new(tab.rows.values()),
+            None => match multi {
+                Some((c, position)) => Box::new(
+                    filters[position][2]
+                        .as_array()
+                        .ok_or_else(|| invalid("IN values"))?
+                        .iter()
+                        .flat_map(move |v| {
+                            probe(tab, &c, v).unwrap_or_else(|e| Box::new(std::iter::once(Err(e))))
+                        }),
+                ),
+                None => Box::new(tab.rows.values()),
+            },
         };
         let mut groups = BTreeMap::<String, Vec<(V, u64)>>::new();
         if aggregate && group.is_empty() {

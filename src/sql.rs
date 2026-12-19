@@ -292,11 +292,17 @@ impl Parser<'_> {
                     && self
                         .words
                         .get(self.pos + 3)
-                        .is_some_and(|s| s.starts_with('-'))
+                        .is_some_and(|s| s == "+" || s.starts_with('-'))
                 {
                     let column = self.next()?;
                     self.need("=")?;
                     self.need(&column)?;
+                    if self.eat("+") {
+                        let amount = self.val()?;
+                        return self.mutation_target(
+                            json!({"op":"increment","table":t,"column":column,"amount":amount}),
+                        );
+                    }
                     // The lexer keeps a leading minus with a numeric literal.
                     let amount = if self.eat("-") {
                         self.val()?
@@ -689,7 +695,21 @@ impl Parser<'_> {
             loop {
                 let c = self.next()?;
                 let op = self.next()?;
-                let v = if op == "is" {
+                let v = if op == "in" {
+                    self.need("(")?;
+                    let mut values = Vec::new();
+                    loop {
+                        if values.len() == 128 {
+                            fail!("IN accepts up to 128 values")
+                        }
+                        values.push(self.val()?);
+                        if !self.eat(",") {
+                            break;
+                        }
+                    }
+                    self.need(")")?;
+                    V::Array(values)
+                } else if op == "is" {
                     let n = self.eat("not");
                     self.need("null")?;
                     json!(n)

@@ -108,7 +108,15 @@ class Connection {
         (typeof reply.error !== "string" && !Object.hasOwn(reply, "ok"))
       )
         throw new Error("Invalid reply");
-      if (reply.error) throw new PulseError(reply.error, reply.message);
+      if (reply.error) {
+        const error = new PulseError(reply.error, reply.message);
+        if (reply.error === "GUARD_FAILED" && Number.isInteger(reply.step) &&
+            reply.step >= 0 && reply.step < 64) {
+          error.step = reply.step;
+          if (typeof reply.missing === "boolean") error.missing = reply.missing;
+        }
+        throw error;
+      }
       return reply.ok;
     } catch (error) {
       if (error instanceof PulseError && error.code !== "UNKNOWN") throw error;

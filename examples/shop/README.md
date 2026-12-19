@@ -94,7 +94,7 @@ One request per order (`atomic`, engine `4023056` or later). The batch is evalua
 Outcomes:
 
 - `DUPLICATE_KEY`: read the stored order and compare carts. Same cart returns the original receipt. A different cart is `KEY_MISMATCH`.
-- `GUARD_FAILED`: the reply does not say which step refused, so the site reads prices and stock once more to choose between `PRICE_CHANGED`, `OUT_OF_STOCK`, `UNKNOWN_PRODUCT` and `NOT_STOCKED_HERE`. Nothing is written on the strength of those reads.
+- A failed guard includes the zero-based step and whether a matching row was visible. This lets the client distinguish missing records, changed prices and insufficient quantities in one response. Older servers require follow-up reads.
 - `UNKNOWN`: send the same batch again with the same UUID, up to four more times with backoff. If the first one landed, step 1 answers `DUPLICATE_KEY` and the customer gets the original receipt. If it is still unresolved the customer sees "your order is being verified" (HTTP 202) and keeps the same UUID. The site never reports an unknown outcome as failed.
 
 There is no optimistic retry on this path: the test runs record zero `CONFLICT`s.
