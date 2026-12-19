@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["."]
+members = [".", "src/winfs"]
 
 [package]
 name = "pulsedb"
@@ -33,6 +33,9 @@ tower = { version = "0.5", features = ["util"], optional = true }
 imbl = { version = "7.1.0", features = ["serde"] }
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"], optional = true }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
+
+[target.'cfg(windows)'.dependencies]
+pulsedb-winfs = { path = "src/winfs" }
 
 [features]
 default = ["network"]

@@ -253,10 +253,11 @@ impl Listing {
                 return Err(Error::Unknown);
             }
             if roots.len() == 2
+                && let (Some(&first), Some(&last)) = (roots.first(), roots.last())
                 && let Some(ids) = &retired
                 && found.observed.matches(dir)
             {
-                found.roots = [*roots.first().unwrap(), *roots.last().unwrap()];
+                found.roots = [first, last];
                 found.retired.clone_from(ids);
                 window = Some(found);
             }

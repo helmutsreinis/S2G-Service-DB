@@ -111,6 +111,11 @@ pub(crate) struct Segment {
     seq: u64,
 }
 type Files = BTreeMap<String, Arc<Segment>>;
+fn source_file<'a>(files: &'a Files, name: &str) -> Result<&'a Arc<Segment>> {
+    files
+        .get(name)
+        .ok_or_else(|| invalid("unknown page source"))
+}
 struct Base {
     // A sorted CREATE INDEX run is never a durable checkpoint dependency.
     scratch: Option<index_run::Run>,
@@ -222,8 +227,11 @@ impl Block {
 }
 impl Base {
     fn load(&self, i: usize, scan: bool) -> Result<Arc<Block>> {
-        let page = &self.pages[i];
-        let s = &self.files[page.stem()];
+        let page = self
+            .pages
+            .get(i)
+            .ok_or_else(|| invalid("page number outside directory"))?;
+        let s = source_file(&self.files, page.stem())?;
         s.pool.block((s.id, page.offset), self.index, scan, || {
             // Only private runs can have compressed pages. Directory lengths
             // and page CRCs always describe the uncompressed frames.
@@ -476,13 +484,26 @@ impl Rows {
         let mut pages = disk;
         let mut block: Option<Arc<Block>> = None;
         let mut j = 0;
+        let mut failed = false;
         std::iter::from_fn(move || {
+            if failed {
+                return None;
+            }
             loop {
                 if block.as_ref().is_none_or(|b| j == b.offsets.len()) {
                     block = if let Some(i) = pages.next() {
-                        let b = match self.base.as_ref().unwrap().load(i, scan) {
+                        let next = self
+                            .base
+                            .as_ref()
+                            .ok_or_else(|| invalid("disk range without a page base"))
+                            .and_then(|base| base.load(i, scan));
+                        let b = match next {
                             Ok(b) => b,
-                            Err(e) => return Some(Err(e)),
+                            Err(e) => {
+                                // Never resume the merge with part of its input missing.
+                                failed = true;
+                                return Some(Err(e));
+                            }
                         };
                         j = match &low {
                             Included(k) => b
@@ -592,6 +613,37 @@ mod tests {
     use super::*;
     use crate::model::{Schema, Table};
     use serde_json::json;
+    #[test]
+    fn invalid_disk_ranges_fail_once_without_exposing_the_overlay() -> Result<()> {
+        let mut rows = Rows::default();
+        rows.member("1", "7", true, 1, &Pool::default())?;
+        assert_eq!(rows.members("1".into()).collect::<Result<Vec<_>>>()?, ["7"]);
+        let check = |rows: &Rows, first: usize, message: &str| {
+            let mut scan = rows.range(Unbounded, Unbounded, first..first + 2, true);
+            assert!(matches!(scan.next(), Some(Err(Error::Invalid(s))) if s == message));
+            assert!(scan.next().is_none());
+        };
+        check(&rows, 0, "disk range without a page base");
+        rows.base = Some(Arc::new(Base {
+            files: Default::default(),
+            scratch: None,
+            index: true,
+            pages: vec![Page {
+                charge: None,
+                packed: false,
+                file: Some("missing".into()),
+                offset: 0,
+                length: 7,
+                count: 1,
+                last: HighKey::new("1\x007".into()),
+                crc: 0,
+            }],
+        }));
+        check(&rows, 1, "page number outside directory");
+        check(&rows, 0, "unknown page source");
+        Ok(())
+    }
+
     #[test]
     fn membership_frame_and_bounds() -> Result<()> {
         let mut state = State {

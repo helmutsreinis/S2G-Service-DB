@@ -9,8 +9,8 @@ cargo test --locked --workspace --features ui
 cargo build --locked --workspace --release --features ui --bins
 mkdir -p target/package/docs target/package/benchmarks target/package/examples target/package/tests
 cp examples/website.mjs examples/market.mjs target/package/examples/
-cp tests/website.mjs tests/market.mjs tests/webhook-recovery.mjs tests/webhook-server.mjs tests/webhook-flow.mjs target/package/tests/
-cp benchmarks/workers.mjs benchmarks/traffic.mjs target/package/benchmarks/
+cp tests/website.mjs tests/market.mjs tests/webhook-recovery.mjs tests/webhook-server.mjs tests/webhook-flow.mjs tests/publication-compat.mjs target/package/tests/
+cp benchmarks/workers.mjs benchmarks/traffic.mjs benchmarks/publication.mjs target/package/benchmarks/
 cp docs/*.md target/package/docs/
 cp benchmarks/*.md benchmarks/compaction.json benchmarks/*.jsonl benchmarks/*.txt target/package/benchmarks/
 cp target/release/pulsedb target/release/pulsedb-cli target/release/pulsedb-bench README.md IMPLEMENTATION_STATUS.md target/package/

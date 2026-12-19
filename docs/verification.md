@@ -1,17 +1,18 @@
 # Native release verification
 
-Tested 19 December 2026 with synthetic stores. Six new Rust tests cover quota recovery and rollback, host authorization and bounds, ordered retries, batch grouping, token refill, stale completions, cancelled probes and independent hosts. Counts describe distinct passing tests per platform. The embedded run exercises shared tests again without the seven protocol cases, the standalone load driver's scheduling test or the thirteen network-only sender tests.
+Tested 19 December 2026 with synthetic stores. Five new shared Rust tests cover both lock failures, directory barriers, collision handling and invalid scan inputs. A Windows-only adapter test checks embedded NUL rejection. Counts describe distinct passing tests per platform. The embedded run exercises shared tests again without the seven protocol cases, the standalone load driver's scheduling test or the thirteen network-only sender tests.
 
 | Check | Windows x64 | Ubuntu 24.04 x86-64 on WSL |
 | --- | --- | --- |
 | Rust 1.100.1, formatting and Clippy with warnings denied | Passed | Passed |
 | TypeScript check and production bundle with locked dependencies | Node 22.15.1, npm 11 | Node 22.22.2, npm 10 |
 | Native server, CLI and benchmark executable | Passed | Passed |
-| Console build suite | 150 passed, 0 failed | 150 passed, 0 failed |
+| Console build suite | 156 passed, 0 failed | 155 passed, 0 failed |
 | Default protocol demo | 7 passed | 7 passed |
 | Seven protocol cases repeated against standalone release binaries | 7 passed | 7 passed |
-| Tests with default features disabled | 129 passed, 0 failed | 129 passed, 0 failed |
+| Tests with default features disabled | 135 passed, 0 failed | 134 passed, 0 failed |
 | Held request, ordered retry, shared rate, circuit probe, socket reuse, capacity rejection, retention and replay | Passed | Passed |
+| Cross-version store, retirement, backup and restore with 12 external values | Passed | Passed |
 | Partial batch after lost acknowledgment and a 503 with Retry-After | Passed | Passed |
 | OAuth exchange and HTTPS receiver requiring a test client certificate | Passed | Passed |
 | Webhook editor, OAuth profile, local test, redirect rejection, replay, pause, batch preview, revision update, ordering and queue limits | Chrome at 1340 and 390 px | Browser unverified |
@@ -26,6 +27,22 @@ Tested 19 December 2026 with synthetic stores. Six new Rust tests cover quota re
 TypeScript checks and production bundle builds ran on both platforms. The final bundles were byte-identical. Windows used a separate release target because a running console held the prior executable open. Ubuntu used a fresh source copy, a separate Rust installation and cached compiler artifacts. The seven protocol tests also ran against standalone release executables. Both systems share a development host. No .NET executable is part of the build scripts or runtime. The console is served from bundled assets. Browser automation requires Node.js and Chrome.
 
 ## Current checks
+
+The [fault suite](../src/faults.rs) deliberately poisons the view lock separately from the log mutex. After either an explicit or a grouped publication failure, the diagnostic flag must report a halt before the next write. The next group must leave the WAL length unchanged. Reopening must recover the first committed row exactly once. A second test poisons both locks and checks that diagnostics still work and the queue rejects writes. Checkpoint tests force a directory flush to fail after the active marker becomes visible, then verify recovery of concurrent writes. Blob barrier failure tests verify that neither commit path appends a referencing frame.
+
+The [file tests](../src/storage.rs) exercise a real directory, a missing path, a Unicode name, a duplicate destination and temporary name cleanup. Windows also rejects a regular file as a directory and checks for embedded NULs before the [platform call](../src/winfs/lib.rs). The [scan test](../src/pages.rs) forces a missing base, an invalid page number and a missing backing segment. Each case returns one error, with no later overlay rows. Ordinary memory-only membership scans still work.
+
+The [compatibility check](../tests/publication-compat.mjs) uses release [469e83b](https://github.com/helmutsreinis/S2G-Service-DB/commit/469e83b0fee646d9c4365a9cf28bd45833dc6b30) to create a checkpoint and a later WAL entry in a directory with a non-ASCII name. The new server reads both, publishes additional generations and reclaims old data. The test crosses the incremental generation limit because a shorter sequence can leave older segments protected. It requires positive removed bytes and at least two directory barriers. Both readers verify twelve rows in the source, backup and restore, including a final write after the last checkpoint. The driver checks the full external values through indexed reads. This is a process-recovery check. Physical power loss was outside the test environment.
+
+Run the commands below from the repository root with a copy of the previous release as the first server path. Append `.exe` to server paths on Windows. The [publication measurements](../benchmarks/publication.md) include the corresponding native TLS workload.
+
+```sh
+cargo test --locked --workspace --no-default-features --lib
+node tests/publication-compat.mjs previous/pulsedb target/release/pulsedb
+node benchmarks/publication.mjs target/release/pulsedb
+```
+
+## Previous destination traffic checks
 
 The [editor smoke test](../ui/management/webhook-smoke.mjs) selects approved synthetic Bearer and OAuth HTTPS profiles without sending to either. It switches to a loopback-only receiver, configures a filter and JSON payload, verifies a signed PATCH with a public header and encoded query, rejects a redirect, replays the original delivery ID, then pauses, resumes and edits the hook. A separate [sender test](../src/webhooks/sender.rs) checks bounded metadata for an oversized response and confirms that modifying the preview invalidates the test send. The [TLS exercise](../src/webhooks/sender/tests_tls.rs) issues ephemeral certificates, requires mutual TLS on the local issuer and receiver, checks the encoded client credentials and scope, and observes two callers sharing one token. A receiver 401 triggers cache invalidation. The next request obtains a new token. The same test verifies a separate certificate-only route. Only test builds can direct this exact reserved hostname to the local TLS fixture. All HTTP deliveries went to controlled local receivers. Public DNS, remote TLS handshakes and third-party authentication remain unverified.
 

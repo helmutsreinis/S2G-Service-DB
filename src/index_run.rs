@@ -378,7 +378,8 @@ impl Rows {
                 if let Some(run) = &mut base.scratch
                     && run.backwards
                     && run.usage.bytes.saturating_sub(page.offset) >= 256 << 10
-                    && let Ok(file) = base.files[page.stem()].file.lock()
+                    && let Some(source) = base.files.get(page.stem())
+                    && let Ok(file) = source.file.lock()
                     && file.set_len(page.offset).is_ok()
                 {
                     run.usage.trim(page.offset);

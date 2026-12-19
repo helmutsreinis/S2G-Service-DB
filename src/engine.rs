@@ -84,6 +84,28 @@ struct Inner {
     current: RwLock<Arc<State>>,
     dir: PathBuf,
 }
+impl Inner {
+    // Both commit paths have already synced the WAL here. Never allow
+    // another group to prepare from an older sequence after publication fails.
+    fn publish_view(&self, log: &mut Log, view: Arc<State>) -> Result<()> {
+        *self.current.write().map_err(|_| {
+            log.poisoned = true;
+            Error::Unknown
+        })? = view;
+        Ok(())
+    }
+
+    // A panic while swapping views also poisons the enclosing log mutex.
+    // Keep diagnostics and the queue's failure path available without
+    // clearing either lock's poison or allowing further appends.
+    fn log_or_halt(&self) -> std::sync::MutexGuard<'_, Log> {
+        self.log.lock().unwrap_or_else(|e| {
+            let mut log = e.into_inner();
+            log.poisoned = true;
+            log
+        })
+    }
+}
 #[derive(Clone)]
 pub struct Database(Arc<Inner>);
 pub struct Session {
@@ -242,7 +264,7 @@ impl Database {
         self.snapshot().page_stats()
     }
     pub fn write_stats(&self) -> Result<V> {
-        let log = self.0.log.lock().map_err(|_| Error::Unknown)?;
+        let log = self.0.log_or_halt();
         let queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
         Ok(
             json!({"options":self.0.options,"writes":log.writes,"halted":log.poisoned,
@@ -331,7 +353,7 @@ impl Database {
         let seq = log.commit(&tx.changes)?;
         tx.s.published_runs(&tx.changes);
         Arc::make_mut(&mut tx.s).seq = seq;
-        *self.0.current.write().map_err(|_| Error::Unknown)? = tx.s;
+        self.0.publish_view(&mut log, tx.s)?;
         Ok(seq)
     }
     #[cfg(feature = "network")]
@@ -427,11 +449,7 @@ impl Database {
     }
     fn drain_group(&self) -> Result<()> {
         let options = self.0.options;
-        let mut log = self.0.log.lock().unwrap_or_else(|e| {
-            let mut log = e.into_inner();
-            log.poisoned = true;
-            log
-        });
+        let mut log = self.0.log_or_halt();
         if log.poisoned {
             for w in self
                 .0
@@ -536,7 +554,7 @@ impl Database {
                 return Err(Error::Unknown);
             };
             let begin = Instant::now();
-            *self.0.current.write().map_err(|_| Error::Unknown)? = state;
+            self.0.publish_view(&mut log, state)?;
             let stats = &mut log.writes;
             stats.publish_ns += nanos(begin.elapsed());
             stats.groups += 1;
@@ -800,10 +818,7 @@ impl Session {
         latest_view.pool.blobs.rotate(&latest_view.blob_epoch);
         // Readers may continue on the previous, logically identical view
         // throughout the manifest sync. The writer gate remains held.
-        *inner.current.write().map_err(|_| {
-            log.poisoned = true;
-            Error::Unknown
-        })? = view;
+        inner.publish_view(&mut log, view)?;
         log.checkpoint_stats = CheckpointStats {
             pages,
             seq: state.seq,

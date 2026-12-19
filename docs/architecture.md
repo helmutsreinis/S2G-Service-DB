@@ -120,7 +120,17 @@ Access assumes an exclusive store owner and no external file edits. File lengths
 
 Integrity inspection checks each expected index membership and compares the total against all stored memberships. It also checks primary keys, foreign keys and referenced payload hashes.
 
-Directory syncing is implemented on Unix. Windows uses file flushes. Tests exercise process termination and file damage. They do not prove safety against actual power loss, storage controllers that ignore flushes, missing directory entries or malicious file edits. Hashes detect corruption and do not authenticate the owner. Use private local storage.
+### Publication and directory durability
+
+[Explicit commits, grouped commits and checkpoint switches](../src/engine.rs) use a shared publication function under the log mutex. If the current view cannot be replaced after durable I/O, the writer sets the halt flag and returns `UNKNOWN`. Preparing a group from the older snapshot could reuse a WAL sequence. The gate rejects subsequent writes until reopen. When a panic poisons the log mutex itself, the queue failure handler and write diagnostics can still mark the log halted. They leave the poison in place.
+
+On Unix, [storage](../src/storage.rs) syncs the containing directory through an open file descriptor. On Windows, [the platform adapter](../src/winfs/lib.rs) opens the directory for write access using [FILE_FLAG_BACKUP_SEMANTICS](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew), checks the handle refers to a directory and calls [sync_all](https://doc.rust-lang.org/std/fs/struct.File.html#method.sync_all). An unavailable or failed barrier is an error. Reclamation uses the same checked barrier after retiring manifests and removing files.
+
+For a new Windows segment, manifest or blob, the writer syncs the temporary file, clears its temporary attribute and requests a same-volume [MoveFileExW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefileexw) with `MOVEFILE_WRITE_THROUGH`. Replacement and copy fallback are disabled. The writer flushes the still-open file after the move. Retirement also requests a write-through move. The engine retains its prohibition on unsafe code. One synchronous system call is isolated in the Windows adapter. Continuation files have fresh names and are synced with their directory before the manifest switch.
+
+The verification scope is local NTFS and ext4 with synthetic stores, process termination and injected I/O failures. A successful OS request cannot establish physical persistence under power loss. Windows documents a specific flush guarantee for copy-and-delete moves. PulseDB uses same-volume moves and makes no hardware power-loss guarantee. Hardware caches, file systems and storage drivers still matter. Hashes detect corruption and do not authenticate the owner. Use private local storage.
+
+A page scan encountering a missing base, invalid page number or missing segment returns an error and stops the merge. Incremental checkpoint reuse and directory binding check segment identity before dereferencing it. Fixed-width reads inside immutable blocks rely on checked frame lengths, key ordering and UTF-8 validation during block construction.
 
 ## Storage decisions
 

@@ -4,6 +4,8 @@ PulseDB is a single-node Rust database prototype for relational records and JSON
 
 **Use synthetic data on an isolated development machine.** The console and MCP HTTP transport use unencrypted loopback HTTP. Files contain plaintext records and password hashes. There is no network deployment profile. The storage format is experimental. See [implementation status](IMPLEMENTATION_STATUS.md) and [operating limits](docs/architecture.md).
 
+On Windows, PulseDB now checks directory flushes and requests write-through moves. Grant the service account write access to the store directory. If write diagnostics report `halted`, reopen the store and reconcile outstanding operations before retrying. See [publication and recovery](docs/architecture.md#publication-and-directory-durability) and [storage measurements](benchmarks/publication.md).
+
 For a website backend, see [connecting a website](docs/operations.md#connecting-a-website) for the native Rust client and a server-side Node.js example with a read-only product account.
 
 ### Webhook editor

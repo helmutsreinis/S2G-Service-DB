@@ -581,7 +581,12 @@ impl Reclaim {
         if apply && (!roots.is_empty() || !plan.markers.is_empty() || !payloads.is_empty()) {
             authorize()?;
             for &seq in &roots {
-                fs::rename(marker_path(dir, seq, false), marker_path(dir, seq, true))?;
+                let active = marker_path(dir, seq, false);
+                let retired = marker_path(dir, seq, true);
+                #[cfg(windows)]
+                pulsedb_winfs::rename_new(&active, &retired)?;
+                #[cfg(not(windows))]
+                fs::rename(active, retired)?;
             }
             // Interrupted renames still need a barrier before any data
             // removal. Pure payload batches have no manifest transition.

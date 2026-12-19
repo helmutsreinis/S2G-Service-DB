@@ -704,7 +704,11 @@ fn disk_full_in_continuation_leaves_original_log_appendable() -> Result<()> {
 }
 #[test]
 fn checkpoint_switch_interruption_preserves_rows() -> Result<()> {
-    for fault in [Fault::BeforeManifest, Fault::AfterManifest] {
+    for fault in [
+        Fault::BeforeManifest,
+        Fault::ManifestDirectory,
+        Fault::AfterManifest,
+    ] {
         let (dir, db, mut s) = store(Default::default())?;
         s.run(insert(1, "one"))?;
         s.checkpoint()?;
@@ -722,6 +726,7 @@ fn checkpoint_switch_interruption_preserves_rows() -> Result<()> {
             Err(Error::Unknown)
         ));
         drop(writer);
+        assert_eq!(db.write_stats()?["halted"], true);
         assert!(matches!(s.run(insert(3, "three")), Err(Error::Unknown)));
         drop(s);
         drop(db);
@@ -971,5 +976,62 @@ fn history_retains_pending_and_bounds_terminal_bytes_on_replay() -> Result<()> {
     assert_eq!(deliveries["new"]["status"], "delivered");
     assert!(deliveries["old"].is_null());
     assert!(deliveries["first"].is_null());
+    Ok(())
+}
+
+#[test]
+fn poisoned_log_still_reports_halted_and_rejects_writes() -> Result<()> {
+    let (_dir, db, mut s) = store(Default::default())?;
+    let size = db.stats()?["wal_bytes"].as_u64().unwrap();
+    let other = db.clone();
+    let panic = thread::spawn(move || {
+        let _log = other.0.log.lock().unwrap();
+        let _view = other.0.current.write().unwrap();
+        panic!("test-only panic during publication");
+    });
+    assert!(panic.join().is_err());
+    assert_eq!(db.write_stats()?["halted"], true);
+    assert!(matches!(s.run(insert(1, "one")), Err(Error::Unknown)));
+    assert_eq!(db.0.log_or_halt().bytes, size);
+    assert!(db.0.log.is_poisoned());
+    Ok(())
+}
+
+// A publication failure can happen after the WAL is durable. Force just
+// the view lock to fail so the WAL mutex cannot mask a missing halt.
+#[test]
+fn failed_view_publication_stops_writes_until_reopen() -> Result<()> {
+    for explicit in [false, true] {
+        let (dir, db, mut s) = store(Default::default())?;
+        let initial = db.snapshot().seq;
+        let other = db.clone();
+        let panic = thread::spawn(move || {
+            let _guard = other.0.current.write().unwrap();
+            panic!("test-only view lock poisoning");
+        });
+        assert!(panic.join().is_err());
+        assert!(db.0.current.is_poisoned());
+        assert!(!db.0.log.is_poisoned());
+        let res = if explicit {
+            s.sql("begin", V::Null)?;
+            s.sql(
+                "insert into test.items (id,label) values (1,'one')",
+                V::Null,
+            )?;
+            s.sql("commit", V::Null)
+        } else {
+            s.run(insert(1, "one"))
+        };
+        assert!(matches!(res, Err(Error::Unknown)));
+        assert_eq!(db.write_stats()?["halted"], true);
+        let before = db.stats()?;
+        assert_eq!(before["seq"], initial);
+        assert!(matches!(s.run(insert(2, "two")), Err(Error::Unknown)));
+        assert_eq!(db.stats()?["wal_bytes"], before["wal_bytes"]);
+        drop((s, db));
+        let reopened = Database::open(dir.path().join("store"))?;
+        assert_eq!(reopened.stats()?["seq"], initial + 1);
+        assert_eq!(reopened.stats()?["rows"], 1);
+    }
     Ok(())
 }

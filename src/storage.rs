@@ -19,6 +19,7 @@ pub(crate) enum Fault {
     SyncError,
     AfterSync,
     BeforeManifest,
+    ManifestDirectory,
     AfterManifest,
     ContinuationFull,
     ExitBeforeManifest,
@@ -237,6 +238,7 @@ impl Log {
             self.wal.seek(SeekFrom::Start(pos))?;
             std::io::copy(&mut self.wal, &mut evidence)?;
             evidence.sync_all()?;
+            sync_dir(&self.dir)?;
             self.wal.set_len(pos)?;
             self.wal.sync_all()?;
             self.bytes = pos;
@@ -313,8 +315,31 @@ fn sync_dir(path: &Path) -> Result<()> {
     File::open(path)?.sync_all()?;
     Ok(())
 }
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn sync_dir(path: &Path) -> Result<()> {
+    pulsedb_winfs::sync_dir(path)?;
+    Ok(())
+}
+#[cfg(not(any(unix, windows)))]
 fn sync_dir(_: &Path) -> Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
+}
+
+// All callers flush the contents before publication and sync the directory
+// before making the new name authoritative. Never overwrite an existing name.
+fn publish_file(temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        // keep clears FILE_ATTRIBUTE_TEMPORARY. Re-arm cleanup of the
+        // original name only until the no-replace move succeeds.
+        let (file, source) = temp.keep().map_err(|e| e.error)?;
+        let mut guard = tempfile::TempPath::try_from_path(source)?;
+        pulsedb_winfs::rename_new(&guard, path)?;
+        guard.disable_cleanup(true);
+        file.sync_all()?;
+    }
+    #[cfg(not(windows))]
+    temp.persist_noclobber(path).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -341,7 +366,7 @@ pub fn stage_blob(dir: &Path, data: &[u8], writer: Option<&BlobWriter>) -> Resul
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(data)?;
     tmp.as_file().sync_all()?;
-    tmp.persist_noclobber(path).map_err(|e| e.error)?;
+    publish_file(tmp, &path)?;
     if let Some(watch) = watch {
         watch.installed(dir);
     }
@@ -366,6 +391,42 @@ pub fn read_blob(dir: &Path, id: &str) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+    #[test]
+    fn directory_barrier_requires_a_real_directory() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("test δ");
+        assert!(sync_dir(&path).is_err());
+        fs::create_dir(&path)?;
+        sync_dir(&path)?;
+        #[cfg(windows)]
+        {
+            let ordinary = path.join("plain");
+            fs::write(&ordinary, b"still here")?;
+            assert!(sync_dir(&ordinary).is_err());
+            assert_eq!(fs::read(ordinary)?, b"still here");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn publication_preserves_existing_names_and_cleans_up_on_error() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("store ē");
+        fs::create_dir(&dir)?;
+        let name = dir.join("manifest.active");
+        for (contents, ok) in [("original", true), ("replacement", false)] {
+            let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
+            let old = temp.path().to_path_buf();
+            temp.write_all(contents.as_bytes())?;
+            temp.as_file().sync_all()?;
+            assert_eq!(publish_file(temp, &name).is_ok(), ok);
+            sync_dir(&dir)?;
+            assert!(!old.try_exists()?);
+            assert_eq!(fs::read_to_string(&name)?, "original");
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "explicit durable log smoke benchmark"]
     fn smoke_log() -> Result<()> {

@@ -251,7 +251,7 @@ impl Checkpoint {
         let segment_bytes = segment.bytes;
         let digest = hex::encode(segment.hash.finalize());
         let segment_path = dir.join(format!("{prefix}.seg"));
-        temp.persist_noclobber(&segment_path).map_err(|e| e.error)?;
+        publish_file(temp, &segment_path)?;
         let segment_guard = TempPath::try_from_path(segment_path)?;
         let mut view = s.clone();
         plan.files.insert(
@@ -323,10 +323,19 @@ impl Checkpoint {
         if matches!(log.fault, Some(Fault::ExitBeforeManifest)) {
             std::process::exit(86);
         }
-        self.manifest
-            .persist_noclobber(log.dir.join(format!("gen-{:020}.active", self.seq)))
-            .map_err(|e| e.error)?;
-        sync_dir(&log.dir)?;
+        let marker = log.dir.join(format!("gen-{:020}.active", self.seq));
+        publish_file(self.manifest, &marker).map_err(|_| Error::Unknown)?;
+        let directory = &log.dir;
+        // Force a real barrier error after publication. The marker is a file.
+        #[cfg(test)]
+        let failed = marker.join("invalid");
+        #[cfg(test)]
+        let directory = if matches!(log.fault, Some(Fault::ManifestDirectory)) {
+            &failed
+        } else {
+            directory
+        };
+        sync_dir(directory).map_err(|_| Error::Unknown)?;
         #[cfg(test)]
         if matches!(log.fault, Some(Fault::AfterManifest)) {
             return Err(Error::Unknown);
@@ -335,7 +344,7 @@ impl Checkpoint {
         if matches!(log.fault, Some(Fault::ExitAfterManifest)) {
             std::process::exit(87);
         }
-        log.activate(self.wal, latest)?;
+        log.activate(self.wal, latest).map_err(|_| Error::Unknown)?;
         log.head = Some(self.head);
         log.poisoned = false;
         Ok(())

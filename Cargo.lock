@@ -1482,6 +1482,7 @@ dependencies = [
  "httpdate",
  "imbl",
  "lz4_flex",
+ "pulsedb-winfs",
  "rand 0.8.8",
  "rcgen",
  "reqwest",
@@ -1496,6 +1497,13 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower",
+]
+
+[[package]]
+name = "pulsedb-winfs"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

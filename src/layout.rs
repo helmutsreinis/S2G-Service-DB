@@ -69,10 +69,7 @@ impl Binder<'_> {
                     .ok_or_else(|| invalid("unknown page source"))?
                     .clone(),
             );
-            let source = self
-                .files
-                .get(page.stem())
-                .ok_or_else(|| invalid("unknown page source"))?;
+            let source = source_file(&self.files, page.stem())?;
             let min = if index { 7 } else { (HEADER + 3) as u32 };
             if page.charge.is_none() {
                 page.charge = Page::reserve(&source.pool, &page.last)?;
@@ -102,7 +99,10 @@ impl Binder<'_> {
         }
         pages.shrink_to_fit();
         if index {
-            HighKey::share(&mut pages, &self.files[self.current].pool.metadata);
+            HighKey::share(
+                &mut pages,
+                &source_file(&self.files, self.current)?.pool.metadata,
+            );
         }
         Ok(Rows {
             base: Some(Arc::new(Base {
@@ -123,7 +123,7 @@ pub(crate) fn attach(
     mut layout: Layout,
     legacy: bool,
 ) -> Result<()> {
-    let end = files[current].end;
+    let end = source_file(&files, current)?.end;
     s.pool.track(&files)?;
     let mut binder = Binder {
         names: files
@@ -205,8 +205,8 @@ struct Builder<'a, W> {
     index_target: usize,
 }
 impl<W: Write> Builder<'_, W> {
-    fn reuse(&mut self, base: &Base, page: &Page) {
-        let source = &base.files[page.stem()];
+    fn reuse(&mut self, base: &Base, page: &Page) -> Result<()> {
+        let source = source_file(&base.files, page.stem())?;
         if !self.plan.files.contains_key(page.stem()) {
             self.plan
                 .files
@@ -221,6 +221,7 @@ impl<W: Write> Builder<'_, W> {
         }
         self.plan.stats.reused_pages += 1;
         self.plan.stats.reused_bytes += page.length as u64;
+        Ok(())
     }
     fn flush(
         &mut self,
@@ -321,7 +322,7 @@ impl<W: Write> Builder<'_, W> {
                 if dirty {
                     self.write_range(&mut pages, rows.range(low, high, i..i + 1, true), index)?;
                 } else {
-                    self.reuse(base, page);
+                    self.reuse(base, page)?;
                     let key = page.last.for_checkpoint(&last);
                     pages.push(Page {
                         charge: Page::reserve(self.pool, &key)?,

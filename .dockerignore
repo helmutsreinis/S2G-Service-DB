@@ -4,6 +4,9 @@
 !rust-toolchain.toml
 !src/
 !src/*.rs
+!src/winfs/
+!src/winfs/Cargo.toml
+!src/winfs/lib.rs
 !benches/
 !benches/*.rs
 !ui/
