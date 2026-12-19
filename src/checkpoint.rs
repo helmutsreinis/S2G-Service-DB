@@ -1,6 +1,7 @@
 //! A generation is visible only after the durable manifest is published.
 //! The caller serializes checkpoint jobs, not foreground commits.
 use super::*;
+use crate::maintenance::Pacer;
 use crate::{
     model::State,
     pages::{self, Directory, Layout, PageStats},
@@ -15,13 +16,15 @@ const LIMIT: u64 = 256 << 20;
 
 // Buffer outside the checksum adapter so the digest sees large chunks.
 struct Segment<T> {
+    pacer: Option<Pacer>,
     file: T,
     hash: Sha256,
     bytes: u64,
 }
 impl<T> Segment<T> {
-    fn new(file: T) -> Self {
+    fn new(file: T, pacer: Option<Pacer>) -> Self {
         Self {
+            pacer,
             file,
             hash: Sha256::new(),
             bytes: 0,
@@ -30,6 +33,9 @@ impl<T> Segment<T> {
     fn account(&mut self, data: &[u8]) {
         self.bytes += data.len() as u64;
         self.hash.update(data);
+        if let Some(pacer) = &mut self.pacer {
+            pacer.account(data.len());
+        }
     }
 }
 impl<W: Write> Write for Segment<W> {
@@ -188,13 +194,13 @@ pub(crate) struct Checkpoint {
     pub disk_full: bool,
 }
 impl Checkpoint {
-    pub fn stage(dir: &Path, s: &State) -> Result<Self> {
-        Self::prepare(dir, s, true)
+    pub fn stage(dir: &Path, s: &State, pacer: Option<Pacer>) -> Result<Self> {
+        Self::prepare(dir, s, true, pacer)
     }
-    fn prepare(dir: &Path, s: &State, incremental: bool) -> Result<Self> {
+    fn prepare(dir: &Path, s: &State, incremental: bool, pacer: Option<Pacer>) -> Result<Self> {
         let prefix = format!("gen-{:020}-{:016x}", s.seq, rand::random::<u64>());
         let mut temp = NamedTempFile::new_in(dir)?;
-        let mut segment = Segment::new(temp.as_file_mut());
+        let mut segment = Segment::new(temp.as_file_mut(), pacer);
         // Coalesce small index pages and the catalog before hashing and I/O.
         let mut buffered = BufWriter::with_capacity(CHUNK, &mut segment);
         let mut plan = pages::write_pages(s, &mut buffered, incremental)?;
@@ -338,7 +344,7 @@ impl Log {
         if self.readonly || self.poisoned || self.seq != 0 {
             return Err(Error::Unknown);
         }
-        let stage = Checkpoint::prepare(&self.dir, state, false)?;
+        let stage = Checkpoint::prepare(&self.dir, state, false, None)?;
         stage.sync_files(&self.dir)?;
         stage.install(self, state.seq)
     }
@@ -394,7 +400,7 @@ mod tests {
                 Some(&json!("row"))
             );
             recovered.seq = log.commit(&json!([]))?;
-            let stage = Checkpoint::stage(&path, &recovered)?;
+            let stage = Checkpoint::stage(&path, &recovered, None)?;
             stage.sync_files(&path)?;
             stage.install(&mut log, recovered.seq)?;
             drop(log);
@@ -446,7 +452,7 @@ mod tests {
             Ok(())
         };
         check(&old)?;
-        let stage = Checkpoint::stage(dir.path(), &old)?;
+        let stage = Checkpoint::stage(dir.path(), &old, None)?;
         assert_eq!(stage.pages.reused_pages, 0);
         assert_eq!(stage.view.page_stats()?["index_pages"], 1);
         assert_eq!(stage.view.page_stats()?["index_overlay_keys"], 0);

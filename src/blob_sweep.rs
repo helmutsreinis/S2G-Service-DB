@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, Weak};
 #[derive(Default)]
 pub(crate) struct Blobs {
     gate: Mutex<Gate>,
-    pub(super) summaries: Mutex<Option<Arc<blob_refs::Summaries>>>,
+    pub(super) continuation: Mutex<Option<Continuation>>,
     pub(super) limit: usize,
 }
 #[derive(Default)]
@@ -36,7 +36,7 @@ impl Blobs {
     // All states published between two successful checkpoints share an
     // epoch. This includes implicit reads and backups, not only BEGIN.
     pub fn rotate(&self, epoch: &Arc<()>) {
-        self.summaries
+        self.continuation
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
@@ -77,7 +77,7 @@ pub(super) struct Report {
 pub(super) struct Sweep {
     pub(super) tracker: Arc<Blobs>,
     pub(super) builder: Option<blob_refs::Builder>,
-    version: u64,
+    pub(super) version: u64,
     ids: BTreeSet<String>,
     carry: Vec<u8>,
     pub report: Report,

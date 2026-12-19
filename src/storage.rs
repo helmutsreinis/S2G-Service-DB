@@ -39,6 +39,7 @@ pub(crate) struct Log {
     owner: Option<File>,
     pub readonly: bool,
     wal: File,
+    watch: reclaim::Watch,
     pub checkpoint_stats: CheckpointStats,
     pub dir: PathBuf,
     pub seq: u64,
@@ -102,6 +103,7 @@ impl Log {
             owner: None,
             readonly,
             wal,
+            watch: Default::default(),
             checkpoint_stats: CheckpointStats::default(),
             dir: path.into(),
             seq: 0,
@@ -121,6 +123,7 @@ impl Log {
         }
         self.seq = seq;
         self.bytes = bytes;
+        self.watch = Default::default();
         Ok(())
     }
     pub fn load_checkpoint(
@@ -271,6 +274,7 @@ impl Log {
             return Err(Error::Unknown);
         }
         self.poisoned = true;
+        self.watch.before_append(&self.wal);
         let begin = Instant::now();
         #[cfg(test)]
         if matches!(self.fault, Some(Fault::PartialFrame)) {
@@ -292,6 +296,7 @@ impl Log {
         }
         self.seq = seq;
         self.bytes += frame.len() as u64;
+        self.watch.after_sync(&self.wal, self.bytes);
         self.poisoned = false;
         Ok((append, sync))
     }

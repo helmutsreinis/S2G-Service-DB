@@ -45,6 +45,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         db
     };
+    let db = if matches!(command.as_str(), "serve" | "checkpoint" | "stdio")
+        && let Some(target) = quota("PULSE_MAINTENANCE_TARGET_MS")?
+    {
+        db.with_adaptive_maintenance(target)?
+    } else {
+        db
+    };
     match command.as_str() {
         "seed" => {
             let mut session = db.login("admin", &password()?)?;

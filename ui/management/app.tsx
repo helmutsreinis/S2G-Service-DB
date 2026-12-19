@@ -145,6 +145,16 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect }: {
           <div><dt>Timeouts</dt><dd>{maintenance.timeouts.toLocaleString()}</dd></div>
         </dl>
       </> : <p>This store schedules checkpoints and cleanup independently.</p>}
+      {maintenance.adaptive ? <>
+        <p>Adaptive pacing targets {maintenance.adaptive.target_ms} ms per write.
+          {" "}{maintenance.adaptive.inflight.toLocaleString()} in progress.</p>
+        <dl>
+          <div><dt>Writes sampled</dt><dd>{maintenance.adaptive.samples.toLocaleString()}</dd></div>
+          <div><dt>At or above target</dt><dd>{maintenance.adaptive.slow.toLocaleString()}</dd></div>
+          <div><dt>Pauses</dt><dd>{maintenance.adaptive.pauses.toLocaleString()}</dd></div>
+          <div><dt>Total pause</dt><dd>{avg(maintenance.adaptive.paused_us,1000)} ms</dd></div>
+        </dl>
+      </> : <p>Adaptive pacing is off.</p>}
       <h3>Checkpoint cleanup</h3>
       <p>Keep the newest two checkpoints, all pages they need and files held by readers.
         {" "}Cleanup checks the files again before deleting eligible generations.</p>
@@ -170,6 +180,11 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect }: {
           {" "}{reclamation.io.summary_hits.toLocaleString()} reused.
           {" "}{reclamation.io.summary_skipped_bytes.toLocaleString()} bytes of segment reads avoided.
           {reclamation.io.summary_fallbacks > 0 && " Summary unavailable. Cleanup used a full scan."}</p>}
+        {blobs && <p>WAL verification · {reclamation.io.wal_frames.toLocaleString()} frames checked,
+          {" "}{reclamation.io.wal_skipped_bytes.toLocaleString()} bytes reused.
+          {" "}Directory scans · {reclamation.io.directory_scans.toLocaleString()}.
+          {" "}{reclamation.io.directory_hits > 0 ? "Reused the next page of names." :
+            `${reclamation.io.directory_entries.toLocaleString()} entries visited.`}</p>}
         {blobs && <p>Blobs examined · {reclamation.blobs.examined.toLocaleString()}.
           {" "}{reclamation.blobs.referenced.toLocaleString()} referenced.
           {" "}{reclamation.blobs.eligible_bytes.toLocaleString()} bytes {reclamation.applied ? "removed" : "eligible"}.

@@ -49,10 +49,10 @@ fn id(i: usize) -> usize {
 fn wait(t: Instant) {
     thread::sleep(t.saturating_duration_since(Instant::now()));
 }
-fn traffic(mut s: Session, start: Instant) -> Result<Vec<(u64, u64)>> {
+fn traffic(mut s: Session, start: Instant, interval: u64) -> Result<Vec<(u64, u64)>> {
     let mut v = Vec::new();
     for i in 0..UPDATES {
-        let when = start + Duration::from_millis(i as u64 * 10);
+        let when = start + Duration::from_millis(i as u64 * interval);
         wait(when);
         let begin = Instant::now();
         s.sql(
@@ -88,10 +88,19 @@ fn pct(mut v: Vec<u64>, p: usize) -> u64 {
     v[(v.len() * p).div_ceil(100) - 1]
 }
 fn main() -> Result<()> {
-    let shared = match std::env::args().nth(1).as_deref() {
-        Some("shared") => true,
-        Some("independent") | None => false,
-        _ => pulsedb::fail!("expected shared or independent"),
+    let (shared, adaptive) = match std::env::args().nth(1).as_deref() {
+        Some("shared") => (true, false),
+        Some("adaptive") => (false, true),
+        Some("hybrid") => (true, true),
+        Some("independent") | None => (false, false),
+        _ => pulsedb::fail!("expected shared, adaptive, hybrid or independent"),
+    };
+    let interval = match std::env::args().nth(2) {
+        None => 10,
+        Some(ms) => match ms.parse::<u64>() {
+            Ok(n @ 1..=100) => n,
+            _ => pulsedb::fail!("expected arrival interval in ms (1..100)"),
+        },
     };
     let tmp = tempfile::tempdir()?;
     let path = |i: usize| tmp.path().join(format!("store-{i}"));
@@ -102,6 +111,11 @@ fn main() -> Result<()> {
         let db = Database::open_with_pages(path(i), OPTIONS)?;
         let db = if shared {
             db.with_maintenance_dir(tmp.path(), 20000)?
+        } else {
+            db
+        };
+        let db = if adaptive {
+            db.with_adaptive_maintenance(5)?
         } else {
             db
         };
@@ -116,7 +130,7 @@ fn main() -> Result<()> {
         let mut jobs = Vec::new();
         for (writer, admin, db) in stores {
             jobs.push((
-                scope.spawn(move || traffic(writer, start)),
+                scope.spawn(move || traffic(writer, start, interval)),
                 scope.spawn(move || maintenance(db, admin, start)),
             ));
         }
@@ -131,7 +145,7 @@ fn main() -> Result<()> {
         }
         Ok(())
     })?;
-    let elapsed = (UPDATES - 1) as u64 * 10000 + last;
+    let elapsed = (UPDATES - 1) as u64 * interval * 1000 + last;
     for i in 0..STORES {
         let db = Database::open_with_pages(path(i), OPTIONS)?;
         let mut s = db.login("admin", &pw)?;
@@ -152,7 +166,8 @@ fn main() -> Result<()> {
     println!(
         "{}",
         json!({"shared":shared,"stores":STORES,"rows_per_store":ROWS,"updates":scheduled.len(),
-        "offered_ops_s":100*STORES,"ops_s":scheduled.len() as f64*1e6/elapsed as f64,
+        "adaptive":adaptive,"interval_ms":interval,
+        "offered_ops_s":1000.0*STORES as f64/interval as f64,"ops_s":scheduled.len() as f64*1e6/elapsed as f64,
         "scheduled_p50_us":pct(scheduled.clone(),50),"scheduled_p95_us":pct(scheduled.clone(),95),
         "scheduled_p99_us":pct(scheduled.clone(),99),"scheduled_max_us":pct(scheduled,100),
         "service_p99_us":pct(service,99),"wall_us":wall,"maintenance":results,

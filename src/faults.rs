@@ -56,7 +56,7 @@ fn interrupted_retirement_resumes_after_reopen() -> Result<()> {
     }
     let path = dir.path().join("store");
     let plan = Reclaim::capture(
-        &db.0.log.lock().unwrap(),
+        &mut db.0.log.lock().unwrap(),
         &db.snapshot().pool.blobs,
         ReclaimOptions {
             apply: true,
@@ -85,6 +85,38 @@ fn interrupted_retirement_resumes_after_reopen() -> Result<()> {
     Ok(())
 }
 #[test]
+fn commit_between_capture_and_verification_is_outside_the_cut() -> Result<()> {
+    let (dir, db, mut s) = store(Default::default())?;
+    for i in 1..=2 {
+        s.run(insert(i, &format!("row{i}")))?;
+        s.checkpoint()?;
+    }
+    s.run(insert(3, "committed"))?;
+    let path = dir.path().join("store");
+    for i in 1..=5 {
+        std::fs::write(path.join(format!("{i:064x}")), b"small")?;
+    }
+    let first = s.run(json!({"op":"reclaim","blobs":true,"max_blobs":1}))?;
+    let plan = Reclaim::capture(
+        &mut db.0.log.lock().unwrap(),
+        &db.snapshot().pool.blobs,
+        ReclaimOptions {
+            blobs: true,
+            max_blobs: 1,
+            after_blob: first["blobs"]["next_after"].as_str().map(String::from),
+            ..Default::default()
+        },
+    )?;
+    s.run(insert(4, "after-cut"))?;
+    let r = plan.run(&path, &db.snapshot().pool.pinned()?, || Ok(()), || Ok(()))?;
+    assert_eq!(r["io"]["wal_hits"], 1);
+    assert_eq!(r["io"]["wal_frames"], 1);
+    let next = s.run(json!({"op":"reclaim","blobs":true,"after_blob":r["blobs"]["next_after"]}))?;
+    assert_eq!(next["io"]["wal_frames"], 2);
+    Ok(())
+}
+
+#[test]
 fn blob_writer_reuses_a_candidate_between_mark_and_unlink() -> Result<()> {
     let (dir, db, mut s) = store(Default::default())?;
     for id in 1..=3 {
@@ -100,7 +132,7 @@ fn blob_writer_reuses_a_candidate_between_mark_and_unlink() -> Result<()> {
     s.sql("rollback", V::Null)?;
     let path = dir.path().join("store");
     let plan = Reclaim::capture(
-        &db.0.log.lock().unwrap(),
+        &mut db.0.log.lock().unwrap(),
         &db.snapshot().pool.blobs,
         ReclaimOptions {
             apply: true,
@@ -154,7 +186,7 @@ fn subprocess_blob_cleanup_resumes_without_losing_outbox() -> Result<()> {
         s.sql("update test.items set label='latest' where id=1", V::Null)?;
         s.checkpoint()?;
         let plan = Reclaim::capture(
-            &db.0.log.lock().unwrap(),
+            &mut db.0.log.lock().unwrap(),
             &db.snapshot().pool.blobs,
             ReclaimOptions {
                 apply: true,

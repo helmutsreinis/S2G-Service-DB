@@ -193,7 +193,17 @@ impl Database {
         if inner.readonly {
             fail!("read-only inspection")
         }
-        inner.maintenance = crate::maintenance::Maintenance::new(dir.as_ref(), wait_ms)?;
+        inner.maintenance.coordinate(dir.as_ref(), wait_ms)?;
+        Ok(self)
+    }
+    /// Pace checkpoint staging and reclamation using foreground write latency.
+    /// Configure before sharing. The target is a signal, not a deadline.
+    pub fn with_adaptive_maintenance(mut self, target_ms: u64) -> Result<Self> {
+        let inner = Arc::get_mut(&mut self.0).ok_or_else(|| invalid("database already shared"))?;
+        if inner.readonly {
+            fail!("read-only inspection")
+        }
+        inner.maintenance.adapt(target_ms)?;
         Ok(self)
     }
     pub fn page_stats(&self) -> Result<V> {
@@ -237,6 +247,7 @@ impl Database {
         if tx.changes.is_empty() {
             return Ok(tx.s.seq);
         }
+        let _request = self.0.maintenance.foreground();
         let originals = tx.changes.len();
         let before_events = tx.pin.as_ref().map(|pin| pin.staged());
         tx.events()?;
@@ -293,6 +304,7 @@ impl Database {
     // transactions and checkpoints. Never report a result based on tentative
     // predecessors until their sync and publication have succeeded.
     fn grouped(&self, session: &Session, q: V) -> Result<V> {
+        let _request = self.0.maintenance.foreground();
         let (reply, rx) = mpsc::channel();
         let options = self.0.options;
         let lead = {
@@ -576,10 +588,11 @@ impl Session {
             .map_err(|_| invalid("checkpoint busy"))?;
         let _permit = inner.maintenance.enter()?;
         let state = self.authorized_admin()?;
-        let plan = {
-            let log = inner.log.lock().map_err(|_| Error::Unknown)?;
-            Reclaim::capture(&log, &state.pool.blobs, options)?
+        let mut plan = {
+            let mut log = inner.log.lock().map_err(|_| Error::Unknown)?;
+            Reclaim::capture(&mut log, &state.pool.blobs, options)?
         };
+        plan.pacer = inner.maintenance.pacer();
         let pinned = state.pool.pinned()?;
         plan.run(
             &inner.dir,
@@ -631,7 +644,7 @@ impl Session {
             return Ok(state.seq);
         }
         after_cut()?;
-        let mut stage = Checkpoint::stage(&inner.dir, &state)?;
+        let mut stage = Checkpoint::stage(&inner.dir, &state, inner.maintenance.pacer())?;
         let mut carried = state.clone();
         let mut buf = vec![0; CHUNK];
         let mut through = offset;

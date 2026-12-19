@@ -10,6 +10,11 @@ use std::{
     io::BufReader,
 };
 
+#[path = "blob_directory.rs"]
+mod blob_directory;
+#[path = "wal_verify.rs"]
+mod wal_verify;
+pub(super) use wal_verify::Watch;
 #[path = "blob_refs.rs"]
 mod blob_refs;
 #[path = "blob_sweep.rs"]
@@ -76,10 +81,21 @@ struct IoStats {
     summary_bytes: usize,
     summary_skipped_bytes: u64,
     summary_fallbacks: u64,
+    wal_hits: u64,
+    wal_verified_bytes: u64,
+    wal_skipped_bytes: u64,
+    wal_summary_bytes: usize,
+    wal_frames: u64,
+    wal_fallbacks: u64,
+    directory_scans: u64,
+    directory_hits: u64,
+    directory_entries: u64,
+    directory_bytes: usize,
     directory_barriers: u64,
     throttle_us: u64,
 }
 struct Verify {
+    pacer: Option<crate::maintenance::Pacer>,
     stats: IoStats,
     started: Instant,
     rate: Option<u32>,
@@ -88,6 +104,7 @@ struct Verify {
 impl Verify {
     fn new(rate: Option<u32>) -> Self {
         Self {
+            pacer: None,
             stats: IoStats::default(),
             started: Instant::now(),
             rate,
@@ -96,6 +113,9 @@ impl Verify {
     }
     fn account(&mut self, n: usize) {
         self.stats.verified_bytes += n as u64;
+        if let Some(pacer) = &mut self.pacer {
+            pacer.account(n);
+        }
         if let Some(rate) = self.rate {
             let target = Duration::from_secs_f64(
                 self.stats.verified_bytes as f64 / (u64::from(rate) << 20) as f64,
@@ -287,72 +307,15 @@ fn protect(
     Ok(())
 }
 
-// The active WAL can grow during verification. Read exactly the captured
-// prefix. Verify the prior generation up to its own recorded file length.
-fn verify_log(
-    dir: &Path,
-    m: &Marker,
-    head: Option<(u64, u64)>,
-    cut: u64,
-    io: &mut Verify,
-    sweep: &mut Sweep,
-) -> Result<()> {
-    let path = dir.join(format!("{}.wal", m.stem));
-    let len = regular(&path)?.ok_or_else(|| invalid("missing retained WAL"))?;
-    let limit = head.map_or(len, |h| h.0);
-    if limit < 8 || limit > len {
-        fail!("truncated retained WAL")
-    }
-    let mut reader = BufReader::new(File::open(path)?.take(limit));
-    let mut magic = [0; 8];
-    reader.read_exact(&mut magic)?;
-    if &magic != MAGIC {
-        fail!("invalid retained WAL")
-    }
-    let mut remaining = limit - 8;
-    let mut seq = m.seq;
-    io.account(8);
-    while remaining > 0 {
-        let mut h = [0; 20];
-        reader.read_exact(&mut h)?;
-        let size = number(&h[4..8])? as usize;
-        seq = seq
-            .checked_add(1)
-            .ok_or_else(|| invalid("sequence overflow"))?;
-        if &h[..4] != b"TX01"
-            || number(&h[16..])? != crc32fast::hash(&h[..16])
-            || h[8..16] != seq.to_le_bytes()
-            || size > MAX
-            || remaining < size as u64 + 28
-        {
-            fail!("invalid retained WAL frame")
-        }
-        sweep.boundary();
-        io.account(28);
-        let mut left = size;
-        let mut crc = crc32fast::Hasher::new();
-        while left > 0 {
-            let n = left.min(io.buf.len());
-            reader.read_exact(&mut io.buf[..n])?;
-            crc.update(&io.buf[..n]);
-            sweep.mark(&io.buf[..n]);
-            io.account(n);
-            left -= n;
-        }
-        let mut tail = [0; 8];
-        reader.read_exact(&mut tail)?;
-        if &tail[4..] != b"DONE" || number(&tail[..4])? != crc.finalize() {
-            fail!("retained WAL checksum mismatch")
-        }
-        remaining -= size as u64 + 28;
-    }
-    if head.is_some_and(|h| h.1 != seq) || seq < cut {
-        fail!("retained WAL sequence mismatch")
-    }
-    Ok(())
+#[derive(Default)]
+struct Continuation {
+    segments: Option<Arc<blob_refs::Summaries>>,
+    logs: [Option<wal_verify::Proof>; 2],
+    directory: Option<blob_directory::Window>,
 }
-
 pub(crate) struct Reclaim {
+    pub pacer: Option<crate::maintenance::Pacer>,
+    ticket: Option<wal_verify::Ticket>,
     head: Option<String>,
     bytes: u64,
     seq: u64,
@@ -360,12 +323,18 @@ pub(crate) struct Reclaim {
     sweep: Sweep,
 }
 impl Reclaim {
-    pub fn capture(log: &Log, blobs: &Arc<Blobs>, options: ReclaimOptions) -> Result<Self> {
+    pub fn capture(log: &mut Log, blobs: &Arc<Blobs>, options: ReclaimOptions) -> Result<Self> {
         if log.poisoned {
             return Err(Error::Unknown);
         }
         options.validate()?;
         Ok(Self {
+            pacer: None,
+            ticket: if options.blobs && blobs.limit > 0 {
+                log.watch.capture(&log.wal, log.bytes)
+            } else {
+                None
+            },
             head: log.head.clone(),
             bytes: log.bytes,
             seq: log.seq,
@@ -382,42 +351,34 @@ impl Reclaim {
     ) -> Result<Value> {
         let sweep = &mut self.sweep;
         let mut io = Verify::new(self.options.io_mib_per_sec);
+        io.pacer = self.pacer.take();
         let limit = self.options.max_generations;
         let apply = self.options.apply;
-        let mut roots = BTreeSet::new();
-        let mut more = false;
-        let mut retired = false;
-        for entry in fs::read_dir(dir)? {
-            let name = entry?.file_name();
-            let Some(name) = name.to_str() else { continue };
-            sweep.candidate(name, &self.options);
-            if name.starts_with("gen-") && name.ends_with(".retired") {
-                retired = true;
-            }
-            let Some(id) = name
-                .strip_prefix("gen-")
-                .and_then(|v| v.strip_suffix(".active"))
-            else {
-                continue;
-            };
-            if id.len() != 20 || !id.bytes().all(|b| b.is_ascii_digit()) {
-                fail!("invalid manifest name")
-            }
-            roots.insert(
-                id.parse::<u64>()
-                    .map_err(|_| invalid("manifest sequence"))?,
-            );
-            if roots.len() > limit + 2 {
-                roots.pop_first();
-                more = true;
-            }
-        }
+        let tracker = sweep.tracker.clone();
+        let mut cache = tracker
+            .continuation
+            .lock()
+            .map_err(|_| Error::Unknown)?
+            .take()
+            .unwrap_or_default();
+        let blob_directory::Listing {
+            mut roots,
+            mut more,
+            retired,
+            window,
+        } = blob_directory::Listing::read(
+            dir,
+            &self.options,
+            sweep,
+            cache.directory.take(),
+            &mut io.stats,
+        )?;
         let Some(latest) = roots.pop_last() else {
             if self.head.is_some() {
                 fail!("active manifest missing")
             }
             sweep.defer("two checkpoints required");
-            return Ok(empty(apply, sweep));
+            return Ok(empty(apply, sweep, io.stats));
         };
         let expected = self
             .head
@@ -426,20 +387,19 @@ impl Reclaim {
         let current = marker(dir, latest, false, Some(expected))?;
         let Some(previous) = roots.pop_last() else {
             sweep.defer("two checkpoints required");
-            return Ok(empty(apply, sweep));
+            return Ok(empty(apply, sweep, io.stats));
         };
         if more {
             sweep.defer("older recovery points");
         }
-        if roots.is_empty() && !retired && !sweep.pending() {
-            return Ok(empty(apply, sweep));
+        if roots.is_empty() && retired.as_ref().is_some_and(Vec::is_empty) && !sweep.pending() {
+            return Ok(empty(apply, sweep, io.stats));
         }
         let prior = marker(dir, previous, false, None)?;
         let mut keep = BTreeMap::new();
         // A cursor can reuse an earlier verified graph in this open store.
         // A cursor alone is never evidence that a file is unreferenced.
-        let tracker = sweep.tracker.clone();
-        let mut summaries = tracker.summaries.lock().map_err(|_| Error::Unknown)?.take();
+        let mut summaries = cache.segments.take();
         let continuation = sweep.pending() && roots.is_empty() && self.options.after_blob.is_some();
         let mut reused = false;
         if continuation && let Some(cache) = &summaries {
@@ -459,16 +419,6 @@ impl Reclaim {
                 io.stats.summary_fallbacks += 1;
             }
         }
-        verify_log(
-            dir,
-            &current,
-            Some((self.bytes, self.seq)),
-            latest,
-            &mut io,
-            sweep,
-        )?;
-        verify_log(dir, &prior, None, latest, &mut io, sweep)?;
-
         // Older active roots cannot depend on newer segments. Defer lower
         // retired files and all blob deletion while those roots remain.
         let floor = if more {
@@ -484,38 +434,40 @@ impl Reclaim {
             }
             plan.consider(dir, &m, true, &keep, pinned, &mut io)?;
         }
-        if retired {
-            for entry in fs::read_dir(dir)? {
-                let name = entry?.file_name();
-                let Some(id) = name
-                    .to_str()
-                    .and_then(|s| s.strip_prefix("gen-"))
-                    .and_then(|s| s.strip_suffix(".retired"))
-                else {
-                    continue;
-                };
-                if id.len() != 20 || !id.bytes().all(|b| b.is_ascii_digit()) {
-                    continue;
-                }
-                let seq = id
-                    .parse::<u64>()
-                    .map_err(|_| invalid("retirement sequence"))?;
-                if seq < floor || seq >= previous {
-                    continue;
-                }
-                if regular(&marker_path(dir, seq, false))?.is_some() {
-                    fail!("generation remains active")
-                }
-                let m = marker(dir, seq, true, None)?;
-                if plan.markers.len() >= limit
-                    && !keep.contains_key(&m.stem)
-                    && !pinned.contains(&m.stem)
-                {
-                    more = true;
-                    continue;
-                }
-                plan.consider(dir, &m, false, &keep, pinned, &mut io)?;
+        let mut consider = |seq| -> Result<()> {
+            if seq < floor || seq >= previous {
+                return Ok(());
             }
+            if regular(&marker_path(dir, seq, false))?.is_some() {
+                fail!("generation remains active")
+            }
+            let m = marker(dir, seq, true, None)?;
+            if plan.markers.len() >= limit
+                && !keep.contains_key(&m.stem)
+                && !pinned.contains(&m.stem)
+            {
+                more = true;
+                return Ok(());
+            }
+            plan.consider(dir, &m, false, &keep, pinned, &mut io)
+        };
+        if let Some(retired) = retired {
+            for seq in retired {
+                consider(seq)?;
+            }
+        } else {
+            // Keep the exceptional backlog bounded even after interrupted jobs.
+            let mut entries = 0;
+            for entry in fs::read_dir(dir)? {
+                entries += 1;
+                if let Some(name) = entry?.file_name().to_str()
+                    && let Some(seq) = blob_directory::retired_seq(name)?
+                {
+                    consider(seq)?;
+                }
+            }
+            io.stats.directory_scans += 1;
+            io.stats.directory_entries += entries;
         }
         // Even a resumed pass must verify all retained bytes before
         // completing a previously interrupted generation retirement.
@@ -525,6 +477,30 @@ impl Reclaim {
                 io.stats.segment_checks += 1;
             }
             io.stats.summary_skipped_bytes = 0;
+        }
+        let retain = sweep.report.next_after.is_some() || (!apply && continuation);
+        let build = summaries.is_some() && retain;
+        for (index, m) in [&current, &prior].into_iter().enumerate() {
+            let check = wal_verify::LogCheck {
+                head: (index == 0).then_some((self.bytes, self.seq)),
+                ticket: if index == 0 {
+                    self.ticket.as_ref()
+                } else {
+                    None
+                },
+                cut: latest,
+                prior: cache.logs[index]
+                    .take()
+                    .filter(|_| reused && plan.markers.is_empty()),
+                budget: if build {
+                    tracker
+                        .limit
+                        .saturating_sub(io.stats.summary_bytes + io.stats.wal_summary_bytes)
+                } else {
+                    0
+                },
+            };
+            cache.logs[index] = check.verify(dir, m, &mut io, sweep)?;
         }
         // Preflight the entire batch before changing visibility.
         // On interruption all removed pairs still have a retirement record
@@ -553,8 +529,12 @@ impl Reclaim {
         if apply && (!plan.markers.is_empty() || sweep.report.removed_bytes > 0) {
             io.sync(dir)?;
         }
-        if sweep.report.deferred.is_none() && (!apply || sweep.report.next_after.is_some()) {
-            *tracker.summaries.lock().map_err(|_| Error::Unknown)? = summaries;
+        if sweep.report.deferred.is_none() && retain {
+            cache.segments = summaries;
+            if plan.markers.is_empty() && !more {
+                cache.directory = window.and_then(|w| w.refresh(dir));
+            }
+            *tracker.continuation.lock().map_err(|_| Error::Unknown)? = Some(cache);
         }
         let eligible = plan.bytes + sweep.report.eligible_bytes;
         Ok(
@@ -567,8 +547,8 @@ impl Reclaim {
         )
     }
 }
-fn empty(apply: bool, sweep: &Sweep) -> Value {
-    json!({"applied":apply,"more":false,"retiring":0,"eligible_bytes":0,"eligible_files":0,"removed_bytes":0,"pinned_bytes":0,"dependency_bytes":0,"blobs":sweep.report,"io":IoStats::default()})
+fn empty(apply: bool, sweep: &Sweep, stats: IoStats) -> Value {
+    json!({"applied":apply,"more":false,"retiring":0,"eligible_bytes":0,"eligible_files":0,"removed_bytes":0,"pinned_bytes":0,"dependency_bytes":0,"blobs":sweep.report,"io":stats})
 }
 
 #[derive(Default)]

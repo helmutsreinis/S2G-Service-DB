@@ -214,6 +214,14 @@ The settings apply to `serve`, `checkpoint` and `stdio`. Embedded applications c
 
 **Writes → Shared disk maintenance** and `write_stats.maintenance` show local attempts, waits, timeouts, cumulative wait in microseconds and the current waiting and active flags. Elapsed times reported for checkpoint work and cleanup exclude admission delay. A waiting job reserves the store's checkpoint slot. Foreground commits do not acquire this lock. Previews and paced sweeps also use the slot. Normal reads, index builds, backups, offline compaction and other processes can still compete for disk bandwidth. Expect longer maintenance windows. See the [three-store measurements](../benchmarks/refs.md#shared-disk-contention).
 
+#### Adapt maintenance to local writes
+
+Set `PULSE_MAINTENANCE_TARGET_MS=5` for `serve`, `stdio` or `checkpoint`, or call `db.with_adaptive_maintenance(5)?` before sharing a handle. Choose an integer from 1 to 1,000 ms. Omit the setting to disable it. Either order of the embedded configuration calls works. A standalone checkpoint generally has no local writers to react to.
+
+The target controls how quickly checkpoint staging and verification back off when a write slows down. It cannot guarantee a latency bound. The controller checks local write pressure after 256 KiB to 2 MiB of work, requests up to 2 ms of sleep per check and recovers gradually. OS wakeup delays can be longer. It leaves durability, final publication and the configured verification rate limit intact. The optional shared lock stays held during these pauses.
+
+Check **Writes → Shared disk maintenance** or `write_stats.maintenance.adaptive`. A null value means pacing is off. `samples` counts finished write attempts, including failed attempts. `slow` counts attempts at or above the target. `inflight` counts ongoing writes, `burst_bytes` gives the latest check interval and `pauses` and `paused_us` accumulate actual pauses since startup. Cleanup's `io.throttle_us` counts only the separate rate limiter. Compare write latency and time to finish maintenance on your workload before enabling pacing permanently. See [measurements at two offered rates](../benchmarks/delta.md#adaptive-maintenance).
+
 ### Online checkpoint cleanup
 
 1. Keep a verified independent backup. Run `{"op":"reclaim"}` in the native client or choose **Writes → Preview reclamation**. Inspection allows preview only. Both operations require a human administrator outside a transaction.
@@ -254,11 +262,23 @@ If `blobs.deferred` is set, finish the outstanding generations, wait for an old 
 
 #### Reuse verified blob references
 
-A first batch with more names to process builds exact, sorted sets of external IDs for both checkpoint generations and all retained parent segments. A request using `after_blob` can reuse these sets in the same open database. Every continuation still enumerates names, checks both manifests, checks the retained files' metadata, verifies both WALs and hashes deletion candidates. A checkpoint switch, restart, changed file identity or unavailable summary causes full verification. Omit `after_blob` to start a fresh sweep. File timestamps cannot detect every kind of damage. Run an independent integrity check if storage health is in doubt.
+A first batch with more names to process builds exact, sorted sets of external IDs for both checkpoint generations, all retained parent segments and both WALs. A request using `after_blob` can reuse these sets in the same open database. Every continuation still checks both manifests, retained files' metadata and WAL boundaries, verifies new frames and hashes deletion candidates. Restart, rotation, an interrupted generation retirement or missing segment summaries require full checks. An unusable log summary triggers a scan of that log. The active log also falls back after 30 seconds between captures or if it changes outside an observed append.
 
-The per-store summary allowance is the smaller of 1 MiB and one eighth of `PULSE_CACHE_BYTES`, in addition to the page cache. Zero disables reuse. A large set of references can exceed the allowance. The sweep then continues with the full scanner. Temporary allocations and allocator overhead are separate. A completed final apply releases the summaries.
+Omit `after_blob` to start a fresh sweep. Keep the directory private to this process. File metadata cannot detect every kind of damage or outside modification. Run an independent integrity check if storage health is in doubt.
+
+Segment and WAL summaries share the smaller of 1 MiB and one eighth of `PULSE_CACHE_BYTES`. A separate window of sorted filenames can use up to the same allowance again. Both are additional to the page cache. At the default cache size this allows 16,384 names. Zero disables reuse. The full scanner handles overflows. Temporary allocations, a short list of retired manifests and allocator overhead are separate. A completed final apply releases the cache.
+
+Use the exact `next_after` from the last successful page. A continuation preview and its matching apply can share the window. A new blob writer, directory change, insufficient lookahead or different cursor triggers another directory walk. A restarted sweep always enumerates names. New filenames that sort before the cursor wait for the next sweep.
 
 Look at `io.summary_builds` and `io.summary_hits` for the number of segments summarized and reused. `summary_bytes` is the accounted size of the reference sets including a per-file allowance. `summary_skipped_bytes` counts segment bytes excluded from this pass's checksum reads. `summary_fallbacks` counts abandoned or disabled builds. Raw verification volume is logical byte traffic and can be served by the OS cache.
+
+| Cleanup counters under `io` | Interpretation |
+| --- | --- |
+| `wal_hits`, `wal_frames` | Reused prefixes and fully checked frames in this call |
+| `wal_verified_bytes`, `wal_skipped_bytes` | Log bytes checked and avoided, including boundary checks in the former |
+| `wal_summary_bytes`, `wal_fallbacks` | Charge for new WAL summaries and rejected or incomplete summaries |
+| `directory_scans`, `directory_entries`, `directory_hits` | Full walks, entries visited across those walks and pages served from memory |
+| `directory_bytes` | Bytes of cached names and retired sequence numbers used for selection |
 
 ### Inspect snapshot memory
 

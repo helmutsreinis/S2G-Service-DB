@@ -4,6 +4,16 @@ PulseDB is a single-node Rust database prototype for relational records and JSON
 
 **Use synthetic data on an isolated development machine.** The console and MCP HTTP transport use unencrypted loopback HTTP. Files contain plaintext records and password hashes. There is no network deployment profile. The storage format is experimental. See [implementation status](IMPLEMENTATION_STATUS.md) and [operating limits](docs/architecture.md).
 
+### Incremental verification and maintenance
+
+When a blob sweep spans several pages, PulseDB can reuse verified log prefixes and the next sorted filenames. It checks new frames through the captured commit boundary before deletion. Continue with the returned `blobs.next_after` value as `after_blob`. Start without a cursor for a fresh scan. See [cleanup and memory limits](docs/operations.md#reuse-verified-blob-references).
+
+Across five paired trials the median time for 17 WAL-heavy pages fell from 234 to 139 ms. A separate 65-page sweep visited the directory once and took 309 ms at the median, down from 474 ms. Two runs of each workload were slower than their baselines. Both versions use the same durable formats.
+
+To try adaptive scheduling, set `PULSE_MAINTENANCE_TARGET_MS=5` before starting the server. Checkpoint staging and verification then pause briefly under local write pressure. The setting is optional and disabled by default. Review [the benchmark results](benchmarks/delta.md) before choosing a policy. The target is a feedback signal and cannot guarantee a deadline.
+
+At 300 scheduled updates/s across three stores, pacing alone increased scheduled p99. Combining pacing with shared admission lowered scheduled p99 from 392 to 335 ms compared with independent stores, while maintenance time rose from 0.93 to 2.00 seconds. All four policies fell behind at that rate.
+
 ### Stores sharing a disk
 
 To let several servers take turns checkpointing and cleaning up, set `PULSE_MAINTENANCE_DIR` to the same existing private directory for all participating stores. This is optional. Monitor waits and timeouts in **Writes → Shared disk maintenance**. See [setup and retry behavior](docs/operations.md#coordinate-maintenance-across-stores).

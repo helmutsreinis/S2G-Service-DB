@@ -4,11 +4,11 @@
 use super::*;
 use std::time::SystemTime;
 
-type Id = [u8; 32];
+pub(super) type Id = [u8; 32];
 
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub(super) struct Stamp {
-    len: u64,
+    pub len: u64,
     modified: SystemTime,
     created: Option<SystemTime>,
     #[cfg(unix)]
@@ -16,7 +16,9 @@ pub(super) struct Stamp {
 }
 impl Stamp {
     pub fn read(f: &File) -> Option<Self> {
-        let m = f.metadata().ok()?;
+        Self::from_metadata(f.metadata().ok()?)
+    }
+    pub fn from_metadata(m: fs::Metadata) -> Option<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         Some(Self {
@@ -95,6 +97,18 @@ impl Builder {
             },
             ids: Vec::new(),
         }
+    }
+    pub fn for_log(remaining: usize, ids: Vec<Id>) -> Self {
+        Self {
+            remaining,
+            summaries: Summaries::default(),
+            ids,
+        }
+    }
+    pub fn finish_log(mut self) -> Box<[Id]> {
+        self.ids.sort_unstable();
+        self.ids.dedup();
+        self.ids.into_boxed_slice()
     }
     // Never use a partial summary. The ordinary candidate scanner runs in
     // parallel and keeps working after the optional builder runs out of space.

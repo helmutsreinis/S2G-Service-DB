@@ -188,6 +188,9 @@ fn summaries_protect_later_names_and_recheck_the_wal() -> Result<()> {
     insert(&mut s, i, &body(i))?;
     let report = s.run(more.clone())?;
     assert_eq!(report["io"]["summary_hits"], 2);
+    assert_eq!(report["io"]["directory_scans"], 1);
+    assert_eq!(report["io"]["wal_hits"], 2);
+    assert_eq!(report["io"]["wal_frames"], 1);
     assert_eq!(report["blobs"]["referenced"], 5);
     assert_eq!(report["blobs"]["removed_bytes"], 0);
     s.run(start.clone())?;
@@ -289,6 +292,229 @@ fn resumed_sweep_rejects_changed_files_before_any_unlink() -> Result<()> {
         assert_eq!(files(&path).len(), 3);
         fs::write(f, good)?;
     }
+    Ok(())
+}
+
+#[test]
+fn verified_wal_prefix_survives_appends_but_not_corruption() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("store");
+    let (_db, mut s) = setup(&path)?;
+    roots(&mut s)?;
+    s.sql("begin", V::Null)?;
+    for i in 1..=7 {
+        insert(&mut s, i, &format!("{i}{}", "x".repeat(33000)))?;
+    }
+    s.sql("rollback", V::Null)?;
+    let update = |s: &mut Session, i| s.sql("update d.t set tag=@i where id=0", json!({"i":i}));
+    update(&mut s, 11)?;
+    let first = s.run(json!({"op":"reclaim","blobs":true,"max_blobs":1}))?;
+    assert_eq!(first["io"]["wal_hits"], 0);
+    assert_eq!(first["io"]["wal_frames"], 2);
+    assert_eq!(first["io"]["directory_scans"], 1);
+    update(&mut s, 2)?;
+    let next = |s: &mut Session, r: &V| {
+        s.run(json!({"op":"reclaim","apply":true,
+        "blobs":true,"max_blobs":2,"after_blob":r["blobs"]["next_after"]}))
+    };
+    let second = next(&mut s, &first)?;
+    assert_eq!(second["io"]["wal_hits"], 2);
+    assert_eq!(second["io"]["wal_frames"], 1);
+    assert_eq!(second["io"]["directory_hits"], 1);
+    assert_eq!(second["io"]["directory_entries"], 0);
+    assert_eq!(second["blobs"]["eligible_files"], 2);
+    let third = next(&mut s, &second)?;
+    assert_eq!(third["io"]["wal_verified_bytes"], 32);
+    assert_eq!(third["io"]["directory_hits"], 1);
+    assert_eq!(third["io"]["wal_frames"], 0);
+    assert_eq!(files(&path).len(), 3);
+    let wal = fs::read_dir(&path)?
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.extension().is_some_and(|e| e == "wal")
+                && p.file_name().unwrap().to_string_lossy().starts_with("gen-")
+        })
+        .max()
+        .unwrap();
+    // Damage an earlier body, keeping length, magic and last footer intact.
+    // A normal append must not launder a change to the cached prefix.
+    let mut bytes = fs::read(&wal)?;
+    bytes[30] ^= 1;
+    fs::write(&wal, bytes)?;
+    fs::File::options()
+        .write(true)
+        .open(wal)?
+        .set_modified(std::time::UNIX_EPOCH)?;
+    update(&mut s, 3)?;
+    assert!(next(&mut s, &third).is_err());
+    assert_eq!(files(&path).len(), 3);
+    Ok(())
+}
+
+#[test]
+fn directory_lookahead_refills_and_rewinds_without_skips() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("store");
+    drop(setup(&path)?);
+    let db = Database::open_with_pages(
+        &path,
+        pulsedb::PageOptions {
+            cache_bytes: 4096,
+            ..Default::default()
+        },
+    )?;
+    let mut s = db.login("admin", PW)?;
+    roots(&mut s)?;
+    // Eight slots for names, too little space for two segment summaries.
+    for i in (1..=25).rev() {
+        fs::write(path.join(format!("{i:064x}")), b"small")?;
+    }
+    let page = |s: &mut Session, n: usize, count: usize| {
+        s.run(json!({"op":"reclaim",
+        "blobs":true,"apply":true,"max_blobs":count,"after_blob":format!("{n:064x}")}))
+    };
+    for (a, count, hits) in [
+        (0, 3, 0),
+        (3, 4, 1),
+        (7, 4, 0),
+        (11, 2, 1),
+        (2, 5, 0),
+        (7, 9, 0),
+        (16, 7, 0),
+        (23, 3, 0),
+    ] {
+        let report = page(&mut s, a, count)?;
+        assert_eq!(report["io"]["directory_hits"], hits);
+        assert_eq!(report["io"]["wal_hits"], 0);
+        assert!(report["io"]["directory_bytes"].as_u64().unwrap() <= 512);
+        assert_eq!(report["blobs"]["examined"], count.min(25 - a));
+        if a + count < 25 {
+            assert_eq!(report["blobs"]["next_after"], format!("{:064x}", a + count));
+        } else {
+            assert!(report["blobs"]["next_after"].is_null());
+        }
+    }
+    assert_eq!(files(&path).len(), 25);
+    Ok(())
+}
+
+#[test]
+fn applying_the_last_preview_rechecks_candidates_and_releases_the_window() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("store");
+    let (_db, mut s) = setup(&path)?;
+    roots(&mut s)?;
+    s.sql("begin", V::Null)?;
+    for i in 1..=4 {
+        insert(&mut s, i, &format!("{i}{}", "a".repeat(33000)))?;
+    }
+    s.sql("rollback", V::Null)?;
+    let first = s.run(json!({"op":"reclaim","blobs":true,"max_blobs":1}))?;
+    let mut last = json!({"op":"reclaim","blobs":true,"after_blob":first["blobs"]["next_after"]});
+    let preview = s.run(last.clone())?;
+    assert_eq!(preview["io"]["directory_hits"], 1);
+    assert_eq!(preview["eligible_files"], 3);
+    last["apply"] = json!(true);
+    let applied = s.run(last.clone())?;
+    assert_eq!(applied["io"]["directory_hits"], 1);
+    assert_eq!(applied["io"]["wal_hits"], 2);
+    assert_eq!(applied["removed_bytes"], preview["eligible_bytes"]);
+    assert!(
+        applied["io"]["verified_bytes"].as_u64().unwrap()
+            >= applied["removed_bytes"].as_u64().unwrap()
+    );
+    assert_eq!(s.run(last)?["io"]["directory_scans"], 1);
+    assert_eq!(files(&path).len(), 1);
+    Ok(())
+}
+
+#[test]
+fn incomplete_wal_summary_falls_back_to_all_frames() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("store");
+    drop(setup(&path)?);
+    // Two empty segment sets leave only the fixed charge for one WAL.
+    let db = Database::open_with_pages(
+        &path,
+        pulsedb::PageOptions {
+            cache_bytes: 12 << 10,
+            ..Default::default()
+        },
+    )?;
+    let mut s = db.login("admin", PW)?;
+    roots(&mut s)?;
+    for i in 1..=4 {
+        insert(&mut s, i, &format!("{i}{}", "a".repeat(33000)))?;
+        s.sql("delete from d.t where id=@i", json!({"i":i}))?;
+    }
+    let first = s.run(json!({"op":"reclaim","blobs":true,"max_blobs":1}))?;
+    assert_eq!(first["io"]["wal_fallbacks"], 1);
+    assert_eq!(first["io"]["wal_summary_bytes"], 512);
+    let next = s.run(json!({"op":"reclaim","blobs":true,"apply":true,
+        "after_blob":first["blobs"]["next_after"]}))?;
+    assert_eq!(next["io"]["wal_hits"], 1);
+    assert_eq!(next["io"]["wal_frames"], 8);
+    assert_eq!(next["blobs"]["referenced"], 3);
+    assert_eq!(files(&path).len(), 4);
+    Ok(())
+}
+
+#[test]
+fn long_retirement_backlog_falls_back_to_streaming() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("store");
+    let (_db, mut s) = setup(&path)?;
+    roots(&mut s)?;
+    // Higher retired numbers are ignored but still count toward the bound.
+    for i in 100..165 {
+        fs::write(path.join(format!("gen-{i:020}.retired")), b"")?;
+    }
+    assert_eq!(s.reclaim(false)?["io"]["directory_scans"], 2);
+    fs::remove_file(path.join(format!("gen-{:020}.retired", 100)))?;
+    assert_eq!(s.reclaim(false)?["io"]["directory_scans"], 1);
+    Ok(())
+}
+
+#[test]
+fn adaptive_pacing_composes_with_admission_and_both_write_paths() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("store");
+    let (db, s) = setup(&path)?;
+    assert!(db.write_stats()?["maintenance"]["adaptive"].is_null());
+    assert!(db.clone().with_adaptive_maintenance(10).is_err());
+    drop((db, s));
+    for bad in [0, 1001] {
+        assert!(
+            Database::open(&path)?
+                .with_adaptive_maintenance(bad)
+                .is_err()
+        );
+    }
+    let db = Database::open(&path)?
+        .with_adaptive_maintenance(10)?
+        .with_maintenance_dir(tmp.path(), 0)?;
+    let mut s = db.login("admin", PW)?;
+    insert(&mut s, 1, "first")?;
+    s.checkpoint()?;
+    s.sql("begin", V::Null)?;
+    insert(&mut s, 2, "second")?;
+    s.sql("commit", V::Null)?;
+    s.checkpoint()?;
+    s.reclaim(true)?;
+    let m = &db.write_stats()?["maintenance"];
+    assert_eq!(m["shared"], true);
+    assert_eq!(m["attempts"], 3);
+    assert_eq!(m["adaptive"]["samples"], 2);
+    assert_eq!(m["adaptive"]["inflight"], 0);
+    assert_eq!(m["adaptive"]["target_ms"], 10);
+    assert_eq!(m["adaptive"]["pauses"], 0);
+    drop((db, s));
+    let db = Database::open(&path)?
+        .with_maintenance_dir(tmp.path(), 0)?
+        .with_adaptive_maintenance(1000)?;
+    let m = &db.write_stats()?["maintenance"];
+    assert_eq!(m["shared"], true);
+    assert_eq!(m["adaptive"]["target_ms"], 1000);
     Ok(())
 }
 
