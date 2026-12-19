@@ -38,6 +38,8 @@ try {
     return data;
   };
   const {token} = await post({user:"admin", password:pw});
+  const monitorPassword = randomBytes(24).toString("hex");
+  await post({op:"user",user:"observer",password:monitorPassword}, token);
   await post({op:"user",user:"audittest",password:randomBytes(24).toString("hex")}, token);
   await post({op:"grant",user:"audittest",scope:"retail.*",level:"rw"}, token);
   await post({op:"logout"}, token);
@@ -154,6 +156,15 @@ try {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     await policy.getByRole("button", {name:"Confirm change"}).click();
     await policy.getByText(/Saved · Set table access/).waitFor();
+    if (width === 1340) {
+      await policy.getByRole("combobox", {name:"Change",exact:true}).selectOption("set_monitor");
+      await policy.getByRole("combobox", {name:"Account",exact:true}).selectOption("observer");
+      await policy.locator('select[name="monitor"]').selectOption("yes");
+      await policy.getByRole("button",{name:"Review change"}).click();
+      await policy.getByText(/Grant store-wide monitoring access/).waitFor();
+      await policy.getByRole("button",{name:"Confirm change"}).click();
+      await policy.getByText(/Saved · Manage monitoring access/).waitFor();
+    }
     await page.getByRole("button",{name:"Activity",exact:true}).click();
     await page.getByLabel("Audit action").fill("apply_access");
     await page.getByRole("button",{name:"Filter activity"}).click();
@@ -209,6 +220,16 @@ try {
     assert.deepEqual(errors, []);
     await page.getByRole("button", { name: "Sign out" }).click();
     await page.getByLabel("Password").waitFor();
+    await page.getByLabel("Database user").fill("observer");
+    await page.getByLabel("Password").fill(monitorPassword);
+    await page.getByRole("button",{name:/Sign in/}).click();
+    await page.getByRole("button",{name:"Refresh",exact:true}).waitFor();
+    await page.getByRole("button",{name:"Monitor",exact:true}).click();
+    await page.getByText("Webhook queue",{exact:true}).waitFor();
+    await page.getByText("Retained history",{exact:true}).waitFor();
+    assert.equal(await page.getByRole("button",{name:"Checkpoint",exact:true}).count(),0);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth),false);
+    assert.deepEqual(errors,[]);
     await page.close();
     console.log("Browser smoke passed at " + width + "px");
   }

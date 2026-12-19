@@ -26,6 +26,7 @@ const actions: Record<string, string> = {
   set_tenant: "Assign a tenant",
   set_columns: "Restrict columns",
   set_auditor: "Manage audit access",
+  set_monitor: "Manage monitoring access",
   revoke_sessions: "End account sessions",
 };
 function columns(input: FormDataEntryValue | null) {
@@ -62,6 +63,7 @@ export function Security({ users, tables, api, work, busy, reload }: Props) {
     if (op === "protect_table") q.column = data.get("column");
     if (op === "set_tenant") q.tenant = data.get("tenant");
     if (op === "set_auditor") q.enabled = data.get("auditor") === "yes";
+    if (op === "set_monitor") q.enabled = data.get("monitor") === "yes";
     if (op === "set_columns") {
       q.read = columns(data.get("read"));
       q.write = columns(data.get("write"));
@@ -178,6 +180,15 @@ export function Security({ users, tables, api, work, busy, reload }: Props) {
                 />
               </label>
             )}
+            {op === "set_monitor" && (
+              <label>
+                Monitoring access
+                <select name="monitor">
+                  <option value="no">Revoke</option>
+                  <option value="yes">Grant</option>
+                </select>
+              </label>
+            )}
             {op === "set_auditor" && (
               <label>
                 Audit access
@@ -233,6 +244,9 @@ export function Security({ users, tables, api, work, busy, reload }: Props) {
               Audit readers can inspect redacted records across all tenants.
               Only unassigned human accounts qualify.
             </p>
+          )}
+          {op === "set_monitor" && (
+            <p>Monitor shows store-wide health totals. Only unassigned human accounts qualify. Changing access ends current sessions.</p>
           )}
           <button disabled={disabled}>Review change</button>
         </fieldset>
@@ -293,6 +307,9 @@ export function Security({ users, tables, api, work, busy, reload }: Props) {
               )}
               {op === "protect_table" && (
                 <p>Use {review.q.column} as the permanent tenant column.</p>
+              )}
+              {op === "set_monitor" && (
+                <p>{review.q.enabled ? "Grant" : "Revoke"} store-wide monitoring access and end active sessions.</p>
               )}
               {op === "set_auditor" && (
                 <p>

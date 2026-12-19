@@ -1,3 +1,5 @@
+#[path = "atomic.rs"]
+mod atomic;
 #[path = "automation.rs"]
 mod automation;
 pub use automation::AutomaticMaintenance;
@@ -332,6 +334,29 @@ impl Database {
     }
     pub fn page_stats(&self) -> Result<V> {
         self.snapshot().page_stats()
+    }
+    fn monitor_stats(&self) -> Result<V> {
+        let log = self.0.log_or_halt();
+        let state = self.snapshot();
+        let depth = self
+            .0
+            .pending
+            .lock()
+            .map_err(|_| Error::Unknown)?
+            .jobs
+            .len();
+        let auto = self.0.automatic.report(&log);
+        let export = self.0.archive.report(&state);
+        let history = state.history_stats();
+        let queue = state.outbox_report();
+        Ok(json!({
+          "halted":log.poisoned,"queue_depth":depth,
+          "writes":{"frames":log.writes.frames,"flushes":log.writes.flushes,"sync_ns":log.writes.sync_ns},
+          "automatic":{"wal_bytes":auto["wal_bytes"],"rotations":auto["rotations"],"retired":auto["retired"],"cleanup_pending":auto["cleanup_pending"],"rotation_errors":auto["rotation"]["errors"],"reclamation_errors":auto["reclamation"]["errors"]},
+          "audit_export":{"attached":export["attached"],"pending":export["pending"],"bytes":export["bytes"],"max_bytes":export["max_bytes"],"max_records":export["max_records"],"failures":export["worker"]["failures"]},
+          "deliveries":{"pending":queue["pending"],"records":queue["records"],"reserved_bytes":queue["reserved_bytes"],"oldest_ms":queue["oldest_ms"],"dead_letters":state.outbox.dead_letters,"max_pending":queue["limits"]["max_pending"],"max_bytes":queue["limits"]["max_bytes"]},
+          "history":{"events":history["events"],"audit":history["audit"],"receipts":history["receipts"]}
+        }))
     }
     pub fn write_stats(&self) -> Result<V> {
         let log = self.0.log_or_halt();
@@ -757,7 +782,9 @@ impl Database {
                 .ok_or_else(|| invalid("operation_id"))?;
             let k = format!("{}:{id}", w.actor);
             let mut canonical = w.q.clone();
-            if w.q["op"] != "execute" {
+            if w.q["op"] == "atomic" {
+                canonical = json!([w.db, canonical]);
+            } else if w.q["op"] != "execute" {
                 canonical["table"] = json!(tx.target(&w.q)?);
             }
             let hash = if base.policy.is_some() {
@@ -1230,6 +1257,9 @@ impl Session {
         if op == "grant" && q.get("expires").is_some() && self.tx.is_some() {
             fail!("timed grants require autocommit")
         }
+        if op == "atomic" && (self.agent || self.tx.is_some()) {
+            return Err(Error::Denied);
+        }
         if op == "write_pipeline" {
             return self.db.pipeline(self, q);
         }
@@ -1238,6 +1268,7 @@ impl Session {
                 op,
                 "insert"
                     | "insert_many"
+                    | "atomic"
                     | "decrement"
                     | "update"
                     | "patch"
@@ -1265,6 +1296,7 @@ impl Session {
                     | "set_tenant"
                     | "set_columns"
                     | "set_auditor"
+                    | "set_monitor"
                     | "set_expiry"
                     | "revoke_sessions"
                     | "call"
@@ -1352,6 +1384,9 @@ impl Session {
                         .map_err(|_| invalid("invalid reclaim options"))?,
                 )
             }
+            "monitor" if !self.agent && !u.ai && (u.admin || current.monitor(&self.actor)) => {
+                self.db.monitor_stats()
+            }
             "write_stats" if u.admin && !self.agent => self.db.write_stats(),
             "webhook_workspace"
             | "set_delivery_policy"
@@ -1434,6 +1469,9 @@ impl Txn {
         self.check_cancel()?;
         let op = text(q, "op")?;
         let admin = self.user().admin;
+        if q.get("by").is_some() && matches!(op, "update" | "decrement" | "delete") {
+            return self.indexed_mutation(q);
+        }
         if let Some(pk) = q["pk"].as_str() {
             let t = self.target(q)?;
             self.access(&t, READ)?.read(pk)?;
@@ -1461,9 +1499,8 @@ impl Txn {
             "grant" if q.get("expires").is_some() => self.policy_command(q),
             "preview_access" | "apply_access" => self.table_access(q),
             "issue_service_key" | "rotate_service_key" | "revoke_service_key" | "protect_table"
-            | "set_tenant" | "set_columns" | "set_auditor" | "set_expiry" | "security_policy" => {
-                self.policy_command(q)
-            }
+            | "set_tenant" | "set_columns" | "set_auditor" | "set_monitor" | "set_expiry"
+            | "security_policy" => self.policy_command(q),
             "procedures" | "describe_procedure" | "call" | "create_procedure"
             | "drop_procedure" | "grant_execute" | "revoke_execute" => self.procedure(q),
             "list" => Ok(json!(
@@ -1522,6 +1559,7 @@ impl Txn {
                 Ok(V::Array(rows))
             }
             "select" | "explain" => self.query(q),
+            "atomic" => self.atomic(q),
             "decrement" => self.decrement(q),
             "insert" | "update" => self.write(q),
             "insert_many" if !self.agent => {

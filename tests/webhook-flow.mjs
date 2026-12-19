@@ -241,6 +241,7 @@ try {
     await api(replay, "OUTBOX_FULL");
     const dead = await api({ op: "delivery_history", status: "dead_letter" });
     assert.equal(dead.records.length, 1);
+    assert.equal((await api({ op: "monitor" })).deliveries.dead_letters, 1);
     assert.equal(dead.records[0].id, preview.delivery);
     assert.equal(dead.records[0].code, 422);
     await setLimits(api, { max_bytes: quota });
@@ -253,6 +254,7 @@ try {
     const { queue, workers } = await metrics(api);
     assert.equal(queue.pending, 0);
     assert.equal(queue.records, 2);
+    assert.equal((await api({ op: "monitor" })).deliveries.dead_letters, 0);
     assert.equal(queue.limits.hosts.fixture.rps, 5);
     assert.equal(workers.requests, 0);
   });

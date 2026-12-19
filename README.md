@@ -28,6 +28,8 @@ Use [restricted stored procedures](docs/operations.md#restricted-stored-procedur
 
 ### Writing and scheduling work across stores
 
+Use [atomic batches](docs/operations.md#atomic-batches) to check prices, reserve inventory by composite key and record a purchase in one request. See [Forma benchmark results](benchmarks/atomic.md). The [Monitor tab](docs/security.md#restricted-monitoring) exposes store-wide counters to designated observers. Upgrade readers before granting this access.
+
 Use [independent writes in one request](docs/operations.md#independent-writes-in-one-request) to share a WAL sync across ready commands. Check each outcome. For an atomic insert, use `INSERT ... VALUES (...), (...)` or `insert_many`. SQL supports bound parameters and built-in aggregates.
 
 For [automatic pipeline sizing](docs/operations.md#automatic-pipeline-sizing), pass a `WritePipeline` and your ready commands to `write_ready` on an embedded session or TLS client. Check all outcomes and advance by the returned length. The [sustained-load report](benchmarks/auto.md) compares adaptive batches and fixed caps with concurrent reads and repeated checkpoints.

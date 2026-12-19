@@ -1,0 +1,201 @@
+//! Bounded, ordered mutations evaluated at one position in the writer queue.
+//! No callbacks, external effects, arbitrary SQL or nested session control.
+use super::*;
+
+fn fields(q: &V, allowed: &[&str]) -> Result<()> {
+    if q.as_object()
+        .is_none_or(|o| o.keys().any(|k| !allowed.contains(&k.as_str())))
+    {
+        fail!("unexpected batch field")
+    }
+    Ok(())
+}
+
+impl Txn {
+    pub(super) fn atomic(&mut self, q: &V) -> Result<V> {
+        if self.agent || self.pin.is_some() {
+            return Err(Error::Denied);
+        }
+        fields(q, &["op", "commands", "operation_id", "operation_seq"])?;
+        let commands = q["commands"]
+            .as_array()
+            .filter(|v| (1..=64).contains(&v.len()))
+            .ok_or_else(|| invalid("atomic requires 1..64 commands"))?;
+        if serde_json::to_writer(crate::commit::JsonBudget(4 << 20), q).is_err() {
+            fail!("atomic request too large")
+        }
+        if q.get("operation_seq").is_some() && q.get("operation_id").is_none() {
+            fail!("operation_seq requires operation_id")
+        }
+        let mut writes = 0usize;
+        for cmd in commands {
+            self.check_cancel()?;
+            let op = text(cmd, "op")?;
+            let allowed: &[&str] = match op {
+                "guard" => &["op", "table", "id", "by", "equals"],
+                "insert" => &["op", "table", "row"],
+                "insert_many" => &["op", "table", "rows"],
+                "update" => &["op", "table", "id", "by", "row"],
+                "decrement" => &["op", "table", "id", "by", "column", "amount"],
+                "delete" => &["op", "table", "id", "by", "budget"],
+                _ => fail!("unsupported atomic step"),
+            };
+            fields(cmd, allowed)?;
+            if op == "guard" {
+                self.guard_row(cmd)?;
+                continue;
+            }
+            writes += if op == "insert_many" {
+                cmd["rows"].as_array().map_or(0, Vec::len)
+            } else {
+                1
+            };
+            if writes > 1024 {
+                fail!("atomic batch exceeds 1024 input rows")
+            }
+            let result = self.execute(cmd)?;
+            if result["affected"] == 0 {
+                return Err(Error::GuardFailed);
+            }
+        }
+        if writes == 0 {
+            fail!("atomic batch needs a mutation")
+        }
+        Ok(json!({"applied":commands.len()}))
+    }
+
+    fn guard_row(&mut self, q: &V) -> Result<()> {
+        let t = self.target(q)?;
+        let access = self.access(&t, READ)?;
+        let tab = self.s.get(&t)?;
+        let mut equals = normalize(&q["equals"])?;
+        if equals.is_empty() || equals.len() > 32 {
+            fail!("guard requires 1..32 fields")
+        }
+        for (c, v) in &mut equals {
+            access.read(c)?;
+            if !v.is_null() {
+                tab.schema.validate_cell(c, v)?;
+            } else if !tab.schema.fields.contains_key(c) {
+                return Err(Error::ColumnNotFound);
+            }
+        }
+        let id = if q.get("by").is_some() {
+            self.resolve_index(q, READ)?.ok_or(Error::GuardFailed)?
+        } else {
+            access.read(&tab.schema.pk)?;
+            q["id"].clone()
+        };
+        let row = tab
+            .rows
+            .get(&key(&id)?)?
+            .filter(|r| access.visible(r))
+            .ok_or(Error::GuardFailed)?;
+        for (c, v) in equals {
+            if self.field(&row, &c)? != v {
+                return Err(Error::GuardFailed);
+            }
+        }
+        if self.base.policy.is_some() {
+            self.put(Change::Audit(json!({"action":"guard","table":t})))?;
+        }
+        Ok(())
+    }
+
+    // Secondary indexes are not necessarily unique. Check all visible
+    // candidates before allowing a single-row mutation. Never fall back to a scan.
+    fn resolve_index(&self, q: &V, mask: u8) -> Result<Option<V>> {
+        if q.get("id").is_some() || q.get("pk").is_some() {
+            fail!("choose id or by")
+        }
+        let t = self.target(q)?;
+        let a = self.access(&t, mask | READ)?;
+        let tab = self.s.get(&t)?;
+        a.read(&tab.schema.pk)?;
+        let bindings = normalize(&q["by"])?;
+        if bindings.is_empty() || bindings.len() > 32 {
+            fail!("invalid index binding")
+        }
+        for (c, v) in &bindings {
+            a.read(c)?;
+            if !crate::query::exact(tab.schema.fields.get(c), v) {
+                fail!("expected exact scalar index key")
+            }
+        }
+        let cols = tab
+            .idx
+            .keys()
+            .find(|cols| {
+                let mut keys = cols.split(',');
+                keys.clone().count() == bindings.len() && keys.all(|c| bindings.contains_key(c))
+            })
+            .ok_or(Error::IndexNotFound)?;
+        let value = if bindings.len() == 1 {
+            bindings[cols].clone()
+        } else {
+            V::Array(cols.split(',').map(|c| bindings[c].clone()).collect())
+        };
+        let mut found = None;
+        for (n, item) in tab.lookup(cols, &value)?.enumerate() {
+            self.check_cancel()?;
+            if n >= 1024 {
+                fail!("index candidate budget exceeded")
+            }
+            let row = tab
+                .rows
+                .get(&item?)?
+                .ok_or_else(|| invalid("missing index row"))?;
+            if !a.visible(&row) {
+                continue;
+            }
+            if found.is_some() {
+                return Err(Error::AmbiguousKey);
+            }
+            found = Some(
+                row.get(&tab.schema.pk)
+                    .cloned()
+                    .ok_or_else(|| invalid("missing primary key"))?,
+            );
+        }
+        Ok(found)
+    }
+
+    pub(super) fn indexed_mutation(&mut self, q: &V) -> Result<V> {
+        // An optimistic snapshot could miss a second matching row at commit.
+        if self.pin.is_some() || self.agent {
+            return Err(Error::Denied);
+        }
+        let op = text(q, "op")?;
+        let t = self.target(q)?;
+        let mask = if op == "delete" { DELETE } else { UPDATE };
+        let access = self.access(&t, READ | mask)?;
+        match op {
+            "delete" => access.full()?,
+            "decrement" => {
+                let col = name(text(q, "column")?)?;
+                access.read(&col)?;
+                access.write(&col)?;
+            }
+            "update" => {
+                for col in normalize(&q["row"])?.keys() {
+                    access.write(col)?;
+                }
+            }
+            _ => fail!("unsupported index mutation"),
+        }
+        let Some(id) = self.resolve_index(q, mask)? else {
+            if self.base.policy.is_some() {
+                self.put(Change::Audit(json!({"action":op,"table":t,"affected":0})))?;
+            }
+            return Ok(json!({"affected":0}));
+        };
+        let mut bound = q.clone();
+        bound
+            .as_object_mut()
+            .ok_or_else(|| invalid("command"))?
+            .remove("by");
+        bound["id"] = id;
+        let result = self.execute(&bound)?;
+        Ok(json!({"affected":result.get("affected").cloned().unwrap_or(json!(1))}))
+    }
+}

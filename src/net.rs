@@ -295,6 +295,8 @@ impl Client {
         self.uncertain = false;
         match r["error"].as_str() {
             None => Ok(r["ok"].clone()),
+            Some("GUARD_FAILED") => Err(Error::GuardFailed),
+            Some("AMBIGUOUS_KEY") => Err(Error::AmbiguousKey),
             Some("LOGIN_BUSY") => Err(Error::LoginBusy),
             Some("DUPLICATE_KEY") => Err(Error::DuplicateKey),
             Some("FOREIGN_KEY") => Err(Error::ForeignKey),

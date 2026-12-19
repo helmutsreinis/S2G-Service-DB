@@ -19,7 +19,7 @@ fn domain(ty: Option<&String>) -> Option<Domain> {
         _ => None,
     }
 }
-fn exact(ty: Option<&String>, value: &V) -> bool {
+pub(crate) fn exact(ty: Option<&String>, value: &V) -> bool {
     match domain(ty) {
         Some(Domain::Integer) => value.is_i64(),
         Some(Domain::Boolean) => value.is_boolean(),

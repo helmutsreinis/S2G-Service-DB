@@ -2,6 +2,14 @@
 
 Use these controls for a shared table whose records carry one tenant label each. The server obtains the label from the authenticated account. A query parameter, HTTP header, MCP tool argument or extra JSON property cannot select another tenant. A human server administrator is trusted across all tenants. Keep that credential separate from application processes.
 
+## Restricted monitoring
+
+Create a dedicated ordinary user without table grants. As a human administrator, open **Users**, choose **Manage monitoring access**, select the user and grant access. Alternatively submit `{"op":"set_monitor","user":"observer","enabled":true}` with an optional current policy revision. Set enabled to false to revoke. Either change invalidates existing sessions for that account. Reconnect and open **Monitor** or request `{"op":"monitor"}`.
+
+This grant exposes store-wide totals across tenants. Use it only for trusted operators. Tenant-bound accounts, agents and service keys are ineligible. Other grants remain effective. Monitoring alone grants no table access, administrative commands, audit entries, destinations, delivery payloads or credentials. Polls are audited under active policy and can add load to a saturated audit queue. Watch queue depth, halt state, rotation errors, export backlog and failures, delivery age, capacity and dead letters.
+
+Back up the store and upgrade all readers before granting access. The checkpoint version stays unchanged. Older policy readers reject the optional monitor field in saved policies, including WAL history. Revoking the grant alone does not remove older records.
+
 ## Before enabling policies
 
 Back up the store and upgrade all readers, including the recovery and backup tools. The first policy change is a new `Policy` record in the write-ahead log. Policy catalogs require at least PC09. New stores, stores with an audit budget and stores with tenant webhooks require at least PC10. Continuous audit export requires PC11. Older readers reject the corresponding WAL changes and checkpoints. Keep a copy made before enrollment for rollback. Reverting a binary cannot undo policy changes.

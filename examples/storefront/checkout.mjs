@@ -12,6 +12,14 @@ export const checkoutMigration = {
 };
 export async function provision(run, { user, password }) {
   await run(checkoutMigration);
+  await run({
+    op: "migrate",
+    version: 3,
+    name: "forma_stock_location",
+    statements: [
+      "CREATE INDEX stock_location ON market.stock(productid,warehouseid)",
+    ],
+  });
   await run({ op: "user", user, password });
   for (const [table, level, read, write] of [
     ["market.products", "select", ["id", "price"], []],
@@ -79,6 +87,66 @@ async function settle(pool, { hub, lines, cart }, ids) {
     if (!order) return null;
     if (order.cart !== cart) return new Declined("KEY_MISMATCH");
     return { id: order.id, hub, cents: order.cents, replay: true };
+  }
+  if (ids.length === 1 && pool.atomic) {
+    const id = ids[0];
+    const cents = lines.reduce((total, l) => total + l.qty * l.cents, 0);
+    requireValid(Number.isSafeInteger(cents));
+    const commands = [
+      { op: "insert", table: "market.pickups", row: { id, hub, cart, cents } },
+      ...lines.map((l) => ({
+        op: "guard",
+        table: "market.products",
+        id: l.id,
+        equals: { price: l.cents / 100 },
+      })),
+      ...lines.map((l) => ({
+        op: "decrement",
+        table: "market.stock",
+        by: { productid: l.id, warehouseid: hub },
+        column: "available",
+        amount: l.qty,
+      })),
+      {
+        op: "insert_many",
+        table: "market.pickup_lines",
+        rows: lines.map((l) => ({
+          id: id + ":" + l.id,
+          orderid: id,
+          productid: l.id,
+          quantity: l.qty,
+          unit_cents: l.cents,
+        })),
+      },
+      { op: "insert", table: "market.demo_charges", row: { id, cents } },
+    ];
+    try {
+      await pool.atomic(commands);
+      return [{ id, hub, cents, replay: false }];
+    } catch (error) {
+      if (error.code === "DUPLICATE_KEY" || error.code === "UNKNOWN") {
+        const order = await pool.run({
+          op: "get",
+          table: "market.pickups",
+          id,
+        });
+        if (order) return [existing(order)];
+      }
+      if (error.code === "GUARD_FAILED") {
+        // A fresh quote explains the decline. Never write based on this read.
+        const prices = await pool.getMany(
+          "market.products",
+          lines.map((l) => l.id),
+          ["price"],
+        );
+        const changed = prices.some(
+          (p, i) =>
+            p?.price == null || Math.round(p.price * 100) !== lines[i].cents,
+        );
+        return [new Declined(changed ? "PRICE_CHANGED" : "OUT_OF_STOCK")];
+      }
+      throw error;
+    }
   }
   async function place(tx) {
     const prior = await tx.getMany("market.pickups", ids);

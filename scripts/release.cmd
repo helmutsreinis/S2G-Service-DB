@@ -20,6 +20,7 @@ if not exist target\package\examples\storefront mkdir target\package\examples\st
 if not exist target\package\drivers\node mkdir target\package\drivers\node
 for %%f in (index.mjs index.d.mts README.md) do copy /y drivers\node\%%f target\package\drivers\node\ >nul || exit /b 1
 for %%f in (node-driver.mjs checkout.mjs) do copy /y tests\%%f target\package\tests\ >nul || exit /b 1
+copy /y benchmarks\atomic.mjs target\package\benchmarks\ >nul || exit /b 1
 copy /y benchmarks\stock.mjs target\package\benchmarks\ >nul || exit /b 1
 copy /y benchmarks\checkout.mjs target\package\benchmarks\ >nul || exit /b 1
 for %%f in (README.md app.js checkout.mjs demo.mjs index.html server.mjs studio.mjs style.css) do copy /y examples\storefront\%%f target\package\examples\storefront\ >nul || exit /b 1

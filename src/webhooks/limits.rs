@@ -74,6 +74,7 @@ impl DeliveryPolicy {
 }
 #[derive(Clone, Default)]
 pub(crate) struct Usage {
+    pub(crate) dead_letters: usize,
     bytes: u64,
     ages: OrdMap<u64, usize>,
 }
@@ -119,6 +120,9 @@ impl Usage {
                 .bytes
                 .checked_sub(charge(id, old)?)
                 .ok_or(Error::Unknown)?;
+            if old["status"] == "dead_letter" {
+                self.dead_letters = self.dead_letters.checked_sub(1).ok_or(Error::Unknown)?;
+            }
             if old["status"] == "pending" {
                 let t = queued_at(old);
                 let n = self.ages.get_mut(&t).ok_or(Error::Unknown)?;
@@ -129,12 +133,18 @@ impl Usage {
             }
         }
         self.bytes += charge(id, d)?;
+        if d["status"] == "dead_letter" {
+            self.dead_letters += 1;
+        }
         if d["status"] == "pending" {
             *self.ages.entry(queued_at(d)).or_default() += 1;
         }
         Ok(())
     }
-    pub fn expire(&mut self, id: &str, serialized: u64) -> Result<()> {
+    pub fn expire(&mut self, id: &str, serialized: u64, status: &str) -> Result<()> {
+        if status == "dead_letter" {
+            self.dead_letters = self.dead_letters.checked_sub(1).ok_or(Error::Unknown)?;
+        }
         self.bytes = self
             .bytes
             .checked_sub(serialized + id.len() as u64 + 4)

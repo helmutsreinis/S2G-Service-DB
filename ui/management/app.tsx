@@ -11,6 +11,7 @@ const pages = [
   "Webhooks",
   "Deliveries",
   "Activity",
+  "Monitor",
   "Writes",
   "MCP",
 ];
@@ -21,9 +22,33 @@ const ops: Record<string, string> = {
   Webhooks: "webhook_workspace",
   Deliveries: "delivery_history",
   Activity: "audit",
+  Monitor: "monitor",
   Writes: "write_stats",
   MCP: "list",
 };
+function Monitor({ report }: { report: Data }) {
+  const { deliveries: d, automatic: a, audit_export: e, writes: w, history: h } = report;
+  const groups: [string, Record<string, number | string | null>][] = [
+    ["Writer", { State: report.halted ? "Halted" : "Running", "Queued requests": report.queue_depth, "WAL frames": w.frames, "Disk flushes": w.flushes }],
+    ["Webhook queue", { Pending: d.pending, Capacity: d.max_pending, "Dead letters": d.dead_letters, "Oldest pending (s)": d.oldest_ms == null ? null : Math.floor(d.oldest_ms / 1000), "Reserved bytes": d.reserved_bytes }],
+    ["Audit export", { Archive: e.attached == null ? "Disabled" : e.attached ? "Connected" : "Detached", "Pending records": e.pending, "Record limit": e.max_records, "Queued bytes": e.bytes, "Byte limit": e.max_bytes, Failures: e.failures }],
+    ["Maintenance", { Rotations: a.rotations, "Retired generations": a.retired, "WAL bytes": a.wal_bytes, "Rotation errors": a.rotation_errors, "Cleanup errors": a.reclamation_errors }],
+    ["Retained history", { Events: h.events, "Audit records": h.audit, Receipts: h.receipts }],
+  ];
+  return (
+    <div className="writes">
+      <p>Read-only totals across all tenants. Select Refresh for a new snapshot.</p>
+      {groups.map(([title, values]) => (
+        <React.Fragment key={title}>
+          <h3>{title}</h3>
+          <dl>{Object.entries(values).map(([label, value]) => (
+            <div key={label}><dt>{label}</dt><dd>{value?.toLocaleString() ?? "—"}</dd></div>
+          ))}</dl>
+        </React.Fragment>
+      ))}
+    </div>
+  );
+}
 function count(n: number, unit: string) {
   return `${n.toLocaleString()} ${unit}${n === 1 ? "" : "s"}`;
 }
@@ -524,7 +549,7 @@ function App() {
     }
     work(async () => {
       set(await api({ op: ops[next], details: next === "Procedures" || undefined }));
-      await refresh();
+      if (next !== "Monitor") await refresh();
     });
   }
   function browse(t: string) {
@@ -801,6 +826,7 @@ function App() {
                 })}
               </>
             )}
+            {page === "Monitor" && result && <Monitor report={result} />}
             {page === "Writes" && result && (
               <WriteReport report={result} busy={busy}
                 checkpoint={() => action({ op: "checkpoint" })}
@@ -818,7 +844,7 @@ function App() {
                 })}
               />
             )}
-            {page !== "Writes" && page !== "Procedures" && page !== "Webhooks" && page !== "Deliveries" &&
+            {page !== "Monitor" && page !== "Writes" && page !== "Procedures" && page !== "Webhooks" && page !== "Deliveries" &&
               result !== null &&
               (page === "Approvals" ? (
                 entries.length === 0 ? (

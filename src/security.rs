@@ -22,6 +22,8 @@ struct Restrictions {
     tenant: Option<String>,
     columns: Map<String, Columns>,
     auditor: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    monitor: bool,
     expires: Option<u64>,
     service: Option<Service>,
     #[serde(default)]
@@ -152,11 +154,16 @@ impl Catalog {
                 .ok_or(Error::Denied)?;
             if let Some(key) = &a.service {
                 s.get(&key.table)?;
-                if a.auditor || user.ai || a.expires.is_none() || !(1..=15).contains(&key.verbs) {
+                if a.auditor
+                    || a.monitor
+                    || user.ai
+                    || a.expires.is_none()
+                    || !(1..=15).contains(&key.verbs)
+                {
                     return Err(Error::Denied);
                 }
             }
-            if a.auditor && (a.tenant.is_some() || user.ai) {
+            if (a.auditor || a.monitor) && (a.tenant.is_some() || user.ai) {
                 return Err(Error::Denied);
             }
             if let Some(t) = &a.tenant {
@@ -220,6 +227,9 @@ impl State {
     }
     pub fn is_service(&self, who: &str) -> bool {
         self.restrictions(who).is_some_and(|r| r.service.is_some())
+    }
+    pub fn monitor(&self, who: &str) -> bool {
+        self.restrictions(who).is_some_and(|a| a.monitor)
     }
     pub fn auditor(&self, who: &str) -> bool {
         self.restrictions(who).is_some_and(|a| a.auditor)
@@ -447,7 +457,7 @@ impl Txn {
             "protect_table" => &["table", "column"],
             "set_tenant" => &["user", "tenant"],
             "set_columns" => &["user", "table", "read", "write"],
-            "set_auditor" => &["user", "enabled"],
+            "set_auditor" | "set_monitor" => &["user", "enabled"],
             "set_expiry" => &["user", "expires"],
             _ => return Err(Error::Denied),
         };
@@ -504,6 +514,12 @@ impl Txn {
                     a.tenant = Some(label.into());
                     event["target_tenant"] = json!(label);
                 }
+                "set_monitor" => {
+                    a.monitor = q["enabled"]
+                        .as_bool()
+                        .ok_or_else(|| invalid("expected enabled boolean"))?;
+                    event["enabled"] = json!(a.monitor);
+                }
                 "set_auditor" => {
                     a.auditor = q["enabled"]
                         .as_bool()
@@ -531,7 +547,7 @@ impl Txn {
             }
             // Reassignment must never turn an old token into a new tenant's
             // login. Expiration changes also retire existing credentials.
-            if matches!(action, "set_tenant" | "set_expiry") {
+            if matches!(action, "set_tenant" | "set_expiry" | "set_monitor") {
                 let mut user = self.s.users.get(&who).cloned().ok_or(Error::Denied)?;
                 user.generation = user
                     .generation

@@ -14,7 +14,7 @@ cp drivers/node/index.mjs drivers/node/index.d.mts drivers/node/README.md target
 cp examples/storefront/*.mjs examples/storefront/app.js examples/storefront/index.html examples/storefront/style.css examples/storefront/README.md target/package/examples/storefront/
 cp examples/website.mjs examples/market.mjs target/package/examples/
 cp tests/checkout.mjs tests/node-driver.mjs tests/rotation.mjs tests/storefront.mjs tests/website.mjs tests/market.mjs tests/webhook-recovery.mjs tests/webhook-server.mjs tests/webhook-flow.mjs tests/publication-compat.mjs tests/policy-compat.mjs tests/audit-compat.mjs tests/webhook-tenants.mjs target/package/tests/
-cp benchmarks/stock.mjs benchmarks/checkout.mjs benchmarks/rotation.mjs benchmarks/workers.mjs benchmarks/traffic.mjs benchmarks/publication.mjs benchmarks/transactions.mjs benchmarks/security.mjs benchmarks/audit.mjs benchmarks/tenant-hooks.mjs target/package/benchmarks/
+cp benchmarks/atomic.mjs benchmarks/stock.mjs benchmarks/checkout.mjs benchmarks/rotation.mjs benchmarks/workers.mjs benchmarks/traffic.mjs benchmarks/publication.mjs benchmarks/transactions.mjs benchmarks/security.mjs benchmarks/audit.mjs benchmarks/tenant-hooks.mjs target/package/benchmarks/
 cp docs/*.md target/package/docs/
 cp benchmarks/*.md benchmarks/compaction.json benchmarks/*.jsonl benchmarks/*.txt target/package/benchmarks/
 cp target/release/pulsedb target/release/pulsedb-cli target/release/pulsedb-bench README.md IMPLEMENTATION_STATUS.md target/package/

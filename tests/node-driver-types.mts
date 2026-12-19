@@ -9,6 +9,19 @@ export async function read(options: PoolOptions) {
   const db = createPool(options);
   try {
     await db.ready();
+    const status = await db.monitor();
+    const batch = await db.atomic([
+      { op: "guard", table: "market.products", id: 2, equals: { price: 79.5 } },
+      {
+        op: "decrement",
+        table: "market.stock",
+        by: { warehouseid: 1, productid: 2 },
+        column: "available",
+        amount: 1,
+      },
+    ]);
+    // @ts-expect-error Session control cannot appear inside a batch.
+    await db.atomic([{ op: "commit", table: "market.stock" }]);
     const available: number | undefined = await db.transaction(async (tx) => {
       const rows = await tx.getMany<{ available: number }>(
         "market.stock",
@@ -30,7 +43,14 @@ export async function read(options: PoolOptions) {
       "select id from market.stock where id=@id",
       { id: 4 },
     );
-    return { available, orders, results, wait: db.stats().maxWaitMs };
+    return {
+      status,
+      batch,
+      available,
+      orders,
+      results,
+      wait: db.stats().maxWaitMs,
+    };
   } catch (error) {
     if (error instanceof PulseError && error.code === "DENIED") return null;
     throw error;

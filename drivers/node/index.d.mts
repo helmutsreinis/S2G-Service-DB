@@ -50,7 +50,32 @@ export interface Session {
   ): Promise<(Row | null)[]>;
 }
 
+type Target =
+  | { id: string | number | bigint; by?: never }
+  | { by: Record<string, string | number | bigint | boolean>; id?: never };
+export type AtomicStep = { table: string } & (
+  | ({ op: "guard"; equals: Record<string, unknown> } & Target)
+  | { op: "insert"; row: Record<string, unknown> }
+  | { op: "insert_many"; rows: readonly Record<string, unknown>[] }
+  | ({ op: "update"; row: Record<string, unknown> } & Target)
+  | ({ op: "decrement"; column: string; amount: number | bigint } & Target)
+  | ({ op: "delete"; budget?: number } & Target)
+);
+export interface MonitorStats {
+  halted: boolean;
+  queue_depth: number;
+  writes: Record<string, number | bigint>;
+  automatic: Record<string, number | bigint | boolean>;
+  audit_export: Record<string, number | bigint | boolean | null>;
+  deliveries: Record<string, number | bigint | null>;
+  history: Record<string, number | bigint>;
+}
 export interface Pool extends Session {
+  atomic(
+    commands: readonly AtomicStep[],
+    operationId?: string,
+  ): Promise<{ applied: number }>;
+  monitor(): Promise<MonitorStats>;
   ready(): Promise<void>;
   stats(): PoolStats;
   transaction<T>(callback: (session: Session) => T): Promise<Awaited<T>>;

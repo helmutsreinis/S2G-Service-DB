@@ -143,7 +143,7 @@ await withDemo(
     assert.equal(data.products.length, 18);
     assert.ok(data.products.every((p) => p.pickupDays === 2));
     assert.equal((await control(pickupMigration)).applied, false);
-    assert.equal((await control({ op: "migrations" })).length, 2);
+    assert.equal((await control({ op: "migrations" })).length, 3);
     await assert.rejects(query(pickupMigration), { code: "DENIED" });
     await assert.rejects(control({ ...pickupMigration, name: "changed" }), {
       code: "MIGRATION_MISMATCH",

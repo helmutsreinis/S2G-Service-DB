@@ -49,6 +49,25 @@ await withDemo(
     };
     try {
       await p.ready();
+      await assert.rejects(p.monitor(), { code: "DENIED" });
+      await assert.rejects(
+        p.atomic([
+          {
+            op: "decrement",
+            table: "market.stock",
+            by: { productid: 2, warehouseid: 1 },
+            column: "available",
+            amount: 1,
+          },
+          {
+            op: "guard",
+            table: "market.products",
+            id: 2,
+            equals: { price: 1 },
+          },
+        ]),
+        { code: "GUARD_FAILED" },
+      );
       assert.equal(p.stats().connections, 1);
       assert.deepEqual(
         await p.getMany("market.stock", [4, 9999, 4], ["available"]),
@@ -141,6 +160,7 @@ await withDemo(
       hub: 1,
       items: [{ id: 2, qty: 1, cents: 7950 }],
     };
+    const single = { ...order, id: randomUUID() };
     const second = { ...order, id: randomUUID() };
     // Bound the admission queue even if all callers resend the same UUID.
     const capped = createCheckout(pool);
@@ -181,6 +201,12 @@ await withDemo(
       assert.equal(pool.stats().unknown, 1);
       assert.equal(pool.stats().connections, 2);
       assert.equal((await pool.run(stock)).available, 18);
+      drop = true;
+      const recovered = await checkout(pool, single);
+      assert.equal(recovered.id, single.id);
+      assert.equal(recovered.replay, true);
+      assert.equal(pool.stats().unknown, 2);
+      assert.equal((await pool.run(stock)).available, 17);
       // Kill the database with another checkout staged before COMMIT.
       await assert.rejects(
         checkout(
@@ -204,7 +230,7 @@ await withDemo(
     assert.ok(restarted);
     const next = createPool(restarted);
     try {
-      assert.equal((await next.run(stock)).available, 18);
+      assert.equal((await next.run(stock)).available, 17);
       assert.equal((await checkout(next, order)).replay, true);
       assert.equal(
         await next.run({
@@ -215,7 +241,7 @@ await withDemo(
         null,
       );
       assert.equal((await checkout(next, interrupted)).replay, false);
-      assert.equal((await next.run(stock)).available, 17);
+      assert.equal((await next.run(stock)).available, 16);
       const verify = createPool({
         ...restarted,
         user: admin.user,
@@ -286,7 +312,7 @@ await withDemo(
           );
           assert.deepEqual(
             rows.map((r) => r.orderid ?? r.id).sort(),
-            [order.id, second.id, interrupted.id].sort(),
+            [order.id, second.id, single.id, interrupted.id].sort(),
           );
         }
       } finally {

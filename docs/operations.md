@@ -29,9 +29,9 @@ UPDATE market.stock SET available = available - @qty
 WHERE id = @key AND available >= @qty
 ```
 
-This form supports one non-key INT or BIGINT column, one primary-key equality and a positive integer amount equal to the threshold. Both read and update rights are required. The JSON command is `{"op":"decrement","table":"market.stock","id":4,"column":"available","amount":1}`. Autocommit evaluates under the writer and returns `{"affected":1}` on success or `{"affected":0}` for missing, hidden, null or insufficient stock. It accepts a native operation_id for replay subject to normal receipt retention.
+This form supports one non-key INT or BIGINT column, a primary key or complete composite index equality and a positive integer amount equal to the threshold. Both read and update rights are required. The JSON command is `{"op":"decrement","table":"market.stock","id":4,"column":"available","amount":1}`. Autocommit evaluates under the writer and returns `{"affected":1}` on success or `{"affected":0}` for missing, hidden, null or insufficient stock. It accepts a native operation_id for replay subject to normal receipt retention.
 
-See the [stock benchmark](../benchmarks/stock.md) for a direct comparison. Keep stock, lines, order and payment intent in one explicit transaction for checkout. Abort the transaction on zero affected rows. A concurrent change can still return CONFLICT at commit. Reconcile UNKNOWN through the order key. General expressions, arbitrary predicates and multi-statement guarded batches remain unsupported.
+See the [stock benchmark](../benchmarks/stock.md) for a direct comparison. Keep stock, lines, order and payment intent in one explicit transaction for checkout. Abort the transaction on zero affected rows. A concurrent change can still return CONFLICT at commit. Reconcile UNKNOWN through the order key. For a fixed set of writes, use an [atomic batch](#atomic-batches). General expressions and arbitrary predicates remain unsupported.
 
 Row inserts now distinguish DUPLICATE_KEY (primary or unique), FOREIGN_KEY (missing parent) and NOT_NULL (missing or null required field). Missing primary keys and malformed requests remain INVALID. Restrictions that hide key conflicts still return DENIED.
 
@@ -126,7 +126,7 @@ Use qualified database.table names or select a database with USE. Identifiers ar
 | Columns | INT, BIGINT, BOOL, BOOLEAN, DECIMAL up to 28 declared digits, DOUBLE, VARCHAR, TEXT, JSON, base64 BINARY and BLOB. DATE, DATETIME, TIMESTAMP and UUID are strings without semantic validation. |
 | Constraints | Single integer or string primary key, NOT NULL, single-field UNIQUE, single-field foreign key with ON DELETE CASCADE, RESTRICT or SET NULL. |
 | Reads | SELECT, dotted JSON fields, AS aliases, one inner or left equality join, WHERE comparisons joined by AND, IS NULL, IS NOT NULL, GROUP BY, COUNT, SUM, AVG, MIN, MAX, ORDER BY projected fields, LIMIT and EXPLAIN SELECT. Qualify both sides of a join and project explicit fields. |
-| Writes | Single-row and multirow INSERT, UPDATE and DELETE using primary-key equality, EXPLAIN DELETE, BEGIN, COMMIT and ROLLBACK. |
+| Writes | Single-row and multirow INSERT, UPDATE and DELETE using primary-key or complete composite index equality, EXPLAIN DELETE, BEGIN, COMMIT and ROLLBACK. |
 | Access | CREATE USER, ALTER USER, CREATE ROLE, GRANT, REVOKE, DENY, REVOKE DENY, SHOW USERS, SHOW GRANTS and SHOW EFFECTIVE PERMISSIONS. |
 | Delivery | CREATE WEBHOOK for the local destination, SHOW WEBHOOKS and structured pause and resume. |
 
@@ -220,6 +220,38 @@ A grant is specific to one ordinary account. It does not confer any table privil
 
 Procedure definitions store validated operations and parameter references. The audit entry records actor, name, action, sequence and time, plus the grantee for a grant change. Argument values can appear in the data, WAL and delivery payloads. Do not pass credentials as procedure arguments. See [procedure tests](../tests/procedures.rs) and [upgrade notes](../README.md#checkpoints-and-memory).
 
+### Atomic batches
+
+Submit a single command outside BEGIN. The writer evaluates steps in order, including earlier changes in this batch. A successful response here is `{"applied":3}`. The count includes guards.
+
+```json
+{
+  "op": "atomic",
+  "operation_id": "reserve-7001",
+  "commands": [
+    {"op":"guard","table":"market.products","id":2,"equals":{"price":19.95}},
+    {"op":"decrement","table":"market.stock","by":{"warehouseid":1,"productid":2},"column":"available","amount":1},
+    {"op":"insert","table":"market.orders","row":{"id":7001,"productid":2}}
+  ]
+}
+```
+
+A guard requires a visible row and equality on all 1–32 readable fields. A failed guard or a mutation reporting zero affected rows returns `GUARD_FAILED`. Any failure rolls back the batch and its outgoing events. Refusals can still be audited. A successful batch commits once, including any optional receipt. Use [receipt retention](#history-limits-and-safe-retries) and durable business IDs for lost responses. A timeout after submission can mean an unknown outcome.
+
+Send 1–64 steps with at least one mutation, up to 1,024 input rows and 4 MiB total, subject to transport and normal transaction limits. Supported mutations are `insert`, `insert_many`, `update`, `decrement` and `delete`. Normal row, column, cascade and webhook checks apply. No agents, nested transactions, SQL strings, per-step operation IDs or generated-ID substitution.
+
+### Indexed mutations
+
+Use either `id` or `by` for guards, updates, decrements and deletes. Supply every indexed field in any order. Indexed mutations run in autocommit or an atomic batch. Explicit snapshot transactions cannot safely exclude a new matching row and reject this form.
+
+```sql
+CREATE INDEX stock_location ON market.stock(productid,warehouseid)
+UPDATE market.stock SET available=available-@q WHERE warehouseid=@hub AND productid=@product AND available>=@q
+DELETE FROM market.stock WHERE productid=@product AND warehouseid=@hub
+```
+
+Run these separately. SQL uses a primary key for a single equality. JSON also supports a single secondary key. Indexed lookups require read access to the primary key and key columns. Bind exact integer, boolean or text keys up to 32 KiB per string. Nulls, floating point and partial keys are unsupported. Missing indexes return `INDEX_NOT_FOUND`. More than one visible match returns `AMBIGUOUS_KEY`. Probes stop with an error above 1,024 candidates. There is no scan fallback. A standalone indexed mutation returns an affected count of zero or one for the target row.
+
 ### Independent writes in one request
 
 For applications with several independent commands ready, pass `write_pipeline` to `Session::run`, the native client or the CLI. This example updates the preceding rows.
@@ -228,7 +260,7 @@ For applications with several independent commands ready, pass `write_pipeline` 
 {"op":"write_pipeline","commands":[{"op":"update","table":"sample.parts","id":1,"row":{"label":"green"},"operation_id":"change-1"},{"op":"update","table":"sample.parts","id":2,"row":{"label":"orange"},"operation_id":"change-2"}]}
 ```
 
-Check **each reply** in order. A result such as `[{"ok":{"id":1}},{"error":"DENIED"}]` means only the first succeeded. The CLI exit status covers delivery of the response. It can be zero when an item failed. Pipeline members are independent autocommits. A later valid member can commit after an earlier rejection. Use an explicit transaction for atomicity across commands.
+Check **each reply** in order. A result such as `[{"ok":{"id":1}},{"error":"DENIED"}]` means only the first succeeded. The CLI exit status covers delivery of the response. It can be zero when an item failed. Pipeline members are independent autocommits. A later valid member can commit after an earlier rejection. Use an atomic batch or an explicit transaction for atomicity across commands.
 
 Only structured `insert`, `update` and `patch` members are accepted, from 1 to 32 at a time. The command array has a 4 MiB JSON budget and the complete native request must fit its 4 MiB frame. The outer object accepts only `op` and `commands`. Nested pipelines, session changes, SQL, maintenance and deletes are excluded. Explicit transactions, read-only handles and agent sessions cannot submit pipelines. Invalid envelopes or insufficient queue capacity reject the entire submission before admission.
 

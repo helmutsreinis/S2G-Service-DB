@@ -6,20 +6,20 @@ Baseline [62df25d](https://github.com/helmutsreinis/S2G-Service-DB/commit/62df25
 |---|---|---|---|
 | 1 | P0 | A new certificate and possibly new ports invalidate a pool after restart. The wrapper repinned from disk. | Opt-in stable external DER identity and atomic public certificate replacement. Pin ports explicitly. HTTP sessions still require login. |
 | 2 | P0 | Five of twelve simultaneous valid logins returned DENIED. Pool warmup and reconnect storms hit a shared four-login gate. | Bounded admission queue and LOGIN_BUSY for capacity exhaustion. Keep verification and failed-login limits. |
-| 3 | P1 | No guarded arithmetic update or affected count. 240 orders over eight SKUs at concurrency 24 produced 212–239 retries and 0.8–2.6 s p95. | [Guarded decrement](operations.md#guarded-stock-updates) added. A single atomic command for whole orders remains open. |
-| 4 | P1 | UPDATE and DELETE require primary keys. Resolving product and location costs another read. | Open. Start with fully constrained unique indexes. Require explicit bounds for broader changes. |
+| 3 | P1 | No guarded arithmetic update or affected count. 240 orders over eight SKUs at concurrency 24 produced 212–239 retries and 0.8–2.6 s p95. | [Guarded decrement](operations.md#guarded-stock-updates) added. [Atomic batches](operations.md#atomic-batches) now cover the whole order. |
+| 4 | P1 | UPDATE and DELETE require primary keys. Resolving product and location costs another read. | [Complete index keys](operations.md#indexed-mutations) target at most one visible match. Ambiguous changes fail. |
 | 5 | P0 | The Node driver read 9007199254740993 as 9007199254740992. | Parse unsafe integer tokens exactly and reject unsafe Number inputs. Use bigint for exact writes. |
-| 6 | P1 | Nine sequential native requests for one item, eleven for two. Warm single checkout p50 21.7 ms and p95 23.7 ms. | Open. Design an ordered atomic command with guards and secondary-index probes. Keep business keys for reconciliation. |
+| 6 | P1 | Nine sequential native requests for one item, eleven for two. Warm single checkout p50 21.7 ms and p95 23.7 ms. | Forma uses one request on successful individual orders and retains business IDs for reconciliation. |
 | 7 | P3 | Missing LIKE, IN, OR, a second join, OFFSET and ordering on unprojected columns. Price ranges scan. | Open. Prioritize indexed lists, text search, keyset paging and joins. GROUP BY with COUNT and SUM worked. |
 | 8 | P4 | The webhook idempotency header identifies delivery or batch. Payments need the business UUID. | Open. Keep delivery identity and deduplicate on the order ID in the payload. Evaluate a separate approved business key. |
-| 9 | P2 | Monitoring write_stats, delivery history and webhook workspace requires elevated access. The site holds an admin token. | Open. Design scoped read-only telemetry with tenant filtering and no payloads or secrets. |
+| 9 | P2 | Monitoring write_stats, delivery history and webhook workspace requires elevated access. The site holds an admin token. | [Observer access](security.md#restricted-monitoring) provides store-wide aggregates only. Tenant filtering remains open. |
 | 10 | P2 | Policy activation makes sensitive reads durable audit events. About 3,600 exported records in the 240-order run included background reads. | Open. Compare an equivalent baseline before attributing latency to audit. Keep denial and sensitive access records mandatory. |
 | 11 | P0 | Duplicate inserts shared INVALID with malformed requests. | Add DUPLICATE_KEY, FOREIGN_KEY and NOT_NULL for row writes. Keep tenant-sensitive denials opaque. |
 | 12 | P4 | Key-only change polling needs a second read and acknowledgement. | Open. Evaluate bounded long polling and authorized projections with explicit historical semantics. Durable cursors worked. |
 | 13 | P4 | An existing hook needs replace true as well as a current revision. | Document the flag and clarify the error. |
 | 14 | Tuning | Five failures open the shared fixture circuit for 30 seconds. | Tune per destination. Test-only short cooldowns are unsuitable as general defaults. |
 | 15 | P4 | MCP refusals carried an error in text without the tool error flag. | Mark failed tool results with isError while preserving the JSON body. |
-| 16 | P2 | Four sessions hold a queue behind long transactions. The independent 100-buyer burst saw 700–800 ms p95. | Open. Reduce hold time before raising concurrency. Forma’s identical-cart batching does not generalize to mixed carts. |
+| 16 | P2 | Four sessions hold a queue behind long transactions. The independent 100-buyer burst saw 700–800 ms p95. | [Mixed-cart checkout](../benchmarks/atomic.md) tested at concurrency 24. Repeat the independent 100-buyer workload. |
 
 ## Local follow-up checks
 

@@ -25,6 +25,9 @@ fn action(op: &str) -> &str {
         | "set_tenant"
         | "set_columns"
         | "set_auditor"
+        | "set_monitor"
+        | "monitor"
+        | "atomic"
         | "set_expiry"
         | "security_policy"
         | "login"
@@ -201,6 +204,7 @@ impl Session {
                 op.as_str(),
                 "get"
                     | "get_many"
+                    | "monitor"
                     | "select"
                     | "explain"
                     | "changes"
@@ -272,6 +276,8 @@ impl Session {
                 Error::Invalid(_)
                 | Error::Json(_)
                 | Error::Conflict
+                | Error::GuardFailed
+                | Error::AmbiguousKey
                 | Error::DuplicateKey
                 | Error::ForeignKey
                 | Error::NotNull

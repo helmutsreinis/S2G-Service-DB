@@ -129,7 +129,7 @@ impl Completed {
                 fail!("invalid terminal delivery")
             }
             queue.remove(&id);
-            usage.expire(&id, n)?;
+            usage.expire(&id, n, status)?;
             self.bytes = self
                 .bytes
                 .checked_sub(n)

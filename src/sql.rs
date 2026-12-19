@@ -119,6 +119,26 @@ impl Parser<'_> {
         self.need("=")?;
         Ok((k, self.val()?))
     }
+    fn mutation_target(&mut self, mut q: V) -> Result<V> {
+        let (first, value) = self.primary()?;
+        let mut by = Row::new();
+        while self.peek() == "and" && self.words.get(self.pos + 2).is_some_and(|s| s == "=") {
+            self.need("and")?;
+            let col = self.next()?;
+            self.need("=")?;
+            if col == first || by.insert(col, self.val()?).is_some() {
+                fail!("duplicate index field")
+            }
+        }
+        if by.is_empty() {
+            q["pk"] = json!(first);
+            q["id"] = value;
+        } else {
+            by.insert(first, value);
+            q["by"] = json!(by);
+        }
+        Ok(q)
+    }
     fn statement(&mut self) -> Result<V> {
         let op = self.next()?;
         Ok(match op.as_str() {
@@ -287,16 +307,16 @@ impl Parser<'_> {
                             .map_err(|_| invalid("expected decrement quantity"))?;
                         json!(n)
                     };
-                    let (pk, id) = self.primary()?;
+                    let q = self.mutation_target(
+                        json!({"op":"decrement","table":t,"column":column,"amount":amount}),
+                    )?;
                     self.need("and")?;
                     self.need(&column)?;
                     self.need(">=")?;
                     if self.val()? != amount {
                         fail!("decrement and guard must match")
                     }
-                    return Ok(
-                        json!({"op":"decrement","table":t,"pk":pk,"id":id,"column":column,"amount":amount}),
-                    );
+                    return Ok(q);
                 }
                 let mut row = Row::new();
                 loop {
@@ -309,8 +329,7 @@ impl Parser<'_> {
                         break;
                     }
                 }
-                let (pk, id) = self.primary()?;
-                json!({"op":"update","table":t,"pk":pk,"id":id,"row":row})
+                self.mutation_target(json!({"op":"update","table":t,"row":row}))?
             }
             "delete" => return self.delete(false),
             "select" => return self.select(false),
@@ -364,8 +383,11 @@ impl Parser<'_> {
     fn delete(&mut self, preview: bool) -> Result<V> {
         self.need("from")?;
         let t = self.next()?;
+        if !preview {
+            return self.mutation_target(json!({"op":"delete","table":t}));
+        }
         let (pk, id) = self.primary()?;
-        Ok(json!({"op":if preview{"preview"}else{"delete"},"table":t,"pk":pk,"id":id}))
+        Ok(json!({"op":"preview","table":t,"pk":pk,"id":id}))
     }
     fn guard(&mut self, create: bool) -> Result<bool> {
         if !self.eat("if") {

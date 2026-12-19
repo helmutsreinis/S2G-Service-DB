@@ -1,0 +1,6 @@
+{"atomic":false,"orders":240,"concurrency":24,"elapsedMs":3025.6,"ordersPerSecond":79.3,"p50":149.2,"p95":294.9,"p99":341.1,"requests":4281,"conflicts":171}
+{"atomic":true,"orders":240,"concurrency":24,"elapsedMs":273.8,"ordersPerSecond":876.6,"p50":16,"p95":27.2,"p99":29.2,"requests":240,"conflicts":0}
+{"atomic":true,"orders":240,"concurrency":24,"elapsedMs":266,"ordersPerSecond":902.2,"p50":15.4,"p95":26.6,"p99":29.7,"requests":240,"conflicts":0}
+{"atomic":false,"orders":240,"concurrency":24,"elapsedMs":3024.6,"ordersPerSecond":79.3,"p50":155.6,"p95":294.8,"p99":328.3,"requests":4259,"conflicts":169}
+{"atomic":false,"orders":240,"concurrency":24,"elapsedMs":2866.5,"ordersPerSecond":83.7,"p50":144.8,"p95":282,"p99":306.6,"requests":4270,"conflicts":170}
+{"atomic":true,"orders":240,"concurrency":24,"elapsedMs":265.2,"ordersPerSecond":904.9,"p50":15.6,"p95":26.9,"p99":29.4,"requests":240,"conflicts":0}

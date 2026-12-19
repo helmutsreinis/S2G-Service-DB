@@ -281,6 +281,9 @@ export function createPool({
   const run = (q) => lease((c) => c.request(q));
   return {
     ...reads(run),
+    atomic: (commands, operationId) =>
+      run({ op: "atomic", commands, operation_id: operationId }),
+    monitor: () => run({ op: "monitor" }),
     // Call before serving traffic. Each lease claims its slot synchronously.
     async ready() {
       const results = await Promise.allSettled(
