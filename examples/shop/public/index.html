@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pickup Shop · PulseDB sample</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="bar">
+      <a class="brand" href="/">Pickup Shop</a>
+      <span class="tag">synthetic demo on PulseDB</span>
+      <nav>
+        <a href="/ops">Ops</a>
+        <button id="cart-toggle" type="button" aria-controls="cart">
+          Cart <span id="cart-count" class="pill">0</span>
+        </button>
+      </nav>
+    </header>
+
+    <main>
+      <section id="shop">
+        <form id="filters" class="filters" autocomplete="off">
+          <label>
+            <span>Search</span>
+            <input id="q" type="search" placeholder="lamp, oak, SHOP-1003…" />
+          </label>
+          <label>
+            <span>Pickup location</span>
+            <select id="location"></select>
+          </label>
+        </form>
+        <div id="categories" class="chips" role="group" aria-label="Category"></div>
+        <p id="notice" class="notice" hidden></p>
+        <div id="grid" class="grid" aria-live="polite"></div>
+      </section>
+
+      <section id="receipt" hidden>
+        <a href="#/" class="back">← Back to the shop</a>
+        <div id="receipt-body"></div>
+      </section>
+
+      <section class="lookup">
+        <form id="lookup" autocomplete="off">
+          <label>
+            <span>Look up an order</span>
+            <input id="lookup-id" placeholder="Order ID (UUID)" required />
+          </label>
+          <button type="submit">Show receipt</button>
+        </form>
+      </section>
+    </main>
+
+    <aside id="cart" class="cart" hidden aria-label="Cart">
+      <h2>Your cart</h2>
+      <p class="muted">Pickup at <strong id="cart-location"></strong></p>
+      <ul id="cart-lines"></ul>
+      <p class="total">Total <strong id="cart-total">€0.00</strong></p>
+      <label>
+        <span>Name for pickup</span>
+        <input id="customer" maxlength="80" value="Demo Customer" />
+      </label>
+      <button id="place" type="button" class="primary">Place order</button>
+      <p id="cart-status" class="notice" hidden></p>
+    </aside>
+
+    <script src="/app.js" type="module"></script>
+  </body>
+</html>

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Ops · Pickup Shop</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="bar">
+      <a class="brand" href="/">Pickup Shop</a>
+      <span class="tag">ops status, refreshed every 2 s</span>
+      <nav><span id="stamp" class="muted"></span></nav>
+    </header>
+    <main>
+      <p id="error" class="notice" data-kind="error" hidden></p>
+      <div class="panels">
+        <section class="panel"><h2>Webhook deliveries (payment outbox)</h2><div id="webhooks"></div></section>
+        <section class="panel"><h2>Recent orders (change feed)</h2><div id="orders"></div></section>
+        <section class="panel"><h2>Change-feed consumer</h2><div id="feed"></div></section>
+        <section class="panel"><h2>Audit export · write_stats.audit_export</h2><div id="audit"></div></section>
+        <section class="panel"><h2>Automatic maintenance · write_stats.automatic</h2><div id="automatic"></div></section>
+        <section class="panel"><h2>Payment receiver and site</h2><div id="site"></div></section>
+      </div>
+    </main>
+    <script src="/ops.js" type="module"></script>
+  </body>
+</html>
