@@ -20,6 +20,9 @@ const ops: Record<string, string> = {
   Writes: "write_stats",
   MCP: "list",
 };
+function count(n: number, unit: string) {
+  return `${n.toLocaleString()} ${unit}${n === 1 ? "" : "s"}`;
+}
 const Brand = () => (
   <h1>
     <svg viewBox="0 0 34 28" aria-hidden="true">
@@ -111,9 +114,12 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect }: {
         maximum collection wait
       </p>
       <p>
-        Largest observed group · {w.peak_group} writes. WAL growth ·{" "}
+        Largest observed group · {count(w.peak_group, "write")}. WAL growth ·{" "}
         {w.bytes.toLocaleString()} bytes.
       </p>
+      <p>Blob commits · {count(report.blob_directory.barriers, "directory barrier")}.
+        {" "}Total wait {avg(report.blob_directory.sync_us,1000)} ms.
+        {" "}Longest wait {avg(report.blob_directory.max_sync_us,1000)} ms.</p>
       <div className="report-heading">
         <h3>Checkpoints</h3>
         <button disabled={cleanupBusy}
@@ -127,8 +133,8 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect }: {
             <div><dt>Writer lock held</dt><dd>{avg(cp.lock_ns, 1e6)} ms</dd></div>
             <div><dt>Segment size</dt><dd>{avg(cp.segment_bytes, 1024)} KiB</dd></div>
           </dl>
-          <p>{cp.pages.depth ? "Incremental" : "Full"} checkpoint · {cp.pages.written_pages.toLocaleString()} pages written,
-            {" "}{cp.pages.reused_pages.toLocaleString()} reused from {cp.pages.source_files} earlier files.
+          <p>{cp.pages.depth ? "Incremental" : "Full"} checkpoint · {count(cp.pages.written_pages, "page")} written,
+            {" "}{cp.pages.reused_pages.toLocaleString()} reused from {count(cp.pages.source_files, "earlier file")}.
             {" "}{cp.pages.reused_bytes.toLocaleString()} bytes reused.</p>
           <p role="status">Last checkpoint published through sequence {cp.published_seq.toLocaleString()}.
             {" "}{cp.copied_bytes.toLocaleString()} log bytes copied during rotation.</p>
@@ -153,6 +159,8 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect }: {
           <div><dt>At or above target</dt><dd>{maintenance.adaptive.slow.toLocaleString()}</dd></div>
           <div><dt>Pauses</dt><dd>{maintenance.adaptive.pauses.toLocaleString()}</dd></div>
           <div><dt>Total pause</dt><dd>{avg(maintenance.adaptive.paused_us,1000)} ms</dd></div>
+          <div><dt>Overload checks</dt><dd>{maintenance.adaptive.overload_checks.toLocaleString()}</dd></div>
+          <div><dt>Pauses limited</dt><dd>{maintenance.adaptive.limited_pauses.toLocaleString()}</dd></div>
         </dl>
       </> : <p>Adaptive pacing is off.</p>}
       <h3>Checkpoint cleanup</h3>
@@ -176,6 +184,9 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect }: {
         <p>Verified {reclamation.io.verified_bytes.toLocaleString()} bytes.
           {" "}Skipped {reclamation.io.shared_checks_skipped} duplicate segment checks.
           {" "}Pacing delay {avg(reclamation.io.throttle_us, 1000)} ms.</p>
+        <p>Directory sync · {count(reclamation.io.directory_barriers, "barrier")},
+          {" "}{avg(reclamation.io.directory_sync_us,1000)} ms total,
+          {" "}{avg(reclamation.io.directory_max_sync_us,1000)} ms longest wait.</p>
         {blobs && <p>Blob summaries · {reclamation.io.summary_builds.toLocaleString()} built,
           {" "}{reclamation.io.summary_hits.toLocaleString()} reused.
           {" "}{reclamation.io.summary_skipped_bytes.toLocaleString()} bytes of segment reads avoided.
@@ -183,10 +194,13 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect }: {
         {blobs && <p>WAL verification · {reclamation.io.wal_frames.toLocaleString()} frames checked,
           {" "}{reclamation.io.wal_skipped_bytes.toLocaleString()} bytes reused.
           {" "}Directory scans · {reclamation.io.directory_scans.toLocaleString()}.
+          {" "}{count(reclamation.io.directory_merged, "new name")} merged.
           {" "}{reclamation.io.directory_hits > 0 ? "Reused the next page of names." :
             `${reclamation.io.directory_entries.toLocaleString()} entries visited.`}</p>}
         {blobs && <p>Blobs examined · {reclamation.blobs.examined.toLocaleString()}.
           {" "}{reclamation.blobs.referenced.toLocaleString()} referenced.
+          {reclamation.blobs.protected_writes > 0 &&
+            ` Writers protected ${count(reclamation.blobs.protected_writes, "file")}. Start a fresh sweep after writes finish.`}
           {" "}{reclamation.blobs.eligible_bytes.toLocaleString()} bytes {reclamation.applied ? "removed" : "eligible"}.
           {reclamation.blobs.deferred && ` Cleanup deferred due to ${reclamation.blobs.deferred}.`}</p>}
         {!reclamation.applied && reclamation.retiring + reclamation.eligible_files > 0 &&
@@ -597,7 +611,7 @@ function App() {
                 <div className="label">
                   Results{" "}
                   <span>
-                    {Array.isArray(result) ? result.length + " rows · " : ""}
+                    {Array.isArray(result) ? count(result.length, "row") + " · " : ""}
                     {time.toFixed(1)} ms
                   </span>
                 </div>

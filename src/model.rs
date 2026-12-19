@@ -90,7 +90,7 @@ pub fn external(
             if writer.is_none() {
                 *writer = Some(pool.blobs.writer()?);
             }
-            return Ok(json!({"$pulse":save_blob(dir,&b)?,"bytes":b.len()}));
+            return Ok(json!({"$pulse":stage_blob(dir,&b,writer.as_ref())?,"bytes":b.len()}));
         }
     }
     Ok(v.clone())

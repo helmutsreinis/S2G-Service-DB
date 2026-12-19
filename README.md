@@ -4,15 +4,21 @@ PulseDB is a single-node Rust database prototype for relational records and JSON
 
 **Use synthetic data on an isolated development machine.** The console and MCP HTTP transport use unencrypted loopback HTTP. Files contain plaintext records and password hashes. There is no network deployment profile. The storage format is experimental. See [implementation status](IMPLEMENTATION_STATUS.md) and [operating limits](docs/architecture.md).
 
+### Blob writes and maintenance
+
+PulseDB syncs newly staged payload files individually and their directory once per transaction or commit group before WAL append. During cleanup, the collector can skip files touched by writers and keep processing unrelated names. A bounded journal lets it merge additions into the current directory window. See [directory synchronization](docs/operations.md#directory-synchronization-and-blob-commits) for durability assumptions and counters.
+
+In the [latest paired trials](benchmarks/flow.md), median cleanup time fell 43% at four names per page. A larger workload with 32,768 additional empty files and 64 concurrent or interleaved blob inserts needed seven directory walks, down from 38. Both workloads verified all live values after reopening. The longest four-name run was slower than the baseline.
+
 ### Incremental verification and maintenance
 
 When a blob sweep spans several pages, PulseDB can reuse verified log prefixes and the next sorted filenames. It checks new frames through the captured commit boundary before deletion. Continue with the returned `blobs.next_after` value as `after_blob`. Start without a cursor for a fresh scan. See [cleanup and memory limits](docs/operations.md#reuse-verified-blob-references).
 
 Across five paired trials the median time for 17 WAL-heavy pages fell from 234 to 139 ms. A separate 65-page sweep visited the directory once and took 309 ms at the median, down from 474 ms. Two runs of each workload were slower than their baselines. Both versions use the same durable formats.
 
-To try adaptive scheduling, set `PULSE_MAINTENANCE_TARGET_MS=5` before starting the server. Checkpoint staging and verification then pause briefly under local write pressure. The setting is optional and disabled by default. Review [the benchmark results](benchmarks/delta.md) before choosing a policy. The target is a feedback signal and cannot guarantee a deadline.
+To try adaptive scheduling, set `PULSE_MAINTENANCE_TARGET_MS=5` before starting the server. Checkpoint staging and verification then pause briefly under local write pressure. The setting is optional and disabled by default. Review [the benchmark results](benchmarks/flow.md#sustained-overload) before choosing a policy. The target is a feedback signal and cannot guarantee a deadline.
 
-At 300 scheduled updates/s across three stores, pacing alone increased scheduled p99. Combining pacing with shared admission lowered scheduled p99 from 392 to 335 ms compared with independent stores, while maintenance time rose from 0.93 to 2.00 seconds. All four policies fell behind at that rate.
+The [new scheduler](benchmarks/flow.md#sustained-overload) caps requested pauses under sustained load. At 500 scheduled updates/s across three stores, combining pacing and shared admission cut median maintenance time from 3.79 to 2.06 seconds compared with the earlier combined policy. Scheduled p99 fell 32%. With pacing alone, maintenance finished 29% sooner while scheduled p99 rose 2.8%. Neither configuration kept up with the offered rate.
 
 ### Stores sharing a disk
 

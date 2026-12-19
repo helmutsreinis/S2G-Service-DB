@@ -210,9 +210,12 @@ article {
 }
 nav {
   gap: 4px;
-  overflow: auto;
+  flex-wrap: wrap;
   padding: 12px 24px;
   border-bottom: 1px solid var(--line);
+}
+nav button {
+  flex: none;
 }
 section {
   padding: 24px 28px;
@@ -341,8 +344,12 @@ b {
   nav {
     padding: 14px;
   }
+  nav {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
+  }
   nav button {
-    padding: 7px 10px;
+    padding: 9px 3px;
   }
   .bar {
     gap: 7px;

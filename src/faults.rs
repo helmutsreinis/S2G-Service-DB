@@ -162,6 +162,182 @@ fn blob_writer_reuses_a_candidate_between_mark_and_unlink() -> Result<()> {
     Ok(())
 }
 #[test]
+fn blob_barrier_failure_precedes_both_commit_paths() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (dir, db, mut s) = store(Default::default())?;
+    let start = db.stats()?;
+    let cmd = json!({"op":"insert","table":"test.items",
+        "row":{"id":1,"label":"pending","body":"r".repeat(65536)}});
+    for explicit in [false, true] {
+        db.snapshot().pool.blobs.fail_sync.store(true, Relaxed);
+        if explicit {
+            s.sql("begin", V::Null)?;
+            s.run(cmd.clone())?;
+            assert!(s.sql("commit", V::Null).is_err());
+        } else {
+            assert!(s.run(cmd.clone()).is_err());
+        }
+        assert_eq!(db.stats()?, start);
+        assert_eq!(db.write_stats()?["blob_directory"]["barriers"], 0);
+    }
+    // Both failures left the same file behind. Reuse must still sync.
+    s.run(cmd)?;
+    assert_eq!(db.write_stats()?["blob_directory"]["barriers"], 1);
+    drop((db, s));
+    let db = Database::open(dir.path().join("store"))?;
+    assert_eq!(db.login("admin", PW)?.integrity()?["live_blobs"], 1);
+    Ok(())
+}
+
+#[test]
+fn interrupted_between_blob_barrier_and_wal_leaves_only_orphans() -> Result<()> {
+    const CHILD: &str = "PULSE_TEST_EXIT_BEFORE_BLOB_WAL";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let db = Database::open(&path)?;
+        let mut s = db.login("admin", PW)?;
+        s.sql("begin", V::Null)?;
+        for id in 3..=6 {
+            s.run(json!({"op":"insert","table":"test.items","row":{
+                "id":id,"label":format!("large{id}"),"body":format!("{id}{}","v".repeat(40960))}}))?;
+        }
+        db.snapshot()
+            .pool
+            .blobs
+            .exit_after_sync
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        s.sql("commit", V::Null)?;
+        panic!("missing interruption");
+    }
+    let (dir, db, mut s) = store(Default::default())?;
+    for id in 1..=2 {
+        s.run(insert(id, &format!("row{id}")))?;
+        s.checkpoint()?;
+    }
+    let before = db.stats()?;
+    let path = dir.path().join("store");
+    drop((db, s));
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "engine::faults::interrupted_between_blob_barrier_and_wal_leaves_only_orphans",
+        ])
+        .env(CHILD, &path)
+        .output()?;
+    assert_eq!(status.status.code(), Some(76));
+    let db = Database::open(&path)?;
+    assert_eq!(db.stats()?, before);
+    let mut admin = db.login("admin", PW)?;
+    assert_eq!(admin.integrity()?["historical_blobs"], 4);
+    let report = admin.run(json!({"op":"reclaim","apply":true,"blobs":true}))?;
+    assert_eq!(report["io"]["directory_barriers"], 1);
+    assert_eq!(report["blobs"]["eligible_files"], 4);
+    assert_eq!(admin.integrity()?["rows"], 2);
+    Ok(())
+}
+
+#[test]
+fn mixed_cleanup_preserves_a_reuse_after_capture() -> Result<()> {
+    let (dir, db, mut s) = store(Default::default())?;
+    for id in 1..=2 {
+        s.run(insert(id, &format!("row{id}")))?;
+        s.checkpoint()?;
+    }
+    let cmd = |id| {
+        json!({"op":"insert","table":"test.items","row":{
+        "id":id,"label":format!("large{id}"),"body":format!("{id}{}","v".repeat(40960))}})
+    };
+    s.sql("begin", V::Null)?;
+    for id in 3..=6 {
+        s.run(cmd(id))?;
+    }
+    s.sql("rollback", V::Null)?;
+    let path = dir.path().join("store");
+    let plan = Reclaim::capture(
+        &mut db.0.log.lock().unwrap(),
+        &db.snapshot().pool.blobs,
+        ReclaimOptions {
+            apply: true,
+            blobs: true,
+            ..Default::default()
+        },
+    )?;
+    let report = plan.run(
+        &path,
+        &db.snapshot().pool.pinned()?,
+        || Ok(()),
+        || {
+            s.run(cmd(4))?;
+            s.run(cmd(8))?;
+            Ok(())
+        },
+    )?;
+    assert_eq!(report["blobs"]["protected_writes"], 1);
+    assert_eq!(report["blobs"]["eligible_files"], 3);
+    assert_eq!(report["io"]["directory_barriers"], 1);
+    drop((db, s));
+    let db = Database::open(&path)?;
+    assert_eq!(db.login("admin", PW)?.integrity()?["live_blobs"], 2);
+    Ok(())
+}
+
+#[test]
+fn writer_journal_wrap_during_mark_stops_unlinks() -> Result<()> {
+    let (dir, db, s) = store(Default::default())?;
+    drop((db, s));
+    let path = dir.path().join("store");
+    let db = Database::open_with_pages(
+        &path,
+        PageOptions {
+            cache_bytes: 2048,
+            ..Default::default()
+        },
+    )?;
+    let mut s = db.login("admin", PW)?;
+    for i in 1..=2 {
+        s.run(insert(i, &format!("row{i}")))?;
+        s.checkpoint()?;
+    }
+    let cmd = |i| {
+        json!({"op":"insert","table":"test.items",
+        "row":{"id":i,"label":format!("large{i}"),"body":"x".repeat(40960)}})
+    };
+    s.sql("begin", V::Null)?;
+    s.run(cmd(3))?;
+    s.sql("rollback", V::Null)?;
+    let plan = Reclaim::capture(
+        &mut db.0.log.lock().unwrap(),
+        &db.snapshot().pool.blobs,
+        ReclaimOptions {
+            apply: true,
+            blobs: true,
+            ..Default::default()
+        },
+    )?;
+    let report = plan.run(
+        &path,
+        &db.snapshot().pool.pinned()?,
+        || Ok(()),
+        || {
+            s.sql("begin", V::Null)?;
+            for i in 3..=11 {
+                s.run(cmd(i))?;
+            }
+            s.sql("rollback", V::Null)?;
+            Ok(())
+        },
+    )?;
+    assert_eq!(report["blobs"]["deferred"], "concurrent blob write");
+    assert_eq!(report["removed_bytes"], 0);
+    assert_eq!(report["io"]["directory_barriers"], 0);
+    assert_eq!(s.integrity()?["historical_blobs"], 1);
+    assert_eq!(
+        s.run(json!({"op":"reclaim","apply":true,"blobs":true}))?["eligible_files"],
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn subprocess_blob_cleanup_resumes_without_losing_outbox() -> Result<()> {
     const CHILD: &str = "PULSE_TEST_PARTIAL_BLOB_CLEANUP";
     if let Some(path) = std::env::var_os(CHILD) {
@@ -520,6 +696,38 @@ fn together(db: &Database, first: V, second: V) -> [Result<V>; 2] {
     drop(log);
     let [a, b] = jobs.try_into().unwrap();
     [a.join().unwrap(), b.join().unwrap()]
+}
+
+#[test]
+fn blob_commit_group_has_one_directory_barrier_or_no_wal() -> Result<()> {
+    let (dir, db, admin) = store(Default::default())?;
+    let pair = || {
+        let body = |i| {
+            let mut cmd = insert(i, &format!("row{i}"));
+            cmd["row"]["body"] = json!(format!("{i}{}", "v".repeat(40960)));
+            cmd
+        };
+        together(&db, body(1), body(2))
+    };
+    let before = db.stats()?;
+    db.snapshot()
+        .pool
+        .blobs
+        .fail_sync
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(pair().into_iter().all(|result| result.is_err()));
+    assert_eq!(db.stats()?, before);
+    let [a, b] = pair();
+    a?;
+    b?;
+    let stats = db.write_stats()?;
+    assert_eq!(stats["writes"]["groups"], 1);
+    assert_eq!(stats["writes"]["frames"], 2);
+    assert_eq!(stats["blob_directory"]["barriers"], 1);
+    drop((db, admin));
+    let db = Database::open(dir.path().join("store"))?;
+    assert_eq!(db.login("admin", PW)?.integrity()?["live_blobs"], 2);
+    Ok(())
 }
 
 #[test]

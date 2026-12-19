@@ -1,25 +1,31 @@
 # Native release verification
 
-Tested 19 December 2026 with synthetic stores. Eight new tests cover WAL prefix validation, a commit after capture, exhausted WAL summary space, directory refills, matching preview and apply, a long retirement backlog, scheduler feedback and configuration. The existing protocol suite also checks contention across processes. Counts describe distinct passing tests on each platform. The embedded run exercises shared tests again without the six protocol cases or the standalone load driver's scheduling test.
+Tested 19 December 2026 with synthetic stores. Nine new tests cover directory sync batching, both commit failure paths, a crash before WAL append, a grouped commit, mixed concurrent reuse, two journal overflow cases, sorted refills after rollback and the maintenance sleep budget. The existing protocol suite also checks contention across processes. Counts describe distinct passing tests on each platform. The embedded run exercises shared tests again without the six protocol cases or the standalone load driver's scheduling test.
 
 | Check | Windows x64 | Ubuntu 24.04 x86-64 on WSL |
 | --- | --- | --- |
 | Rust 1.100.1, formatting and Clippy with warnings denied | Passed | Passed |
 | TypeScript check and production bundle with locked dependencies | Node 22.15.1, npm 11 | Node 22.22.2, npm 10 |
 | Native server, CLI and benchmark executable | Passed | Passed |
-| Console build suite | 99 passed, 0 failed | 99 passed, 0 failed |
+| Console build suite | 108 passed, 0 failed | 108 passed, 0 failed |
 | Default protocol demo | 6 passed | 6 passed |
 | Six protocol cases repeated against standalone release binaries | 6 passed | 6 passed |
-| Tests with default features disabled | 92 passed, 0 failed | 92 passed, 0 failed |
+| Tests with default features disabled | 101 passed, 0 failed | 101 passed, 0 failed |
 | Embedded example with default features disabled | Passed | Passed |
 | Standalone stdio and Streamable HTTP MCP clients | Passed | Passed |
-| Browser sign-in, browse, SQL, write timing, checkpoint creation, page reuse, cache allocation, temporary index counters, sorter waits, recovery counts, storage limits, blob selection, pacing, reference summaries, WAL and directory counters, shared disk coordination, adaptive pacing, cleanup preview and apply, retention, snapshot inspection, users, sign-out | Chrome at 1340 and 390 px | Browser unverified |
+| Browser sign-in, browse, SQL, write timing, checkpoint creation, page reuse, cache allocation, temporary index counters, sorter waits, recovery counts, storage limits, blob selection, pacing, reference summaries, WAL and directory counters, blob barriers, directory merge counts, shared disk coordination, adaptive pacing and pause limits, cleanup preview and apply, retention, snapshot inspection, users, sign-out | Chrome at 1340 and 390 px | Browser unverified |
 | Offline init, seed, checkpoint, backup, restore, check with empty PATH | Passed | Passed |
 | Opt-in log benchmark, ignored by ordinary test runs | Ran separately | Ran separately |
 
 TypeScript checks and production bundle builds ran on both platforms. The updated bundles were byte-identical. The final builds used fresh source copies and cached compiler artifacts on both platforms. Ubuntu used a separate Rust installation. The six protocol tests also ran against copies of just the three executables outside the source tree. These are development machines, not newly provisioned OS images. No .NET executable is part of the build scripts or runtime. The Linux server linked the system loader, libc, libm and libgcc_s. Child servers and CLI queries ran with an empty PATH. The console is served from the bundled assets. Browser automation itself requires Node.js and Chrome.
 
-The Windows [24c7135](https://github.com/helmutsreinis/S2G-Service-DB/commit/24c71354db07c6561682d7a81b895872eb1bfab6) compatibility fixture ran in both directions. Each server wrote 100 long mixed labels, checkpointed, built an index and updated a key. The other server used the existing PR02 run without a rebuild and checked that key over TLS. Both checked a restored backup. The earlier executable then verified the new PC04 generation and found the second updated key after online cleanup. The offline checks on both platforms used an empty PATH, shared admission and a 5 ms adaptive target, zero page and dirty budgets and limits of 8 MiB for scratch and 2 MiB for metadata. Both the original and restored directories passed integrity checks on 16 rows.
+The Windows [ac0fd68](https://github.com/helmutsreinis/S2G-Service-DB/commit/ac0fd6852c66cbd717cc0f2ceec17ca2b95558c7) compatibility fixture ran in both directions. Each server wrote 100 long mixed labels, checkpointed, built an index and updated a key. The other server used the existing PR02 run without a rebuild and checked that key over TLS. Both checked a restored backup. The earlier executable then verified the new PC04 generation and found the second updated key after online cleanup. The offline checks on both platforms used an empty PATH, shared admission and a 5 ms adaptive target, zero page and dirty budgets and limits of 8 MiB for scratch and 2 MiB for metadata. Both the original and restored directories passed integrity checks on 16 rows.
+
+The two Windows versions also exchanged stores containing sixteen committed external strings of just over 40 KiB each, two checkpoints and sixteen rolled-back files. The consuming server checked two payloads over TLS and reclaimed exactly the sixteen orphans. Both executables then verified all sixteen live values and no remaining historical files. The updated writer reported a single directory barrier for the committed transaction. The updated collector used one directory barrier where the previous collector used two.
+
+One initial Linux UI test failed when the no-UI demo compiled into the same debug target directory during the suite. The server returned a page without the console title. Rerunning the suite separately passed the UI assertion. Run feature combinations sequentially or use a separate `CARGO_TARGET_DIR` per concurrent build. The standalone protocol check uses a copied release server.
+
+Visual review of the 390 px console caught text overlapping inside the navigation buttons. The original smoke check only compared the page width with the viewport. The buttons now wrap across rows, and the browser suite checks the width of every label. After the UI-only adjustments, both platforms rebuilt the embedded assets and repeated all six protocol tests against the updated release server. Chrome repeated the sign-in through sign-out flow at both widths on Windows.
 
 ## Reproduce the final suite
 
@@ -60,6 +66,8 @@ The [storage tests](../tests/storage_limits.rs) verify that denied writes leave 
 
 The [reclamation suite](../tests/reclamation.rs) holds an old reader before the first checkpoint, shares one blob between rows, rolls back private writes, verifies both retained WALs and checks independent backups. It tests limits on the number of files per pass, cursors, invalid options, damage and repeated shared parent references. A 40 KiB metadata limit permits reopening and rotating a 1,536-row Unicode index whose complete high keys alone exceed that budget. Lookup results agree across a page rewrite and reopen.
 
+The [directory synchronization experiments](../benchmarks/flow.md) exercise a larger directory with writer activity and compare pacing under overload. Fault injection stops an explicit transaction, an autocommit and a full group before WAL append. Another test terminates a child just after directory synchronization and confirms that reopening finds no new rows. Four unreferenced files can then be removed. A transaction that reuses a digest after capture protects just that file. A journal that wraps during verification blocks further deletion. The scheduler test checks the allowance after an oversleep using a synthetic elapsed time.
+
 The [incremental cleanup workload](../benchmarks/delta.md) checks that the active WAL can grow across multiple batches without losing older references. The tests interrupt an active prefix by changing its contents before a later append. A separate commit between capture and verification leaves the next page responsible for the new frame. A tiny budget forces full frame checking. Variable page sizes, reversed cursors and a 65-marker backlog exercise directory fallbacks. The scheduler tests use synthetic pressure to check bounded backoff and recovery without timing assertions.
 
 The earlier continuation tests preserve IDs in a shared parent and a prior root. They cover WAL additions between batches, restart, rotation, summary exhaustion and altered files. The suffix test compares shared Unicode boundaries with full keys, including duplicates, exact serialization and release of the metadata budget. Admission tests check invalid files, a waiting checkpoint alongside a foreground commit and an abrupt subprocess exit while holding the permit. A native protocol client confirms the retryable error for both checkpoint and cleanup when another process holds the lock. See the [five-trial comparisons](../benchmarks/refs.md).
@@ -99,6 +107,8 @@ cargo test --locked --lib blob
 cargo test --locked --lib shared_suffix_search
 cargo test --locked --lib maintenance
 cargo test --locked --lib commit_between_capture
+cargo test --locked --lib writer_journal_wrap
+cargo test --locked --lib mixed_cleanup
 cargo test --locked --lib index_build
 cargo test --locked --lib checkpoint_retires
 cargo test --locked --lib storage::checkpoint

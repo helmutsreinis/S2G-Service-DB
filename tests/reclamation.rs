@@ -158,6 +158,91 @@ fn staged_writes_and_bounded_blob_pages() -> Result<()> {
 }
 
 #[test]
+fn directory_barriers_are_batched_and_staged_writers_protect_only_their_ids() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("store");
+    let (db, mut s) = setup(&path)?;
+    roots(&mut s)?;
+    let body = |i| format!("{i}{}", "b".repeat(40000));
+    let count = || -> Result<V> { Ok(db.write_stats()?["blob_directory"]["barriers"].clone()) };
+    s.sql("begin", V::Null)?;
+    for i in 1..=8 {
+        insert(&mut s, i, &body(i))?;
+    }
+    assert_eq!(count()?, 0);
+    s.sql("commit", V::Null)?;
+    assert_eq!(count()?, 1);
+    s.sql("begin", V::Null)?;
+    for i in 9..=12 {
+        insert(&mut s, i, &body(i))?;
+    }
+    s.sql("rollback", V::Null)?;
+    assert_eq!(count()?, 1);
+    let mut w = db.login("admin", PW)?;
+    w.sql("begin", V::Null)?;
+    insert(&mut w, 9, &body(9))?;
+    insert(&mut w, 10, &body(10))?;
+    let preview = sweep(&mut s, false)?;
+    assert_eq!(preview["io"]["directory_barriers"], 0);
+    assert_eq!(preview["blobs"]["protected_writes"], 2);
+    let applied = sweep(&mut s, true)?;
+    assert_eq!(applied["blobs"]["eligible_files"], 2);
+    assert_eq!(applied["io"]["directory_barriers"], 1);
+    assert_eq!(value(&mut w, 9)?, body(9));
+    w.sql("commit", V::Null)?;
+    assert_eq!(count()?, 2);
+    assert_eq!(sweep(&mut s, true)?["io"]["directory_barriers"], 0);
+    drop((w, s, db));
+    let db = Database::open(&path)?;
+    assert_eq!(db.login("admin", PW)?.integrity()?["live_blobs"], 10);
+    Ok(())
+}
+
+#[test]
+fn journal_overflow_rescans_names_and_refuses_partial_writer_evidence() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("store");
+    drop(setup(&path)?);
+    let db = Database::open_with_pages(
+        &path,
+        pulsedb::PageOptions {
+            cache_bytes: 2048,
+            ..Default::default()
+        },
+    )?;
+    let mut s = db.login("admin", PW)?;
+    roots(&mut s)?;
+    let mut w = db.login("admin", PW)?;
+    w.sql("begin", V::Null)?;
+    for i in 1..=4 {
+        insert(&mut w, i, &format!("{i}{}", "v".repeat(33000)))?;
+    }
+    w.sql("rollback", V::Null)?;
+    let first = s.run(json!({"op":"reclaim","blobs":true,"max_blobs":1}))?;
+    w.sql("begin", V::Null)?;
+    for i in 5..=13 {
+        insert(&mut w, i, &format!("{i}{}", "v".repeat(33000)))?;
+    }
+    w.sql("rollback", V::Null)?;
+    let resumed=s.run(json!({"op":"reclaim","blobs":true,"max_blobs":2,"after_blob":first["blobs"]["next_after"]}))?;
+    assert_eq!(resumed["io"]["directory_overflows"], 1);
+    assert_eq!(resumed["io"]["directory_scans"], 1);
+    w.sql("begin", V::Null)?;
+    for i in 5..=13 {
+        insert(&mut w, i, &format!("{i}{}", "v".repeat(33000)))?;
+    }
+    assert_eq!(
+        sweep(&mut s, true)?["blobs"]["deferred"],
+        "staged blob write"
+    );
+    assert_eq!(files(&path).len(), 13);
+    w.sql("commit", V::Null)?;
+    assert_eq!(sweep(&mut s, true)?["blobs"]["eligible_files"], 4);
+    assert_eq!(s.integrity()?["live_blobs"], 9);
+    Ok(())
+}
+
+#[test]
 fn summaries_protect_later_names_and_recheck_the_wal() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("store");
@@ -188,7 +273,9 @@ fn summaries_protect_later_names_and_recheck_the_wal() -> Result<()> {
     insert(&mut s, i, &body(i))?;
     let report = s.run(more.clone())?;
     assert_eq!(report["io"]["summary_hits"], 2);
-    assert_eq!(report["io"]["directory_scans"], 1);
+    assert_eq!(report["io"]["directory_scans"], 0);
+    assert_eq!(report["io"]["directory_merged"], 1);
+    assert_eq!(report["io"]["directory_hits"], 1);
     assert_eq!(report["io"]["wal_hits"], 2);
     assert_eq!(report["io"]["wal_frames"], 1);
     assert_eq!(report["blobs"]["referenced"], 5);
@@ -359,7 +446,7 @@ fn directory_lookahead_refills_and_rewinds_without_skips() -> Result<()> {
     let db = Database::open_with_pages(
         &path,
         pulsedb::PageOptions {
-            cache_bytes: 4096,
+            cache_bytes: 2048,
             ..Default::default()
         },
     )?;
@@ -386,7 +473,7 @@ fn directory_lookahead_refills_and_rewinds_without_skips() -> Result<()> {
         let report = page(&mut s, a, count)?;
         assert_eq!(report["io"]["directory_hits"], hits);
         assert_eq!(report["io"]["wal_hits"], 0);
-        assert!(report["io"]["directory_bytes"].as_u64().unwrap() <= 512);
+        assert!(report["io"]["directory_bytes"].as_u64().unwrap() <= 256);
         assert_eq!(report["blobs"]["examined"], count.min(25 - a));
         if a + count < 25 {
             assert_eq!(report["blobs"]["next_after"], format!("{:064x}", a + count));
@@ -395,6 +482,61 @@ fn directory_lookahead_refills_and_rewinds_without_skips() -> Result<()> {
         }
     }
     assert_eq!(files(&path).len(), 25);
+    Ok(())
+}
+
+#[test]
+fn truncated_directory_merges_rolled_back_names_in_digest_order() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("store");
+    drop(setup(&path)?);
+    let db = Database::open_with_pages(
+        &path,
+        pulsedb::PageOptions {
+            cache_bytes: 2048,
+            ..Default::default()
+        },
+    )?;
+    let mut s = db.login("admin", PW)?;
+    roots(&mut s)?;
+    for n in 0..24 {
+        fs::write(
+            path.join(format!("{:02x}{}", n * 10, "0".repeat(62))),
+            b"short",
+        )?;
+    }
+    let mut opts = ReclaimOptions {
+        blobs: true,
+        max_blobs: 2,
+        ..Default::default()
+    };
+    let mut inserted = false;
+    loop {
+        let mut names: Vec<_> = files(&path)
+            .iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap().to_owned())
+            .filter(|name| opts.after_blob.as_ref().is_none_or(|a| name > a))
+            .collect();
+        names.sort();
+        let result = s.reclaim_with_options(opts.clone())?;
+        assert_eq!(result["blobs"]["examined"], names.len().min(2));
+        if names.len() <= 2 {
+            assert!(result["blobs"]["next_after"].is_null());
+            break;
+        }
+        assert_eq!(result["blobs"]["next_after"], names[1]);
+        opts.after_blob = Some(names[1].clone());
+        if !inserted {
+            s.sql("begin", V::Null)?;
+            for i in 1..=8 {
+                insert(&mut s, i, &format!("{i}{}", "v".repeat(40000)))?;
+            }
+            s.sql("rollback", V::Null)?;
+            inserted = true;
+        }
+    }
+    assert_eq!(sweep(&mut s, true)?["blobs"]["eligible_files"], 8);
+    assert_eq!(files(&path).len(), 24);
     Ok(())
 }
 

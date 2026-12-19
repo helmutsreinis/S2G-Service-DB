@@ -126,7 +126,7 @@ The server still needs memory for sparse directories, recent row and membership 
 
 ### Write timing and tuning
 
-Open **Writes** in the administrator console or send `{"op":"write_stats"}` through the CLI. Totals cover successful autocommit groups since opening the database. Explicit transactions, catalog commands and network response time are excluded. Queue delay is per write. Row and index application, event generation and encoding are included in preparation time. The halted flag indicates a storage error requiring recovery.
+Open **Writes** in the administrator console or send `{"op":"write_stats"}` through the CLI. Totals under `writes` cover successful autocommit groups since opening the database. Those totals exclude explicit transactions, catalog commands, blob directory synchronization and network response time. The separate `blob_directory` counters include both explicit and grouped barrier calls. Queue delay is per write. Row and index application, event generation and encoding are included in preparation time. The halted flag indicates a storage error requiring recovery.
 
 The CLI response includes `queue_depth` and `peak_queue` for current and maximum requests queued since open. Counts include queued validation failures and retries, and exclude work already dequeued. The write counters include `waits`, `wait_ns` and `max_overshoot_ns` for deliberate waits in groups that published frames. Overshoot measures elapsed wait beyond the oldest request's remaining budget, including time to reacquire the queue lock. Wait time already contributes to queue delay.
 
@@ -218,9 +218,15 @@ The settings apply to `serve`, `checkpoint` and `stdio`. Embedded applications c
 
 Set `PULSE_MAINTENANCE_TARGET_MS=5` for `serve`, `stdio` or `checkpoint`, or call `db.with_adaptive_maintenance(5)?` before sharing a handle. Choose an integer from 1 to 1,000 ms. Omit the setting to disable it. Either order of the embedded configuration calls works. A standalone checkpoint generally has no local writers to react to.
 
-The target controls how quickly checkpoint staging and verification back off when a write slows down. It cannot guarantee a latency bound. The controller checks local write pressure after 256 KiB to 2 MiB of work, requests up to 2 ms of sleep per check and recovers gradually. OS wakeup delays can be longer. It leaves durability, final publication and the configured verification rate limit intact. The optional shared lock stays held during these pauses.
+The target controls how quickly checkpoint staging and verification back off when a write slows down. It cannot guarantee a latency bound. The controller checks local write pressure after 256 KiB to 2 MiB of work. With a writer in flight and four or more slow writes among the last eight, it checks every 1 MiB and requests a 1 ms pause. Each job budgets at most 1 ms of requested sleep for every 4 ms outside adaptive sleep. A late wakeup can exceed this budget and reduces the next allowance. It leaves durability, final publication and the configured verification rate limit intact. The optional shared lock stays held during these pauses.
 
-Check **Writes → Shared disk maintenance** or `write_stats.maintenance.adaptive`. A null value means pacing is off. `samples` counts finished write attempts, including failed attempts. `slow` counts attempts at or above the target. `inflight` counts ongoing writes, `burst_bytes` gives the latest check interval and `pauses` and `paused_us` accumulate actual pauses since startup. Cleanup's `io.throttle_us` counts only the separate rate limiter. Compare write latency and time to finish maintenance on your workload before enabling pacing permanently. See [measurements at two offered rates](../benchmarks/delta.md#adaptive-maintenance).
+Check **Writes → Shared disk maintenance** or `write_stats.maintenance.adaptive`. A null value means pacing is off. `samples` counts finished write attempts, including failed attempts. `slow` counts attempts at or above the target. `inflight` counts ongoing writes, `burst_bytes` gives the latest check interval and `pauses` and `paused_us` accumulate actual pauses since startup. `recent_slow` counts slow attempts in the latest eight completions. `overload_checks` counts intervals under sustained pressure and `limited_pauses` counts requests shortened or skipped by the budget. Cleanup's `io.throttle_us` counts only the separate rate limiter. Compare write latency and time to finish maintenance on your workload before enabling pacing permanently. See the [sustained load comparison](../benchmarks/flow.md#sustained-overload) and [earlier measurements at two offered rates](../benchmarks/delta.md#adaptive-maintenance).
+
+#### Directory synchronization and blob commits
+
+Each new external file is synced before installation. Transactions and commit groups that use external values share one directory barrier per commit or group before writing any referencing WAL frames. Reusing an existing file also requires this barrier. Failed transactions and interruptions before WAL append can leave orphans for a later sweep. Backups keep their own per-file publication path.
+
+Inspect `write_stats.blob_directory` or **Writes → Blob commits**. `barriers`, `sync_us` and `max_sync_us` count successful barrier calls and their total and maximum wait since startup. A conflict after a successful barrier can still abort a transaction. These counters exclude file flushes, WAL synchronization and backup copies. The Unix implementation syncs the directory itself. Windows counts calls to the abstraction and performs only file flushes.
 
 ### Online checkpoint cleanup
 
@@ -243,7 +249,7 @@ Use **Writes → Pace checks** for a target of 128 MiB/s and at most eight new r
 
 `max_generations` accepts 1–64 and defaults to 64. `io_mib_per_sec` accepts 1–4096 and defaults to unpaced. The rate applies to cumulative verified bytes per pass. It can extend the time before another checkpoint can start. It does not cap filesystem read-ahead, metadata operations, sync time, CPU or the total bytes in one pass. Smaller batches can repeat verification work.
 
-The response reports `io.verified_bytes`, `io.segment_checks`, `io.shared_checks_skipped`, `io.directory_barriers` and `io.throttle_us`. Barrier counts reflect calls to the directory sync abstraction. On Windows only file flushes are available here. See [scheduled load measurements](../benchmarks/sweep.md).
+The response reports `io.verified_bytes`, `io.segment_checks`, `io.shared_checks_skipped`, `io.directory_barriers` and `io.throttle_us`. Use `io.directory_sync_us` and `io.directory_max_sync_us` to distinguish the total and longest directory wait. A payload-only pass with no pending generation work performs one barrier after deleting files. A preview or empty pass needs none. Larger `max_blobs` values can spread that cost across more names. Barrier counts reflect calls to the directory sync abstraction. On Windows only file flushes are available here. See [scheduled load measurements](../benchmarks/sweep.md).
 
 #### Remove unused external values
 
@@ -258,7 +264,7 @@ This is an explicit request to clean both generations and payloads. Embedded cal
 
 The nested `blobs` report lists names examined, references found, eligible files, eligible bytes and bytes removed. The top-level byte and file totals already include them. The default batch covers 128 names and `max_blobs` accepts 1–1024. If `blobs.next_after` contains a string, pass it as `after_blob` for the next preview and corresponding apply, or use **Preview next blob batch**. This cursor is a filename boundary, not a snapshot. Later runs should start again at the beginning to pick up additions and released references.
 
-If `blobs.deferred` is set, finish the outstanding generations, wait for an old reader or staged blob write to end, or retry after competing payload writes stop. At least two valid PC04 recovery points are required. A value present only in an old page of a retained parent or an overwritten log entry can stay until later rotations. `historical_blobs` in the integrity report means absent from current rows. That count can include protected files. For an independent copy containing only live payloads use offline compaction.
+When `blobs.protected_writes` is positive, cleanup skipped files touched by overlapping writers. Other files can still be removed and the cursor can advance. Run a fresh sweep after the writers finish to revisit skipped names. If `blobs.deferred` is set, finish the outstanding generations, wait for an old reader or staged blob write to end, or retry after competing payload writes stop. At least two valid PC04 recovery points are required. A value present only in an old page of a retained parent or an overwritten log entry can stay until later rotations. `historical_blobs` in the integrity report means absent from current rows. That count can include protected files. For an independent copy containing only live payloads use offline compaction.
 
 #### Reuse verified blob references
 
@@ -266,9 +272,9 @@ A first batch with more names to process builds exact, sorted sets of external I
 
 Omit `after_blob` to start a fresh sweep. Keep the directory private to this process. File metadata cannot detect every kind of damage or outside modification. Run an independent integrity check if storage health is in doubt.
 
-Segment and WAL summaries share the smaller of 1 MiB and one eighth of `PULSE_CACHE_BYTES`. A separate window of sorted filenames can use up to the same allowance again. Both are additional to the page cache. At the default cache size this allows 16,384 names. Zero disables reuse. The full scanner handles overflows. Temporary allocations, a short list of retired manifests and allocator overhead are separate. A completed final apply releases the cache.
+Segment and WAL summaries share the smaller of 1 MiB and one eighth of `PULSE_CACHE_BYTES`. A separate window of sorted filenames can use up to the same allowance again. Both are additional to the page cache. At the default cache size this allows 32,768 binary digests. A separate rolling journal records the latest 1,024 writer touches or fewer when the window holds fewer names. Its payload is at most 32 KiB. Zero disables reuse and forces conservative deferral across blob writes. The full scanner handles overflows. Temporary allocations, a short list of retired manifests and allocator overhead are separate. A completed final apply releases the cache.
 
-Use the exact `next_after` from the last successful page. A continuation preview and its matching apply can share the window. A new blob writer, directory change, insufficient lookahead or different cursor triggers another directory walk. A restarted sweep always enumerates names. New filenames that sort before the cursor wait for the next sweep.
+Use the exact `next_after` from the last successful page. A continuation preview and its matching apply can share the window. Tracked additions can be merged into the window even if the writer rolled back. An unexplained directory change, overwritten journal, insufficient lookahead or different cursor triggers another directory walk. A restarted sweep always enumerates names. New filenames that sort before the cursor wait for the next sweep.
 
 Look at `io.summary_builds` and `io.summary_hits` for the number of segments summarized and reused. `summary_bytes` is the accounted size of the reference sets including a per-file allowance. `summary_skipped_bytes` counts segment bytes excluded from this pass's checksum reads. `summary_fallbacks` counts abandoned or disabled builds. Raw verification volume is logical byte traffic and can be served by the OS cache.
 
@@ -279,6 +285,7 @@ Look at `io.summary_builds` and `io.summary_hits` for the number of segments sum
 | `wal_summary_bytes`, `wal_fallbacks` | Charge for new WAL summaries and rejected or incomplete summaries |
 | `directory_scans`, `directory_entries`, `directory_hits` | Full walks, entries visited across those walks and pages served from memory |
 | `directory_bytes` | Bytes of cached names and retired sequence numbers used for selection |
+| `directory_merged`, `directory_overflows` | New names added to a window and rescans caused by incomplete writer history |
 
 ### Inspect snapshot memory
 

@@ -315,20 +315,32 @@ pub fn digest(b: &[u8]) -> String {
     hex::encode(Sha256::digest(b))
 }
 pub fn save_blob(dir: &Path, data: &[u8]) -> Result<String> {
+    stage_blob(dir, data, None)
+}
+pub fn stage_blob(dir: &Path, data: &[u8], writer: Option<&BlobWriter>) -> Result<String> {
     if data.len() > MAX {
         fail!("payload too large")
     }
     let id = digest(data);
+    if let Some(writer) = writer {
+        writer.touch(&id)?;
+    }
     let path = dir.join(&id);
     if path.exists() {
         read_blob(dir, &id)?;
         return Ok(id);
     }
+    let watch = writer.and_then(|w| w.watch(dir));
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(data)?;
     tmp.as_file().sync_all()?;
     tmp.persist_noclobber(path).map_err(|e| e.error)?;
-    sync_dir(dir)?;
+    if let Some(watch) = watch {
+        watch.installed(dir);
+    }
+    if writer.is_none() {
+        sync_dir(dir)?;
+    }
     Ok(id)
 }
 pub fn read_blob(dir: &Path, id: &str) -> Result<Vec<u8>> {

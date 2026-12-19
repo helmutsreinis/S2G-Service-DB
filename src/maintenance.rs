@@ -94,6 +94,8 @@ impl Maintenance {
         self.pressure.as_ref().map(|p| {
             p.burst.store(MAX_BURST, Relaxed);
             Pacer {
+                started: Instant::now(),
+                paused: Duration::ZERO,
                 pressure: p.clone(),
                 slow: p.slow.load(Relaxed),
                 remaining: MAX_BURST,
@@ -151,6 +153,9 @@ struct Pressure {
     inflight: AtomicU64,
     samples: AtomicU64,
     slow: AtomicU64,
+    recent: AtomicU64,
+    overload_checks: AtomicU64,
+    limited: AtomicU64,
     burst: AtomicU64,
     pauses: AtomicU64,
     paused_us: AtomicU64,
@@ -159,6 +164,9 @@ impl Pressure {
     fn stats(&self) -> Value {
         json!({"target_ms":self.target_us / 1000, "inflight":self.inflight.load(Relaxed),
             "samples":self.samples.load(Relaxed), "slow":self.slow.load(Relaxed),
+            "recent_slow":self.recent.load(Relaxed).count_ones(),
+            "overload_checks":self.overload_checks.load(Relaxed),
+            "limited_pauses":self.limited.load(Relaxed),
             "burst_bytes":self.burst.load(Relaxed), "pauses":self.pauses.load(Relaxed),
             "paused_us":self.paused_us.load(Relaxed)})
     }
@@ -167,9 +175,15 @@ pub(crate) struct Foreground<'a>(&'a Pressure, Instant);
 impl Drop for Foreground<'_> {
     fn drop(&mut self) {
         let p = self.0;
-        if self.1.elapsed() >= Duration::from_micros(p.target_us) {
+        let slow = self.1.elapsed() >= Duration::from_micros(p.target_us);
+        if slow {
             p.slow.fetch_add(1, Relaxed);
         }
+        // Only the last eight completions influence sustained pressure.
+        // No per-request history or shared queue locks.
+        let _ = p.recent.try_update(Relaxed, Relaxed, |previous| {
+            Some(((previous << 1) | u64::from(slow)) & 0xff)
+        });
         p.samples.fetch_add(1, Relaxed);
         p.inflight.fetch_sub(1, Relaxed);
     }
@@ -178,10 +192,11 @@ impl Drop for Foreground<'_> {
 const MIN_BURST: u64 = 256 << 10;
 const MAX_BURST: u64 = 2 << 20;
 
-// Each admitted job starts at full speed. Halve the byte quantum on a
-// slow completion or a backlog. Recover one step per quiet quantum.
-// The controller never waits for a writer to finish.
+// Charge actual sleep including overshoot. A busy writer must never cause
+// an unbounded series of sleeps that monopolizes the shared permit.
 pub(crate) struct Pacer {
+    started: Instant,
+    paused: Duration,
     pressure: Arc<Pressure>,
     slow: u64,
     remaining: u64,
@@ -192,10 +207,11 @@ impl Pacer {
         let slow = p.slow.load(Relaxed);
         let active = p.inflight.load(Relaxed);
         let burst = p.burst.load(Relaxed);
-        let (next, pause_ms) = if slow != self.slow || active > 1 {
+        let (next, pause_ms) = if active > 0 && p.recent.load(Relaxed).count_ones() >= 4 {
+            p.overload_checks.fetch_add(1, Relaxed);
+            (1 << 20, 1)
+        } else if slow != self.slow || active > 1 {
             ((burst / 2).max(MIN_BURST), 2)
-        } else if active == 1 {
-            (burst, 1)
         } else {
             ((burst + MIN_BURST).min(MAX_BURST), 0)
         };
@@ -205,17 +221,33 @@ impl Pacer {
         pause_ms
     }
 
+    fn allowance(&self, elapsed: Duration, requested: u64) -> u64 {
+        // One ms of sleep per four ms of work, in whole ms. A late wakeup
+        // must be repaid from later work before another pause is allowed.
+        let credit = elapsed.saturating_sub(self.paused) / 4;
+        requested.min(credit.saturating_sub(self.paused).as_millis() as u64)
+    }
+
     pub fn account(&mut self, n: usize) {
         self.remaining = self.remaining.saturating_sub(n as u64);
         if self.remaining == 0 {
-            let delay = self.adjust();
+            let requested = self.adjust();
+            if requested == 0 {
+                return;
+            }
+            let delay = self.allowance(self.started.elapsed(), requested);
+            if delay < requested {
+                self.pressure.limited.fetch_add(1, Relaxed);
+            }
             if delay > 0 {
                 let start = Instant::now();
                 std::thread::sleep(Duration::from_millis(delay));
+                let elapsed = start.elapsed();
+                self.paused += elapsed;
                 self.pressure.pauses.fetch_add(1, Relaxed);
                 self.pressure
                     .paused_us
-                    .fetch_add(start.elapsed().as_micros() as u64, Relaxed);
+                    .fetch_add(elapsed.as_micros() as u64, Relaxed);
             }
         }
     }
@@ -232,7 +264,7 @@ mod tests {
         m.adapt(10)?;
         let mut job = m.pacer().unwrap();
         let writer = m.foreground().unwrap();
-        assert_eq!(job.adjust(), 1);
+        assert_eq!(job.adjust(), 0);
         let second = m.foreground().unwrap();
         for _ in 0..10 {
             assert_eq!(job.adjust(), 2);
@@ -246,6 +278,29 @@ mod tests {
         }
         assert_eq!(job.remaining, MAX_BURST);
         assert_eq!(m.stats()["adaptive"]["samples"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn sustained_pressure_limits_sleep_and_charges_overshoot() -> Result<()> {
+        let mut m = Maintenance::default();
+        m.adapt(1)?;
+        let mut job = m.pacer().unwrap();
+        let writer = m.foreground().unwrap();
+        job.pressure.recent.store(0b10101010, Relaxed);
+        for _ in 0..64 {
+            assert_eq!(job.adjust(), 1);
+            assert_eq!(job.remaining, 1 << 20);
+        }
+        assert_eq!(job.allowance(Duration::from_millis(3), 1), 0);
+        assert_eq!(job.allowance(Duration::from_millis(8), 2), 2);
+        job.paused = Duration::from_millis(5);
+        assert_eq!(job.allowance(Duration::from_millis(28), 2), 0);
+        assert_eq!(job.allowance(Duration::from_millis(29), 2), 1);
+        drop(writer);
+        job.slow = job.pressure.slow.load(Relaxed);
+        assert_eq!(job.adjust(), 0);
+        assert_eq!(m.stats()["adaptive"]["overload_checks"], 64);
         Ok(())
     }
 }

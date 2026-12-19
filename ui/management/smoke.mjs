@@ -40,6 +40,12 @@ try {
     await page.getByRole("button", { name: /Sign in/ }).click();
     await page.getByRole("button", { name: /products/ }).click();
     await page.getByText("Atlas", { exact: true }).waitFor();
+    await page.getByText(/1 row ·/).waitFor();
+    // Buttons could shrink below their text width without overflowing the page.
+    const clipped = await page.locator("nav button").evaluateAll((buttons) =>
+      buttons.filter((b) => b.scrollWidth > b.clientWidth).map((b) => b.textContent)
+    );
+    assert.deepEqual(clipped, []);
     await page
       .getByLabel("SQL", { exact: true })
       .fill("select count(*) as total from retail.orders");
@@ -71,10 +77,12 @@ try {
     await page.getByText("Reused on restart").waitFor();
     await page.getByText(/Merges released/).waitFor();
     await page.getByText(/builds waited for a slot/).waitFor();
-    await page.getByText(/pages written,/).waitFor();
+    await page.getByText(/pages? written,/).waitFor();
     await page.getByText("Storage limits", { exact: true }).waitFor();
     await page.getByText(/Coordination enabled/).waitFor();
     await page.getByText(/Adaptive pacing targets 5 ms/).waitFor();
+    await page.getByText(/Blob commits/).waitFor();
+    await page.getByText("Pauses limited").waitFor();
     await page.getByLabel("Include unused blobs").check();
     await page.getByLabel(/Pace checks/).check();
     await page.getByRole("button", { name: "Preview reclamation" }).click();
@@ -83,6 +91,8 @@ try {
     await page.getByText(/Blob summaries/).waitFor();
     await page.getByText(/WAL verification/).waitFor();
     await page.getByText(/Directory scans/).waitFor();
+    await page.getByText(/Directory sync/).waitFor();
+    await page.getByText(/new names? merged/).waitFor();
     await page.getByText(/duplicate segment checks/).waitFor();
     const apply = page.getByRole("button", { name: /Retire old checkpoints/ });
     if (width === 390) {

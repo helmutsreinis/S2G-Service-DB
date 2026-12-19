@@ -89,9 +89,13 @@ struct IoStats {
     wal_fallbacks: u64,
     directory_scans: u64,
     directory_hits: u64,
+    directory_merged: u64,
+    directory_overflows: u64,
     directory_entries: u64,
     directory_bytes: usize,
     directory_barriers: u64,
+    directory_sync_us: u64,
+    directory_max_sync_us: u64,
     throttle_us: u64,
 }
 struct Verify {
@@ -129,7 +133,11 @@ impl Verify {
         }
     }
     fn sync(&mut self, dir: &Path) -> Result<()> {
+        let start = Instant::now();
         sync_dir(dir)?;
+        let elapsed = start.elapsed().as_micros() as u64;
+        self.stats.directory_sync_us += elapsed;
+        self.stats.directory_max_sync_us = self.stats.directory_max_sync_us.max(elapsed);
         self.stats.directory_barriers += 1;
         Ok(())
     }
@@ -451,6 +459,8 @@ impl Reclaim {
             }
             plan.consider(dir, &m, false, &keep, pinned, &mut io)
         };
+        let retirement_pending =
+            !roots.is_empty() || retired.as_ref().is_none_or(|ids| !ids.is_empty());
         if let Some(retired) = retired {
             for seq in retired {
                 consider(seq)?;
@@ -511,7 +521,11 @@ impl Reclaim {
             for &seq in &roots {
                 fs::rename(marker_path(dir, seq, false), marker_path(dir, seq, true))?;
             }
-            io.sync(dir)?;
+            // Interrupted renames still need a barrier before any data
+            // removal. Pure payload batches have no manifest transition.
+            if retirement_pending {
+                io.sync(dir)?;
+            }
             after_mark()?;
             for path in &plan.data {
                 authorize()?;
@@ -532,7 +546,7 @@ impl Reclaim {
         if sweep.report.deferred.is_none() && retain {
             cache.segments = summaries;
             if plan.markers.is_empty() && !more {
-                cache.directory = window.and_then(|w| w.refresh(dir));
+                cache.directory = window.and_then(|w| w.refresh(dir, sweep));
             }
             *tracker.continuation.lock().map_err(|_| Error::Unknown)? = Some(cache);
         }

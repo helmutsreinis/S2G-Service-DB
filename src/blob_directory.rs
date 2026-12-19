@@ -3,18 +3,52 @@
 //! on every pass, including hits. Never use a filename to prove liveness.
 use super::*;
 use blob_refs::Stamp;
-use std::collections::BinaryHeap;
+use std::{collections::BinaryHeap, sync::Mutex};
 
-type Name = [u8; 64];
+type Name = blob_refs::Id;
+fn decode(name: &str) -> Option<Name> {
+    let mut id = [0; 32];
+    hex::decode_to_slice(name, &mut id).ok()?;
+    Some(id)
+}
+
+// Keep the directory stamp current only across observed payload installs.
+// Losing this optional watch costs a rescan. Neither a writer nor cleanup
+// waits on the other for metadata or sync I/O under the blob gate.
+pub(super) struct Observed(Mutex<Stamp>);
+pub(in crate::storage) struct Change(Arc<Observed>, Stamp);
+impl Observed {
+    fn matches(&self, dir: &Path) -> bool {
+        stamp(dir).is_some_and(|s| self.0.lock().is_ok_and(|known| *known == s))
+    }
+    pub(super) fn changing(self: &Arc<Self>, dir: &Path) -> Option<Change> {
+        let start = stamp(dir)?;
+        if *self.0.lock().ok()? != start {
+            return None;
+        }
+        Some(Change(self.clone(), start))
+    }
+}
+impl Change {
+    pub(in crate::storage) fn installed(self, dir: &Path) {
+        let Self(observer, before) = self;
+        if let Some(after) = stamp(dir)
+            && let Ok(mut known) = observer.0.lock()
+            && *known == before
+        {
+            *known = after;
+        }
+    }
+}
 
 pub(super) struct Window {
-    stamp: Stamp,
+    observed: Arc<Observed>,
     version: u64,
     after: String,
     preview: Option<String>,
     roots: [u64; 2],
     retired: Vec<u64>,
-    names: Box<[Name]>,
+    names: Vec<Name>,
     truncated: bool,
 }
 
@@ -45,18 +79,52 @@ pub(super) fn retired_seq(name: &str) -> Result<Option<u64>> {
 }
 
 impl Window {
+    // Include additions even when the inserting transaction rolled back.
+    // Once truncated, the old high key bounds the known contiguous range.
+    fn reconcile(&mut self, dir: &Path, sweep: &Sweep, stats: &mut IoStats) -> Result<bool> {
+        if self.version == sweep.quiet {
+            return Ok(true);
+        }
+        let Some(mut updates) = sweep.tracker.changes(self.version) else {
+            stats.directory_overflows += 1;
+            return Ok(false);
+        };
+        let cap = sweep.tracker.limit / size_of::<Name>();
+        updates.sort_unstable();
+        updates.dedup();
+        for id in updates {
+            if self.truncated && self.names.last().is_none_or(|last| id > *last) {
+                continue;
+            }
+            if let Err(pos) = self.names.binary_search(&id)
+                && regular(&dir.join(hex::encode(id)))?.is_some()
+            {
+                if self.names.len() == cap {
+                    self.truncated = true;
+                    if pos == cap {
+                        continue;
+                    }
+                    self.names.pop();
+                }
+                self.names.insert(pos, id);
+                stats.directory_merged += 1;
+            }
+        }
+        self.version = sweep.quiet;
+        Ok(true)
+    }
     fn page(&mut self, sweep: &mut Sweep, opts: &ReclaimOptions, stats: &mut IoStats) -> bool {
-        let after = opts.after_blob.as_deref().unwrap_or_default();
-        let start = self
-            .names
-            .partition_point(|id| id.as_slice() <= after.as_bytes());
+        let start = opts
+            .after_blob
+            .as_deref()
+            .and_then(decode)
+            .map_or(0, |after| self.names.partition_point(|id| *id <= after));
         let remaining = &self.names[start..];
         if self.truncated && remaining.len() <= opts.max_blobs {
             return false;
         }
         for id in remaining.iter().take(opts.max_blobs + 1) {
-            // Only lowercase ASCII hex names entered the heap.
-            sweep.candidate(std::str::from_utf8(id).expect("ASCII digest"), opts);
+            sweep.candidate(&hex::encode(id), opts);
         }
         stats.directory_bytes = size_of_val(&*self.names) + self.retired.len() * 8;
         // A preview can be repeated or applied with the same input cursor.
@@ -70,8 +138,11 @@ impl Window {
         true
     }
 
-    pub fn refresh(mut self, dir: &Path) -> Option<Self> {
-        self.stamp = stamp(dir)?;
+    pub fn refresh(mut self, dir: &Path, sweep: &Sweep) -> Option<Self> {
+        if sweep.report.removed_bytes > 0 {
+            self.observed = Arc::new(Observed(Mutex::new(stamp(dir)?)));
+        }
+        sweep.tracker.observe(&self.observed)?;
         Some(self)
     }
 }
@@ -89,8 +160,8 @@ impl Listing {
             && let Some(mut window) = prior
             && let Some(cursor) = &opts.after_blob
             && (cursor == &window.after || Some(cursor) == window.preview.as_ref())
-            && window.version == sweep.version
-            && stamp(dir).as_ref() == Some(&window.stamp)
+            && window.observed.matches(dir)
+            && window.reconcile(dir, sweep, stats)?
             && window.page(sweep, opts, stats)
         {
             stats.directory_hits += 1;
@@ -122,8 +193,11 @@ impl Listing {
             } else if blob_sweep::valid_id(name)
                 && opts.after_blob.as_deref().is_none_or(|a| name > a)
             {
-                let id: Name = name.as_bytes().try_into().map_err(|_| Error::Unknown)?;
+                let id = decode(name).ok_or(Error::Unknown)?;
                 if names.len() < capacity {
+                    if names.len() == names.capacity() {
+                        names.reserve_exact(names.len().max(16).min(capacity - names.len()));
+                    }
                     names.push(id);
                 } else {
                     truncated = true;
@@ -165,13 +239,13 @@ impl Listing {
         let mut window = None;
         if let Some(initial) = before {
             let mut found = Window {
-                stamp: initial,
-                version: sweep.version,
+                observed: Arc::new(Observed(Mutex::new(initial))),
+                version: sweep.quiet,
                 roots: [0; 2],
                 retired: Vec::new(),
                 after: String::new(),
                 preview: None,
-                names: names.into_sorted_vec().into_boxed_slice(),
+                names: names.into_sorted_vec(),
                 truncated,
             };
             // A cold walk always has at least one lookahead slot.
@@ -180,7 +254,7 @@ impl Listing {
             }
             if roots.len() == 2
                 && let Some(ids) = &retired
-                && stamp(dir).as_ref() == Some(&found.stamp)
+                && found.observed.matches(dir)
             {
                 found.roots = [*roots.first().unwrap(), *roots.last().unwrap()];
                 found.retired.clone_from(ids);

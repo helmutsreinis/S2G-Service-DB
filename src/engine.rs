@@ -216,6 +216,7 @@ impl Database {
             json!({"options":self.0.options,"writes":log.writes,"halted":log.poisoned,
             "queue_depth":queue.jobs.len(),"peak_queue":queue.peak,
             "maintenance":self.0.maintenance.stats(),
+            "blob_directory":self.snapshot().pool.blobs.stats(),
             "checkpoint":log.checkpoint_stats,"pages":self.page_stats()?,"history":self.snapshot().history_stats(),"snapshots":self.0.snapshots.summary()}),
         )
     }
@@ -251,6 +252,11 @@ impl Database {
         let originals = tx.changes.len();
         let before_events = tx.pin.as_ref().map(|pin| pin.staged());
         tx.events()?;
+        // The guard keeps these names protected while syncing outside
+        // the WAL lock. A later conflict can leave only unreferenced files.
+        if tx.blob_writer.is_some() {
+            tx.s.pool.blobs.sync(&self.0.dir)?;
+        }
         let mut log = self.0.log.lock().map_err(|_| Error::Unknown)?;
         if log.poisoned {
             return Err(Error::Unknown);
@@ -387,6 +393,7 @@ impl Database {
         }
         let mut state = self.snapshot();
         let start_seq = state.seq;
+        let mut sync_blobs = false;
         let mut replies = Vec::new();
         let mut buf = std::mem::take(&mut log.buffer);
         buf.clear();
@@ -409,7 +416,7 @@ impl Database {
             let start = Instant::now();
             match self.prepare(&job, &state, &mut buf, &mut times) {
                 Err(e) => replies.push((job.reply, Err(e))),
-                Ok((next, v)) => {
+                Ok((next, v, external)) => {
                     // A frame cannot be split. Defer it to the next group and
                     // revalidate if an explicit commit intervenes.
                     if offset > 0 && buf.len() > options.max_bytes {
@@ -420,6 +427,7 @@ impl Database {
                         break;
                     }
                     if buf.len() > offset {
+                        sync_blobs |= external;
                         timing.queue_ns += times.queue_ns;
                         timing.prepare_ns += nanos(start.elapsed());
                         timing.apply_ns += times.apply_ns;
@@ -436,6 +444,14 @@ impl Database {
         }
         if !buf.is_empty() {
             let frames = state.seq - start_seq;
+            if sync_blobs && let Err(error) = state.pool.blobs.sync(&self.0.dir) {
+                for (reply, _) in replies {
+                    let _ = reply.send(Notice::Done(Err(invalid(
+                        "blob directory sync failed before commit",
+                    ))));
+                }
+                return Err(error);
+            }
             let Ok((append, sync)) = log.append(&buf, state.seq) else {
                 for (reply, _) in replies {
                     let _ = reply.send(Notice::Done(Err(Error::Unknown)));
@@ -475,7 +491,7 @@ impl Database {
         base: &Arc<State>,
         buf: &mut Vec<u8>,
         times: &mut WriteStats,
-    ) -> Result<(Arc<State>, V)> {
+    ) -> Result<(Arc<State>, V, bool)> {
         let u = base.users.get(&w.actor).ok_or(Error::Denied)?;
         if u.generation != w.generation || !u.active || now() >= w.expires {
             return Err(Error::Denied);
@@ -508,7 +524,7 @@ impl Database {
                 if r["hash"] != hash {
                     fail!("operation id already used")
                 }
-                return Ok((base.clone(), r["response"].clone()));
+                return Ok((base.clone(), r["response"].clone(), false));
             }
             base.check_window(&w.q)?;
             receipt = Some((k, hash));
@@ -522,13 +538,13 @@ impl Database {
         tx.events()?;
         times.events_ns = nanos(begin.elapsed());
         if tx.changes.is_empty() {
-            return Ok((base.clone(), v));
+            return Ok((base.clone(), v, false));
         }
         let begin = Instant::now();
         Log::encode_into(buf, base.seq + 1, &tx.changes)?;
         times.encode_ns = nanos(begin.elapsed());
         Arc::make_mut(&mut tx.s).seq = base.seq + 1;
-        Ok((tx.s, v))
+        Ok((tx.s, v, tx.blob_writer.is_some()))
     }
     pub fn stats(&self) -> Result<V> {
         let log = self.0.log.lock().map_err(|_| Error::Unknown)?;

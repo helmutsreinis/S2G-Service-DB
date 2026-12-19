@@ -10,7 +10,7 @@ use std::{
 
 const STORES: usize = 3;
 const ROWS: usize = 4096;
-const UPDATES: usize = 150;
+
 const OPTIONS: PageOptions = PageOptions {
     cache_bytes: 1 << 20,
     dirty_bytes: 2 << 20,
@@ -49,9 +49,14 @@ fn id(i: usize) -> usize {
 fn wait(t: Instant) {
     thread::sleep(t.saturating_duration_since(Instant::now()));
 }
-fn traffic(mut s: Session, start: Instant, interval: u64) -> Result<Vec<(u64, u64)>> {
+fn traffic(
+    mut s: Session,
+    start: Instant,
+    interval: u64,
+    updates: usize,
+) -> Result<Vec<(u64, u64)>> {
     let mut v = Vec::new();
-    for i in 0..UPDATES {
+    for i in 0..updates {
         let when = start + Duration::from_millis(i as u64 * interval);
         wait(when);
         let begin = Instant::now();
@@ -102,6 +107,13 @@ fn main() -> Result<()> {
             _ => pulsedb::fail!("expected arrival interval in ms (1..100)"),
         },
     };
+    let updates = match std::env::args().nth(3) {
+        None => 150,
+        Some(n) => match n.parse::<usize>() {
+            Ok(count @ 1..ROWS) => count,
+            _ => pulsedb::fail!("expected 1..4095 updates per store"),
+        },
+    };
     let tmp = tempfile::tempdir()?;
     let path = |i: usize| tmp.path().join(format!("store-{i}"));
     let pw = hex::encode(rand::random::<[u8; 32]>());
@@ -124,18 +136,20 @@ fn main() -> Result<()> {
     let mut results = Vec::new();
     let mut scheduled = Vec::new();
     let mut service = Vec::new();
+    let mut store_p99 = Vec::new();
     let mut last = 0;
     let start = Instant::now() + Duration::from_millis(50);
     thread::scope(|scope| -> Result<()> {
         let mut jobs = Vec::new();
         for (writer, admin, db) in stores {
             jobs.push((
-                scope.spawn(move || traffic(writer, start, interval)),
+                scope.spawn(move || traffic(writer, start, interval, updates)),
                 scope.spawn(move || maintenance(db, admin, start)),
             ));
         }
         for (writer, worker) in jobs {
             let samples = writer.join().unwrap()?;
+            store_p99.push(pct(samples.iter().map(|s| s.0).collect(), 99));
             last = last.max(samples.last().unwrap().0);
             for (s, r) in samples {
                 scheduled.push(s);
@@ -145,12 +159,12 @@ fn main() -> Result<()> {
         }
         Ok(())
     })?;
-    let elapsed = (UPDATES - 1) as u64 * interval * 1000 + last;
+    let elapsed = (updates - 1) as u64 * interval * 1000 + last;
     for i in 0..STORES {
         let db = Database::open_with_pages(path(i), OPTIONS)?;
         let mut s = db.login("admin", &pw)?;
         assert_eq!(s.integrity()?["rows"], ROWS);
-        for n in 0..UPDATES {
+        for n in 0..updates {
             assert_eq!(
                 s.sql("select tag from d.t where id=@id", json!({"id":id(n)}))?,
                 json!([{"tag":n+1}])
@@ -171,7 +185,7 @@ fn main() -> Result<()> {
         "scheduled_p50_us":pct(scheduled.clone(),50),"scheduled_p95_us":pct(scheduled.clone(),95),
         "scheduled_p99_us":pct(scheduled.clone(),99),"scheduled_max_us":pct(scheduled,100),
         "service_p99_us":pct(service,99),"wall_us":wall,"maintenance":results,
-        "verified_updates":UPDATES*STORES})
+        "store_scheduled_p99_us":store_p99, "verified_updates":updates*STORES})
     );
     Ok(())
 }
