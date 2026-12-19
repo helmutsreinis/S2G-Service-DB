@@ -1,0 +1,70 @@
+import { isDeepStrictEqual } from "node:util";
+
+// For a quiescent target after copying or restoring a checkpoint. Only read
+// the target and never execute any source expressions stored in the manifest.
+export async function verify(target, database) {
+  if (!/^[a-z][a-z0-9_]{0,63}$/.test(database))
+    throw new Error("invalid target database");
+  const manifest = database + ".pulse_manifest";
+  const read = async (id) => {
+    const [row] = await target.getMany(manifest, [id]);
+    if (!row) throw new Error("incomplete manifest");
+    return JSON.parse(row.metadata);
+  };
+  const summary = await read("complete");
+  const start = await read("started");
+  if (start.format !== 2 || start.tables !== summary.tables)
+    throw new Error("manifest version or count mismatch");
+  const counts = {
+    tables: 0,
+    rows: 0,
+    primary: 0,
+    composite: 0,
+    foreign: 0,
+    unique: 0,
+    partial: 0,
+    secondary: 0,
+    decimal: 0,
+    json: 0,
+  };
+  for (const { id } of await target.sql(
+    "select id from " + manifest + " limit 10000",
+  )) {
+    if (id === "started" || id === "complete") continue;
+    if (!/^[a-z][a-z0-9_]{0,99}$/.test(id))
+      throw new Error("invalid manifest identifier");
+    const t = await read(id);
+    const table = database + "." + id;
+    const schema = await target.run({ op: "describe", table });
+    const indexes = await target.run({ op: "indexes", table });
+    const [n] = await target.sql("select count(*) as n from " + table);
+    const required = new Set([...t.schema.required, ...t.pk.split(",")]);
+    if (
+      t.target !== id ||
+      n.n !== t.rows ||
+      schema.pk !== t.pk ||
+      !isDeepStrictEqual(schema.fields, t.schema.fields) ||
+      !isDeepStrictEqual(schema.sizes, t.schema.sizes) ||
+      !isDeepStrictEqual(new Set(schema.required), required) ||
+      !isDeepStrictEqual(new Set(schema.unique), new Set(t.schema.unique)) ||
+      !isDeepStrictEqual(schema.partial ?? [], t.schema.partial) ||
+      !isDeepStrictEqual(schema.foreign, t.references) ||
+      t.secondary.some((c) => !indexes.some((i) => i.columns.join(",") === c))
+    )
+      throw new Error("target schema or count mismatch");
+    counts.tables++;
+    counts.rows += n.n;
+    counts.primary += Number(t.pk !== "pulse_row_id");
+    counts.composite += Number(t.pk.includes(","));
+    counts.foreign += schema.foreign.length;
+    counts.unique += t.schema.unique.length;
+    counts.partial += schema.partial?.length ?? 0;
+    counts.secondary += t.secondary.length;
+    for (const ty of Object.values(schema.fields))
+      if (ty === "decimal" || ty === "json") counts[ty]++;
+  }
+  for (const key of Object.keys(counts))
+    if (key in summary && summary[key] !== counts[key])
+      throw new Error("target totals mismatch");
+  return counts;
+}

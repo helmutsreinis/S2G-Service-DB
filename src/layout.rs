@@ -166,6 +166,7 @@ pub(crate) fn attach(
                 .iter()
                 .map(|f| &f.col)
                 .chain(&table.schema.unique)
+                .chain(table.schema.partial.iter().map(|p| &p.columns))
             {
                 if !table.idx.contains_key(c) {
                     fail!("missing constraint index")

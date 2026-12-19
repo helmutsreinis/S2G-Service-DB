@@ -2,6 +2,25 @@
 
 Run migrations with a dedicated human administrator session at deployment. Forma uses separate catalogue and checkout accounts, both without migration privileges. Take a verified backup before upgrading. The first ledger entry, named index, column default or schema edit introduces a new WAL change and PC12 checkpoints. Upgrade all readers first. Downgrade requires the earlier backup.
 
+## Composite keys and post-load binding
+
+PC13 protects stores that use the extended key definitions or post-load binding. Readers must support PC13 before enabling these features.
+
+```sql
+CREATE TABLE demo.parent (tenant text, code int, slug text, PRIMARY KEY (tenant,code), UNIQUE (tenant,slug));
+CREATE TABLE demo.child (id int PRIMARY KEY, tenant text, slug text, FOREIGN KEY (tenant,slug) REFERENCES demo.parent(tenant,slug) ON DELETE CASCADE);
+```
+
+Pass a composite ID as an array in primary key order for native reads and mutations. SQL mutations bind all components with equality and AND. Unique constraints allow multiple nulls. References skip validation if any component is null. A referenced unique tuple and primary keys cannot be edited in place. Transactions touching extended constraints may conservatively return CONFLICT after concurrent writes. Retry the whole transaction.
+
+For cyclic imports, load tables with their primary and unique keys first. In a separate administrator command, bind all outgoing keys for each previously unbound child. The operation validates existing rows, builds supporting indexes and publishes that table's bindings together. Use a private, unscoped staging database until every table succeeds.
+
+```json
+{"op":"bind_foreign_keys","table":"demo.child","foreign":[{"col":"tenant,slug","parent":"demo.parent","target":"tenant,slug","action":"cascade"}]}
+```
+
+The example command applies to a child created without the inline foreign key above. Use fully qualified parent names. See the [PostgreSQL mapping limits](../tools/postgresql/README.md) before migrating a live application.
+
 Send the following command using `Session::run`, the native client or authenticated HTTP.
 
 ```json

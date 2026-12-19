@@ -43,7 +43,8 @@ function frame(value, limit) {
 }
 
 class Connection {
-  constructor(socket, timeout, counters) {
+  constructor(socket, timeout, counters, losslessNumbers) {
+    this.losslessNumbers = losslessNumbers;
     this.counters = counters;
     this.socket = socket;
     this.timeout = timeout;
@@ -105,6 +106,15 @@ class Connection {
       const reply = JSON.parse(
         (await read(n)).toString("utf8"),
         (_, v, context) => {
+          if (
+            this.losslessNumbers &&
+            typeof v === "number" &&
+            (!/^-?\d+$/.test(context.source) ||
+              (!Number.isSafeInteger(v) &&
+                (BigInt(context.source) < -(1n << 63n) ||
+                  BigInt(context.source) >= 1n << 64n)))
+          )
+            return JSON.rawJSON(context.source);
           if (
             typeof v === "number" &&
             Number.isInteger(v) &&
@@ -168,7 +178,12 @@ async function open(cfg, counters) {
       throw new Error("Certificate mismatch");
     clearTimeout(timer);
     socket.setNoDelay(true);
-    const connection = new Connection(socket, cfg.timeout, counters);
+    const connection = new Connection(
+      socket,
+      cfg.timeout,
+      counters,
+      cfg.losslessNumbers,
+    );
     const version = await connection.exchange(
       frame({ version: 1, user: cfg.user, password: cfg.password }, 4096),
     );
@@ -212,6 +227,7 @@ export function createPool({
   user,
   password,
   certificate,
+  losslessNumbers = false,
   size = 4,
   maxQueue = 128,
   timeout = 10000,
@@ -224,6 +240,7 @@ export function createPool({
     throw new Error("PulseDB requires Node.js 22+ with lossless JSON support");
   if (!user || !password) throw new TypeError("Credentials required");
   const cfg = {
+    losslessNumbers,
     port: integer(port, 65535),
     user,
     password,

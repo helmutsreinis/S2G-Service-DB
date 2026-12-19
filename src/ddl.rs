@@ -8,12 +8,16 @@ use std::{collections::BTreeMap, sync::Arc, time::Instant};
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(crate) struct Catalog {
     epoch: u64,
+    #[serde(default)]
+    extended: bool,
     ledger: imbl::Vector<Arc<V>>,
     names: BTreeMap<String, BTreeMap<String, String>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum Edit {
     Defaults,
+    Extended,
+    Bind(String, Vec<Foreign>),
     Migration(V),
     Name(String, String, String),
     Unindex(String, String),
@@ -24,11 +28,32 @@ pub(crate) enum Edit {
     Column(String, Box<Schema>, Option<String>, Option<String>),
 }
 impl Schema {
+    pub(crate) fn valid_cols(&self, cols: &str) -> bool {
+        let mut seen = std::collections::BTreeSet::new();
+        cols.split(',')
+            .all(|c| self.fields.contains_key(c) && seen.insert(c))
+            && seen.len() <= 32
+    }
+    pub(crate) fn check_reference(&self, f: &Foreign, parent: &Schema) -> Result<()> {
+        if !self.valid_cols(&f.col)
+            || !(parent.pk == f.target || parent.unique.contains(&f.target))
+            || !matches!(f.action.as_str(), "cascade" | "restrict" | "set null")
+            || f.action == "set null" && f.col.split(',').any(|c| self.required.contains(c))
+            || !f
+                .col
+                .split(',')
+                .map(|c| self.fields.get(c))
+                .eq(f.target.split(',').map(|c| parent.fields.get(c)))
+        {
+            fail!("invalid foreign key")
+        }
+        Ok(())
+    }
     pub(crate) fn validate_defaults(&mut self) -> Result<()> {
         let mut defaults = std::mem::take(&mut self.defaults);
         for (c, v) in &mut defaults {
             if !self.fields.contains_key(c)
-                || c == &self.pk
+                || includes(&self.pk, c)
                 || v.is_null()
                 || v.is_array()
                 || v.is_object()
@@ -43,6 +68,9 @@ impl Schema {
     }
 }
 impl State {
+    pub(crate) fn extended(&self) -> bool {
+        self.ddl.as_ref().is_some_and(|c| c.extended)
+    }
     pub(crate) fn schema_epoch(&self) -> u64 {
         self.ddl.as_ref().map_or(0, |c| c.epoch)
     }
@@ -73,6 +101,14 @@ impl State {
         let cat = Arc::make_mut(self.ddl.get_or_insert_with(Default::default));
         let bad = || invalid("invalid schema edit");
         match e {
+            Edit::Extended => cat.extended = true,
+            Edit::Bind(t, keys) => {
+                cat.extended = true;
+                Arc::make_mut(self.tables.get_mut(t).ok_or_else(bad)?)
+                    .schema
+                    .foreign
+                    .extend(keys.iter().cloned());
+            }
             Edit::Defaults => return Ok(()),
             Edit::Migration(row) => {
                 if row["version"] != cat.ledger.len() + 1 || row["commit_seq"] != self.seq + 1 {
@@ -161,6 +197,49 @@ impl State {
 }
 
 impl Txn {
+    pub(crate) fn bind_keys(&mut self, q: &V) -> Result<()> {
+        let t = self.target(q)?;
+        let tab = self.s.get(&t)?;
+        let keys: Vec<Foreign> = serde_json::from_value(q["foreign"].clone())?;
+        if tab.schema.collection
+            || !tab.schema.foreign.is_empty()
+            || keys.is_empty()
+            || keys.len() > 1024
+            || self.s.tenant_column(&t).is_some()
+        {
+            fail!("invalid binding")
+        }
+        for f in &keys {
+            let parent = self.s.get(&f.parent)?;
+            if self.s.tenant_column(&f.parent).is_some() {
+                return Err(Error::Denied);
+            }
+            tab.schema.check_reference(f, &parent.schema)?;
+        }
+        for r in tab.rows.values() {
+            self.check_cancel()?;
+            let r = r?;
+            for f in &keys {
+                if let Some(v) = tuple(&f.col, |c| r.get(c))
+                    && self
+                        .s
+                        .get(&f.parent)?
+                        .lookup(&f.target, &v)?
+                        .next()
+                        .transpose()?
+                        .is_none()
+                {
+                    return Err(Error::ForeignKey);
+                }
+            }
+        }
+        for f in &keys {
+            if !self.s.get(&t)?.idx.contains_key(&f.col) {
+                self.put(Change::Index(t.clone(), f.col.clone()))?;
+            }
+        }
+        self.put(Change::Ddl(Edit::Bind(t, keys)))
+    }
     pub(crate) fn migrate(&mut self, q: &V) -> Result<V> {
         let version = q["version"]
             .as_u64()
@@ -333,7 +412,10 @@ impl Txn {
                     }
                     return Err(Error::IndexNotFound);
                 };
-                if schema.unique.contains(&cols) || schema.foreign.iter().any(|f| f.col == cols) {
+                if schema.partial.iter().any(|p| p.columns == cols)
+                    || schema.unique.contains(&cols)
+                    || schema.foreign.iter().any(|f| f.col == cols)
+                {
                     return Err(Error::DependencyExists);
                 }
                 Edit::Unindex(t.clone(), cols)
@@ -346,6 +428,7 @@ impl Txn {
                     || !add.pk.is_empty()
                     || !add.foreign.is_empty()
                     || !add.unique.is_empty()
+                    || !add.partial.is_empty()
                 {
                     fail!("expected one non-key column")
                 }
@@ -409,7 +492,10 @@ impl Txn {
                     }
                     return Err(Error::ColumnNotFound);
                 };
-                if c == schema.pk || tab.idx.keys().any(|idx| idx.split(',').any(|k| k == c)) {
+                if includes(&schema.pk, &c)
+                    || schema.partial.iter().any(|p| p.field == c)
+                    || tab.idx.keys().any(|idx| idx.split(',').any(|k| k == c))
+                {
                     return Err(Error::DependencyExists);
                 }
                 let to = if op == "rename_column" {

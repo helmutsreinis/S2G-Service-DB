@@ -435,7 +435,7 @@ impl Parser<'_> {
             } else {
                 0
             };
-            if n == 0 || scale > n || ty == "decimal" && n > 28 {
+            if n == 0 || scale > n || ty == "decimal" && n > 1000 {
                 fail!("invalid precision")
             }
             self.need(")")?;
@@ -500,12 +500,12 @@ impl Parser<'_> {
                     if self.eat("foreign") {
                         self.need("key")?;
                         self.need("(")?;
-                        let col = self.next()?;
+                        let col = self.list()?.join(",");
                         self.need(")")?;
                         self.need("references")?;
                         let parent = self.next()?;
                         self.need("(")?;
-                        let target = self.next()?;
+                        let target = self.list()?.join(",");
                         self.need(")")?;
                         let mut action = "restrict".to_string();
                         if self.eat("on") {
@@ -528,7 +528,11 @@ impl Parser<'_> {
                         if !s.pk.is_empty() {
                             fail!("duplicate primary key")
                         }
-                        s.pk = self.next()?;
+                        s.pk = self.list()?.join(",");
+                        self.need(")")?;
+                    } else if self.eat("unique") {
+                        self.need("(")?;
+                        s.unique.insert(self.list()?.join(","));
                         self.need(")")?;
                     } else {
                         self.column(&mut s)?;
@@ -538,7 +542,7 @@ impl Parser<'_> {
                     }
                 }
                 self.need(")")?;
-                s.required.insert(s.pk.clone());
+                s.required.extend(s.pk.split(',').map(String::from));
                 json!({"op":"create","table":t,"schema":s})
             }
             "webhook" => {

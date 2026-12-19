@@ -62,7 +62,8 @@ impl Access<'_> {
             .is_none_or(|(field, tenant)| row.get(field).and_then(V::as_str) == Some(tenant))
     }
     pub fn readable(self, col: &str) -> bool {
-        self.columns.is_none_or(|c| c.read.contains(col))
+        self.columns
+            .is_none_or(|c| col.split(',').all(|part| c.read.contains(part)))
     }
     pub fn read(self, field: &str) -> Result<()> {
         let c = field.split('.').next().unwrap_or_default();
@@ -109,9 +110,13 @@ impl Access<'_> {
 
 fn tenant_column(schema: &Schema, col: &str) -> Result<()> {
     if name(col)? != col
-        || col == schema.pk
-        || schema.unique.contains(col)
-        || schema.foreign.iter().any(|f| f.col == col)
+        || includes(&schema.pk, col)
+        || schema.unique.iter().any(|cols| includes(cols, col))
+        || schema
+            .partial
+            .iter()
+            .any(|p| includes(&p.columns, col) || p.field == col)
+        || schema.foreign.iter().any(|f| includes(&f.col, col))
         || !schema.collection
             && (!schema.required.contains(col)
                 || !matches!(
@@ -177,7 +182,7 @@ impl Catalog {
             }
             for (table, c) in &a.columns {
                 let schema = &s.get(table)?.schema;
-                if !c.read.contains(&schema.pk)
+                if !schema.pk.split(',').all(|part| c.read.contains(part))
                     || !c.write.is_subset(&c.read)
                     || c.read.iter().any(|k| {
                         name(k).as_ref().ok() != Some(k)
@@ -298,12 +303,20 @@ impl Txn {
                 let row = row?;
                 let label = tenant_value(row.get(col))?;
                 for fk in &edges {
-                    if let Some(id) = row.get(&fk.col).filter(|v| !v.is_null()) {
+                    if let Some(id) = tuple(&fk.col, |c| row.get(c)) {
                         let parent = self
                             .s
                             .get(&fk.parent)?
                             .rows
-                            .get(&key(id)?)?
+                            .get(
+                                &self
+                                    .s
+                                    .get(&fk.parent)?
+                                    .lookup(&fk.target, &id)?
+                                    .next()
+                                    .transpose()?
+                                    .ok_or(Error::Denied)?,
+                            )?
                             .ok_or(Error::Denied)?;
                         if tenant_value(parent.get(&catalog.tables[&fk.parent]))? != label {
                             return Err(Error::Denied);

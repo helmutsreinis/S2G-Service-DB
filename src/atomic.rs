@@ -174,9 +174,8 @@ impl Txn {
                 fail!("expected exact scalar index key")
             }
         }
-        let cols = tab
-            .idx
-            .keys()
+        let cols = std::iter::once(&tab.schema.pk)
+            .chain(tab.idx.keys())
             .find(|cols| {
                 let mut keys = cols.split(',');
                 keys.clone().count() == bindings.len() && keys.all(|c| bindings.contains_key(c))
@@ -204,8 +203,7 @@ impl Txn {
                 return Err(Error::AmbiguousKey);
             }
             found = Some(
-                row.get(&tab.schema.pk)
-                    .cloned()
+                tuple(&tab.schema.pk, |c| row.get(c))
                     .ok_or_else(|| invalid("missing primary key"))?,
             );
         }

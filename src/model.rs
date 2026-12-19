@@ -10,7 +10,6 @@ use serde_json::{Value as V, json};
 use std::{
     collections::{BTreeMap as Map, BTreeSet as Set},
     path::Path,
-    str::FromStr,
     sync::Arc,
 };
 
@@ -36,8 +35,65 @@ pub fn text<'a>(v: &'a V, k: &str) -> Result<&'a str> {
     v[k].as_str()
         .ok_or_else(|| invalid(&format!("missing {k}")))
 }
+// Expand scientific notation without floating point or unbounded exponent allocation.
+pub(crate) fn decimal_text(raw: &str) -> Result<String> {
+    let unsigned = raw.strip_prefix('-').unwrap_or(raw);
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((m, e)) => (
+            m,
+            e.parse::<i32>()
+                .map_err(|_| invalid("invalid decimal exponent"))?,
+        ),
+        None => (unsigned, 0),
+    };
+    let (whole, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if whole.is_empty()
+        || !whole
+            .bytes()
+            .chain(frac.bytes())
+            .all(|b| b.is_ascii_digit())
+        || exponent.unsigned_abs() > 147455
+        || mantissa.len() > 147456
+    {
+        fail!("invalid decimal")
+    }
+    let point = whole.len() as i32 + exponent;
+    let digits = format!("{whole}{frac}");
+    let (whole, frac) = if point <= 0 {
+        (
+            "0".to_owned(),
+            format!("{}{digits}", "0".repeat((-point) as usize)),
+        )
+    } else if point as usize >= digits.len() {
+        (
+            format!("{digits}{}", "0".repeat(point as usize - digits.len())),
+            String::new(),
+        )
+    } else {
+        let (w, f) = digits.split_at(point as usize);
+        (w.to_owned(), f.to_owned())
+    };
+    let w = whole.trim_start_matches('0');
+    let f = frac.trim_end_matches('0');
+    if w.len() > 131072 || f.len() > 16383 {
+        fail!("decimal precision")
+    }
+    let mut out = if w.is_empty() {
+        "0".into()
+    } else {
+        w.to_owned()
+    };
+    if !f.is_empty() {
+        out.push('.');
+        out.push_str(f)
+    }
+    if raw.starts_with('-') && out != "0" {
+        out.insert(0, '-')
+    }
+    Ok(out)
+}
 pub fn dec(v: &V) -> Option<Decimal> {
-    Decimal::from_str(
+    Decimal::from_str_exact(
         v.as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| v.to_string())
@@ -55,10 +111,28 @@ pub fn token() -> String {
     hex::encode(rand::random::<[u8; 32]>())
 }
 pub fn key(v: &V) -> Result<String> {
-    if !(v.is_i64() || v.is_u64() || v.is_string()) || v.to_string().len() > 1024 {
+    let scalar = |x: &V| x.is_i64() || x.is_u64() || x.is_string();
+    if !(scalar(v)
+        || v.as_array()
+            .is_some_and(|a| (2..=32).contains(&a.len()) && a.iter().all(scalar)))
+        || v.to_string().len() > 1024
+    {
         fail!("expected integer or string key")
     }
     Ok(v.to_string())
+}
+pub(crate) fn tuple<'a>(cols: &str, get: impl Fn(&str) -> Option<&'a V>) -> Option<V> {
+    let part = |c: &str| get(c).filter(|v| !v.is_null()).cloned();
+    if !cols.contains(',') {
+        return part(cols);
+    }
+    cols.split(',')
+        .map(part)
+        .collect::<Option<Vec<_>>>()
+        .map(V::Array)
+}
+pub(crate) fn includes(cols: &str, c: &str) -> bool {
+    cols.split(',').any(|p| p == c)
 }
 // Use a JSON tuple for composite keys to keep column boundaries unambiguous.
 pub(crate) fn index_key(r: &Record, columns: &str) -> Option<String> {
@@ -199,7 +273,15 @@ pub struct Schema {
     pub required: Set<String>,
     pub unique: Set<String>,
     pub foreign: Vec<Foreign>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partial: Vec<PartialUnique>,
     pub collection: bool,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PartialUnique {
+    pub columns: String,
+    pub field: String,
+    pub equals: V,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Foreign {
@@ -235,6 +317,7 @@ impl Table {
             .iter()
             .map(|f| &f.col)
             .chain(&t.schema.unique)
+            .chain(t.schema.partial.iter().map(|p| &p.columns))
         {
             t.idx.entry(c.clone()).or_default();
         }
@@ -258,6 +341,51 @@ impl Table {
             self.idx.insert(columns, idx);
         }
         Ok(())
+    }
+    pub(crate) fn duplicate<'a>(
+        &self,
+        k: &str,
+        get: impl Fn(&str) -> Option<&'a V> + Copy,
+        touched: impl Fn(&str) -> bool,
+    ) -> Result<bool> {
+        for (cols, predicate) in self
+            .schema
+            .unique
+            .iter()
+            .filter(|c| touched(c))
+            .map(|c| (c, None))
+            .chain(
+                self.schema
+                    .partial
+                    .iter()
+                    .filter(|p| {
+                        (touched(&p.columns) || touched(&p.field))
+                            && get(&p.field) == Some(&p.equals)
+                    })
+                    .map(|p| (&p.columns, Some(p))),
+            )
+        {
+            if let Some(value) = tuple(cols, get) {
+                for other in self.lookup(cols, &value)? {
+                    let other = other?;
+                    if other == k {
+                        continue;
+                    }
+                    if let Some(p) = predicate
+                        && self
+                            .rows
+                            .get(&other)?
+                            .as_ref()
+                            .and_then(|r| r.get(&p.field))
+                            != Some(&p.equals)
+                    {
+                        continue;
+                    }
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
     pub fn lookup(
         &self,
@@ -342,6 +470,7 @@ impl Table {
             .iter()
             .map(|f| &f.col)
             .chain(&self.schema.unique)
+            .chain(self.schema.partial.iter().map(|p| &p.columns))
         {
             if !self.idx.contains_key(col) {
                 fail!("missing constraint index")

@@ -12,6 +12,7 @@ export interface PoolOptions {
   password: string;
   /** Trusted server.der bytes or PEM certificate. */
   certificate: Uint8Array | string;
+  losslessNumbers?: boolean;
   size?: number;
   maxQueue?: number;
   timeout?: number;

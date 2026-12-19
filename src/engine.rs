@@ -1073,17 +1073,23 @@ impl Session {
             tab.verify_indexes()?;
             for entry in tab.rows.iter() {
                 let (k, _, r) = entry?;
-                if key(r
-                    .get(&tab.schema.pk)
+                if key(&tuple(&tab.schema.pk, |c| r.get(c))
                     .ok_or_else(|| invalid("missing primary key"))?)?
                     != k
                 {
                     fail!("primary key mismatch")
                 }
+                if tab.duplicate(&k, |c| r.get(c), |_| true)? {
+                    return Err(Error::DuplicateKey);
+                }
                 for f in &tab.schema.foreign {
-                    if let Some(v) = r.get(&f.col)
-                        && !v.is_null()
-                        && !state.get(&f.parent)?.rows.contains_key(&key(v)?)?
+                    if let Some(v) = tuple(&f.col, |c| r.get(c))
+                        && state
+                            .get(&f.parent)?
+                            .lookup(&f.target, &v)?
+                            .next()
+                            .transpose()?
+                            .is_none()
                     {
                         fail!("orphan foreign key")
                     }
@@ -1297,6 +1303,7 @@ impl Session {
             && matches!(
                 op,
                 "approve"
+                    | "bind_foreign_keys"
                     | "migrate"
                     | "preview_access"
                     | "apply_access"
@@ -1528,6 +1535,9 @@ impl Txn {
                 schema.fields.retain(|c, _| access.readable(c));
                 schema.defaults.retain(|c, _| access.readable(c));
                 schema.sizes.retain(|c, _| access.readable(c));
+                schema
+                    .partial
+                    .retain(|p| access.readable(&p.field) && access.readable(&p.columns));
                 schema.unique.retain(|c| access.readable(c));
                 schema.required.retain(|c| access.readable(c));
                 schema.foreign.retain(|f| {
@@ -1683,6 +1693,7 @@ impl Txn {
             "databases" => return Ok(json!(self.s.dbs)),
             "migrations" => return Ok(self.s.migrations()),
             "indexes" => return self.s.index_list(&self.target(q)?),
+            "bind_foreign_keys" => self.bind_keys(q)?,
             "migrate" => return self.migrate(q),
             "drop_table" | "truncate" | "drop_index" | "rename_column" | "drop_column"
             | "add_column" | "rename_table" => return self.alter(q),
@@ -1735,19 +1746,33 @@ impl Txn {
                 };
                 if op == "create" {
                     if schema.collection
-                        || !schema.fields.get(&schema.pk).is_some_and(|ty| {
-                            matches!(ty.as_str(), "int" | "bigint" | "text" | "varchar" | "uuid")
+                        || !schema.valid_cols(&schema.pk)
+                        || !schema.pk.split(',').all(|c| {
+                            schema.fields.get(c).is_some_and(|ty| {
+                                matches!(
+                                    ty.as_str(),
+                                    "int" | "bigint" | "text" | "varchar" | "uuid"
+                                )
+                            })
                         })
                     {
                         fail!("integer or string primary key required")
                     }
-                    schema.required.insert(schema.pk.clone());
-                    for col in schema
-                        .fields
-                        .keys()
-                        .chain(&schema.required)
-                        .chain(&schema.unique)
-                    {
+                    schema
+                        .required
+                        .extend(schema.pk.split(',').map(String::from));
+                    if schema.unique.iter().any(|cols| !schema.valid_cols(cols)) {
+                        fail!("invalid unique columns")
+                    }
+                    for p in &schema.partial {
+                        if !schema.valid_cols(&p.columns)
+                            || !schema.fields.contains_key(&p.field)
+                            || !(p.equals.is_string() || p.equals.is_boolean())
+                        {
+                            fail!("invalid partial unique")
+                        }
+                    }
+                    for col in schema.fields.keys().chain(&schema.required) {
                         if name(col)? != *col || !schema.fields.contains_key(col) {
                             fail!("invalid column")
                         }
@@ -1760,21 +1785,18 @@ impl Txn {
                 }
                 for f in &mut schema.foreign {
                     f.parent = table(t.split('.').next().unwrap_or_default(), &f.parent)?;
-                    if !schema.fields.contains_key(&f.col)
-                        || !matches!(f.action.as_str(), "cascade" | "restrict" | "set null")
-                        || f.action == "set null" && schema.required.contains(&f.col)
-                    {
-                        fail!("invalid foreign key")
-                    }
-                    let (pk, fields) = if f.parent == t {
-                        (&schema.pk, &schema.fields)
+                }
+                let mut extended = schema.pk.contains(',')
+                    || schema.unique.iter().any(|k| k.contains(','))
+                    || !schema.partial.is_empty();
+                for f in &schema.foreign {
+                    let parent = if f.parent == t {
+                        &schema
                     } else {
-                        let parent = &self.s.get(&f.parent)?.schema;
-                        (&parent.pk, &parent.fields)
+                        &self.s.get(&f.parent)?.schema
                     };
-                    if pk != &f.target || fields.get(pk) != schema.fields.get(&f.col) {
-                        fail!("reference a matching primary key")
-                    }
+                    schema.check_reference(f, parent)?;
+                    extended |= f.target != parent.pk || f.col.contains(',');
                 }
                 schema.validate_defaults()?;
                 if let Some(existing) = self.s.tables.get(&t) {
@@ -1783,7 +1805,9 @@ impl Txn {
                     }
                     return Ok(json!(false));
                 }
-                if !schema.defaults.is_empty() {
+                if extended {
+                    self.put(Change::Ddl(crate::ddl::Edit::Extended))?;
+                } else if !schema.defaults.is_empty() {
                     self.put(Change::Ddl(crate::ddl::Edit::Defaults))?;
                 }
                 self.put(Change::Create(t, schema))?
@@ -1982,7 +2006,7 @@ impl Txn {
         access.read(&tab.schema.pk)?;
         access.read(&col)?;
         access.write(&col)?;
-        if col == tab.schema.pk
+        if includes(&tab.schema.pk, &col)
             || !matches!(
                 tab.schema.fields.get(&col).map(String::as_str),
                 Some("int" | "bigint")
@@ -2041,10 +2065,7 @@ impl Txn {
             patch.insert(schema.pk.clone(), json!(token()));
         }
         let id = if insert {
-            patch
-                .get(&schema.pk)
-                .cloned()
-                .ok_or_else(|| invalid("missing primary key"))?
+            tuple(&schema.pk, |c| patch.get(c)).ok_or_else(|| invalid("missing primary key"))?
         } else {
             q["id"].clone()
         };
@@ -2077,7 +2098,7 @@ impl Txn {
         } else {
             None
         };
-        if !insert && patch.contains_key(&schema.pk) {
+        if !insert && schema.pk.split(',').any(|c| patch.contains_key(c)) {
             fail!("key updates unsupported")
         }
         if insert {
@@ -2102,38 +2123,55 @@ impl Txn {
                 schema.validate_cell(c, v)?;
             }
 
-            for fk in schema.foreign.iter().filter(|f| &f.col == c) {
-                if fk.parent == t && v == &id {
-                    continue;
-                }
-                if access.scope.is_some()
-                    || self.s.tenant_column(&fk.parent).is_some() && !self.user().admin
-                {
-                    self.access(&fk.parent, READ)?;
-                }
-                let parent = self.s.get(&fk.parent)?;
-                if let Some(label) = &tenant
-                    && let Some(field) = self.s.tenant_column(&fk.parent)
-                {
-                    let row = parent.rows.get(&key(v)?)?.ok_or(Error::Denied)?;
-                    if row.get(field).and_then(V::as_str) != Some(label.as_str()) {
-                        return Err(Error::Denied);
-                    }
-                } else if !parent.rows.contains_key(&key(v)?)? {
-                    return Err(Error::ForeignKey);
-                }
-            }
             *v = external(&self.dir, v, &self.s.pool, &mut self.blob_writer)?;
-            if schema.unique.contains(c) {
-                for other in tab.lookup(c, v)? {
-                    if other? != k {
-                        if access.scope.is_some() {
-                            return Err(Error::Denied);
-                        }
-                        return Err(Error::DuplicateKey);
-                    }
+        }
+        let get = |c: &str| patch.get(c).or_else(|| old.as_ref()?.get(c));
+        let touched = |cols: &str| cols.split(',').any(|c| patch.contains_key(c));
+        for fk in schema.foreign.iter().filter(|f| touched(&f.col)) {
+            let Some(v) = tuple(&fk.col, get) else {
+                continue;
+            };
+            if fk.parent == t && tuple(&fk.target, get).as_ref() == Some(&v) {
+                continue;
+            }
+            if access.scope.is_some()
+                || self.s.tenant_column(&fk.parent).is_some() && !self.user().admin
+            {
+                self.access(&fk.parent, READ)?;
+            }
+            let parent = self.s.get(&fk.parent)?;
+            let found = parent.lookup(&fk.target, &v)?.next().transpose()?;
+            if let Some(label) = &tenant
+                && let Some(field) = self.s.tenant_column(&fk.parent)
+            {
+                let row = parent
+                    .rows
+                    .get(&found.ok_or(Error::Denied)?)?
+                    .ok_or(Error::Denied)?;
+                if row.get(field).and_then(V::as_str) != Some(label.as_str()) {
+                    return Err(Error::Denied);
+                }
+            } else if found.is_none() {
+                return Err(Error::ForeignKey);
+            }
+        }
+        if !insert && !schema.unique.is_empty() && self.s.extended() {
+            for child in self.s.tables.values() {
+                if child.schema.foreign.iter().any(|f| {
+                    f.parent == t
+                        && touched(&f.target)
+                        && tuple(&f.target, get) != tuple(&f.target, |c| old.as_ref()?.get(c))
+                }) {
+                    fail!("referenced key updates unsupported")
                 }
             }
+        }
+        if tab.duplicate(&k, get, touched)? {
+            return Err(if access.scope.is_some() {
+                Error::Denied
+            } else {
+                Error::DuplicateKey
+            });
         }
         if let Some(r) = old {
             patch.retain(|c, v| r.get(c) != Some(v));
@@ -2154,8 +2192,12 @@ impl Schema {
             "bigint" => v.is_i64(),
             "boolean" | "bool" => v.is_boolean(),
             "decimal" => {
-                let num = dec(v).ok_or_else(|| invalid("invalid decimal"))?;
-                *v = V::Number(serde_json::Number::from_str(&num.normalize().to_string())?);
+                let raw = v
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| v.to_string());
+                let normalized = decimal_text(&raw)?;
+                *v = V::Number(serde_json::Number::from_str(&normalized)?);
                 true
             }
             "double" => v.as_f64().is_some(),
@@ -2171,9 +2213,10 @@ impl Schema {
         }
         if let Some(&(width, scale)) = schema.sizes.get(c) {
             if ty == "decimal" {
-                let n = dec(v).ok_or_else(|| invalid("decimal"))?;
-                if n.scale() > scale
-                    || n.trunc().abs().to_string().trim_start_matches('0').len()
+                let raw = v.to_string();
+                let (whole, frac) = raw.split_once('.').unwrap_or((&raw, ""));
+                if frac.len() > scale as usize
+                    || whole.trim_start_matches('-').trim_start_matches('0').len()
                         > (width - scale) as usize
                 {
                     fail!("decimal precision")

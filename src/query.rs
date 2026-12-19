@@ -67,17 +67,42 @@ fn covered<'a>(
     let template = Record::from(bound);
     Ok(Box::new(keys.map(move |key| {
         let id: V = serde_json::from_str(&key?)?;
-        let delta = Row::from([(tab.schema.pk.clone(), id)]);
+        let delta = if let V::Array(parts) = id {
+            tab.schema
+                .pk
+                .split(',')
+                .map(String::from)
+                .zip(parts)
+                .collect()
+        } else {
+            Row::from([(tab.schema.pk.clone(), id)])
+        };
         Ok(Arc::new(Record::patch(Some(&template), &delta)))
     })))
 }
 
 fn cmp(a: &V, b: &V) -> std::cmp::Ordering {
-    if a.is_number()
-        && b.is_number()
-        && let (Some(x), Some(y)) = (dec(a), dec(b))
-    {
-        return x.cmp(&y);
+    if let (Some(a), Some(b)) = (a.as_number(), b.as_number()) {
+        if let (Some(a), Some(b)) = (a.as_i64(), b.as_i64()) {
+            return a.cmp(&b);
+        }
+        if let (Ok(x), Ok(y)) = (decimal_text(a.as_str()), decimal_text(b.as_str())) {
+            let magnitude = |n: &str| {
+                n.trim_start_matches('-')
+                    .split('.')
+                    .next()
+                    .unwrap_or_default()
+                    .len()
+            };
+            return match (x.starts_with('-'), y.starts_with('-')) {
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                (negative, _) => {
+                    let ord = magnitude(&x).cmp(&magnitude(&y)).then_with(|| x.cmp(&y));
+                    if negative { ord.reverse() } else { ord }
+                }
+            };
+        }
     }
     if let (Some(x), Some(y)) = (a.as_str(), b.as_str()) {
         return x.cmp(y);

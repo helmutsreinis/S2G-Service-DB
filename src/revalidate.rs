@@ -85,6 +85,24 @@ impl Txn {
                 Change::Write(table, k, patch) => {
                     let before = unchanged(&self.base, &current, table, k)?;
                     let tab = next.get(table)?;
+                    if current.extended()
+                        && (!tab.schema.partial.is_empty()
+                            || tab.schema.unique.iter().any(|c| c.contains(','))
+                            || tab.schema.foreign.iter().any(|f| {
+                                f.col.contains(',')
+                                    || next.get(&f.parent).is_ok_and(|p| p.schema.pk != f.target)
+                            })
+                            || (!tab.schema.unique.is_empty()
+                                && next.tables.values().any(|child| {
+                                    child
+                                        .schema
+                                        .foreign
+                                        .iter()
+                                        .any(|f| f.parent == *table && f.target != tab.schema.pk)
+                                })))
+                    {
+                        return Err(Error::Conflict);
+                    }
                     if let Some(values) = patch {
                         if before.is_none() {
                             inserted.insert((table.as_str(), k.as_str()));

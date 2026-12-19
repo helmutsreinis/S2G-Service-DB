@@ -10,6 +10,7 @@ import { createInterface } from "node:readline";
 import { createPool } from "../../drivers/node/index.mjs";
 import { snapshot, connectSource } from "./source.mjs";
 import { inspect } from "./inspect.mjs";
+import { verify } from "./verify.mjs";
 import { copy } from "./copy.mjs";
 
 const source = new PGlite();
@@ -68,18 +69,69 @@ try {
       user: "admin",
       password: pw,
       size: 1,
+      losslessNumbers: true,
     });
+    await source.exec(`
+      CREATE TABLE parent(tenant text,code int,slug text,primary key(code,tenant),unique(tenant,slug));
+      CREATE TABLE child(id int primary key,tenant text,slug text,active boolean default true,
+      foreign key(tenant,slug) references parent(tenant,slug) on delete cascade);
+      CREATE UNIQUE INDEX current_item ON child(tenant) WHERE active;
+      CREATE INDEX owner ON child(tenant,slug);
+      INSERT INTO parent VALUES('a',1,'x');
+      INSERT INTO child VALUES(1,'a','x',true),(2,'a','x',false);
+      UPDATE readings SET payload='{"n":123456789012345678901234.56789}' WHERE id=2;
+      UPDATE readings SET payload='null' WHERE id=3;
+    `);
     const result = await copy(source, pool, "imported");
-    assert.equal(result.rows, 274);
+    assert.equal(result.rows, 277);
+    assert.equal((await verify(pool, "imported")).rows, result.rows);
+    assert.equal(result.foreign, 1);
+    assert.equal(result.partial, 1);
+    assert.equal(result.unique, 1);
+    assert.equal(result.secondary, 1);
+    const [parent] = await pool.getMany("imported.public_parent", [[1, "a"]]);
+    assert.equal(parent.slug, "x");
+    await assert.rejects(
+      pool.sql(
+        "insert into imported.public_child(id,tenant,slug) values(3,'a','x')",
+      ),
+      { code: "DUPLICATE_KEY" },
+    );
+    await assert.rejects(
+      pool.sql("update imported.public_child set active=true where id=2"),
+      { code: "DUPLICATE_KEY" },
+    );
+    await assert.rejects(
+      pool.sql(
+        "insert into imported.public_child(id,tenant,slug) values(3,'b','x')",
+      ),
+      { code: "FOREIGN_KEY" },
+    );
+    await pool.run({
+      op: "delete",
+      table: "imported.public_parent",
+      id: [1, "a"],
+    });
+    assert.deepEqual(await pool.getMany("imported.public_child", [1, 2]), [
+      null,
+      null,
+    ]);
+    await assert.rejects(verify(pool, "imported"), /mismatch/);
+    const [precise, jsonNull] = await pool.getMany(
+      "imported.public_readings",
+      [2, 3],
+    );
+    assert.equal(precise.payload.n.rawJSON, "123456789012345678901234.56789");
+    assert.equal(jsonNull.pulse_json_null_payload, true);
     const [first, large] = await pool.getMany("imported.public_readings", [
       1,
       9007199254740993n,
     ]);
-    assert.equal(first.exact, "123456789012345678901.12345678901234");
+    assert.equal(first.exact.rawJSON, "123456789012345678901.12345678901234");
     assert.equal(first.active, true);
     assert.equal(first.raw, "AP8=");
     assert.equal(first.tags, "{x,y}");
-    assert.deepEqual(JSON.parse(first.payload), { a: 1 });
+    assert.deepEqual(first.payload, { a: 1 });
     assert.match(first.seen, /123456/);
     assert.equal(large.id, 9007199254740993n);
     assert.equal(large.raw, null);
@@ -107,7 +159,7 @@ try {
       const start = performance.now();
       const larger = await copy(source, pool, "scale");
       const elapsedMs = Math.round(performance.now() - start);
-      assert.equal(larger.rows, 250274);
+      assert.equal(larger.rows, 250277);
       console.log(JSON.stringify({ ...larger, elapsedMs }));
     }
   } finally {

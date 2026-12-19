@@ -934,7 +934,7 @@ impl Txn {
             fail!("Choose a subscribed event")
         }
         let mut cols = c.dependencies();
-        cols.push(tab.schema.pk.clone());
+        cols.extend(tab.schema.pk.split(',').map(String::from));
         let row = self.project(&row, &json!(cols))?;
         let old = if event == "INSERT" {
             V::Null
@@ -953,7 +953,7 @@ impl Txn {
             fail!("Use a unique sample identifier")
         }
         let id = format!("{k}-test-{sample}");
-        let meta = json!({"test":true,"eventId":format!("test-{sample}"),"deliveryId":id,"webhookId":k,"webhookRevision":rev,"table":c.table,"operation":event,"key":row[&tab.schema.pk]});
+        let meta = json!({"test":true,"eventId":format!("test-{sample}"),"deliveryId":id,"webhookId":k,"webhookRevision":rev,"table":c.table,"operation":event,"key":crate::model::tuple(&tab.schema.pk,|c|row.get(c))});
         let body = c.payload(meta.clone(), &old, &new)?;
         let matches = c.matches(&old, &new);
         let available = policy.available(&c.request, &c.table);

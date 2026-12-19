@@ -1,0 +1,116 @@
+use pulsedb::{Database, Result};
+use serde_json::{Value as V, json};
+const PW: &str = "isolated fixture only";
+
+#[test]
+fn compound_keys_and_alternate_references_survive_checkpoint() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("store");
+    {
+        let db = Database::create(&path, PW)?;
+        let mut s = db.login("admin", PW)?;
+        for sql in [
+            "create database d",
+            "create table d.p(a int,b text,x text,y int,primary key(b,a), unique(x,y))",
+            "create table d.c(id int primary key,x text,y int,foreign key(x,y) references d.p(x,y) on delete set null)",
+            "create table d.child(a int,b text,primary key(a,b),foreign key(b,a) references d.p(b,a) on delete cascade)",
+            "insert into d.p(a,b,x,y) values(1,'hello','a',2)",
+            "insert into d.c(id,x,y) values(1,'a',2)",
+            "insert into d.child(a,b) values(1,'hello')",
+        ] {
+            s.sql(sql, V::Null)?;
+        }
+        assert!(
+            s.sql("insert into d.p(a,b,x,y) values(2,'z','a',2)", V::Null)
+                .is_err()
+        );
+        assert!(
+            s.sql("insert into d.child(a,b) values(1,'oops')", V::Null)
+                .is_err()
+        );
+        assert!(
+            s.run(json!({"op":"update","table":"d.c","id":1,"row":{"x":"bad"}}))
+                .is_err()
+        );
+        assert!(
+            s.run(json!({"op":"update","table":"d.p","id":["hello",1],"row":{"y":3}}))
+                .is_err()
+        );
+        assert!(
+            s.run(json!({"op":"update","table":"d.p","id":["hello",1],"row":{"a":3}}))
+                .is_err()
+        );
+        assert_eq!(
+            s.sql("select x from d.p where a=1 and b='hello'", V::Null)?[0]["x"],
+            "a"
+        );
+        s.checkpoint()?;
+    }
+    let db = Database::open(&path)?;
+    let mut s = db.login("admin", PW)?;
+    s.integrity()?;
+    s.run(json!({"op":"delete","table":"d.p","id":["hello",1]}))?;
+    assert_eq!(
+        s.run(json!({"op":"get","table":"d.c","id":1}))?,
+        json!({"id":1,"x":null,"y":null})
+    );
+    assert!(
+        s.run(json!({"op":"get","table":"d.child","id":[1,"hello"]}))?
+            .is_null()
+    );
+    s.integrity()?;
+    Ok(())
+}
+
+#[test]
+fn binding_scans_old_rows_and_is_atomic() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = Database::create(root.path().join("store"), PW)?;
+    let mut s = db.login("admin", PW)?;
+    for sql in [
+        "create database d",
+        "create table d.p(a int,b int,primary key(a,b))",
+        "create table d.c(id int primary key,a int,b int)",
+        "insert into d.c(id,a,b) values(1,1,1)",
+    ] {
+        s.sql(sql, V::Null)?;
+    }
+    let bind = json!({"op":"bind_foreign_keys","table":"d.c","foreign":[{"parent":"d.p","col":"a,b","target":"a,b","action":"restrict"}]});
+    assert!(s.run(bind.clone()).is_err());
+    assert_eq!(s.run(json!({"op":"indexes","table":"d.c"}))?, json!([]));
+    s.sql("insert into d.p(a,b) values(1,1)", V::Null)?;
+    s.run(bind)?;
+    assert!(
+        s.run(json!({"op":"delete","table":"d.p","id":[1,1]}))
+            .is_err()
+    );
+    s.sql("insert into d.c(id,a,b) values(2,9,null)", V::Null)?;
+    s.integrity()?;
+    Ok(())
+}
+
+#[test]
+fn exact_decimal_scale_and_order() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = Database::create(root.path().join("store"), PW)?;
+    let mut s = db.login("admin", PW)?;
+    s.sql("create database d", V::Null)?;
+    s.sql(
+        "create table d.money(id int primary key, v decimal(38,14) unique)",
+        V::Null,
+    )?;
+    let insert = |id: i32, v: &str| json!({"op":"insert","table":"d.money","row":{"id":id,"v":v}});
+    let small = "123456789012345678901.12345678901231";
+    let large = "123456789012345678901.12345678901232";
+    s.run(insert(1, large))?;
+    s.run(insert(2, small))?;
+    s.run(insert(3, "-1.25e2"))?;
+    assert!(s.run(insert(4, "-125.000")).is_err());
+    assert!(s.run(insert(4, "1e-15")).is_err());
+    assert!(s.run(insert(4, "1e24")).is_err());
+    let rows = s.sql("select v from d.money order by v", V::Null)?;
+    assert_eq!(rows[0]["v"], -125);
+    assert_eq!(rows[1]["v"].to_string(), small);
+    assert_eq!(rows[2]["v"].to_string(), large);
+    Ok(())
+}

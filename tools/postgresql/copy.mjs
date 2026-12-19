@@ -1,8 +1,15 @@
+import { catalog, schemaPlan } from "./schema.mjs";
 import { snapshot } from "./source.mjs";
 import { isDeepStrictEqual } from "node:util";
 
 const types = new Map(
   Object.entries({
+    numeric: "decimal",
+    json: "json",
+    jsonb: "json",
+    float4: "double",
+    float8: "double",
+    varchar: "varchar",
     int2: "int",
     int4: "int",
     int8: "bigint",
@@ -48,12 +55,15 @@ export function mapping(tables) {
       storage:
         c.origin === "pg_catalog" ? (types.get(c.type) ?? "text") : "text",
     }));
-    const keys = columns.filter((c) => c.pk > 0);
-    // Text keys can exceed PulseDB's key budget. Preserve them as data.
-    const pk =
-      keys.length === 1 && ["int", "bigint", "uuid"].includes(keys[0].storage)
-        ? keys[0].target
-        : "pulse_row_id";
+    for (const c of columns)
+      if (c.storage === "json" && !c.required)
+        c.jsonNull = identifier(
+          "pulse_json_null_" + c.target,
+          fields,
+          "null_" + fields.size,
+        );
+    const keys = columns.filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk);
+    const pk = keys.map((c) => c.target).join(",") || "pulse_row_id";
     return {
       ...table,
       columns,
@@ -66,11 +76,23 @@ export function mapping(tables) {
     };
   });
 }
+function exact(text) {
+  return JSON.parse(text, (_, v, ctx) => {
+    if (typeof v !== "number") return v;
+    if (/^-?\d+$/.test(ctx.source)) {
+      if (Number.isSafeInteger(v)) return v;
+      const big = BigInt(ctx.source);
+      if (big >= -(1n << 63n) && big < 1n << 64n) return big;
+    }
+    return JSON.rawJSON(ctx.source.replace(/E/i, "e").replace(/e(\d)/, "e+$1"));
+  });
+}
 function convert(t, values, n) {
   const row = {};
   if (t.pk === "pulse_row_id") row.pulse_row_id = n;
   t.columns.forEach((c, i) => {
     const value = values["c" + i];
+    if (c.jsonNull) row[c.jsonNull] = value !== null && value.trim() === "null";
     if (value === null) {
       row[c.target] = null;
       return;
@@ -78,6 +100,17 @@ function convert(t, values, n) {
     if (typeof value !== "string") throw new Error("expected PostgreSQL text");
     let v = value;
     switch (c.storage) {
+      case "decimal": {
+        const fixed = value.includes(".")
+          ? value.replace(/0+$/, "").replace(/\.$/, "")
+          : value;
+        v = exact(fixed);
+        break;
+      }
+      case "double":
+      case "json":
+        v = exact(value);
+        break;
       case "bigint":
       case "int": {
         const exact = BigInt(value);
@@ -96,13 +129,16 @@ function convert(t, values, n) {
   });
   return row;
 }
-export async function copy(source, target, database) {
+export async function copy(source, target, database, progress = () => {}) {
   if (!/^[a-z][a-z0-9_]{0,63}$/.test(database))
     throw new Error("invalid target database");
-  return snapshot(source, async (tables, pages) => {
+  return snapshot(source, async (tables, pages, relations) => {
     if (!tables.length || tables.some((t) => !t.readable || t.restricted))
       throw new Error("incomplete source visibility");
+    const metadata = await catalog(source, tables);
     const plan = mapping(tables);
+    const stats = schemaPlan(plan, database);
+    progress({ stage: "catalog", ...stats });
     const manifest = database + ".pulse_manifest";
     // Deliberately refuse to append to, resume or replace an existing database.
     await target.sql("create database " + database);
@@ -117,21 +153,18 @@ export async function copy(source, target, database) {
         table: manifest,
         row: { id, metadata: JSON.stringify(info) },
       });
-    await record("started", { format: 1, tables: plan.length });
+    await record("started", {
+      format: 2,
+      tables: plan.length,
+      metadata,
+      relations,
+    });
     let total = 0,
       batches = 0;
     for (const t of plan) {
       const table = database + "." + t.target;
-      const fields = t.columns.map(
-        (c) =>
-          c.target +
-          " " +
-          c.storage +
-          (c.target === t.pk ? " primary key" : c.required ? " not null" : ""),
-      );
-      if (t.pk === "pulse_row_id")
-        fields.unshift("pulse_row_id bigint primary key");
-      await target.sql("create table " + table + " (" + fields.join(",") + ")");
+      progress({ stage: "copy", table: plan.indexOf(t) + 1, rows: total });
+      await target.run({ op: "create", table, schema: t.schema });
       let n = 0,
         rows = [],
         bytes = 0;
@@ -140,7 +173,9 @@ export async function copy(source, target, database) {
         await target.run({ op: "insert_many", table, rows });
         const found = await target.getMany(
           table,
-          rows.map((r) => r[t.pk]),
+          rows.map((r) =>
+            t.pk.includes(",") ? t.pk.split(",").map((c) => r[c]) : r[t.pk],
+          ),
         );
         if (!isDeepStrictEqual(found, rows))
           throw new Error("readback mismatch");
@@ -165,7 +200,19 @@ export async function copy(source, target, database) {
       await record(t.target, { ...t, rows: n });
       total += n;
     }
-    const result = { tables: plan.length, rows: total, batches };
+    for (const [i, t] of plan.entries()) {
+      const table = database + "." + t.target;
+      progress({ stage: "constraints", table: i + 1 });
+      if (t.references.length)
+        await target.run({
+          op: "bind_foreign_keys",
+          table,
+          foreign: t.references,
+        });
+      for (const column of new Set(t.secondary))
+        await target.run({ op: "index", table, column, if_not_exists: true });
+    }
+    const result = { tables: plan.length, rows: total, batches, ...stats };
     await record("complete", result);
     return result;
   });

@@ -40,3 +40,8 @@ Use the native port printed by `pulsedb serve` and a trusted copy of that instan
 - JSON frames are limited to 4 MiB. Use JavaScript safe integers for numeric IDs and money in cents. Pass larger integers as JavaScript `bigint` (for example `9007199254740993n`). The native driver preserves integer tokens outside the safe Number range as bigint. It rejects unsafe Number inputs with UNSAFE_INTEGER before dispatch. Integer arguments must fit signed 64-bit or unsigned 64-bit JSON limits. PulseDB BIGINT columns accept signed 64-bit values. Explicitly stringify bigint values as decimal strings at HTTP or logging boundaries. This does not change ordinary JSON parsing in browser clients.
 
 Run `node tests/node-driver.mjs target/release/pulsedb.exe` from the repository root to exercise the protocol and crash recovery on disposable data.
+
+
+### Exact numeric replies
+
+Set `losslessNumbers: true` on a Node 22+ pool to receive fractional or exponent tokens and integers beyond the supported bigint range as `JSON.rawJSON` objects. Read `value.rawJSON` for the exact text. Safe integer tokens remain numbers and other supported integer tokens remain bigint. The default retains the existing numeric API. Pass a decimal string for a decimal column or a validated `JSON.rawJSON` number token to avoid rounding on send. For composite primary keys, supply an array in declared order, for example `pool.getMany("db.items", [["a", 1], ["b", 2]])`.

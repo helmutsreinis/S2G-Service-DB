@@ -36,6 +36,14 @@ Start a dedicated local PulseDB server with no other writers or application read
 node tools/postgresql/import.mjs imported_snapshot
 ```
 
+After restarting the target, rerun the catalog and count checks with only the target credentials configured.
+
+```sh
+node tools/postgresql/import.mjs imported_snapshot --verify
+```
+
+Use an idle target. This checks format 2 manifests, mapped fields and sizes, required columns, primary, unique and foreign keys, secondary index coverage and row counts. It reads up to 10,000 manifest records and rejects incomplete totals. It does not reconnect to PostgreSQL, compare individual values again, or detect edits that leave counts and schema unchanged.
+
 The importer refuses an existing database or a source with inaccessible tables or active row filtering. It streams ordinary tables through a cursor, using ONLY for each physical table to avoid double counting inheritance or partition descendants. Each target batch has at most 128 rows and 3 MiB of encoded row content. A larger row stops the import. Source fetch size adapts between 1 and 128 rows. Large values can still require substantial memory. The read-only transaction stays open throughout the transfer. Plan for source snapshot retention, statement timeouts and target disk space.
 
 Every batch is read back in key order and compared field by field. Each table count is checked separately. Inspect `SELECT id,metadata FROM imported_snapshot.pulse_manifest WHERE id='complete'` before using the database. Per-table manifest entries record original names, type names, key positions, mapped column names and counts. A missing completion entry means **incomplete**. After a lost reply check for that entry before retrying. Partial target writes persist and there is no automatic deletion or resume. Use another fresh database for a retry.
@@ -43,10 +51,14 @@ Every batch is read back in key order and compared field by field. Each table co
 ## Mapping and limits
 
 - Ordinary tables become lower-case schema_table names. Names outside the supported alphabet receive generated identifiers and collisions receive suffixes.
-- A single integer or UUID primary key retains its role. Other key shapes use a synthetic BIGINT pulse_row_id. Original key columns remain present. Synthetic IDs are local to this snapshot.
-- Integers including signed BIGINT, booleans, UUIDs, dates, timestamps, bytea, SQL NULL and required columns have native mappings. Timestamp output uses UTC for timestamptz. Binary data uses base64.
-- Other values use PostgreSQL text output. This preserves decimal digits, JSON text, arrays and enum labels without passing them through floating-point conversion. Target sorting and operations on text may differ from the original types.
-- This is a data snapshot. It does not reproduce secondary indexes, foreign key enforcement, unique constraints beyond the mapped primary key, defaults, generated expressions, sequence state, views, materialized views, foreign tables, large-object catalogs, triggers, functions, roles, RLS or ongoing changes. Review the manifest and rebuild required behavior before cutover.
+- Integer, UUID and text primary keys retain their declared order, including composite keys. A table without a primary key receives a local BIGINT pulse_row_id. Keys are limited to 32 components and 1,024 encoded bytes. Unsupported primary or unique key shapes stop the import.
+- PostgreSQL numeric maps to native decimal. The importer sends exact number tokens. Use the Node pool option `losslessNumbers: true` to read fractions and integers beyond the driver bigint range as JSON.rawJSON values. The original token is in `.rawJSON`. Fixed decimal precision and scale are checked when representable. SUM and AVG still have a smaller arithmetic range than storage. Nonfinite numeric values fail the copy.
+- JSON and JSONB map to native JSON. This preserves parsed values, without whitespace, duplicate object keys or original key order. A companion boolean distinguishes top-level JSON null from SQL NULL on nullable columns. Required columns containing top-level JSON null currently fail validation. Reserved PulseDB fields and oversized rows can also stop the transfer.
+- Finite floats, integers including signed BIGINT, booleans, UUIDs, dates, timestamps, bytea, SQL NULL and required columns have native mappings. Timestamp output uses UTC for timestamptz. Binary data uses base64. Arrays and enum labels use PostgreSQL text output.
+- Plain unique keys, supported partial unique predicates (boolean fields or equality to a boolean or simple enum literal) and column indexes are rebuilt. PulseDB can share one physical index for multiple uses. Original names, access methods, collation, sort direction, INCLUDE columns and expressions are catalog metadata. PulseDB equality and ordering apply. Nonunique expression indexes are recorded only.
+- After copying rows the administrator operation `bind_foreign_keys` validates existing references and builds any missing child indexes before publishing the constraints for one table. This supports cycles and references to ordinary unique keys. MATCH SIMPLE skips tuples with a null component. DELETE CASCADE, SET NULL and RESTRICT are supported. NO ACTION maps to RESTRICT. Deferred, SET DEFAULT and non-simple references stop the import. Primary and referenced keys cannot be updated in place, including when PostgreSQL specifies ON UPDATE CASCADE.
+- The manifest keeps constraint and index definitions, trigger definitions and bodies, defaults, enum labels, sequence information and view definitions. Treat these records as confidential source code. Only supported literal defaults become active. Checks, trigger programs, generated expressions, sequence allocation, enum restrictions and views remain inert. The importer does not reproduce roles, RLS, general routines, materialized view contents, foreign tables, large-object catalogs or ongoing changes. Review the manifest and port application behavior before enabling writes.
+- Set `PULSE_PROGRESS=1` for aggregate phase and table counters. A completion record certifies the mapped snapshot and successful binding. It does not certify PostgreSQL application compatibility.
 
 ## Synthetic verification
 
@@ -56,4 +68,4 @@ Install dev dependencies with `npm ci --prefix tools/postgresql --ignore-scripts
 node tools/postgresql/test.mjs target/release/pulsedb --scale
 ```
 
-The test uses disposable local PGlite and PulseDB instances. It exercises empty tables, duplicate rows, composite keys, quoted names, numeric precision, binary and large fields, failed verification and refusal to overwrite. The optional scale workload adds 250,000 synthetic rows with an 800-character body each. On one Windows x64 release run, five tables and 250,274 rows transferred in 1,959 verified batches in 29.238 seconds. Timing includes target schema creation, transfer and readback, and excludes source generation. Networked PostgreSQL performance will vary.
+The test uses disposable local PGlite and PulseDB instances. It exercises empty tables, duplicate rows, composite keys, alternate-key cascades, partial uniqueness, quoted names, numeric precision, binary and large fields, failed verification and refusal to overwrite. The optional scale workload adds 250,000 synthetic rows with an 800-character body each. On one Windows x64 release run, seven tables and 250,277 rows transferred in 1,961 verified batches in 31.261 seconds (about 8,006 rows/s). Timing includes target schema creation, transfer, readback and constraint binding. It excludes source generation and offline checkpoint checks. The volume table is keyless, so this measures bulk transfer with a small relational fixture. Networked sources and heavily indexed tables will have different costs.

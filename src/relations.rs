@@ -75,8 +75,7 @@ impl Txn {
                     invalid("missing root")
                 },
             )?;
-            let pk = row
-                .get(&tab.schema.pk)
+            let pk = tuple(&tab.schema.pk, |c| row.get(c))
                 .ok_or_else(|| invalid("missing primary key"))?;
             *counts.entry(table.clone()).or_default() += 1;
             if tree || sample.len() < 10 {
@@ -87,7 +86,10 @@ impl Txn {
             footprint.push(digest(&serde_json::to_vec(&row)?));
             for (ct, ch) in &self.s.tables {
                 for f in ch.schema.foreign.iter().filter(|f| f.parent == table) {
-                    for ck in ch.lookup(&f.col, pk)? {
+                    let Some(target) = tuple(&f.target, |c| row.get(c)) else {
+                        continue;
+                    };
+                    for ck in ch.lookup(&f.col, &target)? {
                         self.check_cancel()?;
                         let ck = ck?;
                         if f.action == "cascade" {
@@ -124,10 +126,23 @@ impl Txn {
                 if f.action == "restrict" {
                     fail!("restricted by surviving reference")
                 }
-                updates.entry(r).or_default().insert(f.col.clone(), V::Null);
+                updates
+                    .entry(r)
+                    .or_default()
+                    .extend(f.col.split(',').map(|c| (c.to_owned(), V::Null)));
             }
         }
         for ((tab, k), p) in &updates {
+            // SET NULL must not orphan descendants through an alternate key.
+            if self.s.extended()
+                && self.s.tables.values().any(|child| {
+                    child.schema.foreign.iter().any(|fk| {
+                        fk.parent == *tab && fk.target.split(',').any(|c| p.contains_key(c))
+                    })
+                })
+            {
+                fail!("referenced key updates unsupported")
+            }
             footprint.push(digest(&serde_json::to_vec(&(
                 tab,
                 k,

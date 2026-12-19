@@ -51,7 +51,7 @@ The memory-resident catalog, uncheckpointed keys, pending deliveries and single 
 
 ## Latest verification
 
-[Access path tests](tests/planner.rs) cover integer ranges, composite membership, overlays and checkpoint recovery. [Benchmarks](benchmarks/access-paths.md) compare plans and audited reads. The [PostgreSQL snapshot tool](tools/postgresql/README.md) uses public database operations. SQL Server and a full schema converter remain open.
+[Access path tests](tests/planner.rs) cover integer ranges, composite membership, overlays and checkpoint recovery. [Benchmarks](benchmarks/access-paths.md) compare plans and audited reads. The [PostgreSQL migration tool](tools/postgresql/README.md) copies and verifies ordinary tables, composite keys, foreign keys, unique and secondary indexes, literal defaults, exact decimal values and native JSON. SQL Server, PostgreSQL expression and trigger execution, sequence generation, key updates and full application compatibility remain open.
 
 [Typed operations](tests/typed_operations.rs) exercise checked integer increments, indexed membership queries, tenant visibility and TLS pin replacement. [Measurements](benchmarks/membership.md) cover the standalone engine and PR #1 workload. General expression updates and indexed text and decimal ranges remain open.
 

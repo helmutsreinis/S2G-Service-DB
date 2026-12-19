@@ -5,7 +5,8 @@ use super::*;
 
 fn action(op: &str) -> &str {
     match op {
-        "migrate"
+        "bind_foreign_keys"
+        | "migrate"
         | "migrations"
         | "indexes"
         | "databases"
