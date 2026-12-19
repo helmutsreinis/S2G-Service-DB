@@ -79,6 +79,7 @@ impl Txn {
                 _ => None,
             })
             .collect();
+        let mut counts = std::collections::BTreeMap::new();
         for (i, (t, k)) in touched.into_iter().enumerate() {
             self.check_cancel()?;
             let old = self
@@ -99,13 +100,31 @@ impl Txn {
                 _ => "UPDATE",
             };
             let id = format!("{}-{i}", self.s.seq + 1);
+            let tenant = if let Some(col) = self.s.tenant_column(&t) {
+                if let (Some(a), Some(b)) = (&old, &new)
+                    && a.get(col) != b.get(col)
+                {
+                    return Err(crate::Error::Denied);
+                }
+                Some(std::sync::Arc::from(crate::security::tenant_value(
+                    new.as_ref().or(old.as_ref()).and_then(|row| row.get(col)),
+                )?))
+            } else {
+                None
+            };
             let event = std::sync::Arc::new(RowEvent {
+                tenant,
                 id: id.clone(),
                 seq: self.s.seq + 1,
                 operation: op.into(),
                 table: t.clone(),
                 key: serde_json::from_str(&k)?,
             });
+            if self.s.policy.is_some() {
+                *counts
+                    .entry((t.clone(), event.tenant.clone(), op))
+                    .or_insert(0_u64) += 1;
+            }
             self.put(Change::Event(event.clone()))?;
             let hooks = self.s.hooks.clone();
             let mut filtered = Row::new();
@@ -143,6 +162,9 @@ impl Txn {
                     json!({"body":body,"hook":n,"status":"pending","attempts":0,"due":0}),
                 ))?;
             }
+        }
+        for ((table, tenant, op), count) in counts {
+            self.put(Change::Audit(json!({"action":op.to_ascii_lowercase(),"table":table,"tenant":tenant,"rows":count})))?;
         }
         Ok(())
     }

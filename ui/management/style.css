@@ -541,3 +541,12 @@ b {
   .wh-tabs button {padding:7px 6px}
   .wh-line .spacer {display:none}
 }
+
+.security {overflow-wrap:anywhere}
+.security fieldset {border:0;min-inline-size:0;padding:0;margin:0}
+.security-fields {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));gap:14px;margin:16px 0}
+.security label {display:grid;min-width:0;gap:6px;color:#b6c4d2;font-size:13px}
+.security select,.security input {min-width:0;width:100%;max-width:100%}
+.security-preview {margin-top:16px;padding:14px;border:1px solid var(--line);border-radius:8px;background:#0f141b}
+.security-preview .bar {margin:14px 0 0}
+.security [role="status"] {color:var(--green)}

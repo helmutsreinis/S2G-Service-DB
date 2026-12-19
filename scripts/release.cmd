@@ -23,9 +23,11 @@ copy /y tests\webhook-server.mjs target\package\tests\ >nul || exit /b 1
 copy /y tests\webhook-recovery.mjs target\package\tests\ >nul || exit /b 1
 copy /y tests\webhook-flow.mjs target\package\tests\ >nul || exit /b 1
 copy /y tests\publication-compat.mjs target\package\tests\ >nul || exit /b 1
+copy /y tests\policy-compat.mjs target\package\tests\ >nul || exit /b 1
 copy /y benchmarks\traffic.mjs target\package\benchmarks\ >nul || exit /b 1
 copy /y benchmarks\publication.mjs target\package\benchmarks\ >nul || exit /b 1
 copy /y benchmarks\transactions.mjs target\package\benchmarks\ >nul || exit /b 1
+copy /y benchmarks\security.mjs target\package\benchmarks\ >nul || exit /b 1
 copy /y benchmarks\workers.mjs target\package\benchmarks\ >nul || exit /b 1
 copy /y docs\*.md target\package\docs\ >nul || exit /b 1
 for %%f in (benchmarks\*.md benchmarks\compaction.json benchmarks\*.jsonl benchmarks\*.txt) do copy /y %%f target\package\benchmarks\ >nul || exit /b 1

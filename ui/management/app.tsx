@@ -1,6 +1,7 @@
 import React, { useState, useEffect, FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { Webhooks, Deliveries } from "./webhooks";
+import { Security } from "./security";
 type Data = Record<string, any>;
 const pages = [
   "Query",
@@ -656,6 +657,24 @@ function App() {
                 <h3>Visible tables</h3>
               </>
             )}
+            {page === "Activity" && (
+              <form className="bar" onSubmit={e => {
+                e.preventDefault();
+                const filters = Object.fromEntries([...new FormData(e.currentTarget).entries()].filter(([,v]) => v));
+                work(async () => set(await api({op:"audit", ...filters})));
+              }}>
+                <input name="user" aria-label="Audit account" placeholder="Account" />
+                <input name="tenant" aria-label="Audit tenant" placeholder="Tenant ID" />
+                <input name="action" aria-label="Audit action" placeholder="Action" />
+                <select name="outcome" aria-label="Audit outcome">
+                  <option value="">All outcomes</option>
+                  {["committed","read","denied","revoked","rejected","authenticated","contains_denial"].map(o=><option key={o}>{o}</option>)}
+                </select>
+                <button disabled={busy}>Filter activity</button>
+              </form>
+            )}
+            {page === "Users" && result && <Security users={result} tables={tables} api={api} busy={busy} work={work}
+              reload={async()=>{set(await api({op:"users"}));await refresh();}}/>}
             {page === "Users" && (
               <form className="bar" onSubmit={submit}>
                 <select name="op">

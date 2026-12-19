@@ -1,17 +1,19 @@
 # Native release verification
 
-Tested 19 December 2026 with synthetic stores. Eight new shared Rust tests cover dependency validation, cancellation and shutdown. Two new protocol tests exercise the server. A Windows-only adapter test checks embedded NUL rejection. Counts describe distinct passing tests per platform. The embedded run exercises shared tests again without the nine protocol cases, the standalone load driver's scheduling test or the thirteen network-only sender tests.
+Tested 19 December 2026 with synthetic stores. Nine new shared Rust tests cover authorization, isolation and auditing. A new protocol test exercises a tenant-bound service identity. A Windows-only adapter test checks embedded NUL rejection. Counts describe distinct passing tests per platform. The embedded run exercises shared tests again without the ten protocol cases, the standalone load driver's scheduling test or the thirteen network-only sender tests.
 
 | Check | Windows x64 | Ubuntu 24.04 x86-64 on WSL |
 | --- | --- | --- |
 | Rust 1.100.1, formatting and Clippy with warnings denied | Passed | Passed |
 | TypeScript check and production bundle with locked dependencies | Node 22.15.1, npm 11 | Node 22.22.2, npm 10 |
 | Native server, CLI and benchmark executable | Passed | Passed |
-| Console build suite | 166 passed, 0 failed | 165 passed, 0 failed |
-| Default protocol demo | 9 passed | 9 passed |
-| Nine protocol cases repeated against standalone release binaries | 9 passed | 9 passed |
-| Tests with default features disabled | 143 passed, 0 failed | 142 passed, 0 failed |
+| Console build suite | 176 passed, 0 failed | 175 passed, 0 failed |
+| Default protocol demo | 10 passed | 10 passed |
+| Ten protocol cases repeated against standalone release binaries | 10 passed | 10 passed |
+| Tests with default features disabled | 152 passed, 0 failed | 151 passed, 0 failed |
 | Held request, ordered retry, shared rate, circuit probe, socket reuse, capacity rejection, retention and replay | Passed | Passed |
+| Service key scope and revocation across native TLS, HTTP and MCP | Passed | Passed |
+| Policy WAL and PC09 rejection by the previous reader, cleanup and restore by the new reader | Passed | Passed |
 | Statement timeout, scoped cancellation, held delivery and orderly exit | Passed | Passed |
 | Cross-version store, retirement, backup and restore with 12 external values | Passed | Passed |
 | Partial batch after lost acknowledgment and a 503 with Retry-After | Passed | Passed |
@@ -21,11 +23,30 @@ Tested 19 December 2026 with synthetic stores. Eight new shared Rust tests cover
 | Standalone stdio and Streamable HTTP MCP clients | Passed | Passed |
 | Node.js website example using a read-only product account | Passed | Passed |
 | Node.js market example with 6,001 rows and three procedures | Passed | Passed |
-| Browser sign-in, browse, SQL, live join cancellation at 390 px, procedure inspection and call preparation, write timing, checkpoint creation, page reuse, cache allocation, temporary index counters, sorter waits, recovery counts, storage limits, blob selection, pacing, reference summaries, WAL and directory counters, blob barriers, directory merge counts, shared disk coordination, peak queue position, adaptive pacing and pause limits, adaptive blob batch size, cleanup preview and apply, retention, snapshot inspection, users, sign-out | Chrome at 1340 and 390 px | Browser unverified |
+| Browser sign-in, browse, SQL, live join cancellation at 390 px, procedure inspection and call preparation, write timing, checkpoint creation, page reuse, cache allocation, temporary index counters, sorter waits, recovery counts, storage limits, blob selection, pacing, reference summaries, WAL and directory counters, blob barriers, directory merge counts, shared disk coordination, peak queue position, adaptive pacing and pause limits, adaptive blob batch size, cleanup preview and apply, retention, snapshot inspection, access previews, tenant assignment, audit filtering and sign-out | Chrome at 1340 and 390 px | Browser unverified |
 | Offline init, seed, checkpoint, backup, restore, check with empty PATH | Passed | Passed |
 | Opt-in log benchmark, ignored by ordinary test runs | Ran separately | Ran separately |
 
-TypeScript checks and production bundle builds ran on both platforms. The final bundles were byte-identical. Windows used a separate release target because a running console held the prior executable open. Ubuntu used a fresh source copy, a separate Rust installation and cached compiler artifacts. The nine protocol tests also ran against standalone release executables. Both systems share a development host. No .NET executable is part of the build scripts or runtime. The console is served from bundled assets. Browser automation requires Node.js and Chrome.
+TypeScript checks and production bundle builds ran on both platforms. The final bundles were byte-identical. Windows used a separate release target because a running console held the prior executable open. Ubuntu used a fresh source copy, a separate Rust installation and cached compiler artifacts. The ten protocol tests also ran against standalone release executables. Both systems share a development host. No .NET executable is part of the build scripts or runtime. The console is served from bundled assets. Browser automation requires Node.js and Chrome.
+
+## Security checks
+
+[Security integration tests](../tests/security.rs) use two tenants with matching indexed values and a separate auditor. They check projection, aggregate, predicate, join, JSON path, EXPLAIN, schema, procedure and webhook boundaries. Cases include hidden fields on empty results, forged labels, invalid enrollment, a cross-tenant foreign key, a mixed pipeline, a multirow rollback, a delete and reinsert, an expiring grant during a transaction, stale permission previews and a change of tenant during a session. Saved consumers, historical deletes, backup and restart retain their scope.
+
+[The service key test](../tests/security.rs) exercises rotation, revocation and attempts to expand a key with a database-wide grant. It checks the generated clear keys against the top-level store files and the administrative responses. A [protocol test](../tests/protocol.rs) uses one scoped key with the native TLS client, a loopback HTTP bearer and a real Streamable HTTP MCP session. All three lose access on revocation. The test stops the process, opens the store again and checks the audit trail and login result.
+
+An initial [cascade assertion](../tests/invariants.rs) expected every statistic to stay fixed after a denial. The new durable audit entry advanced the sequence once. The test now requires precisely one new sequence, a matching denial record, unchanged customer tree, row and table counts, event count and pending deliveries. Desktop and mobile Chrome tests apply an exact read-only change, filter its audit record and check screen width. The mobile case also assigns a tenant.
+
+[The upgrade fixture](../tests/policy-compat.mjs) starts with a checkpoint from [05bd58d](https://github.com/helmutsreinis/S2G-Service-DB/commit/05bd58d47768d9256a46dd80be7412553870e89c). That reader accepts the original store, then rejects the Policy log change and the PC09 manifest. The new reader opens the source, backup and restore, including a large external value after cleanup. The separate publication fixture keeps policies disabled so both versions can still read it.
+
+```sh
+cargo test --locked --test security --test invariants
+cargo test --locked --test protocol tenant_bound_service
+node tests/policy-compat.mjs previous/pulsedb target/release/pulsedb
+node ui/management/smoke.mjs target/release/pulsedb
+```
+
+See the [security guide](security.md) for what is audited and [measurements](../benchmarks/security.md) for timing and log growth. These checks cover isolated synthetic fixtures. An independent security review and production qualification remain open.
 
 ## Transaction and shutdown checks
 
@@ -51,7 +72,7 @@ The [fault suite](../src/faults.rs) deliberately poisons the view lock separatel
 
 The [file tests](../src/storage.rs) exercise a real directory, a missing path, a Unicode name, a duplicate destination and temporary name cleanup. Windows also rejects a regular file as a directory and checks for embedded NULs before the [platform call](../src/winfs/lib.rs). The [scan test](../src/pages.rs) forces a missing base, an invalid page number and a missing backing segment. Each case returns one error, with no later overlay rows. Ordinary memory-only membership scans still work.
 
-The [compatibility check](../tests/publication-compat.mjs) used [c8bb137](https://github.com/helmutsreinis/S2G-Service-DB/commit/c8bb1371d57dd029281ff1b961b9df0ae6afdd1c) in this run to create a checkpoint and a later WAL entry in a directory with a non-ASCII name. The new server reads both, publishes additional generations and reclaims old data. The test crosses the incremental generation limit because a shorter sequence can leave older segments protected. It requires positive removed bytes and at least two directory barriers. Both readers verify twelve rows in the source, backup and restore, including a final write after the last checkpoint. The driver checks the full external values through indexed reads. This is a process-recovery check. Physical power loss was outside the test environment.
+The [compatibility check](../tests/publication-compat.mjs) used [05bd58d](https://github.com/helmutsreinis/S2G-Service-DB/commit/05bd58d47768d9256a46dd80be7412553870e89c) in this run to create a checkpoint and a later WAL entry in a directory with a non-ASCII name. The new server reads both, publishes additional generations and reclaims old data. The test crosses the incremental generation limit because a shorter sequence can leave older segments protected. It requires positive removed bytes and at least two directory barriers. Both readers verify twelve rows in the source, backup and restore, including a final write after the last checkpoint. The driver checks the full external values through indexed reads. This is a process-recovery check. Physical power loss was outside the test environment.
 
 Run the commands below from the repository root with a copy of the previous release as the first server path. Append `.exe` to server paths on Windows. The [publication measurements](../benchmarks/publication.md) include the corresponding native TLS workload.
 

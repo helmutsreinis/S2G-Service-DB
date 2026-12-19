@@ -970,3 +970,128 @@ async fn shutdown_drains_delivery_and_rejects_uncommitted_state() -> R<()> {
     s.integrity()?;
     Ok(())
 }
+
+#[tokio::test]
+async fn tenant_bound_service_over_native_http_and_mcp() -> R<()> {
+    provider();
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("store");
+    {
+        let db = Database::create(&dir, PW)?;
+        let mut a = db.login("admin", PW)?;
+        a.sql("create database d", V::Null)?;
+        a.sql(
+            "create table d.people (id int primary key, org text not null, cost int)",
+            V::Null,
+        )?;
+        a.run(json!({"op":"protect_table","table":"d.people","column":"org"}))?;
+        a.sql(
+            "insert into d.people(id,org,cost) values (1,'a',12),(2,'b',15)",
+            V::Null,
+        )?;
+        a.checkpoint()?;
+    }
+    let mut child = server()
+        .arg("serve")
+        .arg(&dir)
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let line = timeout(
+        Duration::from_secs(30),
+        BufReader::new(child.stdout.take().unwrap())
+            .lines()
+            .next_line(),
+    )
+    .await??
+    .ok_or("no readiness")?;
+    let ready: V = serde_json::from_str(&line)?;
+    let addr = ready["native"].as_str().unwrap().parse()?;
+    let cert = std::fs::read(dir.join("server.der"))?;
+    let mut a = Client::connect(addr, cert.clone(), "admin", PW).await?;
+    let expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs()
+        + 3600;
+    let issued=a.run(json!({"op":"issue_service_key","user":"reports","level":"r","table":"d.people","tenant":"a","expires":expires})).await?;
+    let key = issued["api_key"].as_str().ok_or("no key")?;
+    a.run(json!({"op":"set_columns","table":"d.people","user":"reports","read":["id"],"write":[]}))
+        .await?;
+    let mut r = Client::connect(addr, cert, "reports", key).await?;
+    let http = format!("http://{}", ready["http"].as_str().unwrap());
+    let web = reqwest::Client::builder().no_proxy().build()?;
+    let login: V = web
+        .post(format!("{http}/login"))
+        .json(&json!({"user":"reports","password":key}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let token = login["token"].as_str().unwrap();
+    let conf =
+        StreamableHttpClientTransportConfig::with_uri(format!("{http}/mcp")).auth_header(token);
+    let agent = timeout(
+        Duration::from_secs(10),
+        ().serve(StreamableHttpClientTransport::from_config(conf)),
+    )
+    .await??;
+    let read = json!({"op":"select","table":"d.people","tenant":"b"});
+    let request = || {
+        web.post(format!("{http}/api"))
+            .bearer_auth(token)
+            .json(&read)
+    };
+    let expected = json!([{"id":1}]);
+    assert_eq!(r.run(read.clone()).await?, expected);
+    assert_eq!(request().send().await?.json::<V>().await?["ok"], expected);
+    let sql = |query: &str| args("execute_readonly_sql", json!({"sql":query}));
+    assert_eq!(
+        body(&agent.call_tool(sql("select * from d.people")).await?)["ok"],
+        expected
+    );
+    assert_eq!(
+        body(
+            &agent
+                .call_tool(sql("select count(*) as n from d.people"))
+                .await?
+        )["ok"],
+        json!([{"n":1}])
+    );
+    assert_eq!(
+        body(
+            &agent
+                .call_tool(sql("select id from d.people where cost=12"))
+                .await?
+        )["error"],
+        "DENIED"
+    );
+    a.run(json!({"op":"revoke_service_key","user":"reports"}))
+        .await?;
+    assert!(matches!(
+        r.run(read.clone()).await,
+        Err(pulsedb::Error::Denied)
+    ));
+    assert_eq!(
+        request().send().await?.json::<V>().await?["error"],
+        "DENIED"
+    );
+    assert_eq!(
+        body(&agent.call_tool(sql("select * from d.people")).await?)["error"],
+        "DENIED"
+    );
+    agent.cancel().await?;
+    child.kill().await?;
+    let db = Database::open(&dir)?;
+    assert!(db.login("reports", key).is_err());
+    let audit = db.login("admin", PW)?.run(json!({"op":"audit"}))?;
+    assert!(!audit.to_string().contains(key));
+    assert!(
+        audit
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["action"] == "select" && e["agent"] == true && e["outcome"] == "denied")
+    );
+    Ok(())
+}

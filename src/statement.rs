@@ -98,7 +98,8 @@ impl Session {
     pub fn cancel_statement(&self, id: &str) -> Result<bool> {
         let key = self.statement_key(id)?;
         let state = self.db.snapshot();
-        if now() >= self.expires
+        if state.expired(&self.actor)
+            || now() >= self.expires
             || state
                 .users
                 .get(&self.actor)

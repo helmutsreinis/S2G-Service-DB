@@ -169,7 +169,7 @@ impl Log {
         if pieces.len() != 3
             || !matches!(
                 pieces[0],
-                "PC01" | "PC02" | "PC03" | "PC04" | "PC05" | "PC06" | "PC07" | "PC08"
+                "PC01" | "PC02" | "PC03" | "PC04" | "PC05" | "PC06" | "PC07" | "PC08" | "PC09"
             )
             || generation(pieces[1])? != seq
         {
@@ -184,7 +184,7 @@ impl Log {
         )?;
         if !matches!(
             pieces[0],
-            "PC03" | "PC04" | "PC05" | "PC06" | "PC07" | "PC08"
+            "PC03" | "PC04" | "PC05" | "PC06" | "PC07" | "PC08" | "PC09"
         ) && state.manifest_version() != pieces[0]
         {
             fail!("checkpoint version mismatch")

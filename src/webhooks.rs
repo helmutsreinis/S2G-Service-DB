@@ -325,6 +325,9 @@ impl Config {
     fn checked(v: &V, s: &State, policy: &Registry) -> Result<Self> {
         limit(v, 16384)?;
         let c: Self = parse(v)?;
+        if s.tenant_column(&c.table).is_some() {
+            return Err(Error::Denied);
+        }
         policy.check(&c.request, &c.table)?;
         let schema = &s.get(&c.table)?.schema;
         if c.events.is_empty()
@@ -492,7 +495,11 @@ fn allowed(s: &State, h: &V, d: &V) -> bool {
                     && d["table"]
                         .as_str()
                         .or(h["table"].as_str())
-                        .is_some_and(|t| s.tables.contains_key(t) && u.can(t, READ))
+                        .is_some_and(|t| {
+                            s.tenant_column(t).is_none()
+                                && s.tables.contains_key(t)
+                                && u.can_with(t, READ, 0)
+                        })
             })
 }
 fn request_of(d: &V) -> Result<Request> {

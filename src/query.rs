@@ -102,15 +102,16 @@ fn test(a: &V, op: &str, b: &V) -> Result<bool> {
 impl Txn {
     pub fn query(&self, q: &V) -> Result<V> {
         let t = self.target(q)?;
-        self.user().check(&t, READ)?;
+        let access = self.access(&t, READ)?;
         let tab = self.s.get(&t)?;
         let a = q["alias"]
             .as_str()
             .unwrap_or(t.split('.').next_back().unwrap_or(""));
         let j = &q["join"];
+        let mut right_access = crate::security::Access::default();
         let join = if !j.is_null() {
             let jt = self.target(j)?;
-            self.user().check(&jt, READ)?;
+            right_access = self.access(&jt, READ)?;
             Some(self.s.get(&jt)?)
         } else {
             None
@@ -134,6 +135,7 @@ impl Txn {
             } else {
                 &tab.schema
             };
+            (if right { right_access } else { access }).read(field)?;
             if !schema.collection
                 && !schema
                     .fields
@@ -172,9 +174,18 @@ impl Txn {
             if k != "*" {
                 needed.push(resolve(k)?.1);
             } else if f.is_empty() {
+                access.projection(&q["select"])?;
                 wildcard = true;
             } else if f != "count" {
                 fail!("unexpected *")
+            }
+        }
+        if let Some(order) = q["order"].as_array() {
+            for term in order {
+                let k = term[0].as_str().ok_or_else(|| invalid("order"))?;
+                if !cols.iter().any(|c| c["as"] == k && c["col"] != "*") {
+                    access.read(k)?;
+                }
             }
         }
         let filters = q["where"].as_array().cloned().unwrap_or_default();
@@ -232,7 +243,8 @@ impl Txn {
         // and the primary key. Use these only when they cover every input.
         // Predicates, grouping, ordering and result limits still run below.
         let pk = &tab.schema.pk;
-        let covering = !wildcard
+        let covering = access.scope.is_none()
+            && !wildcard
             && join.is_none()
             && index.as_ref().is_some_and(|(columns, _)| {
                 columns != pk
@@ -293,6 +305,9 @@ impl Txn {
                 break;
             }
             let r = &*r?;
+            if !access.visible(r) {
+                continue;
+            }
             // Stream the inner side. A broad join cannot pin all matching pages.
             let mut inner: Option<Records<'_>> = match (join, &join_key) {
                 (Some(other), Some((outer, col))) => {
@@ -319,6 +334,9 @@ impl Txn {
                         fail!("join budget")
                     }
                     let row = row?;
+                    if !right_access.visible(&row) {
+                        continue;
+                    }
                     if !test(
                         &field(r, Some(&row), text(j, "a")?)?,
                         "=",
@@ -382,7 +400,7 @@ impl Txn {
                     for c in &cols {
                         let k = text(c, "col")?;
                         if k == "*" {
-                            row = self.project(r, &q["select"])?
+                            row = access.project(self, r, &q["select"])?
                         } else {
                             row[text(c, "as")?] = field(r, o, k)?
                         }

@@ -14,6 +14,10 @@ Open **Webhooks** to choose an approved URL, method, authentication profile, hea
 
 External routes are disabled until an operator provisions exact HTTPS destinations and server-side credentials. Profiles support HMAC, Bearer, Basic, API key, OAuth client credentials, mutual TLS and OAuth with a client certificate. Only the opt-in loopback fixture permits HTTP. The editor requires a human administrator session. Back up before saving your first managed hook. Before enabling ordered delivery or saving delivery limits, upgrade every reader and keep a backup. These features require PC08.
 
+### Tenant access and auditing
+
+Use **Users → Access and tenant policies** to preview exact table rights, assign a tenant and limit columns. **Activity** filters redacted audit records by account, tenant, action or outcome. The [security guide](docs/security.md) covers enrollment, expiring grants, scoped service keys, revocation and the [cost of durable auditing](benchmarks/security.md). Back up first. Enrolling a table permanently binds its tenant field. Protected tables currently block webhook export.
+
 ### Restricted procedures and session controls
 
 Use [restricted stored procedures](docs/operations.md#restricted-stored-procedures) to combine parameterized inserts, primary-key updates and a final point read in one transaction. In the console, **Procedures** lists steps and grants. **Prepare call** opens the editor. Callers need an execution grant and the corresponding table rights. Agent sessions cannot call procedures. User-defined functions and arbitrary scripts remain unsupported.
@@ -78,7 +82,7 @@ Rows and secondary indexes share a bounded page cache. In the [earlier Linux ind
 
 Open **Writes** to create a checkpoint and inspect page reuse, index size in entries, cache use, scratch space, snapshots and history limits. Recent row bodies can spill. The directory, pending keys, merge buffers and retained metadata still require memory. Set [history limits](docs/operations.md#history-limits-and-safe-retries) only after upgrading retry clients. [Operating limits](docs/operations.md#row-memory-and-temporary-space) explain import and temporary storage budgets.
 
-**Format upgrade** — This release reads PC01 through PC08. New checkpoints, backups and compacted copies use PC08 after saving a delivery policy or enabling ordering. Otherwise they use PC07 after saving an explicit webhook concurrency limit, batching, OAuth or mTLS, PC06 for other managed webhooks, PC05 for procedures without managed hooks and PC04 otherwise. Upgrade every reader and keep a verified backup before saving the first managed hook or procedure. Earlier binaries reject the corresponding WAL changes and manifests. Never remove individual files from a live store.
+**Format upgrade** — This release reads PC01 through PC09. Security policies require the new Policy WAL record and PC09 checkpoints. Without a security policy, checkpoints, backups and compacted copies use PC08 after saving a delivery policy or enabling ordering. Otherwise they use PC07 after saving an explicit webhook concurrency limit, batching, OAuth or mTLS, PC06 for other managed webhooks, PC05 for procedures without managed hooks and PC04 otherwise. Upgrade every reader and keep a verified backup before saving the first managed hook or procedure. Earlier binaries reject the corresponding WAL changes and manifests. Never remove individual files from a live store.
 
 ### Write performance
 

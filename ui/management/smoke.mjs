@@ -26,6 +26,19 @@ try {
   const rl = createInterface({ input: server.stdout });
   const [line] = await once(rl, "line", { signal: AbortSignal.timeout(10000) });
   const url = "http://" + JSON.parse(line).http;
+  const post = async (q, token) => {
+    const response = await fetch(url + (token ? "/api" : "/login"), {
+      method: "POST", redirect: "error", body: JSON.stringify(q),
+      headers: { "Content-Type": "application/json", ...(token ? {Authorization:"Bearer "+ token} : {}) },
+    });
+    const data = await response.json();
+    assert.ok(!data.error, data.error);
+    return data;
+  };
+  const {token} = await post({user:"admin", password:pw});
+  await post({op:"user",user:"audittest",password:randomBytes(24).toString("hex")}, token);
+  await post({op:"grant",user:"audittest",scope:"retail.*",level:"rw"}, token);
+  await post({op:"logout"}, token);
   browser = await chromium.launch({
     channel: process.env.BROWSER_CHANNEL || "chrome",
     headless: true,
@@ -120,6 +133,18 @@ try {
     await page.getByRole("button", { name: "Refresh", exact: true }).waitFor();
     await page.getByRole("button", { name: "Users", exact: true }).click();
     await page.getByRole("cell", { name: "admin", exact: true }).waitFor();
+    const policy = page.locator(".security");
+    await policy.getByRole("combobox", {name:"Account",exact:true}).selectOption("audittest");
+    await policy.getByRole("combobox", {name:"Table",exact:true}).selectOption("retail.products");
+    await policy.getByRole("button", {name:"Review change"}).click();
+    await policy.getByText(/Deny Insert, Update, Delete/).waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    await policy.getByRole("button", {name:"Confirm change"}).click();
+    await policy.getByText(/Saved · Set table access/).waitFor();
+    await page.getByRole("button",{name:"Activity",exact:true}).click();
+    await page.getByLabel("Audit action").fill("apply_access");
+    await page.getByRole("button",{name:"Filter activity"}).click();
+    await page.getByRole("cell",{name:"apply_access",exact:true}).first().waitFor();
     await page.getByRole("button", { name: "Query", exact: true }).click();
     const sql = page.getByLabel("SQL", { exact: true });
     const run = page.getByRole("button", { name: /Run SQL/ });
@@ -158,6 +183,15 @@ try {
       await sql.fill("select count(*) as n from retail.canceltest");
       await run.click();
       await page.getByRole("cell", { name: "990", exact: true }).waitFor();
+    }
+    if (width === 390) {
+      await page.getByRole("button", {name:"Users",exact:true}).click();
+      await policy.getByRole("combobox", {name:"Change",exact:true}).selectOption("set_tenant");
+      await policy.getByLabel("Tenant ID").fill("east");
+      await policy.getByRole("button",{name:"Review change"}).click();
+      await policy.getByText("Unassigned → east").waitFor();
+      await policy.getByRole("button",{name:"Confirm change"}).click();
+      await policy.getByText(/Saved · Assign a tenant/).waitFor();
     }
     assert.deepEqual(errors, []);
     await page.getByRole("button", { name: "Sign out" }).click();

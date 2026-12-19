@@ -45,7 +45,7 @@ impl Txn {
             return Err(Error::Denied);
         }
         let need = if tree { READ } else { DELETE | READ };
-        self.user().check(&t, need)?;
+        self.access(&t, need)?.full()?;
         let limit = q["budget"]
             .as_u64()
             .unwrap_or(if tree { 100 } else { 50000 })
@@ -65,9 +65,16 @@ impl Txn {
             if seen.len() > limit {
                 fail!("cascade budget exceeded")
             }
-            self.user().check(&table, need)?;
+            let access = self.access(&table, need)?;
+            access.full()?;
             let tab = self.s.get(&table)?;
-            let row = tab.rows.get(&k)?.ok_or_else(|| invalid("missing root"))?;
+            let row = tab.rows.get(&k)?.filter(|r| access.visible(r)).ok_or(
+                if access.scope.is_some() {
+                    Error::Denied
+                } else {
+                    invalid("missing root")
+                },
+            )?;
             let pk = row
                 .get(&tab.schema.pk)
                 .ok_or_else(|| invalid("missing primary key"))?;
@@ -102,7 +109,18 @@ impl Txn {
         for (r, f) in pending {
             self.check_cancel()?;
             if !seen.contains(&r) {
-                self.user().check(&r.0, UPDATE | READ)?;
+                let access = self.access(&r.0, UPDATE | READ)?;
+                access.full()?;
+                if !access.visible(
+                    self.s
+                        .get(&r.0)?
+                        .rows
+                        .get(&r.1)?
+                        .ok_or(Error::Denied)?
+                        .as_ref(),
+                ) {
+                    return Err(Error::Denied);
+                }
                 if f.action == "restrict" {
                     fail!("restricted by surviving reference")
                 }
@@ -123,6 +141,7 @@ impl Txn {
         }
         let schemas: Map<_, _> = self.s.tables.iter().map(|(k, v)| (k, &v.schema)).collect();
         let fp = digest(&serde_json::to_vec(&(
+            self.base.revision(),
             &self.actor,
             &footprint,
             schemas,

@@ -1,3 +1,5 @@
+#[path = "audit.rs"]
+mod audit;
 #[path = "drain.rs"]
 mod drain;
 #[cfg(test)]
@@ -134,6 +136,7 @@ pub struct Session {
     agent: bool,
 }
 pub(crate) struct Txn {
+    correlation: Option<String>,
     statement: Option<Statement>,
     expires: Option<u64>,
     blob_writer: Option<BlobWriter>,
@@ -209,6 +212,9 @@ impl Database {
     ) -> Result<Self> {
         let mut log = Log::access(path, false, readonly)?;
         let mut s = log.load_checkpoint(Pool::limited(options, limits))?;
+        if let Some(policy) = &s.policy {
+            policy.validate(&s)?;
+        }
         s.rebuild_outbox()?;
         log.replay(|c: Vec<Change>, seq| s.replay_frame(&c, path, seq))?;
         s.validate_procedures()?;
@@ -305,19 +311,45 @@ impl Database {
         let _permit = self.enter()?;
         let user = name(user).map_err(|_| Error::Denied)?;
         let s = self.snapshot();
-        let candidate = s.users.get(&user).filter(|u| u.active && !u.role);
-        // Use the existing bootstrap verifier for absent/disabled accounts.
-        // Its result can never authorize a missing principal.
-        self.0.logins.check(&user, || {
-            let verifier = candidate.or_else(|| s.users.get("admin"));
-            verifier.is_some_and(|u| u.verify(password)) && candidate.is_some()
-        })?;
-        let u = candidate.ok_or(Error::Denied)?;
-        if self
-            .snapshot()
+        let candidate = s
             .users
             .get(&user)
-            .is_none_or(|current| !current.active || current.generation != u.generation)
+            .filter(|u| u.active && !u.role && !s.expired(&user));
+        // Use the existing bootstrap verifier for absent/disabled accounts.
+        // Its result can never authorize a missing principal.
+        let mut checked = false;
+        let attempt = self.0.logins.check(&user, || {
+            checked = true;
+            let verifier = candidate.or_else(|| s.users.get("admin"));
+            verifier.is_some_and(|u| u.verify(password)) && candidate.is_some()
+        });
+        if checked && s.policy.is_some() {
+            let who = if s.users.contains_key(&user) {
+                user.as_str()
+            } else {
+                "[unknown]"
+            };
+            self.record_access(
+                who,
+                false,
+                s.tenant(&user),
+                "login",
+                if attempt.is_ok() {
+                    "authenticated"
+                } else {
+                    "denied"
+                },
+                None,
+            )?;
+        }
+        attempt?;
+        let u = candidate.ok_or(Error::Denied)?;
+        let live = self.snapshot();
+        if live.expired(&user)
+            || live
+                .users
+                .get(&user)
+                .is_none_or(|current| !current.active || current.generation != u.generation)
         {
             return Err(Error::Denied);
         }
@@ -374,7 +406,7 @@ impl Database {
                 tx.s = current;
             }
         }
-        if tx.expires.is_some_and(|end| now() >= end) {
+        if tx.s.expired(&tx.actor) || tx.expires.is_some_and(|end| now() >= end) {
             return Err(Error::Denied);
         }
         if let Some(s) = &tx.statement {
@@ -390,6 +422,7 @@ impl Database {
     pub(crate) fn begin(&self, actor: String, db: String, agent: bool) -> Txn {
         let base = self.snapshot();
         Txn {
+            correlation: None,
             statement: None,
             expires: None,
             blob_writer: None,
@@ -634,10 +667,13 @@ impl Database {
             s.check()?;
         }
         let u = base.users.get(&w.actor).ok_or(Error::Denied)?;
-        if u.generation != w.generation || !u.active || now() >= w.expires {
+        let deadline = base.grant_deadline(&w.actor);
+        if u.generation != w.generation || !u.active || base.expired(&w.actor) || now() >= w.expires
+        {
             return Err(Error::Denied);
         }
         let mut tx = Txn {
+            correlation: None,
             statement: w.statement.clone(),
             expires: Some(w.expires),
             blob_writer: None,
@@ -662,10 +698,23 @@ impl Database {
             if w.q["op"] != "execute" {
                 canonical["table"] = json!(tx.target(&w.q)?);
             }
-            let hash = digest(&serde_json::to_vec(&(canonical, w.agent, u))?);
+            let hash = if base.policy.is_some() {
+                digest(&serde_json::to_vec(&(
+                    canonical,
+                    w.agent,
+                    u,
+                    base.revision(),
+                    deadline,
+                ))?)
+            } else {
+                digest(&serde_json::to_vec(&(canonical, w.agent, u))?)
+            };
             if let Some(r) = base.receipts.get(&k) {
                 if r["hash"] != hash {
                     fail!("operation id already used")
+                }
+                if now() >= deadline {
+                    return Err(Error::Denied);
                 }
                 return Ok((base.clone(), r["response"].clone(), false));
             }
@@ -679,6 +728,9 @@ impl Database {
         times.apply_ns = tx.apply_ns;
         let begin = Instant::now();
         tx.events()?;
+        if base.expired(&w.actor) || now() >= w.expires.min(deadline) {
+            return Err(Error::Denied);
+        }
         times.events_ns = nanos(begin.elapsed());
         if tx.changes.is_empty() {
             return Ok((base.clone(), v, false));
@@ -1022,18 +1074,8 @@ impl Session {
     pub fn sql(&mut self, sql: &str, params: V) -> Result<V> {
         self.run(json!({"op":"sql","sql":sql,"params":params}))
     }
-    fn run_inner(&mut self, q: V, statement: Option<&Statement>) -> Result<V> {
-        let current = self.db.snapshot();
+    fn run_bound(&mut self, q: V, statement: Option<&Statement>, current: Arc<State>) -> Result<V> {
         let u = current.users.get(&self.actor).ok_or(Error::Denied)?;
-        if !u.active || self.generation != u.generation || now() >= self.expires {
-            self.tx = None;
-            return Err(Error::Denied);
-        }
-        let q = if q["op"] == "sql" {
-            crate::sql::parse(text(&q, "sql")?, &q["params"])?
-        } else {
-            q
-        };
         let op = text(&q, "op")?;
         // Multi-frame pipelines and maintenance have their own publication
         // boundaries. Don't promise atomic cancellation for these commands.
@@ -1051,7 +1093,9 @@ impl Session {
             return Ok(json!(true));
         }
         if self.tx.as_ref().is_some_and(|t| {
-            t.base.users[&self.actor].rights != u.rights
+            t.expires.is_some_and(|d| now() >= d)
+                || t.base.revision() != current.revision()
+                || t.base.users[&self.actor].rights != u.rights
                 || t.base.users[&self.actor].deny != u.deny
                 || t.base.users[&self.actor].inherited != u.inherited
                 || t.base.users[&self.actor].blocked != u.blocked
@@ -1077,6 +1121,7 @@ impl Session {
                     | "history_stats"
                     | "operation_window"
                     | "audit"
+                    | "security_policy"
                     | "hooks"
                     | "deliveries"
                     | "grants"
@@ -1087,6 +1132,9 @@ impl Session {
             )
         {
             fail!("read-only inspection")
+        }
+        if op == "grant" && q.get("expires").is_some() && self.tx.is_some() {
+            fail!("timed grants require autocommit")
         }
         if op == "write_pipeline" {
             return self.db.pipeline(self, q);
@@ -1112,6 +1160,16 @@ impl Session {
             && matches!(
                 op,
                 "approve"
+                    | "preview_access"
+                    | "apply_access"
+                    | "issue_service_key"
+                    | "rotate_service_key"
+                    | "revoke_service_key"
+                    | "protect_table"
+                    | "set_tenant"
+                    | "set_columns"
+                    | "set_auditor"
+                    | "set_expiry"
                     | "revoke_sessions"
                     | "call"
                     | "create_procedure"
@@ -1128,8 +1186,9 @@ impl Session {
             fail!("operation requires autocommit")
         }
         let make = || Txn {
+            correlation: None,
             statement: statement.cloned(),
-            expires: Some(self.expires),
+            expires: Some(self.expires.min(current.grant_deadline(&self.actor))),
             blob_writer: None,
             pin: None,
             base: current.clone(),
@@ -1160,10 +1219,10 @@ impl Session {
                 let d = name(text(&q, "database")?)?;
                 let catalog = self.tx.as_ref().map(|t| &t.s).unwrap_or(&current);
                 if !(u.admin
-                    || catalog
-                        .tables
-                        .keys()
-                        .any(|t| t.starts_with(&format!("{d}.")) && u.can(t, READ)))
+                    || catalog.tables.keys().any(|t| {
+                        t.starts_with(&format!("{d}."))
+                            && current.access(&self.actor, t, READ).is_ok()
+                    }))
                     || !catalog.dbs.contains(&d)
                 {
                     return Err(Error::Denied);
@@ -1228,7 +1287,10 @@ impl Txn {
     pub fn user(&self) -> &User {
         &self.base.users[&self.actor]
     }
-    pub fn put(&mut self, c: Change) -> Result<()> {
+    pub fn put(&mut self, mut c: Change) -> Result<()> {
+        if let Change::Audit(entry) = &mut c {
+            self.annotate(entry);
+        }
         self.check_cancel()?;
         if let Change::Delivery(id, d) = &c {
             self.s.admit(id, d)?;
@@ -1274,7 +1336,7 @@ impl Txn {
         let admin = self.user().admin;
         if let Some(pk) = q["pk"].as_str() {
             let t = self.target(q)?;
-            self.user().check(&t, READ)?;
+            self.access(&t, READ)?.read(pk)?;
             if self.s.get(&t)?.schema.pk != pk {
                 fail!("expected primary key predicate")
             }
@@ -1289,29 +1351,45 @@ impl Txn {
             return Err(Error::Denied);
         }
         match op {
+            "grant" if q.get("expires").is_some() => self.policy_command(q),
+            "preview_access" | "apply_access" => self.table_access(q),
+            "issue_service_key" | "rotate_service_key" | "revoke_service_key" | "protect_table"
+            | "set_tenant" | "set_columns" | "set_auditor" | "set_expiry" | "security_policy" => {
+                self.policy_command(q)
+            }
             "procedures" | "describe_procedure" | "call" | "create_procedure"
             | "drop_procedure" | "grant_execute" | "revoke_execute" => self.procedure(q),
             "list" => Ok(json!(
                 self.s
                     .tables
                     .keys()
-                    .filter(|t| self.user().can(t, READ))
+                    .filter(|t| self.access(t, READ).is_ok())
                     .collect::<Vec<_>>()
             )),
             "describe" => {
                 let t = self.target(q)?;
-                self.user().check(&t, READ)?;
+                let access = self.access(&t, READ)?;
                 let mut schema = self.s.get(&t)?.schema.clone();
-                schema.foreign.retain(|f| self.user().can(&f.parent, READ));
+                schema.fields.retain(|c, _| access.readable(c));
+                schema.sizes.retain(|c, _| access.readable(c));
+                schema.unique.retain(|c| access.readable(c));
+                schema.required.retain(|c| access.readable(c));
+                schema.foreign.retain(|f| {
+                    access.readable(&f.col)
+                        && self
+                            .access(&f.parent, READ)
+                            .is_ok_and(|a| a.readable(&f.target))
+                });
                 Ok(json!(schema))
             }
             "get" => {
                 let t = self.target(q)?;
-                self.user().check(&t, READ)?;
+                let access = self.access(&t, READ)?;
+                access.projection(&q["select"])?;
                 let tab = self.s.get(&t)?;
                 match tab.rows.get(&key(&q["id"])?)? {
-                    Some(row) => self.project(&row, &q["select"]),
-                    None => Ok(V::Null),
+                    Some(row) if access.visible(&row) => access.project(self, &row, &q["select"]),
+                    _ => Ok(V::Null),
                 }
             }
             "select" | "explain" => self.query(q),
@@ -1322,7 +1400,7 @@ impl Txn {
                     .filter(|rows| (1..=1024).contains(&rows.len()))
                     .ok_or_else(|| invalid("insert requires 1..1024 rows"))?;
                 let table = self.target(q)?;
-                self.user().check(&table, INSERT)?;
+                self.access(&table, INSERT)?;
                 let mut ids = Vec::with_capacity(rows.len());
                 for row in rows {
                     ids.push(
@@ -1333,16 +1411,19 @@ impl Txn {
             }
             "patch" => {
                 let t = self.target(q)?;
-                self.user().check(&t, READ | UPDATE)?;
+                let access = self.access(&t, READ | UPDATE)?;
                 let tab = self.s.get(&t)?;
                 let r = tab
                     .rows
                     .get(&key(&q["id"])?)?
-                    .ok_or_else(|| invalid("missing key"))?;
+                    .filter(|r| access.visible(r))
+                    .ok_or(Error::Denied)?;
                 let (column, pointer) = text(q, "path")?
                     .split_once('/')
                     .ok_or_else(|| invalid("expected column/JSON-pointer"))?;
                 let column = name(column)?;
+                access.read(&column)?;
+                access.write(&column)?;
                 if !tab.schema.collection
                     && !tab
                         .schema
@@ -1365,9 +1446,9 @@ impl Txn {
             "delete" | "tree" | "preview" | "submit" | "execute" | "approve" => self.cascade(q),
             "changes" | "consumer_status" | "ack_changes" => self.stream(q),
             "plans" if admin && !self.agent => Ok(json!(self.s.plans)),
-            "audit" if admin => Ok(json!(
-                self.s.audit.iter().rev().take(100).collect::<Vec<_>>()
-            )),
+            "audit" if !self.agent && (admin || self.base.auditor(&self.actor)) => {
+                self.read_audit(q)
+            }
             "hooks" if admin && !self.agent => Ok(json!(
                 self.s
                     .hooks
@@ -1376,7 +1457,8 @@ impl Txn {
                     .collect::<std::collections::BTreeMap<_, _>>()
             )),
             "deliveries" if admin && !self.agent => Ok(json!(self.s.queue)),
-            "grants" if admin => {
+            "grants" if admin && !self.agent => {
+                let who = name(text(q, "user")?)?;
                 let u = self
                     .s
                     .users
@@ -1387,13 +1469,14 @@ impl Txn {
                     .tables
                     .keys()
                     .map(|t| {
-                        let access = json!({"read":u.can(t,READ),"insert":u.can(t,INSERT),
- "update":u.can(t,UPDATE),"delete":u.can(t,DELETE)});
+                        let can = |m| self.s.access(&who, t, m).is_ok();
+                        let access = json!({"read":can(READ),"insert":can(INSERT),
+ "update":can(UPDATE),"delete":can(DELETE)});
                         (t.clone(), access)
                     })
                     .collect();
                 Ok(
-                    json!({"direct":u.rights,"denied":u.deny,"roles":u.roles,"inherited":u.inherited,"blocked":u.blocked,"effective":effective}),
+                    json!({"direct":u.rights,"denied":u.deny,"roles":u.roles,"inherited":u.inherited,"blocked":u.blocked,"effective":effective,"restrictions":self.s.restriction_info(&who)}),
                 )
             }
             "users" if admin => self.list_users(),
@@ -1403,7 +1486,7 @@ impl Txn {
     }
     fn list_users(&self) -> Result<V> {
         let users=self.s.users.iter().map(|(k,u)|json!({
- "name":k,"role":u.role,"roles":u.roles,"inherited":u.inherited,
+ "name":k,"role":u.role,"roles":u.roles,"inherited":u.inherited,"restrictions":self.s.restriction_info(k),
  "inherited_deny":u.blocked,"active":u.active,"ai":u.ai,"rights":u.rights,"deny":u.deny
  })).collect::<Vec<_>>();
         Ok(json!(users))
@@ -1502,6 +1585,9 @@ impl Txn {
             "role" | "member" | "unmember" | "user" | "grant" | "deny" | "revoke" | "enable"
             | "disable" | "password" | "revoke_sessions" => {
                 let k = name(text(q, "user")?)?;
+                if self.s.is_service(&k) && matches!(op, "password" | "enable") {
+                    return Err(Error::Denied);
+                }
                 let u = if op == "role" {
                     if self.s.users.contains_key(&k) {
                         fail!("principal exists")
@@ -1563,6 +1649,9 @@ impl Txn {
                                 fail!("unknown scope")
                             }
                             let bits = mask(text(q, "level")?)?;
+                            if op == "revoke" && q["denial"] != true {
+                                self.revoke_timed(&k, &scope, bits)?;
+                            }
                             let rights = if op == "deny" || q["denial"] == true {
                                 &mut u.deny
                             } else {
@@ -1582,6 +1671,9 @@ impl Txn {
             }
             "hook" => {
                 let t = self.target(q)?;
+                if self.s.tenant_column(&t).is_some() {
+                    return Err(Error::Denied);
+                }
                 self.s.get(&t)?;
                 let k = name(text(q, "name")?)?;
                 if self.s.hooks.len() >= 1024 || self.s.hooks.contains_key(&k) {
@@ -1610,7 +1702,33 @@ impl Txn {
             }
             _ => fail!("unknown operation"),
         }
-        self.audit(op)?;
+        if matches!(
+            op,
+            "user"
+                | "role"
+                | "member"
+                | "unmember"
+                | "grant"
+                | "deny"
+                | "revoke"
+                | "enable"
+                | "disable"
+                | "password"
+                | "revoke_sessions"
+        ) {
+            let mut entry = json!({"action":op,"account":name(text(q,"user")?)?});
+            if matches!(op, "member" | "unmember") {
+                entry["role"] = json!(name(text(q, "role")?)?);
+            }
+            if matches!(op, "grant" | "deny" | "revoke") {
+                entry["scope"] = json!(text(q, "scope")?.to_lowercase());
+                entry["mask"] = json!(mask(text(q, "level")?)?);
+                entry["denial"] = json!(op == "deny" || q["denial"] == true);
+            }
+            self.put(Change::Audit(entry))?;
+        } else {
+            self.audit(op)?;
+        }
         Ok(json!(true))
     }
     pub fn project(&self, row: &Record, fields: &V) -> Result<V> {
@@ -1647,11 +1765,23 @@ impl Txn {
     fn write(&mut self, q: &V) -> Result<V> {
         let insert = q["op"] == "insert";
         let t = self.target(q)?;
-        self.user()
-            .check(&t, if insert { INSERT } else { UPDATE })?;
+        let access = self
+            .base
+            .access(&self.actor, &t, if insert { INSERT } else { UPDATE })?;
         let tab = self.s.get(&t)?;
         let schema = &tab.schema;
         let mut patch = normalize(&q["row"])?;
+        for col in patch.keys() {
+            access.write(col)?;
+        }
+        if let Some((col, label)) = access.scope
+            && insert
+        {
+            if patch.get(col).is_some_and(|v| v.as_str() != Some(label)) {
+                return Err(Error::Denied);
+            }
+            patch.insert(col.to_owned(), json!(label));
+        }
         if schema.collection && insert && !patch.contains_key(&schema.pk) {
             patch.insert(schema.pk.clone(), json!(token()));
         }
@@ -1666,8 +1796,29 @@ impl Txn {
         let k = key(&id)?;
         let old = tab.rows.get(&k)?;
         if old.is_some() == insert {
+            if access.scope.is_some() {
+                return Err(Error::Denied);
+            }
             fail!("duplicate or missing key")
         }
+        if old.as_deref().is_some_and(|r| !access.visible(r)) {
+            return Err(Error::Denied);
+        }
+        let tenant = if let Some(col) = self.s.tenant_column(&t) {
+            if !insert && patch.contains_key(col) {
+                return Err(Error::Denied);
+            }
+            Some(
+                crate::security::tenant_value(if insert {
+                    patch.get(col)
+                } else {
+                    old.as_ref().and_then(|r| r.get(col))
+                })?
+                .to_owned(),
+            )
+        } else {
+            None
+        };
         if !insert && patch.contains_key(&schema.pk) {
             fail!("key updates unsupported")
         }
@@ -1731,9 +1882,23 @@ impl Txn {
             }
 
             for fk in schema.foreign.iter().filter(|f| &f.col == c) {
-                if !(fk.parent == t && v == &id
-                    || self.s.get(&fk.parent)?.rows.contains_key(&key(v)?)?)
+                if fk.parent == t && v == &id {
+                    continue;
+                }
+                if access.scope.is_some()
+                    || self.s.tenant_column(&fk.parent).is_some() && !self.user().admin
                 {
+                    self.access(&fk.parent, READ)?;
+                }
+                let parent = self.s.get(&fk.parent)?;
+                if let Some(label) = &tenant
+                    && let Some(field) = self.s.tenant_column(&fk.parent)
+                {
+                    let row = parent.rows.get(&key(v)?)?.ok_or(Error::Denied)?;
+                    if row.get(field).and_then(V::as_str) != Some(label.as_str()) {
+                        return Err(Error::Denied);
+                    }
+                } else if !parent.rows.contains_key(&key(v)?)? {
                     fail!("foreign key")
                 }
             }
@@ -1741,6 +1906,9 @@ impl Txn {
             if schema.unique.contains(c) {
                 for other in tab.lookup(c, v)? {
                     if other? != k {
+                        if access.scope.is_some() {
+                            return Err(Error::Denied);
+                        }
                         fail!("unique constraint")
                     }
                 }

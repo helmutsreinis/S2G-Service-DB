@@ -283,13 +283,28 @@ fn denial_is_atomic_across_tables_and_collections() -> Result<()> {
         admin.sql(grant, V::Null)?;
     }
     let mut limited = db.login("limited", PASS)?;
+    let tree = json!({"op":"tree","table":"retail.customers","id":1});
+    let original = admin.run(tree.clone())?;
     let before = db.stats()?;
     assert!(
         limited
             .sql("delete from retail.customers where id=1", V::Null)
             .is_err()
     );
-    assert_eq!(db.stats()?, before);
+    // The rejection is durable in its own frame. Nothing from the
+    // forbidden cascade, including its outbox or events, can be published.
+    let after = db.stats()?;
+    let mut expected = before.clone();
+    expected["seq"] = json!(before["seq"].as_u64().unwrap() + 1);
+    assert!(after["wal_bytes"].as_u64() > before["wal_bytes"].as_u64());
+    expected["wal_bytes"] = after["wal_bytes"].clone();
+    assert_eq!(after, expected);
+    let entry = admin.run(json!({"op":"audit"}))?[0].clone();
+    assert_eq!(entry["seq"], after["seq"]);
+    assert_eq!(entry["user"], "limited");
+    assert_eq!(entry["action"], "delete");
+    assert_eq!(entry["outcome"], "denied");
+    assert_eq!(admin.run(tree)?, original);
     assert_eq!(
         admin.sql("explain delete from customers where id=1", V::Null)?["deleted"],
         9

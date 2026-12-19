@@ -222,7 +222,7 @@ impl Txn {
         };
         // Check the entire body before attempting any mutation.
         for step in &d.steps {
-            self.user().check(
+            let access = self.access(
                 &step.table,
                 match step.kind {
                     Kind::Insert => INSERT,
@@ -230,6 +230,13 @@ impl Txn {
                     Kind::Select => READ,
                 },
             )?;
+            for col in &step.columns {
+                if step.kind == Kind::Select {
+                    access.read(col)?
+                } else {
+                    access.write(col)?
+                }
+            }
         }
         let mut results = Vec::new();
         for step in &d.steps {

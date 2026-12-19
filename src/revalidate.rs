@@ -61,7 +61,9 @@ fn check_inbound(current: &State, since: u64, table: &str, k: &str) -> Result<()
 
 impl Txn {
     pub(super) fn rebase(&mut self, current: Arc<State>) -> Result<()> {
-        if !Arc::ptr_eq(&self.base.users, &current.users) {
+        if self.base.revision() != current.revision()
+            || !Arc::ptr_eq(&self.base.users, &current.users)
+        {
             return Err(Error::Conflict);
         }
         let mut next = current.clone();

@@ -147,7 +147,7 @@ impl User {
                     .is_ok()
             })
     }
-    pub fn can(&self, t: &str, mask: u8) -> bool {
+    pub fn can_with(&self, t: &str, mask: u8, extra: u8) -> bool {
         if !self.active {
             return false;
         }
@@ -158,15 +158,10 @@ impl User {
         let sum = |m: &Map<String, u8>| {
             m.get(t).copied().unwrap_or(0) | m.get(&format!("{db}.*")).copied().unwrap_or(0)
         };
-        (sum(&self.rights) | sum(&self.inherited)) & !(sum(&self.deny) | sum(&self.blocked)) & mask
+        (extra | sum(&self.rights) | sum(&self.inherited))
+            & !(sum(&self.deny) | sum(&self.blocked))
+            & mask
             == mask
-    }
-    pub fn check(&self, t: &str, m: u8) -> Result<()> {
-        if self.can(t, m) {
-            Ok(())
-        } else {
-            Err(Error::Denied)
-        }
     }
 }
 pub const READ: u8 = 1;
@@ -370,6 +365,8 @@ impl Table {
 // Avoid a five-field JSON tree and repeated field names per retained event.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct RowEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<Arc<str>>,
     #[serde(rename = "eventId")]
     pub id: String,
     pub key: V,
@@ -426,6 +423,8 @@ pub struct State {
     pub dbs: Set<String>,
     pub tables: Map<String, Arc<Table>>,
     pub users: Arc<Map<String, User>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<Arc<crate::security::Catalog>>,
     #[serde(default, skip_serializing_if = "OrdMap::is_empty")]
     pub procedures: OrdMap<String, Arc<crate::procedure::Procedure>>,
     pub hooks: OrdMap<String, V>,
@@ -449,6 +448,7 @@ pub enum Change {
     Create(String, Schema),
     Index(String, String),
     Write(String, String, Option<Row>),
+    Policy(Arc<crate::security::Catalog>),
     Account(String, User),
     Procedure(String, Option<crate::procedure::Procedure>),
     Hook(String, V),
@@ -540,6 +540,13 @@ impl State {
                 self.tables.get_mut(t).ok_or_else(|| invalid("table"))?,
             )
             .apply(k, p, self.seq + 1, &self.pool)?,
+            Policy(policy) => {
+                if self.revision().checked_add(1) != Some(policy.revision) {
+                    fail!("invalid policy sequence")
+                }
+                policy.validate(self)?;
+                self.policy = Some(policy.clone());
+            }
             Account(u, a) => {
                 Arc::make_mut(&mut self.users).insert(u.clone(), a.clone());
                 self.memberships()?;

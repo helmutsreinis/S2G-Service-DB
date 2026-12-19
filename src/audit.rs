@@ -1,0 +1,291 @@
+//! Never store request text, parameters, row keys, error strings or credentials.
+//! Administrative mutations and protected writes log in their own frame.
+//! Rejected attempts and protected reads survive a later user rollback.
+use super::*;
+
+fn action(op: &str) -> &str {
+    match op {
+        "preview_access"
+        | "apply_access"
+        | "issue_service_key"
+        | "rotate_service_key"
+        | "revoke_service_key"
+        | "protect_table"
+        | "set_tenant"
+        | "set_columns"
+        | "set_auditor"
+        | "set_expiry"
+        | "security_policy"
+        | "login"
+        | "role"
+        | "member"
+        | "unmember"
+        | "user"
+        | "grant"
+        | "deny"
+        | "revoke"
+        | "enable"
+        | "disable"
+        | "password"
+        | "revoke_sessions"
+        | "audit"
+        | "hook"
+        | "pause"
+        | "resume"
+        | "database"
+        | "create"
+        | "collection"
+        | "index"
+        | "approve"
+        | "execute"
+        | "submit"
+        | "preview"
+        | "tree"
+        | "delete"
+        | "get"
+        | "select"
+        | "explain"
+        | "call"
+        | "describe"
+        | "list"
+        | "insert"
+        | "update"
+        | "insert_many"
+        | "patch"
+        | "changes"
+        | "consumer_status"
+        | "ack_changes"
+        | "write_pipeline"
+        | "save_hook"
+        | "drop_hook"
+        | "test_hook"
+        | "replay_hook"
+        | "preview_hook"
+        | "set_delivery_policy"
+        | "delivery_history"
+        | "webhook_workspace"
+        | "create_procedure"
+        | "drop_procedure"
+        | "grant_execute"
+        | "revoke_execute"
+        | "retain_history"
+        | "retain_changes"
+        | "hooks"
+        | "deliveries"
+        | "users"
+        | "grants"
+        | "commit"
+        | "checkpoint"
+        | "reclaim"
+        | "plans"
+        | "procedures"
+        | "stats"
+        | "write_stats"
+        | "describe_procedure"
+        | "sql"
+        | "begin"
+        | "rollback" => op,
+        _ => "command",
+    }
+}
+
+impl Database {
+    pub(super) fn record_access(
+        &self,
+        user: &str,
+        agent: bool,
+        tenant: Option<&str>,
+        op: &str,
+        outcome: &str,
+        table: Option<&str>,
+    ) -> Result<()> {
+        if self.0.readonly {
+            return Ok(());
+        }
+        let mut log = self.0.log_or_halt();
+        if log.poisoned {
+            return Err(Error::Unknown);
+        }
+        let mut s = self.snapshot();
+        let entry = json!({"user":user,"agent":agent,"tenant":tenant,"action":action(op),"outcome":outcome,"table":table,
+            "seq":s.seq+1,"time":now(),"correlation_id":token()});
+        let changes = [Change::Audit(entry)];
+        Arc::make_mut(&mut s).change(&changes[0])?;
+        let seq = log.commit(&changes)?;
+        Arc::make_mut(&mut s).seq = seq;
+        self.0.publish_view(&mut log, s)
+    }
+}
+
+impl Session {
+    pub(super) fn run_inner(&mut self, q: V, statement: Option<&Statement>) -> Result<V> {
+        let current = self.db.snapshot();
+        let actor = &self.actor;
+        let known = current
+            .users
+            .get(actor)
+            .filter(|u| u.active && u.generation == self.generation);
+        if known.is_none() || current.expired(actor) || now() >= self.expires {
+            self.tx = None;
+            if current.policy.is_some() {
+                self.db
+                    .record_access(actor, self.agent, None, "command", "revoked", None)?;
+            }
+            return Err(Error::Denied);
+        }
+        let q = if q["op"] == "sql" {
+            match crate::sql::parse(text(&q, "sql")?, &q["params"]) {
+                Ok(bound) => bound,
+                Err(e) => {
+                    if current.policy.is_some() {
+                        self.db.record_access(
+                            actor,
+                            self.agent,
+                            current.tenant(actor),
+                            "sql",
+                            "rejected",
+                            None,
+                        )?;
+                    }
+                    return Err(e);
+                }
+            }
+        } else {
+            q
+        };
+        let op = action(text(&q, "op")?).to_owned();
+        let read = matches!(
+            op.as_str(),
+            "get"
+                | "select"
+                | "explain"
+                | "changes"
+                | "consumer_status"
+                | "tree"
+                | "preview"
+                | "describe"
+                | "delivery_history"
+                | "webhook_workspace"
+                | "deliveries"
+                | "preview_hook"
+                | "security_policy"
+                | "list"
+                | "audit"
+        );
+        let sensitive =
+            read && current.policy.is_some() && !matches!(op.as_str(), "list" | "audit");
+        let deadline = if read {
+            current.grant_deadline(actor)
+        } else {
+            u64::MAX
+        };
+        let target = if sensitive {
+            q["table"]
+                .as_str()
+                .and_then(|t| table(&self.selected, t).ok())
+                .filter(|t| current.tables.contains_key(t))
+        } else {
+            None
+        };
+        let result = self.run_bound(q, statement, current.clone());
+        let outcome = match &result {
+            Ok(_) if read => {
+                let live = self.db.snapshot();
+                if live.revision() != current.revision()
+                    || !Arc::ptr_eq(&current.users, &live.users)
+                    || live.expired(&self.actor)
+                    || now() >= self.expires.min(deadline)
+                {
+                    self.tx = None;
+                    self.db.record_access(
+                        &self.actor,
+                        self.agent,
+                        current.tenant(&self.actor),
+                        &op,
+                        "revoked",
+                        None,
+                    )?;
+                    return Err(Error::Denied);
+                }
+                if !sensitive {
+                    return result;
+                }
+                if let Some(s) = statement {
+                    s.seal()?;
+                }
+                "read"
+            }
+            Ok(values)
+                if op == "write_pipeline"
+                    && values
+                        .as_array()
+                        .is_some_and(|v| v.iter().any(|r| r["error"] == "DENIED")) =>
+            {
+                "contains_denial"
+            }
+            Err(Error::Denied) => "denied",
+            Err(Error::Invalid(_) | Error::Json(_) | Error::Conflict)
+                if current.policy.is_some() =>
+            {
+                "rejected"
+            }
+            _ => return result,
+        };
+        self.db.record_access(
+            &self.actor,
+            self.agent,
+            current.tenant(&self.actor),
+            &op,
+            outcome,
+            target.as_deref(),
+        )?;
+        result
+    }
+}
+
+impl Txn {
+    pub(crate) fn annotate(&mut self, entry: &mut V) {
+        let id = self.correlation.get_or_insert_with(token);
+        entry["correlation_id"] = json!(id);
+        entry["user"] = json!(self.actor);
+        entry["agent"] = json!(self.agent);
+        if entry.get("tenant").is_none() {
+            entry["tenant"] = json!(self.base.tenant(&self.actor));
+        }
+        entry["outcome"] = json!("committed");
+        entry["time"] = json!(now());
+        entry["seq"] = json!(self.s.seq + 1);
+    }
+    pub(crate) fn read_audit(&self, q: &V) -> Result<V> {
+        let before = match q.get("before") {
+            Some(n) => n
+                .as_u64()
+                .ok_or_else(|| invalid("invalid audit sequence"))?,
+            None => u64::MAX,
+        };
+        let mut rows = Vec::new();
+        for entry in self.s.audit.iter().rev() {
+            self.check_cancel()?;
+            if entry["seq"].as_u64().unwrap_or_default() >= before
+                || ["action", "user", "outcome", "tenant", "correlation_id"]
+                    .iter()
+                    .any(|&k| q.get(k).is_some_and(|v| v != &entry[k]))
+            {
+                continue;
+            }
+            // Run hints belong to the recovery code. Never publish them to
+            // delegated audit readers.
+            let mut item = (**entry).clone();
+            if !self.user().admin
+                && let Some(map) = item.as_object_mut()
+            {
+                map.remove("build");
+            }
+            rows.push(item);
+            if rows.len() == 100 {
+                break;
+            }
+        }
+        Ok(V::Array(rows))
+    }
+}

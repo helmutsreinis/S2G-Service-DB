@@ -48,13 +48,22 @@ impl State {
     }
     // A sequence alone skips the entire transaction. An event ID resumes
     // inside it. The exact last evicted ID can still resume without a gap.
-    fn event_start(&self, t: &str, cursor: Option<&str>, after: u64) -> Result<usize> {
+    fn event_start(
+        &self,
+        t: &str,
+        cursor: Option<&str>,
+        after: u64,
+        tenant: Option<&str>,
+    ) -> Result<usize> {
         let target = match cursor {
             Some(c) => position(c)?,
             None => (after, u64::MAX),
         };
         if let Some(last) = self.streams.trimmed.get(t) {
             if cursor == Some(last.as_str()) {
+                if tenant.is_some() {
+                    return Err(Error::CursorExpired);
+                }
                 return Ok(0);
             }
             if target < position(last)? {
@@ -65,7 +74,13 @@ impl State {
             .events
             .binary_search_by_key(&target, |event| position(&event.id).unwrap_or_default());
         match (found, cursor) {
-            (Ok(i), Some(c)) if self.events[i].table == t && self.events[i].id == c => Ok(i + 1),
+            (Ok(i), Some(c))
+                if self.events[i].table == t
+                    && self.events[i].id == c
+                    && tenant.is_none_or(|v| self.events[i].tenant.as_deref() == Some(v)) =>
+            {
+                Ok(i + 1)
+            }
             (Err(i), None) => Ok(i),
             _ => fail!("unknown cursor"),
         }
@@ -75,16 +90,15 @@ impl State {
 impl Txn {
     pub fn stream(&mut self, q: &V) -> Result<V> {
         let t = self.target(q)?;
-        self.user().check(&t, READ)?;
+        let tenant = self.access(&t, READ)?.scope.map(|(_, v)| v);
         self.s.get(&t)?;
         let op = text(q, "op")?;
         let key = if q.get("consumer").is_some() {
-            Some(format!(
-                "{}:{}:{}",
-                self.actor,
-                t,
-                name(text(q, "consumer")?)?
-            ))
+            let id = name(text(q, "consumer")?)?;
+            Some(match tenant {
+                Some(v) => format!("{}:{t}:{v}:{id}", self.actor),
+                None => format!("{}:{t}:{id}", self.actor),
+            })
         } else {
             None
         };
@@ -95,7 +109,7 @@ impl Txn {
         if op == "ack_changes" {
             let key = key.ok_or_else(|| invalid("consumer required"))?;
             let next = text(q, "cursor")?;
-            self.s.event_start(&t, Some(next), 0)?;
+            self.s.event_start(&t, Some(next), 0, tenant)?;
             if let Some(old) = saved {
                 if old == next {
                     return Ok(json!(true));
@@ -104,7 +118,7 @@ impl Txn {
                     fail!("cursor cannot move backwards")
                 }
                 if q["reset"] != true {
-                    self.s.event_start(&t, Some(old), 0)?;
+                    self.s.event_start(&t, Some(old), 0, tenant)?;
                 }
             } else {
                 let prefix = format!("{}:", self.actor);
@@ -156,7 +170,7 @@ impl Txn {
         let start = if oldest {
             0
         } else {
-            self.s.event_start(&t, cursor, after)?
+            self.s.event_start(&t, cursor, after, tenant)?
         };
         let status = op == "consumer_status";
         let limit = match q.get("limit") {
@@ -171,11 +185,11 @@ impl Txn {
         for i in start..self.s.events.len() {
             self.check_cancel()?;
             let event = &self.s.events[i];
-            if event.table == t {
+            if event.table == t && tenant.is_none_or(|v| event.tenant.as_deref() == Some(v)) {
                 if status {
                     lag += 1;
                 } else {
-                    events.push(event);
+                    events.push(json!({"eventId":event.id,"key":event.key,"operation":event.operation,"seq":event.seq,"table":event.table}));
                     if events.len() == limit as usize {
                         break;
                     }
@@ -185,6 +199,6 @@ impl Txn {
         if status {
             return Ok(json!({"cursor":saved,"lag":lag,"max_events":self.s.streams.limit}));
         }
-        Ok(json!(events))
+        Ok(V::Array(events))
     }
 }

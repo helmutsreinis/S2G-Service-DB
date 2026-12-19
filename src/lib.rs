@@ -18,6 +18,7 @@ mod pool;
 mod procedure;
 pub use pool::PageOptions;
 mod relations;
+mod security;
 mod snapshots;
 mod storage;
 pub use storage::ReclaimOptions;
