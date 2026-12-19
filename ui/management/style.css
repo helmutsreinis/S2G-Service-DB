@@ -468,3 +468,56 @@ b {
     grid-column: 1 / -1;
   }
 }
+
+.wh {max-width: 1540px; overflow-wrap: anywhere}
+.wh fieldset, fieldset.wh {min-inline-size: 0; border: 0; padding: 0; margin: 0}
+.wh-layout {display: grid; grid-template-columns: minmax(0, 1.42fr) minmax(310px,1fr); gap: 18px; align-items: start}
+.wh-card {min-width: 0; background:#121820; border: 1px solid var(--line); padding: 20px; border-radius: 12px}
+.wh h3 {font-size: 15px; color:#e1ebf5; font-weight: 600}
+.wh-heading,.wh-list,.wh-line,.wh-tabs,.wh-fields {display:flex; align-items:center; gap:10px; flex-wrap:wrap}
+.wh-list,.wh-heading {margin-bottom:18px}
+.wh-list select {min-width:min(100%,310px)}
+.wh-heading h3 {font-size:17px}
+.wh button,.wh input,.wh select {max-width:100%; min-height:36px; font-size:13px}
+.wh input,.wh select {padding:8px 10px}
+.wh select {background:#0b0f15}
+.wh small,.wh p {font-size:13px; color:#a0b0c2}
+.wh label {display:grid; min-width:0; gap:6px; color:#b6c4d2; font-size:13px}
+.wh label>input,.wh label>select {width:100%;color:#e1ebf5}
+.wh-grid,.wh-target,.wh-rule {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:16px 0}
+.wh-target {grid-template-columns:minmax(102px, .7fr) minmax(0, 3fr)}
+.wh-target select {font-family:Consolas,monospace;color:var(--green)}
+.wh-tabs {gap: 5px; border-bottom:1px solid var(--line); margin:14px 0 20px}
+.wh-tabs button {background:transparent; color:var(--dim); border:0; border-bottom:2px solid transparent; border-radius:0; padding:9px 10px; text-transform:capitalize}
+.wh-tabs button[aria-pressed=true] {border-color:var(--green); color:var(--green)}
+.wh-tabs button:hover {color:white}
+.wh-pairs {border-top:1px solid var(--line); margin:16px 0; padding-top:14px}
+.wh-line {justify-content:space-between;margin:10px 0}
+.wh-pair {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr) auto; gap:8px; margin:8px 0}
+.wh-pair button {padding:0 12px}
+.wh-line.wh-bottom {border-top:1px solid var(--line); margin:20px 0 0;padding-top:16px}
+.wh-danger {color:#f3a690}
+.wh-chip {background:#253141; padding:4px 9px; font-size:12px; border-radius:5px; color:#bccee1; font-weight:600; text-transform:capitalize}
+.wh-chip.ok {color:var(--green);background:#12352e}
+.wh-chip.warn {color:#f1c486;background:#372b20}
+.wh-code {font:13px/1.76 Consolas,monospace; color:#b4cbe0; background:#0b1016; border:1px solid #222d39; padding:14px; margin:14px 0; border-radius:7px; overflow:auto; max-height:430px; overflow-wrap:anywhere; white-space:pre-wrap}
+.wh-code strong,.wh [role=status] {color:var(--green)}
+.wh-preview .wh-line:first-child {margin-top:0}
+.wh-preview details {margin-bottom:20px}
+.wh-fields {margin:14px 0 22px}
+.wh label.wh-check {display:flex; align-items:center; min-width:0; padding:7px 10px; border:1px solid var(--line); border-radius:6px; cursor:pointer}
+.wh label.wh-check:has(input:checked) {background:#12312c; border-color:#315549; color:#9aedcc}
+.wh label.wh-check input {width:15px; min-height:15px; accent-color:var(--green);margin:0 4px 0 0}
+.wh-group {margin:14px 0; background:#0f141b; border:1px solid var(--line);padding:14px;border-radius:8px}
+.wh-rule {grid-template-columns:repeat(auto-fit,minmax(135px,1fr));align-items:end; border-top:1px solid var(--line);padding-top:12px}
+.wh-history .wh-card {margin-bottom:10px; padding:12px 16px}
+.wh-history .wh-line {justify-content:flex-start}
+@media (max-width:1190px){.wh-layout {grid-template-columns:minmax(0,1fr)}}
+@media (max-width:620px){
+  .wh-card {padding:14px}
+  .wh-grid,.wh-target {grid-template-columns:minmax(0,1fr)}
+  .wh-list select {width:100%}
+  .wh-tabs {gap:1px}
+  .wh-tabs button {padding:7px 6px}
+  .wh-line .spacer {display:none}
+}

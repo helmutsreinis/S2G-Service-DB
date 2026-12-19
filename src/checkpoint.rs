@@ -92,7 +92,7 @@ pub(super) fn read_segment(
 ) -> Result<State> {
     let mut file = checked_file(path, expected)?;
     let len = file.metadata()?.len();
-    if !matches!(version, "PC03" | "PC04" | "PC05") {
+    if !matches!(version, "PC03" | "PC04" | "PC05" | "PC06") {
         file.rewind()?;
         let mut state: State = decode(&mut file, len)?;
         state.pool = pool;
@@ -135,7 +135,10 @@ pub(super) fn read_segment(
     } else {
         pages::decode_directory(&pool, || decode(&mut file, size))?
     };
-    if (version == "PC05") == state.procedures.is_empty() {
+    if (version == "PC06") != state.hooks.values().any(|h| h.get("revision").is_some()) {
+        fail!("webhook catalog version mismatch")
+    }
+    if version != "PC06" && (version == "PC05") == state.procedures.is_empty() {
         fail!("procedure catalog version mismatch")
     }
     if layout.depth > pages::MAX_DEPTH || layout.parents.len() > layout.depth as usize {
@@ -224,9 +227,10 @@ impl Checkpoint {
             fail!("checkpoint catalog exceeds 256 MiB")
         }
         segment.write_all(&size.to_le_bytes())?;
-        // Old readers would silently discard an unknown catalog field when
-        // rewriting a checkpoint. Mark procedure-bearing generations explicitly.
-        let version = if s.procedures.is_empty() {
+        // Old readers must not reinterpret a managed hook as a legacy insert.
+        let version = if s.hooks.values().any(|h| h.get("revision").is_some()) {
+            "PC06"
+        } else if s.procedures.is_empty() {
             "PC04"
         } else {
             "PC05"

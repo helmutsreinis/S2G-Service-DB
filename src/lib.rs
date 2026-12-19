@@ -5,6 +5,8 @@ mod commit;
 pub use commit::CommitOptions;
 mod engine;
 mod events;
+mod webhooks;
+pub use webhooks::Registry as WebhookRegistry;
 mod history;
 mod login;
 mod maintenance;
@@ -21,7 +23,7 @@ mod storage;
 pub use storage::ReclaimOptions;
 mod streams;
 #[cfg(feature = "network")]
-pub use events::{dispatch_fixture, verify_signature};
+pub use webhooks::{dispatch as dispatch_webhooks, dispatch_fixture, verify_signature};
 mod query;
 mod record;
 mod sql;

@@ -1,16 +1,17 @@
 # Native release verification
 
-Tested 19 December 2026 with synthetic stores. Ten new tests cover adaptive write sizes, JSON byte limits, login throttling, explicit session revocation, restricted procedure execution, permission changes, audit redaction, atomic rollback, WAL and checkpoint recovery, and a cross-transport login and procedure workflow. Counts describe distinct passing tests on each platform. The embedded run exercises shared tests again without the seven protocol cases or the standalone load driver's scheduling test.
+Tested 19 December 2026 with synthetic stores. Seven new Rust tests cover managed webhook enrollment, permission checks, filters, templates, route approval, response limits, history and replay. Counts describe distinct passing tests per platform. The embedded run exercises shared tests again without the seven protocol cases, the standalone load driver's scheduling test or the three network-only sender tests.
 
 | Check | Windows x64 | Ubuntu 24.04 x86-64 on WSL |
 | --- | --- | --- |
 | Rust 1.100.1, formatting and Clippy with warnings denied | Passed | Passed |
 | TypeScript check and production bundle with locked dependencies | Node 22.15.1, npm 11 | Node 22.22.2, npm 10 |
 | Native server, CLI and benchmark executable | Passed | Passed |
-| Console build suite | 130 passed, 0 failed | 130 passed, 0 failed |
+| Console build suite | 137 passed, 0 failed | 137 passed, 0 failed |
 | Default protocol demo | 7 passed | 7 passed |
 | Seven protocol cases repeated against standalone release binaries | 7 passed | 7 passed |
-| Tests with default features disabled | 122 passed, 0 failed | 122 passed, 0 failed |
+| Tests with default features disabled | 126 passed, 0 failed | 126 passed, 0 failed |
+| Webhook editor, local test, redirect rejection, replay, pause and revision update | Chrome at 1340 and 390 px | Browser unverified |
 | Embedded example with default features disabled | Passed | Passed |
 | Standalone stdio and Streamable HTTP MCP clients | Passed | Passed |
 | Node.js website example using a read-only product account | Passed | Passed |
@@ -19,9 +20,26 @@ Tested 19 December 2026 with synthetic stores. Ten new tests cover adaptive writ
 | Offline init, seed, checkpoint, backup, restore, check with empty PATH | Passed | Passed |
 | Opt-in log benchmark, ignored by ordinary test runs | Ran separately | Ran separately |
 
-TypeScript checks and production bundle builds ran on both platforms. The updated bundles were byte-identical. The final builds used fresh source copies and cached compiler artifacts on both platforms. Ubuntu used a separate Rust installation. The seven protocol tests also ran against copies of just the three executables outside the source tree. These are development machines, not newly provisioned OS images. No .NET executable is part of the build scripts or runtime. The Linux server linked the system loader, libc, libm and libgcc_s. Child servers and CLI queries ran with an empty PATH. The console is served from the bundled assets. Browser automation itself requires Node.js and Chrome.
+TypeScript checks and production bundle builds ran on both platforms. The final bundles were byte-identical. Windows used a separate release target because a running console held the prior executable open. Ubuntu used a fresh source copy, a separate Rust installation and cached compiler artifacts. The seven protocol tests also ran against standalone release executables. Both systems share a development host. No .NET executable is part of the build scripts or runtime. The console is served from bundled assets. Browser automation requires Node.js and Chrome.
 
 ## Current checks
+
+The [editor smoke test](../ui/management/webhook-smoke.mjs) selects an approved synthetic HTTPS profile without sending to it. It switches to a loopback-only receiver, configures a filter and JSON payload, verifies a signed PATCH with a public header and encoded query, rejects a redirect, replays the original delivery ID, then pauses, resumes and edits the hook. A separate [sender test](../src/webhooks/sender.rs) checks bounded metadata for an oversized response and confirms that modifying the preview invalidates the test send. It exercises credential construction in memory. All HTTP deliveries went to controlled local receivers. Public DNS, remote TLS handshakes and third-party authentication remain unverified.
+
+Run these checks from the repository root after building the release server and console. On Windows append `.exe` to the server path.
+
+```sh
+cargo test --locked --test webhooks
+cargo test --locked --lib webhooks::
+node ui/management/webhook-smoke.mjs target/release/pulsedb
+node benchmarks/webhooks.mjs target/release/pulsedb
+```
+
+In the compatibility run on both platforms, [57aae16](https://github.com/helmutsreinis/S2G-Service-DB/commit/57aae16b969e9c5119b237f6eaf794e1acd4e88c) created a 16-row store and checkpoint. The new server registered a managed UPDATE hook and changed a product through its TLS client. A pending delivery remained suspended without a receiver. The older reader rejected the new WAL variant and then rejected the PC06 store, backup and restore. The updated reader verified all sixteen rows in each. See the [operator guide](webhooks.md).
+
+The first Ubuntu embedded run reported `directory locked` during the immediate reopen in `disk_full_in_continuation_leaves_original_log_appendable`. Three consecutive isolated repetitions passed, followed by a clean full embedded rerun. The cause was not established. The exclusive lock was left intact. A Windows link attempt against the running demo failed, so the verified binaries were built in a separate target directory. An early sender test omitted required history settings and the browser exercise initially selected the wrong history entry after a redirect. Both test setups were corrected before the final passes.
+
+## Previous procedure and pipeline checks
 
 On Windows and Ubuntu, [86724ac](https://github.com/helmutsreinis/S2G-Service-DB/commit/86724ac38aff0a2fc06c7f2d44791ca9fd7f69a4) created a PC04 store. The new server opened the store and created and called a two-step procedure. The old executable rejected the new Procedure WAL variant before checkpointing. After checkpointing it rejected the PC05 manifest, including both the backup and the restored directory. The new server read the updated value, listed and called the procedure and verified the data in all three directories. A separate seed, checkpoint, backup and restore kept all sixteen rows. The child processes ran with an empty PATH. Keep a backup from the original release before enabling procedures.
 

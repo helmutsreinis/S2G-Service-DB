@@ -243,8 +243,10 @@ fn marker(dir: &Path, seq: u64, retired: bool, expected: Option<&str>) -> Result
     let [version, stem, hash] = parts.as_slice() else {
         fail!("invalid retirement manifest")
     };
-    if !matches!(*version, "PC01" | "PC02" | "PC03" | "PC04" | "PC05")
-        || generation(stem)? != seq
+    if !matches!(
+        *version,
+        "PC01" | "PC02" | "PC03" | "PC04" | "PC05" | "PC06"
+    ) || generation(stem)? != seq
         || hash.len() != 64
         || !hash.bytes().all(|b| b.is_ascii_hexdigit())
     {
@@ -286,8 +288,8 @@ fn protect(
     let path = dir.join(format!("{}.seg", m.stem));
     let bytes = regular(&path)?.ok_or_else(|| invalid("missing retained segment"))?;
     let mut f = io.retained(&path, &m.stem, &m.digest, keep, sweep)?;
-    if !matches!(m.format.as_str(), "PC04" | "PC05") {
-        fail!("reclamation requires two PC04 or PC05 checkpoints")
+    if !matches!(m.format.as_str(), "PC04" | "PC05" | "PC06") {
+        fail!("reclamation requires two PC04 or newer checkpoints")
     }
     f.seek(SeekFrom::End(-12))?;
     let mut tail = [0; 12];

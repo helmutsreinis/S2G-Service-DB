@@ -71,6 +71,7 @@ impl Drop for Handoff<'_> {
     }
 }
 struct Inner {
+    webhooks: Arc<crate::WebhookRegistry>,
     logins: crate::login::Logins,
     checkpoint: Mutex<()>,
     maintenance: crate::maintenance::Maintenance,
@@ -181,6 +182,7 @@ impl Database {
             let _ = s.pool.run_dir.set(log.dir.clone());
         }
         Self(Arc::new(Inner {
+            webhooks: Default::default(),
             logins: Default::default(),
             checkpoint: Mutex::new(()),
             maintenance: Default::default(),
@@ -222,6 +224,18 @@ impl Database {
         }
         inner.maintenance.adapt(target_ms)?;
         Ok(self)
+    }
+    pub fn with_webhooks(mut self, policy: crate::WebhookRegistry) -> Result<Self> {
+        let inner = Arc::get_mut(&mut self.0).ok_or_else(|| invalid("database already shared"))?;
+        if inner.readonly {
+            fail!("read-only inspection")
+        }
+        inner.webhooks = Arc::new(policy);
+        Ok(self)
+    }
+    #[cfg(feature = "network")]
+    pub(crate) fn webhook_registry(&self) -> Arc<crate::WebhookRegistry> {
+        self.0.webhooks.clone()
     }
     pub fn page_stats(&self) -> Result<V> {
         self.snapshot().page_stats()
@@ -1087,6 +1101,14 @@ impl Session {
                 )
             }
             "write_stats" if u.admin && !self.agent => self.db.write_stats(),
+            "webhook_workspace" | "delivery_history" | "save_hook" | "preview_hook"
+            | "test_hook" | "drop_hook" | "replay_hook" => {
+                self.authorized_admin()?;
+                let mut tx = make();
+                let result = tx.web_admin(&q, &self.db.0.webhooks)?;
+                self.db.publish(tx)?;
+                Ok(result)
+            }
             _ => {
                 let open = self.tx.is_some();
                 let mut tx = self.tx.take().unwrap_or_else(make);
@@ -1267,8 +1289,14 @@ impl Txn {
             "audit" if admin => Ok(json!(
                 self.s.audit.iter().rev().take(100).collect::<Vec<_>>()
             )),
-            "hooks" if admin => Ok(json!(self.s.hooks)),
-            "deliveries" if admin => Ok(json!(self.s.queue)),
+            "hooks" if admin && !self.agent => Ok(json!(
+                self.s
+                    .hooks
+                    .iter()
+                    .filter(|(_, v)| v["removed"] != true)
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            )),
+            "deliveries" if admin && !self.agent => Ok(json!(self.s.queue)),
             "grants" if admin => {
                 let u = self
                     .s
@@ -1477,7 +1505,7 @@ impl Txn {
                 let t = self.target(q)?;
                 self.s.get(&t)?;
                 let k = name(text(q, "name")?)?;
-                if self.s.hooks.contains_key(&k) {
+                if self.s.hooks.len() >= 1024 || self.s.hooks.contains_key(&k) {
                     fail!("hook exists")
                 }
                 let mut h = q.clone();
@@ -1495,6 +1523,9 @@ impl Txn {
                     .get(&k)
                     .cloned()
                     .ok_or_else(|| invalid("unknown hook"))?;
+                if h["removed"] == true {
+                    fail!("retired webhook")
+                }
                 h["enabled"] = json!(op == "resume");
                 self.put(Change::Hook(k, h))?
             }

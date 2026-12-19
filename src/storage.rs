@@ -156,7 +156,10 @@ impl Log {
             .read_to_string(&mut manifest)?;
         let pieces: Vec<_> = manifest.split_whitespace().collect();
         if pieces.len() != 3
-            || !matches!(pieces[0], "PC01" | "PC02" | "PC03" | "PC04" | "PC05")
+            || !matches!(
+                pieces[0],
+                "PC01" | "PC02" | "PC03" | "PC04" | "PC05" | "PC06"
+            )
             || generation(pieces[1])? != seq
         {
             fail!("invalid manifest")
@@ -168,7 +171,9 @@ impl Log {
             pieces[0],
             pool,
         )?;
-        if !matches!(pieces[0], "PC03" | "PC04" | "PC05") && state.manifest_version() != pieces[0] {
+        if !matches!(pieces[0], "PC03" | "PC04" | "PC05" | "PC06")
+            && state.manifest_version() != pieces[0]
+        {
             fail!("checkpoint version mismatch")
         }
         if state.seq != seq {

@@ -1,5 +1,6 @@
 import React, { useState, useEffect, FormEvent } from "react";
 import { createRoot } from "react-dom/client";
+import { Webhooks, Deliveries } from "./webhooks";
 type Data = Record<string, any>;
 const pages = [
   "Query",
@@ -16,8 +17,8 @@ const ops: Record<string, string> = {
   Procedures: "procedures",
   Users: "users",
   Approvals: "plans",
-  Webhooks: "hooks",
-  Deliveries: "deliveries",
+  Webhooks: "webhook_workspace",
+  Deliveries: "delivery_history",
   Activity: "audit",
   Writes: "write_stats",
   MCP: "list",
@@ -464,17 +465,7 @@ function App() {
   function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const f = Object.fromEntries(new FormData(e.currentTarget));
-    action(
-      page === "Users"
-        ? f
-        : {
-            ...f,
-            op: "hook",
-            below: f.below || null,
-            contains: f.contains || undefined,
-            destination: "fixture",
-          },
-    );
+    action(f);
     e.currentTarget.reset();
   }
   if (!token)
@@ -657,27 +648,8 @@ function App() {
                 <button className="primary">Apply</button>
               </form>
             )}
-            {page === "Webhooks" && (
-              <>
-                <p>After insert · Approved local test receiver</p>
-                <form className="bar" onSubmit={submit}>
-                  <input required name="name" placeholder="Hook name" />
-                  <select name="table">
-                    {tables.map((t) => (
-                      <option key={t}>{t}</option>
-                    ))}
-                  </select>
-                  <input name="contains" placeholder="Name contains" />
-                  <input
-                    name="below"
-                    type="number"
-                    step="0.01"
-                    placeholder="Price below"
-                  />
-                  <button className="primary">Create</button>
-                </form>
-              </>
-            )}
+            {page === "Webhooks" && result && <Webhooks initial={result} api={api} tables={tables} history={() => open("Deliveries")}/>}
+            {page === "Deliveries" && result && <Deliveries initial={result} api={api}/>}
             {err && <p role="alert">{err}</p>}
             {page === "Procedures" && result && (
               <>
@@ -729,9 +701,9 @@ function App() {
                 })}
               />
             )}
-            {page !== "Writes" && page !== "Procedures" &&
+            {page !== "Writes" && page !== "Procedures" && page !== "Webhooks" && page !== "Deliveries" &&
               result !== null &&
-              (["Webhooks", "Approvals", "Deliveries"].includes(page) ? (
+              (page === "Approvals" ? (
                 entries.length === 0 ? (
                   <p>No entries</p>
                 ) : (
@@ -749,18 +721,6 @@ function App() {
                             Approve exact plan
                           </button>
                         )}
-                      {page === "Webhooks" && (
-                        <button
-                          onClick={() =>
-                            action({
-                              op: v.enabled ? "pause" : "resume",
-                              name: key,
-                            })
-                          }
-                        >
-                          {v.enabled ? "Pause" : "Resume"}
-                        </button>
-                      )}
                     </div>
                   ))
                 )

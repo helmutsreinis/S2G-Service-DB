@@ -97,27 +97,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 args.next().unwrap_or_else(|| "0".into()).parse::<u16>()?,
             ))
             .await?;
+            let policy = pulsedb::WebhookRegistry::from_env()?;
+            let fixture = policy.has_fixture();
+            let endpoints = policy.endpoint_count();
+            let db = db.with_webhooks(policy)?;
             let app = http::router(db.clone());
-            let dispatcher = if let Ok(address) = env::var("PULSE_FIXTURE_ADDR") {
-                let addr: std::net::SocketAddr = address.parse()?;
-                let key = env::var("PULSE_HOOK_KEY")?;
-                if !addr.ip().is_loopback() || key.len() < 32 {
-                    return Err("invalid fixture configuration".into());
-                }
-                Some(tokio::spawn(pulsedb::dispatch_fixture(
-                    db.clone(),
-                    addr,
-                    key,
-                )))
-            } else {
-                None
-            };
+            let sender = db.clone();
             println!(
                 "{}",
-                json!({"native":native.local_addr()?.to_string(),"http":http.local_addr()?.to_string(),"fixture":dispatcher.is_some()})
+                json!({"native":native.local_addr()?.to_string(),"http":http.local_addr()?.to_string(),"fixture":fixture,"endpoints":endpoints})
             );
             tokio::select! {
             result=net::accept(db,native,tls)=>result?,
+            result=pulsedb::dispatch_webhooks(sender), if fixture || endpoints>0 => result?,
             result=axum::serve(http,app)=>result?,
             _=tokio::signal::ctrl_c()=>{},
             }

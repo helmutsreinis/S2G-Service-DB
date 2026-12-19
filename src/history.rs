@@ -162,6 +162,22 @@ impl State {
         }
         Ok(())
     }
+    pub fn untrack_dead_letter(&mut self, id: &str) -> Result<()> {
+        if let Some(h) = &mut self.history {
+            let dead = &mut Arc::make_mut(h).dead;
+            let pos = dead
+                .ids
+                .iter()
+                .position(|(k, _)| k == id)
+                .ok_or_else(|| invalid("missing dead letter"))?;
+            let (_, n) = dead.ids.remove(pos);
+            dead.bytes = dead
+                .bytes
+                .checked_sub(n)
+                .ok_or_else(|| invalid("invalid delivery size"))?;
+        }
+        Ok(())
+    }
     pub fn record_delivery(&mut self, id: &str, item: &Value) -> Result<()> {
         if let Some(h) = &mut self.history {
             let h = Arc::make_mut(h);

@@ -13,8 +13,8 @@ This is a local, single-node prototype. Run the commands in README.md from the w
 | 9 · Security | Argon2id accounts, bounded login windows, account-wide session invalidation, scoped grants, denials, generations and nested roles and separate AI identities | Tenant and column policies, API keys, persistent abuse controls, complete audit and revocation tests. |
 | 10 · Clients and events | src/net.rs, src/cli.rs, embedded Session, automatic ready-batch sizing and committed changes. src/streams.rs supports persisted consumer positions, lag, opt-in retention and explicit gap handling. tests/history.rs and tests/protocol.rs exercise the receipt window and eviction. | Pooling, streaming, prepared statements, field projections, filtered subscriptions and optional C# SDK. |
 | 11 · MCP | src/http.rs and tests/protocol.rs, real stdio and Streamable HTTP clients, eight tools and independent delete approval | Additional tools, resources, prompts, protocol authorization and approvals for outbound configuration. |
-| 12 · Webhooks | src/events.rs, filtered committed INSERT, HMAC, transactional queue, retries across process termination, local fixture and separate limits on successful and dead-letter records | No production destinations. Expand filter grammar, leases, event types, batching, replay and destination policies. |
-| 13 · Administration | ui/management, including procedure inspection and call preparation, administrator write timings, cache allocation, sorter contention, recovery reuse, index build scratch space, quota counters, checkpoint creation, shared disk wait times, adaptive pause limits, peak queue position, adaptive blob batch limits, directory sync timing, protected writes, WAL and directory reuse, reference summaries, verification pacing and opt-in blob cleanup, page reuse, history limits, snapshot inspection and browser smoke at 1340 and 390 pixels | Relationship graph, policy simulator, richer webhook editor, continuous telemetry and MCP tool inspector. |
+| 12 · Webhooks | src/events.rs and src/webhooks, INSERT, UPDATE, DELETE, typed projections, managed HTTPS destinations, credential references, signed local receiver, transactional queue, retries, status history and replay | Qualify real endpoints, parallel leases, batching, queue quotas, OAuth, mTLS and delegated privileges. |
+| 13 · Administration | ui/management, including procedure inspection and call preparation, administrator write timings, cache allocation, sorter contention, recovery reuse, index build scratch space, quota counters, checkpoint creation, shared disk wait times, adaptive pause limits, peak queue position, adaptive blob batch limits, directory sync timing, protected writes, WAL and directory reuse, reference summaries, verification pacing and opt-in blob cleanup, page reuse, history limits, snapshot inspection and browser smoke at 1340 and 390 pixels | Relationship graph, policy simulator, webhook delivery graphs, continuous telemetry and MCP tool inspector. |
 | 14–16 · Verification | tests/, benches/, src/bench.rs, benchmarks/ | Random-key and long-duration checkpoint tests, detailed allocation accounting and equivalent external database comparisons. |
 
 ## P0 integration checklist
@@ -30,7 +30,7 @@ The following paths run together on a single development host. Each row describe
 | Native users and scoped grants | Database, table and collection grants and denials are exercised. Additional tenant and column policies remain open. |
 | Embedded API, native client, server and CLI | Rust library examples and the native loopback TLS protocol suite run without .NET. |
 | MCP and independent approval | Stdio and Streamable HTTP clients exercise tool discovery and a destructive operation with separate approval. The supported tool set is restricted. |
-| Durable filtered webhooks | Committed matching inserts enter a persistent outbox. The signed local receiver exercises delivery and retry after restart. General destinations and other event types remain open. |
+| Durable filtered webhooks | Matching net row changes enter a persistent outbox. The [editor](docs/webhooks.md) configures request profiles, conditions, payloads, retries and replay. Network trials used only a controlled local receiver. |
 | Management UI, demo and benchmarks | The bundled console, disposable protocol demo, embedded drivers and native load generator run. Browser checks cover desktop and mobile widths on Windows. The full workload matrix remains open. |
 
 ## Coverage boundaries
@@ -44,7 +44,7 @@ The memory-resident catalog, uncheckpointed keys, pending deliveries and single 
 1. Repeat sustained TLS tests with several producers and steady arrival rates above capacity. Measure queue delay separately from service time and test feedback that can distinguish a slow flush from an oversized batch.
 2. Measure multi-process maintenance waits and disk time on physical disks with unequal job sizes. Test whether smoothing batch-size changes reduces oscillation during concurrent writes. Bound remaining pending work and add history export.
 3. Extend indexes, SQL and relationship planning. Add statement cancellation, prepared queries, result streaming, predicate and projection policies, stronger session controls and complete audit coverage.
-4. Add approved destination management, webhook replay, delivery leases and batching. Extend MCP discovery and improve administration and diagnostics.
+4. Add parallel delivery leases, batching, per-destination limits and delegated service identities. Extend MCP discovery and improve administration and diagnostics.
 5. Check native packaging on fresh machines and compare equal durability workloads on larger datasets.
 
 ## Latest verification

@@ -412,6 +412,7 @@ pub enum Change {
     Account(String, User),
     Procedure(String, Option<crate::procedure::Procedure>),
     Hook(String, V),
+    ManagedHook(String, V),
     Delivery(String, V),
     Plan(String, V),
     Audit(V),
@@ -503,10 +504,18 @@ impl State {
                     fail!("unknown procedure")
                 }
             }
-            Hook(k, h) => {
+            Hook(k, h) | ManagedHook(k, h) => {
                 self.hooks.insert(k.clone(), h.clone());
             }
             Delivery(k, d) => {
+                if d["status"] == "pending"
+                    && self
+                        .queue
+                        .get(k)
+                        .is_some_and(|x| x["status"] == "dead_letter")
+                {
+                    self.untrack_dead_letter(k)?;
+                }
                 self.queue.insert(k.clone(), Arc::new(d.clone()));
                 self.record_delivery(k, d)?;
             }
