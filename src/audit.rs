@@ -54,6 +54,7 @@ fn action(op: &str) -> &str {
         | "tree"
         | "delete"
         | "get"
+        | "get_many"
         | "select"
         | "explain"
         | "call"
@@ -197,6 +198,7 @@ impl Session {
         let read = matches!(
             op.as_str(),
             "get"
+                | "get_many"
                 | "select"
                 | "explain"
                 | "changes"

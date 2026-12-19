@@ -261,7 +261,7 @@ mod tests {
         at(0)?;
         at(1)?;
         let busy = db.0.checkpoint.lock().unwrap();
-        assert!(at(2).is_err());
+        assert!(matches!(at(2), Err(Error::MaintenanceBusy)));
         drop(busy);
         let stats = || Ok::<_, Error>(db.write_stats()?["automatic"].clone());
         assert_eq!(stats()?["rotation"]["delay_secs"], 1);

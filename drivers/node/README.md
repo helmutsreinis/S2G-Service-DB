@@ -1,6 +1,6 @@
 # PulseDB Node.js driver
 
-This experimental ES module uses native TLS protocol v1 on loopback. Node 22 or later needs no extra packages. The driver ships as source in this repository. Use it in the server process only.
+This experimental ES module uses native TLS protocol v1 on loopback. Node 22 or later needs no extra packages. The driver ships as source with [TypeScript declarations](index.d.mts). The generic result types describe the caller’s expected schema. Validate untrusted data at runtime. Use it in the server process only.
 
 ```js
 import { readFileSync } from "node:fs";
@@ -29,8 +29,10 @@ try {
 Use the native port printed by `pulsedb serve` and a trusted copy of that instance’s `server.der`. Each restart generates a fresh certificate. Relaunch the client with the new trusted file and port. The driver verifies the localhost certificate and matches its exact bytes before sending credentials. Keep the certificate source protected against replacement.
 
 - `sql(text, params)` binds named parameters. `run(command)` sends a JSON command. Use qualified table names. Keep commands and identifiers under application control. Never proxy arbitrary browser input.
+- `await db.ready()` preconnects the pool when called before serving traffic. Skip it to keep lazy startup. If authentication fails, close the pool in your startup error handler.
+- `await db.getMany("market.stock", [4, 7, 4], ["available"])` reads 1–128 primary keys from a single table snapshot. The same method works on the transaction handle. Results retain input order and repeated keys. Missing and tenant-hidden rows produce `null`. Forbidden projections fail the entire request. The server caps the combined serialized rows at 4 MiB minus 1 KiB and audits the protected read once per command. Use the matching server version for this new operation.
 - `transaction(fn)` holds one session until commit or rollback. Await each statement sequentially using the supplied handle. A failed statement aborts the transaction even if its exception is caught. Keep callbacks short. There is no deadline on user callback code. Use the transaction API for session control.
-- Default limits are four lazy connections (`size` from 1 to 4), 128 waiting requests (`maxQueue`), a 15,000 ms queue timeout (`acquireTimeout`) and 10,000 ms per handshake or exchange (`timeout`). `stats()` reports connection, transaction and queue counters. `close()` rejects queued work and retires active sessions when returned.
+- Default limits are four lazy connections (`size` from 1 to 4), 128 waiting requests (`maxQueue`), a 15,000 ms queue timeout (`acquireTimeout`) and 10,000 ms per handshake or exchange (`timeout`). `stats()` includes cumulative native requests excluding login, successful connection setup time (`connectMs`), time spent waiting for slots that were granted (`queueMs`, `maxWaitMs`), `queueFull` and `queueTimeouts`. Concurrent waits overlap, so cumulative time can exceed wall time. `close()` rejects queued work and retires active sessions when returned.
 - Inspect `PulseError.code`. `POOL_FULL` and `POOL_TIMEOUT` precede dispatch. `CONFLICT` allows a fresh transaction with bounded retries if the callback has no external side effects. `UNKNOWN` means a reply was lost or the database cannot confirm the outcome. The driver discards the connection and never automatically retries writes. Reconcile using a durable unique operation ID before repeating a purchase. [Forma](../../examples/storefront/checkout.mjs) demonstrates this pattern.
 - JSON frames are limited to 4 MiB. Use JavaScript safe integers for numeric IDs and money in cents. JSON numbers beyond that range can lose precision.
 

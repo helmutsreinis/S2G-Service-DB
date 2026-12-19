@@ -1,8 +1,10 @@
+import { fork } from "node:child_process";
+import { once } from "node:events";
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
 import { withDemo } from "../examples/storefront/demo.mjs";
-import { connect } from "../examples/storefront/server.mjs";
+import { connect, startStorefront } from "../examples/storefront/server.mjs";
 
 const item = { id: 2, qty: 1, cents: 7950 };
 const cart = () => ({ id: randomUUID(), hub: 1, items: [item] });
@@ -10,13 +12,16 @@ const round = (x) => Math.round(x * 10) / 10;
 export async function race(exe, maintenance) {
   await withDemo(
     exe,
-    async ({ url, stats }, reader, admin) => {
+    async ({ url, stats }, reader, admin, writer) => {
       const api = await connect(admin);
-      const send = async (input, origin = url) => {
+      const send = async (input, origin, base = url) => {
         const start = performance.now();
-        const response = await fetch(url + "/checkout", {
+        const response = await fetch(base + "/checkout", {
           method: "POST",
-          headers: { origin, "Content-Type": "application/json" },
+          headers: {
+            origin: origin ?? base,
+            "Content-Type": "application/json",
+          },
           body: JSON.stringify(input),
         });
         const body = await response.text();
@@ -36,18 +41,6 @@ export async function race(exe, maintenance) {
         id: 4,
         row: { available: 10 },
       });
-      if (maintenance) {
-        // Make old generations eligible for reclamation before starting the timer.
-        for (let i = 0; i < 2; i++) {
-          await api({
-            op: "update",
-            table: "market.stock",
-            id: 4,
-            row: { available: 10 },
-          });
-          await api({ op: "checkpoint" });
-        }
-      }
       const before = await report();
       const began = performance.now();
       const inputs = Array.from({ length: 100 }, cart);
@@ -75,6 +68,7 @@ export async function race(exe, maintenance) {
         retired: delta("automatic", "retired"),
         exported: delta("audit_export", "through"),
         ...metrics,
+        connectMs: round(metrics.connectMs),
       };
       console.log(JSON.stringify(result));
       assert.equal(ids.length, 10);
@@ -84,6 +78,7 @@ export async function race(exe, maintenance) {
       assert.equal(after.halted, false);
       assert.equal(after.automatic?.rotation.errors ?? 0, 0);
       assert.equal(after.audit_export?.worker.failures ?? 0, 0);
+      assert.equal(after.automatic?.reclamation.errors ?? 0, 0);
       const winner = inputs.find((c) => c.id === ids[0]);
       assert.equal((await send(winner)).body.replay, true);
       assert.equal(
@@ -142,11 +137,86 @@ export async function race(exe, maintenance) {
         (await query("select * from market.demo_charges limit 100")).length,
         11,
       );
+      // Two independent servers and two quantities compete for one row.
+      // No process-local queue can guarantee this invariant.
+      const other = await peer(reader, writer);
+      try {
+        await api({
+          op: "update",
+          table: "market.stock",
+          id: 4,
+          row: { available: 15 },
+        });
+        const mixed = await Promise.all(
+          Array.from({ length: 32 }, (_, i) => {
+            const qty = i % 4 < 2 ? 1 : 2;
+            const input = { ...cart(), items: [{ ...item, qty }] };
+            return send(input, undefined, i % 2 ? url : other.url);
+          }),
+        );
+        assert.ok(
+          mixed.every(
+            (r) => r.status === 200 || r.body.error === "OUT_OF_STOCK",
+          ),
+        );
+        const won = mixed.filter((r) => r.status === 200);
+        assert.equal(await stock(4), 0);
+        assert.equal(
+          won.reduce((n, r) => n + r.body.cents, 0),
+          15 * item.cents,
+        );
+        const keys = new Set(won.map((r) => r.body.id));
+        const charges = await query(
+          "select * from market.demo_charges limit 100",
+        );
+        assert.equal(charges.length, 11 + keys.size);
+        assert.equal(charges.filter((c) => keys.has(c.id)).length, won.length);
+      } finally {
+        await other.close();
+      }
       await api({ op: "logout" });
     },
     undefined,
     maintenance,
   );
 }
-if (import.meta.url === pathToFileURL(process.argv[1]).href)
-  await race(process.argv[2], true);
+async function peer(reader, writer) {
+  const child = fork(import.meta.filename, ["--peer"], {
+    serialization: "advanced",
+    windowsHide: true,
+  });
+  const exit = once(child, "exit");
+  try {
+    const ready = once(child, "message", {
+      signal: AbortSignal.timeout(15000),
+    });
+    child.send({ reader, writer });
+    const [url] = await Promise.race([
+      ready,
+      exit.then(() => {
+        throw Error("Peer startup failed");
+      }),
+    ]);
+    return {
+      url,
+      async close() {
+        child.disconnect();
+        const [code] = await exit;
+        assert.equal(code, 0);
+      },
+    };
+  } catch (error) {
+    child.kill();
+    throw error;
+  }
+}
+if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+  if (process.argv[2] === "--peer" && process.send) {
+    const [{ reader, writer }] = await once(process, "message");
+    const site = await startStorefront(reader, 0, writer);
+    const end = once(process, "disconnect");
+    process.send(site.url);
+    await end;
+    await site.close();
+  } else await race(process.argv[2], true);
+}

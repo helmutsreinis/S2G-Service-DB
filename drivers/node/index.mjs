@@ -25,7 +25,8 @@ function frame(value, limit) {
 }
 
 class Connection {
-  constructor(socket, timeout) {
+  constructor(socket, timeout, counters) {
+    this.counters = counters;
     this.socket = socket;
     this.timeout = timeout;
     this.created = Date.now();
@@ -46,6 +47,7 @@ class Connection {
     if (socket.destroyed) throw new PulseError("DISCONNECTED");
     const timer = setTimeout(() => socket.destroy(), this.timeout);
     try {
+      if (id !== undefined) this.counters.requests++;
       socket.write(data);
       const read = async (n) => {
         while (true) {
@@ -93,7 +95,7 @@ class Connection {
   }
 }
 
-async function open(cfg) {
+async function open(cfg, counters) {
   const socket = connect({
     host: "127.0.0.1",
     port: cfg.port,
@@ -112,7 +114,7 @@ async function open(cfg) {
       throw new Error("Certificate mismatch");
     clearTimeout(timer);
     socket.setNoDelay(true);
-    const connection = new Connection(socket, cfg.timeout);
+    const connection = new Connection(socket, cfg.timeout, counters);
     const version = await connection.exchange(
       frame({ version: 1, user: cfg.user, password: cfg.password }, 4096),
     );
@@ -141,6 +143,14 @@ function checkCommand(q) {
         /^[\s\u0085]*(begin|commit|rollback|use)\b/i.test(q.sql)))
   )
     throw new PulseError("SESSION_CONTROL");
+}
+function reads(run) {
+  return {
+    run,
+    sql: (sql, params = {}) => run({ op: "sql", sql, params }),
+    getMany: (table, ids, select) =>
+      run({ op: "get_many", table, ids, select }),
+  };
 }
 export function createPool({
   port,
@@ -173,15 +183,25 @@ export function createPool({
     conflicts: 0,
     unknown: 0,
     peakQueue: 0,
+    requests: 0,
+    queueTimeouts: 0,
+    queueFull: 0,
+    queueMs: 0,
+    maxWaitMs: 0,
+    connectMs: 0,
   };
   function acquire() {
     if (closed) throw new PulseError("CLOSED");
     if (idle.length) return idle.pop();
-    if (waiting.length >= maxQueue) throw new PulseError("POOL_FULL");
+    if (waiting.length >= maxQueue) {
+      counters.queueFull++;
+      throw new PulseError("POOL_FULL");
+    }
     return new Promise((resolve, reject) => {
-      const w = { resolve, reject };
+      const w = { resolve, reject, start: performance.now() };
       w.timer = setTimeout(() => {
         waiting.splice(waiting.indexOf(w), 1);
+        counters.queueTimeouts++;
         reject(new PulseError("POOL_TIMEOUT"));
       }, acquireTimeout);
       waiting.push(w);
@@ -200,7 +220,9 @@ export function createPool({
         Date.now() - c.created > 3300000
       ) {
         c?.socket.destroy();
-        slot.connection = await open(cfg);
+        const start = performance.now();
+        slot.connection = await open(cfg, counters);
+        counters.connectMs += performance.now() - start;
         counters.connections++;
       }
       if (closed) throw new PulseError("CLOSED");
@@ -214,14 +236,24 @@ export function createPool({
       const w = waiting.shift();
       if (w) {
         clearTimeout(w.timer);
+        const wait = performance.now() - w.start;
+        counters.queueMs += wait;
+        counters.maxWaitMs = Math.max(counters.maxWaitMs, wait);
         w.resolve(slot);
       } else idle.push(slot);
     }
   }
   const run = (q) => lease((c) => c.request(q));
   return {
-    run,
-    sql: (sql, params = {}) => run({ op: "sql", sql, params }),
+    ...reads(run),
+    // Call before serving traffic. Each lease claims its slot synchronously.
+    async ready() {
+      const results = await Promise.allSettled(
+        slots.map(() => lease(() => {})),
+      );
+      const failure = results.find((r) => r.status === "rejected");
+      if (failure) throw failure.reason;
+    },
     stats: () => ({
       ...counters,
       waiting: waiting.length,
@@ -250,10 +282,7 @@ export function createPool({
         }
         await c.request({ op: "begin" }, true);
         try {
-          const result = await fn({
-            run: send,
-            sql: (sql, params = {}) => send({ op: "sql", sql, params }),
-          });
+          const result = await fn(reads(send));
           active = false;
           if (failed) throw failed;
           if (busy) throw new PulseError("TRANSACTION_STATE");

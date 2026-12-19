@@ -45,6 +45,30 @@ fn denied(r: Result<V>) {
 }
 
 #[test]
+fn ordered_bulk_reads_follow_tenant_projection_and_auditing() -> Result<()> {
+    let (_dir, _db, mut a, mut u) = fixture()?;
+    restrict(&mut a)?;
+    let get = |ids: V| json!({"op":"get_many","table":"d.people","ids":ids,"select":["name"]});
+    u.sql("begin", V::Null)?;
+    u.sql("update d.people set name='mine' where id=1", V::Null)?;
+    assert_eq!(
+        u.run(get(json!([2, 1, 77, 1])))?,
+        json!([null,{"name":"mine"},null,{"name":"mine"}])
+    );
+    u.sql("rollback", V::Null)?;
+    assert_eq!(u.run(get(json!([1])))?, json!([{"name":"same"}]));
+    let mut secret = get(json!([2]));
+    secret["select"] = json!(["private"]);
+    denied(u.run(secret));
+    for ids in [json!([]), json!(vec![1; 129]), json!([1, null])] {
+        assert!(u.run(get(ids)).is_err());
+    }
+    let audit = a.run(json!({"op":"audit","user":"alice","action":"get_many","outcome":"read"}))?;
+    assert_eq!(audit.as_array().unwrap().len(), 2);
+    Ok(())
+}
+
+#[test]
 fn bound_filters_projections_and_both_join_inputs() -> Result<()> {
     let (_dir, db, mut a, mut u) = fixture()?;
     restrict(&mut a)?;

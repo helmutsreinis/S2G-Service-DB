@@ -121,6 +121,18 @@ export async function withDemo(
           write: [],
         });
       }
+      // Seed reclaimable history before enabling automatic maintenance.
+      if (maintenance) {
+        for (let i = 0; i < 2; i++) {
+          await run({
+            op: "update",
+            table: "market.stock",
+            id: 4,
+            row: { available: 20 },
+          });
+          await run({ op: "checkpoint" });
+        }
+      }
     } finally {
       await run({ op: "logout" });
     }

@@ -1,5 +1,7 @@
 # Forma checkout contention
 
+This is the original baseline. See the [batched checkout comparison](checkout-contention.md) for the updated harness and results.
+
 Run `node benchmarks/checkout.mjs target/wh/release/pulsedb.exe` with a Windows release binary or substitute the path to your own build. These [six runs](checkout.jsonl) used Node.js 22.15.1 on Windows with the PulseDB engine from b36d3c3. Each run uses a fresh synthetic store, four initially cold native TLS sessions and 100 simultaneous loopback HTTP checkout requests with distinct UUIDs for the last ten units of one product at one warehouse.
 
 | Mode | Median burst duration | Median p50 | Median p95 | Median p99 | Conflicts per burst |

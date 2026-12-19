@@ -872,6 +872,13 @@ impl Session {
     }
 }
 impl Database {
+    // Never pin another snapshot waiting for a competing rotation or reclaim.
+    fn checkpoint_guard(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        self.0.checkpoint.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => Error::MaintenanceBusy,
+            std::sync::TryLockError::Poisoned(_) => Error::Unknown,
+        })
+    }
     fn reclaim_with_authority(
         &self,
         options: ReclaimOptions,
@@ -882,10 +889,7 @@ impl Database {
         if options.apply && inner.readonly {
             fail!("read-only inspection")
         }
-        let _guard = inner
-            .checkpoint
-            .try_lock()
-            .map_err(|_| invalid("checkpoint busy"))?;
+        let _guard = self.checkpoint_guard()?;
         let _permit = inner.maintenance.enter()?;
         let state = authorize()?;
         let mut plan = {
@@ -915,12 +919,7 @@ impl Database {
     ) -> Result<u64> {
         authorize()?;
         let inner = &self.0;
-        // Only a checkpoint can change the active WAL path. A second request
-        // must not pin another snapshot waiting for the current one.
-        let _guard = inner
-            .checkpoint
-            .try_lock()
-            .map_err(|_| invalid("checkpoint busy"))?;
+        let _guard = self.checkpoint_guard()?;
         let _permit = inner.maintenance.enter()?;
         let started = Instant::now();
         let lock = || inner.log.lock().map_err(|_| Error::Unknown);
@@ -1200,6 +1199,7 @@ impl Session {
                 "select"
                     | "use"
                     | "get"
+                    | "get_many"
                     | "list"
                     | "describe"
                     | "reclaim"
@@ -1444,7 +1444,14 @@ impl Txn {
             && !self.user().ai
             && !matches!(
                 op,
-                "select" | "get" | "list" | "describe" | "tree" | "preview" | "explain"
+                "select"
+                    | "get"
+                    | "get_many"
+                    | "list"
+                    | "describe"
+                    | "tree"
+                    | "preview"
+                    | "explain"
             )
         {
             return Err(Error::Denied);
@@ -1482,15 +1489,36 @@ impl Txn {
                 });
                 Ok(json!(schema))
             }
-            "get" => {
+            "get" | "get_many" => {
                 let t = self.target(q)?;
                 let access = self.access(&t, READ)?;
                 access.projection(&q["select"])?;
                 let tab = self.s.get(&t)?;
-                match tab.rows.get(&key(&q["id"])?)? {
+                let lookup = |id: &V| match tab.rows.get(&key(id)?)? {
                     Some(row) if access.visible(&row) => access.project(self, &row, &q["select"]),
                     _ => Ok(V::Null),
+                };
+                if op == "get" {
+                    return lookup(&q["id"]);
                 }
+                let ids = q["ids"]
+                    .as_array()
+                    .filter(|v| (1..=128).contains(&v.len()))
+                    .ok_or_else(|| invalid("get_many requires 1..128 keys"))?;
+                let mut rows = Vec::with_capacity(ids.len());
+                // Leave room for array delimiters and the native response envelope.
+                let mut budget = crate::commit::JsonBudget((4 << 20) - 1024);
+                for id in ids {
+                    if let Some(statement) = &self.statement {
+                        statement.check()?;
+                    }
+                    let row = lookup(id)?;
+                    if serde_json::to_writer(&mut budget, &row).is_err() {
+                        fail!("get_many result too large")
+                    }
+                    rows.push(row);
+                }
+                Ok(V::Array(rows))
             }
             "select" | "explain" => self.query(q),
             "insert" | "update" => self.write(q),

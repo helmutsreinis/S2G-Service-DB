@@ -4,9 +4,10 @@ import { createServer, connect } from "node:net";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { createPool } from "../drivers/node/index.mjs";
-import { checkout } from "../examples/storefront/checkout.mjs";
+import { createCheckout } from "../examples/storefront/checkout.mjs";
 import { withDemo } from "../examples/storefront/demo.mjs";
 
+const checkout = (pool, input) => createCheckout(pool).submit(input);
 await withDemo(
   process.argv[2],
   async (site, reader, admin, w, crash) => {
@@ -33,6 +34,15 @@ await withDemo(
       row: { available: 0 },
     };
     try {
+      await p.ready();
+      assert.equal(p.stats().connections, 1);
+      assert.deepEqual(
+        await p.getMany("market.stock", [4, 9999, 4], ["available"]),
+        [{ available: 20 }, null, { available: 20 }],
+      );
+      await assert.rejects(p.getMany("market.stock", [4], ["reorder_at"]), {
+        code: "DENIED",
+      });
       assert.deepEqual(await p.sql(query, { id: 2 }), [{ id: 2, price: 79.5 }]);
       await assert.rejects(p.sql("select email from market.customers"), {
         code: "DENIED",
@@ -76,6 +86,13 @@ await withDemo(
       );
       assert.equal((await p.run(stock)).available, 20);
       assert.equal(p.stats().connections, 1);
+      assert.equal(p.stats().queueTimeouts, 1);
+      assert.equal(p.stats().queueFull, 1);
+      assert.ok(p.stats().connectMs > 0);
+      const sent = p.stats().requests;
+      await Promise.all([p.run(stock), p.run(stock)]);
+      assert.equal(p.stats().requests, sent + 2);
+      assert.ok(p.stats().maxWaitMs > 0);
     } finally {
       p.close();
     }
@@ -110,26 +127,47 @@ await withDemo(
       hub: 1,
       items: [{ id: 2, qty: 1, cents: 7950 }],
     };
+    const second = { ...order, id: randomUUID() };
+    // Bound the admission queue even if all callers resend the same UUID.
+    const capped = createCheckout(pool);
+    const invalidQuote = { ...order, items: [{ ...order.items[0], cents: 0 }] };
+    const queued = Array.from({ length: 132 }, () =>
+      capped.submit(invalidQuote),
+    );
+    assert.throws(() => capped.submit(invalidQuote), /queue full/);
+    const declined = await Promise.allSettled(queued);
+    assert.ok(
+      declined.every(
+        (r) => r.status === "rejected" && r.reason.message === "PRICE_CHANGED",
+      ),
+    );
+    assert.equal(capped.stats().pending, 0);
+    assert.equal(capped.stats().maxBatch, 32);
     const interrupted = { ...order, id: randomUUID() };
     let restarted;
     try {
-      const result = await checkout(
-        {
-          run: pool.run,
-          transaction: (fn) =>
-            pool.transaction(async (tx) => {
-              const result = await fn(tx);
-              drop = true;
-              return result;
-            }),
-        },
-        order,
+      const grouped = createCheckout({
+        run: pool.run,
+        transaction: (fn) =>
+          pool.transaction(async (tx) => {
+            const result = await fn(tx);
+            drop = true;
+            return result;
+          }),
+      });
+      const results = await Promise.all(
+        [order, second, order].map(grouped.submit),
       );
-      assert.equal(result.replay, true);
+      assert.equal(grouped.stats().maxBatch, 3);
+      assert.deepEqual(
+        results.map((r) => r.id),
+        [order.id, second.id, order.id],
+      );
+      assert.ok(results.every((r) => r.replay));
       assert.equal(pool.stats().unknown, 1);
       assert.equal(pool.stats().connections, 2);
-      assert.equal((await pool.run(stock)).available, 19);
-      // Kill the database with an entire second checkout staged before COMMIT.
+      assert.equal((await pool.run(stock)).available, 18);
+      // Kill the database with another checkout staged before COMMIT.
       await assert.rejects(
         checkout(
           {
@@ -152,7 +190,7 @@ await withDemo(
     assert.ok(restarted);
     const next = createPool(restarted);
     try {
-      assert.equal((await next.run(stock)).available, 19);
+      assert.equal((await next.run(stock)).available, 18);
       assert.equal((await checkout(next, order)).replay, true);
       assert.equal(
         await next.run({
@@ -163,20 +201,36 @@ await withDemo(
         null,
       );
       assert.equal((await checkout(next, interrupted)).replay, false);
-      assert.equal((await next.run(stock)).available, 18);
+      assert.equal((await next.run(stock)).available, 17);
       const verify = createPool({
         ...restarted,
         user: admin.user,
         password: admin.password,
       });
       try {
+        // A projected response can exceed the frame limit even with only
+        // one stored row. Reject it before the native transport closes.
+        await verify.sql(
+          "create table market.bulk_probe(id int primary key, payload text)",
+        );
+        await verify.sql(
+          "insert into market.bulk_probe(id,payload) values(1,@text)",
+          { text: "x".repeat(32768) },
+        );
+        const ids = Array(128).fill(1);
+        await assert.rejects(verify.getMany("market.bulk_probe", ids), {
+          code: "INVALID",
+        });
+        const rows = await verify.getMany("market.bulk_probe", ids, ["id"]);
+        assert.equal(rows.length, 128);
+        assert.equal(verify.stats().connections, 1);
         for (const table of ["pickups", "pickup_lines", "demo_charges"]) {
           const rows = await verify.sql(
             "select * from market." + table + " limit 10",
           );
           assert.deepEqual(
             rows.map((r) => r.orderid ?? r.id).sort(),
-            [order.id, interrupted.id].sort(),
+            [order.id, second.id, interrupted.id].sort(),
           );
         }
       } finally {

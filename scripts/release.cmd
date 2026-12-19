@@ -4,6 +4,7 @@ cd /d "%~dp0.."
 call scripts\dev.cmd
 call npm.cmd --prefix ui\management ci --ignore-scripts --no-audit --no-fund || exit /b 1
 call npm.cmd --prefix ui\management run build || exit /b 1
+node ui/management/node_modules/typescript/bin/tsc --strict --noEmit --target es2022 --module nodenext tests/node-driver-types.mts || exit /b 1
 cargo fmt --all --check || exit /b 1
 cargo clippy --locked --workspace --all-targets --features ui -- -D warnings || exit /b 1
 cargo test --locked --workspace --features ui || exit /b 1
@@ -17,7 +18,7 @@ if not exist target\package\examples mkdir target\package\examples
 if not exist target\package\tests mkdir target\package\tests
 if not exist target\package\examples\storefront mkdir target\package\examples\storefront
 if not exist target\package\drivers\node mkdir target\package\drivers\node
-for %%f in (index.mjs README.md) do copy /y drivers\node\%%f target\package\drivers\node\ >nul || exit /b 1
+for %%f in (index.mjs index.d.mts README.md) do copy /y drivers\node\%%f target\package\drivers\node\ >nul || exit /b 1
 for %%f in (node-driver.mjs checkout.mjs) do copy /y tests\%%f target\package\tests\ >nul || exit /b 1
 copy /y benchmarks\checkout.mjs target\package\benchmarks\ >nul || exit /b 1
 for %%f in (README.md app.js checkout.mjs demo.mjs index.html server.mjs studio.mjs style.css) do copy /y examples\storefront\%%f target\package\examples\storefront\ >nul || exit /b 1

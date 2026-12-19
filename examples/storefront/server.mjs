@@ -1,5 +1,5 @@
 import { createPool } from "../../drivers/node/index.mjs";
-import { checkout, Declined } from "./checkout.mjs";
+import { createCheckout, Declined } from "./checkout.mjs";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { once } from "node:events";
@@ -104,6 +104,7 @@ export async function startStorefront(options, listenPort = 0, writer) {
   for (const [name, svg] of Object.entries(art))
     files.set("/art/" + name + ".svg", ["image/svg+xml", svg]);
   const pool = writer ? createPool(writer) : null;
+  const checkout = pool && createCheckout(pool);
   const run = await connect(options);
   let pending;
   function refresh() {
@@ -147,7 +148,7 @@ export async function startStorefront(options, listenPort = 0, writer) {
         } catch {
           throw new Declined("INVALID_CART");
         }
-        const result = await checkout(pool, input);
+        const result = await checkout.submit(input);
         return res.writeHead(200).end(JSON.stringify(result));
       } catch (e) {
         const known = e instanceof Declined;
@@ -192,7 +193,7 @@ export async function startStorefront(options, listenPort = 0, writer) {
     await once(site, "listening");
     return {
       url: "http://127.0.0.1:" + site.address().port,
-      stats: () => pool?.stats(),
+      stats: () => ({ ...pool?.stats(), ...checkout?.stats() }),
       close,
     };
   } catch (e) {

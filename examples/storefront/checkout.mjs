@@ -72,84 +72,154 @@ function normalize(input) {
   requireValid(new Set(lines.map((l) => l.id)).size === lines.length);
   return { id, hub, lines, cart: JSON.stringify({ hub, lines }) };
 }
-export async function checkout(pool, input) {
-  const { id, hub, lines, cart } = normalize(input);
-  const lookup = { op: "get", table: "market.pickups", id };
-  function receipt(order, replay) {
-    if (order.cart !== cart) throw new Declined("KEY_MISMATCH");
-    return { id, hub, cents: order.cents, replay };
+// Batch only identical quotes for one warehouse. Every distinct order
+// keeps its own durable key, lines and charge. Only the commit is shared.
+async function settle(pool, { hub, lines, cart }, ids) {
+  function existing(order) {
+    if (!order) return null;
+    if (order.cart !== cart) return new Declined("KEY_MISMATCH");
+    return { id: order.id, hub, cents: order.cents, replay: true };
   }
   async function place(tx) {
-    const prior = await tx.run(lookup);
-    if (prior) return receipt(prior, true);
-    let cents = 0;
-    const rows = [];
-    for (const line of lines) {
-      const product = await tx.run({
-        op: "get",
-        table: "market.products",
-        id: line.id,
-        select: ["id", "price"],
-      });
+    const prior = await tx.getMany("market.pickups", ids);
+    const results = prior.map(existing);
+    const fresh = ids.filter((_, i) => !prior[i]);
+    if (!fresh.length) return results;
+    const products = await tx.getMany(
+      "market.products",
+      lines.map((l) => l.id),
+      ["id", "price"],
+    );
+    const keys = lines.map((l) => (l.id - 1) * 3 + hub);
+    const stocks = await tx.getMany("market.stock", keys, [
+      "id",
+      "available",
+      "productid",
+      "warehouseid",
+    ]);
+    let count = fresh.length,
+      cents = 0;
+    for (const [i, line] of lines.entries()) {
+      const product = products[i],
+        stock = stocks[i];
       if (
         !product ||
         product.price == null ||
         Math.round(product.price * 100) !== line.cents
       )
-        throw new Declined("PRICE_CHANGED");
-      // The demo seed assigns three consecutive warehouse rows per product.
-      const stockId = (line.id - 1) * 3 + hub;
-      const stock = await tx.run({
-        op: "get",
-        table: "market.stock",
-        id: stockId,
-        select: ["id", "available", "productid", "warehouseid"],
-      });
+        return results.map((r) => r ?? new Declined("PRICE_CHANGED"));
       if (
         stock?.productid !== line.id ||
         stock.warehouseid !== hub ||
         !Number.isSafeInteger(stock.available) ||
         stock.available < line.qty
       )
-        throw new Declined("OUT_OF_STOCK");
-      await tx.run({
-        op: "update",
-        table: "market.stock",
-        id: stockId,
-        row: { available: stock.available - line.qty },
-      });
-      rows.push({
-        id: id + ":" + line.id,
-        orderid: id,
-        productid: line.id,
-        quantity: line.qty,
-        unit_cents: line.cents,
-      });
+        return results.map((r) => r ?? new Declined("OUT_OF_STOCK"));
+      count = Math.min(count, Math.floor(stock.available / line.qty));
       cents += line.qty * line.cents;
       requireValid(Number.isSafeInteger(cents));
     }
-    const order = { id, hub, cart, cents };
-    await tx.run({ op: "insert", table: "market.pickups", row: order });
-    await tx.run({ op: "insert_many", table: "market.pickup_lines", rows });
-    // This is a local ledger entry only. Never invoke a payment service on retry.
-    await tx.run({
-      op: "insert",
-      table: "market.demo_charges",
-      row: { id, cents },
-    });
-    return receipt(order, false);
+    const winners = fresh.slice(0, count);
+    for (const [i, line] of lines.entries()) {
+      await tx.run({
+        op: "update",
+        table: "market.stock",
+        id: keys[i],
+        row: { available: stocks[i].available - line.qty * count },
+      });
+    }
+    const insert = (table, rows) => tx.run({ op: "insert_many", table, rows });
+    await insert(
+      "market.pickups",
+      winners.map((id) => ({ id, hub, cart, cents })),
+    );
+    await insert(
+      "market.pickup_lines",
+      winners.flatMap((id) =>
+        lines.map((line) => ({
+          id: id + ":" + line.id,
+          orderid: id,
+          productid: line.id,
+          quantity: line.qty,
+          unit_cents: line.cents,
+        })),
+      ),
+    );
+    await insert(
+      "market.demo_charges",
+      winners.map((id) => ({ id, cents })),
+    );
+    const accepted = new Set(winners);
+    return results.map(
+      (r, i) =>
+        r ??
+        (accepted.has(ids[i])
+          ? { id: ids[i], hub, cents, replay: false }
+          : new Declined("OUT_OF_STOCK")),
+    );
   }
   for (let attempt = 0; ; attempt++) {
     try {
       return await pool.transaction(place);
     } catch (error) {
       if (error.code === "UNKNOWN") {
-        const order = await pool.run(lookup);
-        if (order) return receipt(order, true);
-        throw error;
+        // Reconcile each key independently. Never infer a decline from absence.
+        const orders = await pool.run({
+          op: "get_many",
+          table: "market.pickups",
+          ids,
+        });
+        return orders.map((order) => existing(order) ?? error);
       }
       if (error.code !== "CONFLICT" || attempt >= 15) throw error;
       await delay(Math.random() * Math.min(64, 2 ** attempt));
     }
   }
+}
+
+export function createCheckout(pool) {
+  const lanes = new Map();
+  let pending = 0;
+  const metrics = { batches: 0, maxBatch: 0, peakPending: 0 };
+  async function drain(quote, queue) {
+    while (queue.length) {
+      const batch = queue.splice(0, 32);
+      const ids = [...new Set(batch.map((b) => b.id))];
+      metrics.batches++;
+      metrics.maxBatch = Math.max(metrics.maxBatch, batch.length);
+      try {
+        const results = await settle(pool, quote, ids);
+        const byId = new Map(ids.map((id, i) => [id, results[i]]));
+        for (const { id, resolve, reject } of batch) {
+          const result = byId.get(id);
+          if (result instanceof Error) reject(result);
+          else {
+            resolve(result);
+            byId.set(id, { ...result, replay: true });
+          }
+        }
+      } catch (error) {
+        for (const job of batch) job.reject(error);
+      } finally {
+        pending -= batch.length;
+      }
+    }
+    lanes.delete(quote.cart);
+  }
+  function submit(input) {
+    const quote = normalize(input);
+    if (pending >= 132) throw new Error("Checkout queue full");
+    return new Promise((resolve, reject) => {
+      pending++;
+      metrics.peakPending = Math.max(metrics.peakPending, pending);
+      let queue = lanes.get(quote.cart);
+      if (!queue) {
+        queue = [];
+        lanes.set(quote.cart, queue);
+        setImmediate(() => drain(quote, queue));
+      }
+      queue.push({ id: quote.id, resolve, reject });
+    });
+  }
+  return { submit, stats: () => ({ ...metrics, pending }) };
 }
