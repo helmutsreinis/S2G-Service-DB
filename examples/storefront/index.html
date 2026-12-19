@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Forma — Baltic home goods</title>
+    <link rel="icon" href="/art/NORD-202.svg" />
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <a class="skip" href="#collection">Skip to collection</a>
+    <header>
+      <a class="logo" href="/" aria-label="Forma home">
+        <svg viewBox="0 0 36 36" aria-hidden="true">
+          <path
+            fill="currentColor"
+            d="M1 34V2h33L1 34Zm13 0 20-20v9L23 34Z"
+          /></svg
+        >FORMA
+      </a>
+      <nav>
+        <a href="#collection" id="shop">Shop</a
+        ><button data-action="about">Our story</button>
+      </nav>
+      <button id="location" data-action="location" disabled></button>
+      <button
+        class="tool"
+        aria-label="Search"
+        data-action="search"
+        aria-expanded="false"
+        aria-controls="search"
+      ></button>
+      <button
+        class="tool"
+        aria-label="Saved pieces"
+        data-action="saved"
+        aria-pressed="false"
+      ></button>
+      <button
+        class="tool"
+        aria-label="Pickup list"
+        data-action="bag"
+        disabled
+      ></button>
+    </header>
+    <main>
+      <section class="hero" aria-label="Featured pieces">
+        <img alt="" id="scene" src="/art/room-0.svg" />
+        <div class="intro">
+          <p class="label">Baltic home goods</p>
+          <h1 aria-live="polite"></h1>
+          <a class="primary" href="#collection"
+            >Explore collection <span aria-hidden="true">↓</span></a
+          >
+        </div>
+        <div class="slides">
+          <button data-action="prev" aria-label="Previous scene">←</button>
+          <button data-action="next" aria-label="Next scene">→</button>
+          <span id="page"></span>
+        </div>
+        <button id="feature" data-action="detail" hidden></button>
+      </section>
+      <section id="collection" aria-labelledby="heading">
+        <div id="search" hidden>
+          <input
+            type="search"
+            id="query"
+            placeholder="Search by name, category or SKU"
+            aria-label="Search collection"
+          />
+          <button data-action="search" aria-label="Close search">×</button>
+        </div>
+        <div class="row heading">
+          <h2 id="heading">The collection</h2>
+          <span id="count" aria-live="polite"></span>
+          <select id="sort" aria-label="Sort collection">
+            <option value="popular">Featured</option>
+            <option value="low">Price ↑</option>
+            <option value="high">Price ↓</option>
+            <option value="name">Name A–Z</option>
+          </select>
+        </div>
+        <div id="filters" role="group" aria-label="Categories"></div>
+        <div id="grid"><p role="status">Loading the collection…</p></div>
+      </section>
+    </main>
+    <footer>
+      <a class="logo" href="/">FORMA</a>
+      <button data-action="about">Our story</button>
+      <small>Local demo powered by PulseDB</small>
+      <button data-action="refresh">Refresh stock</button>
+    </footer>
+    <dialog aria-labelledby="title"></dialog>
+    <p id="status" role="status"></p>
+  </body>
+</html>
