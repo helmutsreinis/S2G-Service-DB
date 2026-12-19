@@ -44,6 +44,15 @@ export interface Session {
     text: string,
     params?: Record<string, unknown>,
   ): Promise<Result>;
+  readBatch(
+    table: string,
+    commands: readonly {
+      op: "get" | "get_many" | "select";
+      table?: never;
+      join?: never;
+      [field: string]: unknown;
+    }[],
+  ): Promise<unknown[]>;
   /** Preserves key order. Missing and hidden rows are null. */
   getMany<Row extends object = Record<string, unknown>>(
     table: string,

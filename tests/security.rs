@@ -45,6 +45,44 @@ fn denied(r: Result<V>) {
 }
 
 #[test]
+fn read_batch_is_one_scoped_decision_and_cannot_embed_writes() -> Result<()> {
+    let (_dir, db, mut a, mut u) = fixture()?;
+    restrict(&mut a)?;
+    let first = json!({"op":"get","id":1,"select":["name"]});
+    let batch = |step: V| json!({"op":"read_batch","table":"d.people","commands":[first,step]});
+    let before = db.write_stats()?["writes"]["audit_frames"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(
+        u.run(batch(json!({"op":"get_many","ids":[2,1],"select":["id"]})))?,
+        json!([{"name":"same"},[null,{"id":1}]])
+    );
+    assert_eq!(db.write_stats()?["writes"]["audit_frames"], before + 1);
+    denied(u.run(batch(json!({"op":"get","id":1,"select":["private"]}))));
+    for cmd in [
+        json!({"op":"select","join":{}}),
+        json!({"op":"get","table":"d.orders","id":1}),
+        json!({"op":"delete","id":1}),
+        json!({"op":"read_batch"}),
+    ] {
+        assert!(u.run(batch(cmd)).is_err());
+    }
+    assert!(
+        u.run(json!({"op":"read_batch","table":"d.people","commands":vec![first;17]}))
+            .is_err()
+    );
+    let audit =
+        a.run(json!({"op":"audit","user":"alice","action":"read_batch","outcome":"read"}))?;
+    assert_eq!(audit.as_array().unwrap().len(), 1);
+    assert_eq!(audit[0]["table"], "d.people");
+    assert_eq!(
+        u.sql("select id from d.people where id>=1 and id<3", V::Null)?,
+        json!([{"id":1}])
+    );
+    Ok(())
+}
+
+#[test]
 fn ordered_bulk_reads_follow_tenant_projection_and_auditing() -> Result<()> {
     let (_dir, _db, mut a, mut u) = fixture()?;
     restrict(&mut a)?;

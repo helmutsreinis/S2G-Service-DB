@@ -3,6 +3,9 @@ use rust_decimal::Decimal;
 use serde_json::{Value as V, json};
 use std::{collections::BTreeMap, sync::Arc};
 
+#[path = "planner.rs"]
+mod planner;
+
 type Records<'a> = Box<dyn Iterator<Item = Result<Arc<Record>>> + 'a>;
 
 #[derive(PartialEq)]
@@ -51,7 +54,7 @@ fn covered<'a>(
     tab: &'a Table,
     columns: &str,
     value: &V,
-    equality: &BTreeMap<String, &V>,
+    equality: &BTreeMap<String, V>,
 ) -> Result<Records<'a>> {
     let keys = tab.lookup(columns, value)?;
     let mut bound = Row::new();
@@ -59,7 +62,7 @@ fn covered<'a>(
         let v = equality
             .get(col)
             .ok_or_else(|| invalid("missing index binding"))?;
-        bound.insert(col.into(), (*v).clone());
+        bound.insert(col.into(), v.clone());
     }
     let template = Record::from(bound);
     Ok(Box::new(keys.map(move |key| {
@@ -194,8 +197,7 @@ impl Txn {
             }
         }
         let mut filters = q["where"].as_array().cloned().unwrap_or_default();
-        let mut equality = BTreeMap::new();
-        let mut multi = None;
+        let mut bindings = planner::Bindings::default();
         for (position, pred) in filters.iter_mut().enumerate() {
             let f = pred[0].as_str().ok_or_else(|| invalid("filter"))?;
             let (right, c) = resolve(f)?;
@@ -219,8 +221,8 @@ impl Txn {
                 }
                 values.sort_unstable_by(cmp);
                 values.dedup();
-                if !right && (c == tab.schema.pk || (multi.is_none() && tab.idx.contains_key(&c))) {
-                    multi = Some((c, position));
+                if !right {
+                    bindings.lists.insert(c, position);
                 }
                 continue;
             }
@@ -234,30 +236,16 @@ impl Txn {
                 let v = &pred[2];
                 // Probe only when serialized equality agrees with SQL comparison.
                 if exact(tab.schema.fields.get(&c), v) {
-                    equality.insert(c, v);
+                    bindings.equal.insert(c, v.clone());
                 }
+            } else if !right
+                && matches!(domain(tab.schema.fields.get(&c)), Some(Domain::Integer))
+                && matches!(pred[1].as_str(), Some(">" | ">=" | "<" | "<="))
+                && let Some(n) = pred[2].as_i64()
+            {
+                bindings.bound(c, pred[1].as_str().unwrap_or_default(), n);
             }
         }
-        let index = if let Some(v) = equality.get(&tab.schema.pk) {
-            Some((tab.schema.pk.clone(), (*v).clone()))
-        } else {
-            tab.idx
-                .keys()
-                .filter_map(|cols| {
-                    let values = cols
-                        .split(',')
-                        .map(|c| equality.get(c).copied())
-                        .collect::<Option<Vec<_>>>()?;
-                    let value = if values.len() == 1 {
-                        values[0].clone()
-                    } else {
-                        json!(values)
-                    };
-                    Some((cols.clone(), value, values.len()))
-                })
-                .max_by_key(|(_, _, len)| *len)
-                .map(|(cols, v, _)| (cols, v))
-        };
         let group = q["group"].as_array().cloned().unwrap_or_default();
         for g in &group {
             needed.push(resolve(g.as_str().ok_or_else(|| invalid("group"))?)?.1);
@@ -269,19 +257,14 @@ impl Txn {
                 }
             }
         }
-        // Secondary equality probes encode both the exact bound JSON values
-        // and the primary key. Use these only when they cover every input.
-        // Predicates, grouping, ordering and result limits still run below.
-        let pk = &tab.schema.pk;
-        let covering = access.scope.is_none()
-            && !wildcard
-            && join.is_none()
-            && index.as_ref().is_some_and(|(columns, _)| {
-                columns != pk
-                    && needed
-                        .iter()
-                        .all(|field| field == pk || columns.split(',').any(|c| c == field))
-            });
+        let coverable = access.scope.is_none() && !wildcard && join.is_none();
+        let plan = planner::Plan::choose(
+            tab,
+            &bindings,
+            &filters,
+            coverable.then_some(needed.as_slice()),
+            access.scope.is_some(),
+        );
         // Resolve aliases in either ON operand order. Only use an index
         // when both sides compare in the same exact scalar domain.
         let mut join_key = None;
@@ -301,39 +284,15 @@ impl Txn {
                 join_key = Some((first.1, second.1));
             }
         }
-        // Equality probes keep their existing covering path. Otherwise open
-        // just one exact range at a time, even for long membership lists.
-        if index.is_some() {
-            multi = None;
-        }
         if q["op"] == "explain" {
-            let join_access = join.map(|_| join_key.as_ref().map_or("scan", |(_, c)| c.as_str()));
-            let mut plan = json!({"access":index.as_ref().map(|(c,_)|c.as_str()).unwrap_or("scan"),"join":join.is_some(),"join_access":join_access,"group":group,"covering":covering});
-            if let Some((c, position)) = multi {
-                let values = filters[position][2]
-                    .as_array()
-                    .ok_or_else(|| invalid("IN values"))?;
-                plan["access"] = json!(c);
-                plan["probes"] = json!(values.len());
-            }
-            return Ok(plan);
+            let mut description = plan.describe(self.user().admin && !self.agent);
+            description["join"] = json!(join.is_some());
+            description["join_access"] =
+                json!(join.map(|_| join_key.as_ref().map_or("scan", |(_, c)| c.as_str())));
+            description["group"] = json!(group);
+            return Ok(description);
         }
-        let rows: Records<'_> = match index {
-            Some((c, v)) if covering => covered(tab, &c, &v, &equality)?,
-            Some((c, v)) => probe(tab, &c, &v)?,
-            None => match multi {
-                Some((c, position)) => Box::new(
-                    filters[position][2]
-                        .as_array()
-                        .ok_or_else(|| invalid("IN values"))?
-                        .iter()
-                        .flat_map(move |v| {
-                            probe(tab, &c, v).unwrap_or_else(|e| Box::new(std::iter::once(Err(e))))
-                        }),
-                ),
-                None => Box::new(tab.rows.values()),
-            },
-        };
+        let rows = plan.open(tab, &bindings)?;
         let mut groups = BTreeMap::<String, Vec<(V, u64)>>::new();
         if aggregate && group.is_empty() {
             groups.insert("[]".into(), vec![(V::Null, 0); cols.len()]);

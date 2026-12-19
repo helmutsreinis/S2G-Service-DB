@@ -58,6 +58,7 @@ fn action(op: &str) -> &str {
         | "delete"
         | "get"
         | "get_many"
+        | "read_batch"
         | "select"
         | "explain"
         | "call"
@@ -125,12 +126,14 @@ impl Database {
         let _request = self.0.maintenance.foreground();
         // Decisions are mandatory even when a full pipeline just rejected
         // a command. Wait outside the log lock and never drop a decision.
-        let queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
+        let mut queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
+        queue.waiting_decisions += 1;
         let mut queue = self
             .0
             .space
             .wait_while(queue, |q| q.occupied() >= 128)
             .map_err(|_| Error::Unknown)?;
+        queue.waiting_decisions -= 1;
         let rx = queue.enqueue(Item::Decision(entry));
         let lead = self.admit(queue);
         self.finish_write(rx, lead).map(|_| ())
@@ -205,6 +208,7 @@ impl Session {
                 op.as_str(),
                 "get"
                     | "get_many"
+                    | "read_batch"
                     | "monitor"
                     | "select"
                     | "explain"

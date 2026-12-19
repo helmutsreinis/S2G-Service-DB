@@ -456,6 +456,74 @@ impl Rows {
                 Ok(k[skip..].to_owned())
             })
     }
+    // The directory alone cannot distinguish a hot key from a singleton
+    // inside one page. Permit a bounded number of exact edge counts.
+    pub(crate) fn estimate_window(&self, low: &str, high: &str, samples: &mut usize) -> usize {
+        let disk = self.base.as_ref().map_or(0, |base| {
+            let range = HighKey::range(&base.pages, low, high);
+            let pages = range.len();
+            if pages == 1 && *samples > 0 {
+                *samples -= 1;
+                // Sampling is optional. Actual reads still propagate storage errors.
+                if let Ok(block) = base.load(range.start, false) {
+                    let before = |key: &str| {
+                        block
+                            .offsets
+                            .partition_point(|p| block.key_bytes(*p) < key.as_bytes())
+                    };
+                    return before(high) - before(low);
+                }
+            }
+            if pages == 0 {
+                return 0;
+            }
+            let density = self.len.div_ceil(base.pages.len());
+            1 + pages.saturating_sub(1) * density
+        });
+        let recent = self
+            .delta
+            .range::<_, str>((Included(low), Excluded(high)))
+            .take(65)
+            .count();
+        let delta = if recent > 64 {
+            recent.max(self.delta.len() / 8)
+        } else {
+            recent
+        };
+        (disk + delta).min(self.len)
+    }
+    fn window(
+        &self,
+        low: String,
+        high: String,
+    ) -> impl Iterator<Item = Result<(String, u64, RowRef<'_>)>> + '_ {
+        let disk = self
+            .base
+            .as_ref()
+            .map_or(0..0, |b| HighKey::range(&b.pages, &low, &high));
+        self.range(Included(low), Excluded(high), disk, false)
+    }
+    pub(crate) fn row_window(
+        &self,
+        low: String,
+        high: String,
+    ) -> impl Iterator<Item = Result<Arc<Record>>> + '_ {
+        self.window(low, high).map(|entry| entry?.2.read())
+    }
+    pub(crate) fn member_window(
+        &self,
+        low: String,
+        high: String,
+    ) -> impl Iterator<Item = Result<String>> + '_ {
+        self.window(low, high).map(|entry| {
+            let (key, _, _) = entry?;
+            let (_, pk) = key
+                .split_once('\0')
+                .ok_or_else(|| invalid("invalid index member"))?;
+            Ok(pk.to_owned())
+        })
+    }
+
     pub fn verify_members(&self) -> Result<usize> {
         let mut count = 0;
         for entry in self.entries() {

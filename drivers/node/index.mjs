@@ -68,9 +68,20 @@ class Connection {
       if (id !== undefined) this.counters.requests++;
       socket.write(data);
       const read = async (n) => {
-        while (true) {
-          const buf = socket.read(n);
-          if (buf) return buf;
+        // A frame can span many TLS records. Drain every available prefix
+        // before waiting so a partial record cannot keep readable firing.
+        let frame;
+        let offset = 0;
+        while (offset < n) {
+          const buf = socket.read(
+            Math.min(n - offset, socket.readableLength || 1),
+          );
+          if (buf) {
+            if (!offset && buf.length === n) return buf;
+            frame ??= Buffer.allocUnsafe(n);
+            offset += buf.copy(frame, offset);
+            continue;
+          }
           if (socket.destroyed || socket.readableEnded)
             throw new Error("Disconnected");
           await new Promise((resolve, reject) => {
@@ -87,6 +98,7 @@ class Connection {
             socket.once("close", closed);
           });
         }
+        return frame;
       };
       const n = (await read(4)).readUInt32BE();
       if (n === 0 || n > MAX) throw new Error("Invalid frame");
@@ -110,8 +122,12 @@ class Connection {
         throw new Error("Invalid reply");
       if (reply.error) {
         const error = new PulseError(reply.error, reply.message);
-        if (reply.error === "GUARD_FAILED" && Number.isInteger(reply.step) &&
-            reply.step >= 0 && reply.step < 64) {
+        if (
+          reply.error === "GUARD_FAILED" &&
+          Number.isInteger(reply.step) &&
+          reply.step >= 0 &&
+          reply.step < 64
+        ) {
           error.step = reply.step;
           if (typeof reply.missing === "boolean") error.missing = reply.missing;
         }
@@ -186,6 +202,7 @@ function reads(run) {
   return {
     run,
     sql: (sql, params = {}) => run({ op: "sql", sql, params }),
+    readBatch: (table, commands) => run({ op: "read_batch", table, commands }),
     getMany: (table, ids, select) =>
       run({ op: "get_many", table, ids, select }),
   };

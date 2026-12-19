@@ -12,6 +12,46 @@ fn fields(q: &V, allowed: &[&str]) -> Result<()> {
 }
 
 impl Txn {
+    // A read batch is one table access on one snapshot. Do not allow
+    // unreported joins, nested commands, or per-step session controls.
+    pub(super) fn read_batch(&mut self, q: &V) -> Result<V> {
+        let table = self.target(q)?;
+        self.access(&table, READ)?;
+        let commands = q["commands"]
+            .as_array()
+            .filter(|v| (1..=16).contains(&v.len()))
+            .ok_or_else(|| invalid("read_batch requires 1..16 reads"))?;
+        let mut input = crate::commit::JsonBudget(4 << 20);
+        let mut output = crate::commit::JsonBudget((4 << 20) - 1024);
+        let mut results = Vec::with_capacity(commands.len());
+        for command in commands {
+            self.check_cancel()?;
+            serde_json::to_writer(&mut input, command)
+                .map_err(|_| invalid("read_batch too large"))?;
+            let mut query = command.clone();
+            if !matches!(text(&query, "op")?, "get" | "get_many" | "select")
+                || [
+                    "table",
+                    "join",
+                    "operation_id",
+                    "operation_seq",
+                    "statement_id",
+                    "statement_timeout_ms",
+                ]
+                .iter()
+                .any(|k| query.get(k).is_some())
+            {
+                fail!("expected a single-table read without session controls")
+            }
+            query["table"] = json!(table);
+            let result = self.execute(&query)?;
+            serde_json::to_writer(&mut output, &result)
+                .map_err(|_| invalid("read_batch result too large"))?;
+            results.push(result);
+        }
+        Ok(V::Array(results))
+    }
+
     pub(super) fn atomic(&mut self, q: &V) -> Result<V> {
         if self.agent || self.pin.is_some() {
             return Err(Error::Denied);

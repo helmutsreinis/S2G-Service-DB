@@ -51,7 +51,9 @@ The memory-resident catalog, uncheckpointed keys, pending deliveries and single 
 
 ## Latest verification
 
-[Typed operations](tests/typed_operations.rs) exercise checked integer increments, indexed membership queries, tenant visibility and TLS pin replacement. [Measurements](benchmarks/membership.md) cover the standalone engine and PR #1 workload. General expression updates, indexed range scans and composite membership probes remain open.
+[Access path tests](tests/planner.rs) cover integer ranges, composite membership, overlays and checkpoint recovery. [Benchmarks](benchmarks/access-paths.md) compare plans and audited reads. The [PostgreSQL snapshot tool](tools/postgresql/README.md) uses public database operations. SQL Server and a full schema converter remain open.
+
+[Typed operations](tests/typed_operations.rs) exercise checked integer increments, indexed membership queries, tenant visibility and TLS pin replacement. [Measurements](benchmarks/membership.md) cover the standalone engine and PR #1 workload. General expression updates and indexed text and decimal ranges remain open.
 
 [Atomic batches](docs/operations.md#atomic-batches) cover conditional checkout, composite mutations and rollback. See [recovery and permission tests](tests/atomic.rs), [mixed-cart measurements](benchmarks/atomic.md) and [restricted monitoring](docs/security.md#restricted-monitoring). Tenant-specific monitoring and general predicate writes remain open.
 

@@ -50,6 +50,13 @@ await withDemo(
     try {
       await p.ready();
       await assert.rejects(p.monitor(), { code: "DENIED" });
+      assert.deepEqual(
+        await p.readBatch("market.stock", [
+          { op: "get", id: 4, select: ["available"] },
+          { op: "get_many", ids: [9999, 4], select: ["available"] },
+        ]),
+        [{ available: 20 }, [null, { available: 20 }]],
+      );
       await assert.rejects(
         p.atomic([
           {

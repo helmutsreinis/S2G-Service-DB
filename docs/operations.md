@@ -142,7 +142,13 @@ The default read limit is 1,000 rows and the maximum is 10,000. The join budget 
 
 Use `SELECT id FROM telemetry.samples WHERE sensor IN (7, @second, 19) ORDER BY id` with 1–128 literals or scalar parameters per list. Bind integer, boolean or text values matching the column type, with strings up to 32 KiB. Duplicate keys produce no duplicate rows. Null never matches. Without ORDER BY the result order is unspecified.
 
-An indexed IN plan opens one probe at a time for distinct non-null keys. EXPLAIN shows the selected primary or single-column secondary index in `access` and the number of keys in `probes`. An existing equality plan takes precedence. Remaining conditions, visibility and limits still apply. Without an eligible index the engine checks membership during the scan.
+An indexed IN plan opens one probe at a time for distinct non-null keys. It can use the primary key, a single secondary index or one IN column plus equality on every other column of a composite index. The list column can be anywhere in the key. Additional predicates still run after lookup. No Cartesian expansion of lists is attempted.
+
+### Access path selection
+
+The planner compares table scans, point and covering lookups, membership probes and ranges on INT and BIGINT primary or single-column secondary keys. For example, try `EXPLAIN SELECT id FROM telemetry.samples WHERE reading >= @start AND reading < @end`. Numeric comparisons retain signed SQL semantics. The PC12 byte ordering can include extra candidates across decimal widths. The engine merges overlapping intervals and checks the original predicates. ORDER BY is still required for sorted results.
+
+EXPLAIN reports `method`, `access`, `covering` and, where applicable, `probes` or `spans`. Human administrators also see `estimated_rows` (candidate count before residual filtering) and `estimated_cost` (relative work units, not milliseconds). Estimates use row counts, sparse page boundaries, bounded overlay probes and at most two single-page samples. The model charges for seeks and secondary row fetches and discounts covering lookups. A primary-key equality wins directly. Tenant-scoped queries use fixed estimates to avoid exposing population statistics. Costs are approximate, especially for skewed or newly updated data. This first model chooses the outer access path. Join order, selectivity histograms, LIMIT-aware costing and numeric ordering of the storage layout remain future work.
 
 Use `EXPLAIN SELECT` to see the outer `access` path. A true `covering` flag means a secondary equality index can supply all required fields. `join_access` gives the inner index columns, `scan` or null for a query without a join. An index probe can still fall back to a scan for a large externalized string. For example, on a fresh retail fixture try the following as an administrator.
 
@@ -229,6 +235,21 @@ A grant is specific to one ordinary account. It does not confer any table privil
 | Excluded operations | Dynamic SQL, arbitrary code, expressions, loops, nested calls, DDL inside a body, deletes, collection access, user-defined functions and definer privileges. Calls and changes require autocommit. |
 
 Procedure definitions store validated operations and parameter references. The audit entry records actor, name, action, sequence and time, plus the grantee for a grant change. Argument values can appear in the data, WAL and delivery payloads. Do not pass credentials as procedure arguments. See [procedure tests](../tests/procedures.rs) and [upgrade notes](../README.md#checkpoints-and-memory).
+
+### Same-table read batches
+
+One `read_batch` can combine 1–16 native get, get_many and select commands against the same snapshot. Provide the table once on the envelope. Each step retains its own predicates, projection and result shape.
+
+```json
+{"op":"read_batch","table":"telemetry.samples","commands":[
+  {"op":"get","id":7,"select":["reading"]},
+  {"op":"select","cols":[{"col":"id","as":"id","fn":""}],"where":[["reading",">=",50]],"limit":10}
+]}
+```
+
+On an active policy store this is one audited table access. A denial or failure returns no partial results. The reply waits for durable publication and rechecks authorization. The command list and encoded response are each limited to 4 MiB, with additional space reserved for response framing. The operation excludes agents, joins, nested batches, SQL text, writes, table overrides and per-step session controls. Use get_many for a list of IDs with identical projections.
+
+Under saturation a waiting mandatory audit decision reserves the next free queue slot ahead of new mutation admissions. Existing FIFO order stays intact. The admin write_stats report includes waiting_decisions plus cumulative writes.mixed_groups, shared_audit_frames and audit_queue_ns. A mixed group contains both a mutation and an audit decision. A shared decision can also share a flush with another decision.
 
 ### Atomic batches
 

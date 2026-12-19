@@ -54,6 +54,9 @@ pub(crate) struct WriteStats {
     /// Physical syncs. A mixed group contributes to both group counters.
     pub flushes: u64,
     pub audit_groups: u64,
+    pub mixed_groups: u64,
+    pub shared_audit_frames: u64,
+    pub audit_queue_ns: u64,
     pub audit_frames: u64,
     pub audit_bytes: u64,
     pub peak_audit_group: u64,

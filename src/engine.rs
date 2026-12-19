@@ -61,6 +61,7 @@ struct Queue {
     active: bool,
     // Preserve a slot for a frame that may be deferred by the byte limit.
     deferred_slot: bool,
+    waiting_decisions: usize,
     peak: usize,
     jobs: VecDeque<Work>,
 }
@@ -363,7 +364,7 @@ impl Database {
         let queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
         Ok(
             json!({"options":self.0.options,"writes":log.writes,"halted":log.poisoned,
-            "queue_depth":queue.jobs.len(),"peak_queue":queue.peak,
+            "queue_depth":queue.jobs.len(),"peak_queue":queue.peak,"waiting_decisions":queue.waiting_decisions,
             "maintenance":self.0.maintenance.stats(),
             "automatic":self.0.automatic.report(&log),
             "audit_export":self.0.archive.report(&self.snapshot()),
@@ -520,7 +521,9 @@ impl Database {
     }
     fn reserve(&self, count: usize) -> Result<std::sync::MutexGuard<'_, Queue>> {
         let queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
-        if queue.occupied() + count > 128 {
+        // Reserve the next free slot for a mandatory decision already waiting
+        // on saturation. New pipelines may still use the remaining capacity.
+        if queue.occupied() + count + queue.waiting_decisions.min(1) > 128 {
             fail!("writer queue full")
         }
         Ok(queue)
@@ -677,6 +680,7 @@ impl Database {
                     if buf.len() > offset {
                         if matches!(job.item, Item::Decision(_)) {
                             timing.audit_frames += 1;
+                            timing.audit_queue_ns += times.queue_ns;
                             timing.audit_bytes += (buf.len() - offset) as u64;
                         }
                         sync_blobs |= external;
@@ -719,6 +723,11 @@ impl Database {
             stats.groups += u64::from(frames != 0);
             stats.audit_groups += u64::from(timing.audit_frames != 0);
             stats.audit_frames += timing.audit_frames;
+            stats.mixed_groups += u64::from(frames > 0 && timing.audit_frames > 0);
+            if frames + timing.audit_frames > 1 {
+                stats.shared_audit_frames += timing.audit_frames;
+            }
+            stats.audit_queue_ns += timing.audit_queue_ns;
             stats.audit_bytes += timing.audit_bytes;
             stats.peak_audit_group = stats.peak_audit_group.max(timing.audit_frames);
             stats.waits += timing.waits;
@@ -1227,6 +1236,7 @@ impl Session {
                     | "use"
                     | "get"
                     | "get_many"
+                    | "read_batch"
                     | "list"
                     | "describe"
                     | "reclaim"
@@ -1559,6 +1569,7 @@ impl Txn {
                 }
                 Ok(V::Array(rows))
             }
+            "read_batch" if !self.agent => self.read_batch(q),
             "select" | "explain" => self.query(q),
             "atomic" => self.atomic(q),
             "decrement" | "increment" => self.adjust_integer(q),

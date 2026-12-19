@@ -1170,6 +1170,8 @@ fn mixed_group_holds_reads_until_sync_and_replays_every_decision() -> Result<()>
         if !fault {
             let w = &stats["writes"];
             assert_eq!(w["peak_audit_group"], 3);
+            assert_eq!(w["mixed_groups"], 1);
+            assert_eq!(w["shared_audit_frames"], 3);
             assert_eq!(w["audit_frames"], 7);
             assert_eq!(w["audit_groups"], 5);
             assert_eq!(w["groups"], 1);
