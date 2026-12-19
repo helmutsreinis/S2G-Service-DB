@@ -45,6 +45,8 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect, retainAudit }
 }) {
   const { options, writes: w, halted, checkpoint: cp, snapshots, memory, pages, maintenance } = report;
   const audit = report.history.audit_storage;
+  const {automatic: auto, audit_export: archive} = report;
+  const config = auto.config;
   const [blobs, includeBlobs] = useState(false);
   const [paced, pace] = useState(false);
   const [adaptive, adapt] = useState(false);
@@ -149,6 +151,37 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect, retainAudit }
             {" "}{cp.copied_bytes.toLocaleString()} log bytes copied during rotation.</p>
         </>
       ) : <p>No checkpoint has been created since startup.</p>}
+      <h3>Automatic maintenance</h3>
+      <p>{config.wal_bytes || config.dirty_seconds
+        ? "Rotate after " + [config.wal_bytes && config.wal_bytes.toLocaleString() + " WAL bytes",
+            config.dirty_seconds && config.dirty_seconds.toLocaleString() + " seconds of pending writes"].filter(Boolean).join(" or ")
+        : "Manual checkpoints"} · {config.blobs ? "Reclaim generations and blobs" :
+          config.reclaim ? "Reclaim generations" : "Manual cleanup"}.</p>
+      <dl>
+        <div><dt>WAL bytes</dt><dd>{auto.wal_bytes.toLocaleString()}</dd></div>
+        <div><dt>Checkpoint sequence</dt><dd>{auto.cut.toLocaleString()}</dd></div>
+        <div><dt>Auto rotations</dt><dd>{auto.rotations.toLocaleString()}</dd></div>
+        <div><dt>Cleanup passes</dt><dd>{auto.passes.toLocaleString()}</dd></div>
+        <div><dt>Generations retired</dt><dd>{auto.retired.toLocaleString()}</dd></div>
+        <div><dt>Bytes reclaimed</dt><dd>{auto.removed_bytes.toLocaleString()}</dd></div>
+        <div><dt>Blobs removed</dt><dd>{auto.removed_blobs.toLocaleString()}</dd></div>
+        <div><dt>Cleanup</dt><dd>{auto.cleanup_pending ? auto.reason || "Pending" : "Idle"}</dd></div>
+      </dl>
+      {auto.rotation.last_error && <p role="alert">Rotation failed ({auto.rotation.last_error}). Retry delay {auto.rotation.delay_secs} s.</p>}
+      {auto.reclamation.last_error && <p role="alert">Cleanup failed ({auto.reclamation.last_error}). Retry delay {auto.reclamation.delay_secs} s.</p>}
+      <h3>External audit export</h3>
+      {archive ? <>
+        <p>Archive {archive.attached ? "attached" : "disconnected"} · {archive.bytes.toLocaleString()} of {archive.max_bytes.toLocaleString()} bytes queued.</p>
+        <dl>
+          <div><dt>Exported through</dt><dd>{archive.through.toLocaleString()}</dd></div>
+          <div><dt>Pending records</dt><dd>{archive.pending.toLocaleString()}</dd></div>
+          <div><dt>Batches this run</dt><dd>{archive.worker.batches.toLocaleString()}</dd></div>
+          <div><dt>Export failures</dt><dd>{archive.worker.failures.toLocaleString()}</dd></div>
+        </dl>
+        {archive.worker.last_error && <p role="alert">Export failed ({archive.worker.last_error}). Check archive permissions and space.</p>}
+        {(archive.bytes >= archive.max_bytes * .8 || archive.pending >= archive.max_records * .8) &&
+          <p role="alert">Audit queue nearly full. Audited operations will stop when it fills.</p>}
+      </> : <p>Continuous export is off. Configure the archive on the server.</p>}
       <h3>Shared disk maintenance</h3>
       {maintenance.shared ? <>
         <p>Coordination enabled · {maintenance.waiting ? "Waiting for another store" :

@@ -28,7 +28,7 @@ pub use webhooks::{dispatch as dispatch_webhooks, dispatch_fixture, verify_signa
 mod query;
 mod record;
 mod sql;
-pub use engine::{Database, Session, Statement};
+pub use engine::{AutomaticMaintenance, Database, Session, Statement};
 pub mod demo;
 #[cfg(feature = "network")]
 pub mod http;
@@ -43,6 +43,8 @@ pub enum Error {
     Cancelled,
     #[error("webhook queue limit reached, drain pending work or review retention and limits")]
     OutboxFull,
+    #[error("audit export queue full, restore the archive and drain pending records")]
+    AuditFull,
     #[error("shared disk maintenance busy, retry later")]
     MaintenanceBusy,
     #[error("temporary disk quota exceeded")]
@@ -75,6 +77,7 @@ impl Error {
             Self::ShuttingDown => "SHUTTING_DOWN",
             Self::Cancelled => "CANCELLED",
             Self::OutboxFull => "OUTBOX_FULL",
+            Self::AuditFull => "AUDIT_FULL",
             Self::MaintenanceBusy => "MAINTENANCE_BUSY",
             Self::TempLimit => "TEMP_LIMIT",
             Self::MetadataLimit => "METADATA_LIMIT",

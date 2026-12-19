@@ -4,15 +4,27 @@ import { createInterface } from "node:readline";
 import { once } from "node:events";
 import assert from "node:assert/strict";
 export async function serveWebhookStore(
-  { exe, dir, env, workers, limit, receiver, pw, key, crash = false },
+  {
+    exe,
+    dir,
+    env,
+    workers,
+    limit,
+    receiver,
+    pw,
+    key,
+    crash = false,
+    drain = false,
+  },
   fn,
 ) {
   const online = !!receiver;
   const child = spawn(exe, ["serve", dir], {
     windowsHide: true,
-    stdio: ["ignore", "pipe", "inherit"],
+    stdio: [drain ? "pipe" : "ignore", "pipe", "inherit"],
     env: {
       ...env,
+      ...(drain ? { PULSE_SHUTDOWN_STDIN: "1" } : {}),
       PULSE_HOOK_WORKERS: String(workers),
       PULSE_HOOK_PER_HOST: String(limit),
       ...(online
@@ -60,8 +72,21 @@ export async function serveWebhookStore(
       const exit = once(child, "exit");
       // SIGTERM drains in-flight attempts on Unix. A crash test needs
       // immediate process death before the receiver sends its response.
-      child.kill(crash ? "SIGKILL" : "SIGTERM");
-      await exit;
+      if (drain) {
+        child.stdin.end("shutdown\n");
+        const timer = setTimeout(() => child.kill("SIGKILL"), 60000);
+        try {
+          const [code] = await exit;
+          assert.equal(code, 0, "graceful drain failed");
+        } finally {
+          clearTimeout(timer);
+        }
+      } else {
+        child.kill(crash ? "SIGKILL" : "SIGTERM");
+        await exit;
+      }
+    } else if (drain) {
+      assert.fail("server stopped before drain");
     }
   }
 }

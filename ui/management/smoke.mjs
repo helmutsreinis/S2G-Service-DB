@@ -1,6 +1,6 @@
 import { chromium } from "playwright-core";
 import { spawn, execFileSync } from "node:child_process";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { randomBytes } from "node:crypto";
@@ -18,9 +18,11 @@ delete opt.env.PULSE_FIXTURE_ADDR;
 let server, browser;
 try {
   for (const step of ["init", "seed", "checkpoint"]) execFileSync(exe, [step, dir], opt);
+  const archive = join(tmp, "archive");
+  mkdirSync(archive);
   server = spawn(exe, ["serve", dir], {
     windowsHide: true,
-    env: { ...opt.env, PULSE_PASSWORD: "" },
+    env: { ...opt.env, PULSE_PASSWORD: "", PULSE_AUDIT_EXPORT_DIR: archive, PULSE_AUTO_CHECKPOINT_SECS: "1800" },
     stdio: ["ignore", "pipe", "inherit"],
   });
   const rl = createInterface({ input: server.stdout });
@@ -100,6 +102,9 @@ try {
     await page.getByText(/builds waited for a slot/).waitFor();
     await page.getByText(/pages? written,/).waitFor();
     await page.getByText("Storage limits", { exact: true }).waitFor();
+    await page.getByText(/Rotate after/).waitFor();
+    await page.getByText(/Archive attached/).waitFor();
+    await page.getByText("Pending records", {exact: true}).waitFor();
     await page.getByText(/Coordination enabled/).waitFor();
     await page.getByText("Peak jobs ahead").waitFor();
     await page.getByText(/Adaptive pacing targets 5 ms/).waitFor();

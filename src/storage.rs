@@ -38,6 +38,7 @@ const MAGIC: &[u8; 8] = b"PULSE01\0";
 pub(crate) const MAX: usize = 16 << 20;
 pub(crate) struct Log {
     pub head: Option<String>,
+    pub cut: u64,
     owner: Option<File>,
     pub readonly: bool,
     wal: File,
@@ -111,6 +112,7 @@ impl Log {
         let bytes = wal.metadata()?.len();
         Ok(Self {
             head: None,
+            cut: 0,
             owner: None,
             readonly,
             wal,
@@ -179,6 +181,7 @@ impl Log {
                     | "PC08"
                     | "PC09"
                     | "PC10"
+                    | "PC11"
             )
             || generation(pieces[1])? != seq
         {
@@ -193,7 +196,7 @@ impl Log {
         )?;
         if !matches!(
             pieces[0],
-            "PC03" | "PC04" | "PC05" | "PC06" | "PC07" | "PC08" | "PC09" | "PC10"
+            "PC03" | "PC04" | "PC05" | "PC06" | "PC07" | "PC08" | "PC09" | "PC10" | "PC11"
         ) && state.manifest_version() != pieces[0]
         {
             fail!("checkpoint version mismatch")
@@ -211,6 +214,7 @@ impl Log {
             fail!("invalid generation WAL")
         }
         self.activate(wal, seq)?;
+        self.cut = seq;
         self.head = Some(manifest);
         Ok(state)
     }
@@ -334,23 +338,23 @@ impl Log {
     }
 }
 #[cfg(unix)]
-fn sync_dir(path: &Path) -> Result<()> {
+pub(crate) fn sync_dir(path: &Path) -> Result<()> {
     File::open(path)?.sync_all()?;
     Ok(())
 }
 #[cfg(windows)]
-fn sync_dir(path: &Path) -> Result<()> {
+pub(crate) fn sync_dir(path: &Path) -> Result<()> {
     pulsedb_winfs::sync_dir(path)?;
     Ok(())
 }
 #[cfg(not(any(unix, windows)))]
-fn sync_dir(_: &Path) -> Result<()> {
+pub(crate) fn sync_dir(_: &Path) -> Result<()> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into())
 }
 
 // All callers flush the contents before publication and sync the directory
 // before making the new name authoritative. Never overwrite an existing name.
-fn publish_file(temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+pub(crate) fn publish_file(temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         // keep clears FILE_ATTRIBUTE_TEMPORARY. Re-arm cleanup of the

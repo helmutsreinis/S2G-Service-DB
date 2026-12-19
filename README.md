@@ -6,6 +6,8 @@ PulseDB is a single-node Rust database prototype for relational records and JSON
 
 On Windows, PulseDB now checks directory flushes and requests write-through moves. Grant the service account write access to the store directory. If write diagnostics report `halted`, reopen the store and reconcile outstanding operations before retrying. See [publication and recovery](docs/architecture.md#publication-and-directory-durability) and [storage measurements](benchmarks/publication.md).
 
+Try [Forma, the responsive storefront](examples/storefront/README.md) with `node examples/storefront/demo.mjs target/release/pulsedb.exe` after building on Windows. Omit `.exe` on Linux. It launches its own disposable store and reads the catalog through a restricted account.
+
 For a website backend, see [connecting a website](docs/operations.md#connecting-a-website) for the native Rust client and a server-side Node.js example with a read-only product account.
 
 ### Webhook editor
@@ -80,9 +82,11 @@ PulseDB can return fields directly from a secondary index and use a primary or s
 
 Rows and secondary indexes share a bounded page cache. In the [earlier Linux index experiment](benchmarks/indexes.md), PulseDB built, reopened and verified a 139.7 MiB unique index with a 128 MiB process address-space limit. In a separate workload, checkpoints after 64 adjacent updates wrote 297,420 bytes instead of 40,784,451 bytes at the median. These results predate the current lookup optimizations. The [earlier row experiment](benchmarks/paging.md) used a 1.01 GiB checkpoint.
 
+The server supports [automatic checkpoint rotation and disk reclamation](docs/operations.md#automatic-maintenance) and [external audit export](docs/security.md#external-audit-export). Both are opt-in. The console reports their status under **Writes**. Use `pulsedb export-audit STORE ARCHIVE_DIRECTORY` offline to archive retained decisions without enabling a continuous stream.
+
 Open **Writes** to create a checkpoint and inspect page reuse, index size in entries, cache use, scratch space, snapshots and history limits. Recent row bodies can spill. The directory, pending keys, merge buffers and retained metadata still require memory. Set [history limits](docs/operations.md#history-limits-and-safe-retries) only after upgrading retry clients. [Operating limits](docs/operations.md#row-memory-and-temporary-space) explain import and temporary storage budgets.
 
-**Format upgrade** — This release reads PC01 through PC10. New stores, audit budgets and tenant webhooks require PC10. Upgrade every reader before activating either feature on an older database. In stores without these features, security policies require the Policy WAL record and PC09 checkpoints. Without a security policy, checkpoints, backups and compacted copies use PC08 after saving a delivery policy or enabling ordering. Otherwise they use PC07 after saving an explicit webhook concurrency limit, batching, OAuth or mTLS, PC06 for other managed webhooks, PC05 for procedures without managed hooks and PC04 otherwise. Upgrade every reader and keep a verified backup before saving the first managed hook or procedure. Earlier binaries reject the corresponding WAL changes and manifests. Never remove individual files from a live store.
+**Format upgrade** — This release reads PC01 through PC11. Continuous audit export requires PC11. New stores, audit budgets and tenant webhooks require at least PC10. Upgrade every reader before activating a new format on an older database. In stores without these features, security policies require the Policy WAL record and PC09 checkpoints. Without a security policy, checkpoints, backups and compacted copies use PC08 after saving a delivery policy or enabling ordering. Otherwise they use PC07 after saving an explicit webhook concurrency limit, batching, OAuth or mTLS, PC06 for other managed webhooks, PC05 for procedures without managed hooks and PC04 otherwise. Upgrade every reader and keep a verified backup before saving the first managed hook or procedure. Earlier binaries reject the corresponding WAL changes and manifests. Never remove individual files from a live store.
 
 ### Write performance
 

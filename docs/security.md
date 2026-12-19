@@ -4,7 +4,7 @@ Use these controls for a shared table whose records carry one tenant label each.
 
 ## Before enabling policies
 
-Back up the store and upgrade all readers, including the recovery and backup tools. The first policy change is a new `Policy` record in the write-ahead log. Policy catalogs require at least PC09. New stores, stores with an audit budget and stores with tenant webhooks require PC10. Older readers reject the corresponding WAL changes and checkpoints. Keep a copy made before enrollment for rollback. Reverting a binary cannot undo policy changes.
+Back up the store and upgrade all readers, including the recovery and backup tools. The first policy change is a new `Policy` record in the write-ahead log. Policy catalogs require at least PC09. New stores, stores with an audit budget and stores with tenant webhooks require at least PC10. Continuous audit export requires PC11. Older readers reject the corresponding WAL changes and checkpoints. Keep a copy made before enrollment for rollback. Reverting a binary cannot undo policy changes.
 
 Tenant binding is permanent in this version. Enroll the table before distributing application credentials. Enrolling a populated table scans its labels and checks foreign keys to and from other protected tables. An intervening commit requires retrying the change. Earlier events have no authenticated tenant label and are withheld from scoped streams. Resynchronize consumers from a fresh snapshot.
 
@@ -84,7 +84,7 @@ Only a human administrator can delegate audit reading to an ordinary, unassigned
 {"op":"set_auditor","user":"reviewer","enabled":false}
 ```
 
-**Activity** can filter by principal, tenant, action and outcome. The API also supports `correlation_id` and an exclusive `before` sequence. Queries return the most recent 100 matching entries, newest first. Several records may share a commit sequence. This view cannot guarantee complete export across a page boundary inside one large commit.
+**Activity** can filter by principal, tenant, action and outcome. The API also supports `correlation_id` and an exclusive `before` sequence. Queries return the most recent 100 matching entries, newest first. Several records may share a commit sequence. Use [offline export](#retained-history) to cover a large commit that crosses a page boundary.
 
 New entries record principal, agent mode, tenant where known, action, outcome, sequence, time and a server-generated correlation ID. Changes in one transaction share that ID. Grant records include the subject, scope and permission mask. Read, insert, update and delete use bits 1, 2, 4 and 8. Data summaries count net row changes by table, tenant and operation. The audit trail omits row payloads, query text, primary key values, bound arguments and error strings. Delegated readers also omit index recovery hints.
 
@@ -94,7 +94,7 @@ Administrative changes and protected row summaries commit with their mutations. 
 
 New databases retain the newest **100,000 entries or 32 MiB**, whichever limit is reached first. Existing stores keep their original history rules. Open **Writes → History retention → Change audit limits** or request `history_stats` as a human administrator. Review `audit_storage` for current usage, the oldest and newest sequence, the effective count limit and evictions since the audit budget was enabled.
 
-Export records you need and take a verified backup before lowering a limit. Upgrade every reader to PC10. The next example sets a 10,000-entry, 8 MiB budget on a new store with revision 1. Use the actual `audit_storage.limits.revision`, or 0 if `limits` is null.
+Export records you need and take a verified backup before lowering a limit. Upgrade every reader to at least PC10. The next example sets a 10,000-entry, 8 MiB budget on a new store with revision 1. Use the actual `audit_storage.limits.revision`, or 0 if `limits` is null.
 
 ```json
 {"op":"retain_audit","revision":1,"max_entries":10000,"max_bytes":8388608,"accept_expiry":true}
@@ -105,3 +105,35 @@ This autocommit operation changes only audit retention. A stale revision returns
 Bytes count the compact JSON array, including brackets and separators. Heap allocations, open snapshots, unrotated WAL files, previous generations and backups consume additional space. Schedule [checkpoints and reclamation](operations.md) separately. Retention does not securely erase copies. Keep an independent archive when required and restrict host file access.
 
 **Writes → Durable auditing** shows successful standalone decision frames since open. In `write_stats.writes`, `audit_groups` counts syncs containing these decisions, `groups` counts syncs containing grouped mutations and `flushes` counts each shared sync once. Audit records inside mutation frames stay in the mutation totals. Explicit transactions and checkpoints have separate commit paths. See the [concurrent measurements](../benchmarks/audit.md) and [verification](verification.md#security-checks).
+
+## External audit export
+
+Use a **dedicated, private directory outside the database** on a filesystem that supports the [publication guarantees](architecture.md#publication-and-directory-durability). Pre-create it with access limited to the service account and trusted archive operators. Keep untrusted users from modifying the directory, its ancestors, or its files. The destination is a host setting. SQL, HTTP, MCP and webhook clients cannot set it. No directory path or credentials are stored in the database.
+
+### Retained history
+
+Stop the server and use the admin password through `PULSE_PASSWORD`. Run `pulsedb export-audit STORE ARCHIVE_DIRECTORY`. This opens the store for read-only inspection and writes a uniquely named `snapshot-<id>.jsonl` file with every retained decision in order. The command prints the filename, record count and store sequence. This avoids the 100-row audit view's pagination limit and leaves the continuous cursor unchanged. Expired entries cannot be recovered this way. For an existing store, export retained history immediately before starting continuous capture.
+
+### Continuous capture
+
+**Upgrade all readers and keep a pre-activation backup.** Enabling capture persists a new WAL change and requires PC11 for checkpoints, backup, restore and compaction. There is no in-place downgrade or silent disable. The following PowerShell example uses an existing private directory and the default 16 MiB pending budget.
+
+```powershell
+$env:PULSE_AUDIT_EXPORT_DIR = $env:ARCHIVE_DIRECTORY
+$env:PULSE_AUDIT_EXPORT_BYTES = '16777216'
+pulsedb serve $env:STORE
+```
+
+The first record is the operator activation. Capture applies to future audit events, including decisions for protected reads and rejected access. Ordinary actions without an audit event do not create an archive entry. The stream and byte limit persist. On every subsequent `serve`, supply the directory and either omit the byte setting or match the stored value. The archive worker drains independently of webhook workers and checkpoint scheduling. A graceful stop closes admission, waits for admitted work, then drains remaining records. An export failure returns an error and leaves unacknowledged decisions recoverable.
+
+Each compact JSON line has `version` 1, a `stream` identifier, a one-based `position` and a `record` containing selected scalar metadata. The projection includes action, principal, time, sequence, correlation, outcome and relevant object or tenant identifiers when present. Row data, request bodies, secrets, nested policy objects and index recovery details are excluded. Identifiers remain sensitive. The files are plaintext. Protect and retain them independently. No remote collector, encryption, immutable storage or tamper evidence is built in.
+
+Files are named `audit-<stream>-<20-digit-first-position>.jsonl`. Read complete published files in position order. Deduplicate by **stream and position** since several events can share a commit sequence. The worker publishes up to 256 records or 1 MiB per file, flushes the file and directory, then acknowledges the prefix in a separate synced WAL frame. A retry accepts only a complete, byte-identical prefix. A mismatched file blocks export. Preserve it for investigation. Keep published files in place at least until `write_stats.audit_export.through` covers their last position. Allow only one live producer for a stream. Backups preserve the stream and queued prefix. After restoring to a prior point, isolate the restored archive, reconcile any later files and track the recovery boundary separately before resuming consumption. Never merge divergent writers by position alone.
+
+### Backpressure and recovery
+
+The persistent pending limit is 4,096 to 67,108,864 encoded bytes including newlines, plus a hard ceiling of 65,536 records. It is independent of local retention. Open snapshots and the serialized catalog can consume additional memory and space. Admission fails with `AUDIT_FULL` when the required entry cannot fit. Protected logins or reads can consequently be unavailable. A mutation rejected with `AUDIT_FULL` never publishes its rows. Restore the archive, check permissions and free space, and wait for the queue to drain before retrying. Do not delete WAL files or weaken audit limits. The worker retries after 1 to 60 seconds. A full queue can drain without a successful login.
+
+**Writes → External audit export** and `write_stats.audit_export` report the stored cursor, pending bytes, records, budget and worker errors. Worker counters reset on restart. The external directory has no automatic retention policy. Monitor free space and arrange a trusted downstream collector if needed.
+
+Embedded hosts use `with_audit_export(directory, max_bytes)` before sharing a writable handle, then poll `export_step()` on a blocking thread and call `shutdown()` before exit. A writable handle without an attached worker, including a standalone CLI command, continues to enqueue until full. Use `Database::inspect` and an admin session's `export_audit_snapshot` for offline snapshots.

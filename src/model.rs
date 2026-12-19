@@ -440,6 +440,8 @@ pub struct State {
     pub plans: OrdMap<String, V>,
     pub audit: Vector<Arc<V>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export: Option<Arc<crate::engine::export::Outbox>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_limits: Option<crate::history::AuditLimits>,
     #[serde(default)]
     pub audit_evicted: u64,
@@ -464,6 +466,8 @@ pub enum Change {
     WorkerHook(String, V),
     TenantHook(String, V),
     AuditLimits(crate::history::AuditLimits),
+    EnableExport(String, u64),
+    Exported(u64, u64),
     DeliveryPolicy(crate::webhooks::limits::DeliveryPolicy),
     Delivery(String, V),
     Plan(String, V),
@@ -617,7 +621,24 @@ impl State {
                 self.plans.insert(k.clone(), p.clone());
             }
             AuditLimits(limits) => self.configure_audit(*limits)?,
-            Audit(v) => self.push_audit(v)?,
+            EnableExport(id, bytes) => {
+                if self.export.is_some() {
+                    fail!("audit export already active")
+                }
+                self.export = Some(Arc::new(crate::engine::export::Outbox::new(
+                    id.clone(),
+                    *bytes,
+                )?));
+            }
+            Exported(start, count) => {
+                Arc::make_mut(self.export.as_mut().ok_or(Error::Unknown)?).ack(*start, *count)?
+            }
+            Audit(v) => {
+                if let Some(queue) = &mut self.export {
+                    Arc::make_mut(queue).push(v)?;
+                }
+                self.push_audit(v)?;
+            }
             Event(v) => {
                 self.events.push_back(v.clone());
                 self.trim_events()?;

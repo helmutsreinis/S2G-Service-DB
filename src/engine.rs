@@ -1,7 +1,12 @@
+#[path = "automation.rs"]
+mod automation;
+pub use automation::AutomaticMaintenance;
 #[path = "audit.rs"]
 mod audit;
 #[path = "drain.rs"]
 mod drain;
+#[path = "export.rs"]
+pub(crate) mod export;
 #[cfg(test)]
 #[path = "faults.rs"]
 mod faults;
@@ -115,6 +120,8 @@ struct Inner {
     logins: crate::login::Logins,
     checkpoint: Mutex<()>,
     maintenance: crate::maintenance::Maintenance,
+    automatic: automation::Scheduler,
+    archive: export::Archive,
     snapshots: crate::snapshots::Registry,
     full: Condvar,
     space: Condvar,
@@ -244,6 +251,9 @@ impl Database {
             policy.validate(&s)?;
         }
         s.rebuild_audit()?;
+        if let Some(q) = &s.export {
+            q.validate()?;
+        }
         s.rebuild_outbox()?;
         log.replay(|c: Vec<Change>, seq| s.replay_frame(&c, path, seq))?;
         s.validate_procedures()?;
@@ -264,6 +274,8 @@ impl Database {
             logins: Default::default(),
             checkpoint: Mutex::new(()),
             maintenance: Default::default(),
+            automatic: Default::default(),
+            archive: Default::default(),
             snapshots: Default::default(),
             readonly: log.readonly,
             full: Condvar::new(),
@@ -326,6 +338,8 @@ impl Database {
             json!({"options":self.0.options,"writes":log.writes,"halted":log.poisoned,
             "queue_depth":queue.jobs.len(),"peak_queue":queue.peak,
             "maintenance":self.0.maintenance.stats(),
+            "automatic":self.0.automatic.report(&log),
+            "audit_export":self.0.archive.report(&self.snapshot()),
             "blob_directory":self.snapshot().pool.blobs.stats(),
             "checkpoint":log.checkpoint_stats,"pages":self.page_stats()?,"history":self.snapshot().history_stats(),"snapshots":self.0.snapshots.summary()}),
         )
@@ -843,8 +857,26 @@ impl Session {
         self.reclaim_inner(options)
     }
     fn reclaim_inner(&self, options: ReclaimOptions) -> Result<V> {
-        self.authorized_admin()?;
-        let inner = &self.db.0;
+        self.db
+            .reclaim_with_authority(options, || self.authorized_admin())
+    }
+    fn checkpoint_inner(
+        &self,
+        after_cut: impl FnOnce() -> Result<()>,
+        before_switch: impl FnOnce() -> Result<()>,
+    ) -> Result<u64> {
+        self.db
+            .rotate_with_authority(|| self.authorized_admin(), after_cut, before_switch)
+    }
+}
+impl Database {
+    fn reclaim_with_authority(
+        &self,
+        options: ReclaimOptions,
+        authorize: impl Fn() -> Result<Arc<State>>,
+    ) -> Result<V> {
+        authorize()?;
+        let inner = &self.0;
         if options.apply && inner.readonly {
             fail!("read-only inspection")
         }
@@ -853,7 +885,7 @@ impl Session {
             .try_lock()
             .map_err(|_| invalid("checkpoint busy"))?;
         let _permit = inner.maintenance.enter()?;
-        let state = self.authorized_admin()?;
+        let state = authorize()?;
         let mut plan = {
             let mut log = inner.log.lock().map_err(|_| Error::Unknown)?;
             Reclaim::capture(&mut log, &state.pool.blobs, options)?
@@ -864,7 +896,7 @@ impl Session {
             &inner.dir,
             &pinned,
             || {
-                self.authorized_admin()?;
+                authorize()?;
                 if inner.log.lock().map_err(|_| Error::Unknown)?.poisoned {
                     return Err(Error::Unknown);
                 }
@@ -873,13 +905,14 @@ impl Session {
             || Ok(()),
         )
     }
-    fn checkpoint_inner(
+    fn rotate_with_authority(
         &self,
+        authorize: impl Fn() -> Result<Arc<State>>,
         after_cut: impl FnOnce() -> Result<()>,
         before_switch: impl FnOnce() -> Result<()>,
     ) -> Result<u64> {
-        self.authorized_admin()?;
-        let inner = &self.db.0;
+        authorize()?;
+        let inner = &self.0;
         // Only a checkpoint can change the active WAL path. A second request
         // must not pin another snapshot waiting for the current one.
         let _guard = inner
@@ -894,7 +927,7 @@ impl Session {
         if log.readonly || log.poisoned {
             return Err(Error::Unknown);
         }
-        let state = self.authorized_admin()?;
+        let state = authorize()?;
         if state.seq != log.seq {
             return Err(Error::Unknown);
         }
@@ -936,7 +969,7 @@ impl Session {
                 continue;
             }
             stage.sync_files(&inner.dir)?;
-            let snapshot = self.db.snapshot();
+            let snapshot = self.snapshot();
             pages::advance(&mut stage.view, &carried, &snapshot)?;
             carried = snapshot;
             if let Some(f) = hook.take() {
@@ -953,7 +986,7 @@ impl Session {
             drop(log);
             held += begin.elapsed();
         };
-        self.authorized_admin()?;
+        authorize()?;
         let (end, latest) = (log.bytes, log.seq);
         if end != through {
             let len = log.read_committed(through, &mut buf)?;
@@ -962,7 +995,7 @@ impl Session {
         }
         let segment_bytes = stage.segment_bytes;
         let pages = stage.pages.clone();
-        let latest_view = self.db.snapshot();
+        let latest_view = self.snapshot();
         if latest_view.seq != latest {
             return Err(Error::Unknown);
         }
@@ -988,6 +1021,8 @@ impl Session {
         state.retire_runs(&inner.dir);
         Ok(state.seq)
     }
+}
+impl Session {
     pub fn integrity(&self) -> Result<V> {
         let _permit = self.db.enter()?;
         let state = self.authorized_admin()?;

@@ -94,7 +94,7 @@ pub(super) fn read_segment(
     let len = file.metadata()?.len();
     if !matches!(
         version,
-        "PC03" | "PC04" | "PC05" | "PC06" | "PC07" | "PC08" | "PC09" | "PC10"
+        "PC03" | "PC04" | "PC05" | "PC06" | "PC07" | "PC08" | "PC09" | "PC10" | "PC11"
     ) {
         file.rewind()?;
         let mut state: State = decode(&mut file, len)?;
@@ -138,13 +138,15 @@ pub(super) fn read_segment(
     } else {
         pages::decode_directory(&pool, || decode(&mut file, size))?
     };
-    if (version == "PC10") != (state.audit_limits.is_some() || state.scoped_hooks)
+    if (version == "PC11") != state.export.is_some()
+        || version != "PC11"
+            && (version == "PC10") != (state.audit_limits.is_some() || state.scoped_hooks)
         || state.scoped_hooks && state.policy.is_none()
-        || version != "PC10" && (version == "PC09") != state.policy.is_some()
+        || !matches!(version, "PC10" | "PC11") && (version == "PC09") != state.policy.is_some()
     {
         fail!("policy catalog version mismatch")
     }
-    if !matches!(version, "PC09" | "PC10")
+    if !matches!(version, "PC09" | "PC10" | "PC11")
         && ((version == "PC08") != state.delivery_policy.is_some()
             || version != "PC08"
                 && ((version == "PC07") != state.worker_hooks
@@ -153,7 +155,7 @@ pub(super) fn read_segment(
     {
         fail!("webhook catalog version mismatch")
     }
-    if !matches!(version, "PC06" | "PC07" | "PC08" | "PC09" | "PC10")
+    if !matches!(version, "PC06" | "PC07" | "PC08" | "PC09" | "PC10" | "PC11")
         && (version == "PC05") == state.procedures.is_empty()
     {
         fail!("procedure catalog version mismatch")
@@ -245,7 +247,9 @@ impl Checkpoint {
         }
         segment.write_all(&size.to_le_bytes())?;
         // Old readers must not reinterpret a managed hook as a legacy insert.
-        let version = if s.audit_limits.is_some() || s.scoped_hooks {
+        let version = if s.export.is_some() {
+            "PC11"
+        } else if s.audit_limits.is_some() || s.scoped_hooks {
             "PC10"
         } else if s.policy.is_some() {
             "PC09"
@@ -359,6 +363,7 @@ impl Checkpoint {
             std::process::exit(87);
         }
         log.activate(self.wal, latest).map_err(|_| Error::Unknown)?;
+        log.cut = self.seq;
         log.head = Some(self.head);
         log.poisoned = false;
         Ok(())

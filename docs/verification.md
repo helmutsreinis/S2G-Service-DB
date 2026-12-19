@@ -1,19 +1,20 @@
 # Native release verification
 
-Tested 19 December 2026 with synthetic stores. New Rust tests cover group failure, saturation, retention, endpoint approval and batched tenant revocation. Counts describe distinct passing tests per platform. The embedded run exercises shared tests again without the ten protocol cases, the standalone load driver's scheduling test or the fifteen network-only sender tests.
+Tested 19 December 2026 with synthetic stores. New Rust tests cover automatic checkpointing, deferred cleanup, archive publication, bounded capture and recovery. Counts describe distinct passing tests per platform. The embedded run exercises shared tests again without the ten protocol cases, the standalone load driver's scheduling test or the fifteen network-only sender tests.
 
 | Check | Windows x64 | Ubuntu 24.04 x86-64 on WSL |
 | --- | --- | --- |
 | Rust 1.100.1, formatting and Clippy with warnings denied | Passed | Passed |
 | TypeScript check and production bundle with locked dependencies | Node 22.15.1, npm 11 | Node 22.22.2, npm 10 |
 | Native server, CLI and benchmark executable | Passed | Passed |
-| Console build suite | 181 passed, 0 failed | 180 passed, 0 failed |
+| Console build suite | 191 passed, 0 failed | 190 passed, 0 failed |
 | Default protocol demo | 10 passed | 10 passed |
 | Ten protocol cases repeated against standalone release binaries | 10 passed | 10 passed |
-| Tests with default features disabled | 155 passed, 0 failed | 154 passed, 0 failed |
+| Tests with default features disabled | 165 passed, 0 failed | 164 passed, 0 failed |
 | Held request, ordered retry, shared rate, circuit probe, socket reuse, capacity rejection, retention and replay | Passed | Passed |
 | Service key scope and revocation across native TLS, HTTP and MCP | Passed | Passed |
 | Policy WAL and PC09 rejection by the previous reader, cleanup and restore by the new reader | Passed | Passed |
+| PC10 upgrade, archive interruption and catch-up, PC11 recovery, reclamation and offline export | Passed | Passed |
 | Independent upgrade from PC09 via audit limits or a tenant hook, old reader rejection and restore | Passed | Passed |
 | Signed tenant delivery, revocation during a request, approval mismatch and retry after restart | Passed | Passed |
 | Statement timeout, scoped cancellation, held delivery and orderly exit | Passed | Passed |
@@ -23,13 +24,29 @@ Tested 19 December 2026 with synthetic stores. New Rust tests cover group failur
 | Webhook editor, tenant selection and preview, OAuth profile, local test, redirect rejection, replay, pause, batch preview, revision update, ordering and queue limits | Chrome at 1340 and 390 px | Browser unverified |
 | Embedded example with default features disabled | Passed | Passed |
 | Standalone stdio and Streamable HTTP MCP clients | Passed | Passed |
+| Storefront, live stock changes, restricted reader and revocation | Integration and Chrome at 1366, 768, 390 and 320 px | Integration only |
 | Node.js website example using a read-only product account | Passed | Passed |
 | Node.js market example with 6,001 rows and three procedures | Passed | Passed |
-| Browser sign-in, browse, SQL, live join cancellation at 390 px, procedure inspection and call preparation, write timing, checkpoint creation, page reuse, cache allocation, temporary index counters, sorter waits, recovery counts, storage limits, blob selection, pacing, reference summaries, WAL and directory counters, blob barriers, directory merge counts, shared disk coordination, peak queue position, adaptive pacing and pause limits, adaptive blob batch size, cleanup preview and apply, retention, snapshot inspection, access previews, tenant assignment, audit filtering, audit budget changes and sign-out | Chrome at 1340 and 390 px | Browser unverified |
+| Browser sign-in, browse, SQL, live join cancellation at 390 px, procedure inspection and call preparation, write timing, checkpoint creation, page reuse, cache allocation, temporary index counters, sorter waits, recovery counts, storage limits, blob selection, pacing, reference summaries, WAL and directory counters, blob barriers, directory merge counts, shared disk coordination, peak queue position, adaptive pacing and pause limits, adaptive blob batch size, cleanup preview and apply, retention, snapshot inspection, access previews, tenant assignment, audit filtering, audit budget changes, maintenance and archive status and sign-out | Chrome at 1340 and 390 px | Browser unverified |
 | Offline init, seed, checkpoint, backup, restore, check with empty PATH | Passed | Passed |
 | Opt-in log benchmark, ignored by ordinary test runs | Ran separately | Ran separately |
 
 TypeScript checks and production bundle builds ran on both platforms. The final bundles were byte-identical. Windows used a separate release target because a running console held the prior executable open. Ubuntu used a fresh source copy, a separate Rust installation and cached compiler artifacts. The ten protocol tests also ran against standalone release executables. Both systems share a development host. No .NET executable is part of the build scripts or runtime. The console is served from bundled assets. Browser automation requires Node.js and Chrome.
+
+## Rotation and external export checks
+
+The [engine tests](../src/automation.rs) simulate a busy checkpoint, advance the dirty timer, leave an empty log idle and release a pinned external value. The [archive tests](../src/export.rs) inject a torn acknowledgement or a stop after sync and carry both an export acknowledgement and another decision through an overlapping checkpoint. The [integration tests](../tests/automation.rs) exercise bounded retirement after restart, atomic rejection on a full queue, recovery after retention, a conflicting archive file, a copied prefix and offline authorization.
+
+Use a release binary built at `2226398` as the first argument to [the upgrade test](../tests/rotation.mjs). Both processes use synthetic stores. The test removes the archive directory from view, writes eight decisions, terminates the process abruptly and recovers pending records. It checks the prior reader's refusal of the new WAL change and PC11 manifest, startup configuration, automatic cleanup, graceful drain, redaction and equality with the offline snapshot. A separate store commits 513 events in a single transaction while only two are retained locally. A time-triggered checkpoint runs during the outage. After the archive returns, all 513 events arrive in three consecutive files with no gaps.
+
+```sh
+cargo test --locked --test automation
+cargo test --locked --lib -- engine::automation engine::export
+node tests/rotation.mjs /path/to/previous/pulsedb target/release/pulsedb
+node tests/storefront.mjs target/release/pulsedb --browser
+```
+
+See [benchmark methodology](../benchmarks/rotation.md) and [storefront setup](../examples/storefront/README.md) for reproduction details.
 
 ## Security checks
 

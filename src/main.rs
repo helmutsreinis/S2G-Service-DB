@@ -37,6 +37,54 @@ async fn stop_signal() -> std::io::Result<()> {
     }
 }
 
+async fn background(db: Database, exporting: bool) -> pulsedb::Result<()> {
+    let interval = Duration::from_millis(250);
+    let mut delay = interval;
+    let mut failures = 0u32;
+    loop {
+        tokio::select! {
+            _=db.stopping()=>return Ok(()),
+            _=tokio::time::sleep(delay)=>{}
+        }
+        let worker = db.clone();
+        let step = tokio::task::spawn_blocking(move || {
+            if exporting {
+                worker.export_step()
+            } else {
+                worker.maintenance_step().map(|_| 0)
+            }
+        })
+        .await
+        .map_err(|_| pulsedb::Error::Unknown)?;
+        match step {
+            Ok(count) => {
+                failures = 0;
+                delay = if count == 256 {
+                    Duration::from_millis(1)
+                } else {
+                    interval
+                };
+            }
+            Err(pulsedb::Error::ShuttingDown) => return Ok(()),
+            Err(error) => {
+                let job = if exporting {
+                    "Audit export"
+                } else {
+                    "Automatic maintenance"
+                };
+                if failures == 0 || failures.is_power_of_two() {
+                    eprintln!("{job} failed ({})", error.code());
+                }
+                failures = failures.saturating_add(1);
+                // Rotation and reclamation have independent scheduler backoffs.
+                if exporting {
+                    delay = Duration::from_secs((1u64 << (failures - 1).min(6)).min(60));
+                }
+            }
+        }
+    }
+}
+
 async fn supervise(
     db: Database,
     mut services: JoinSet<pulsedb::Result<()>>,
@@ -63,7 +111,7 @@ async fn supervise(
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let command = args.next().ok_or(
-        "Usage: pulsedb init|seed|serve|stdio|check|checkpoint|backup|restore|compact PATH",
+        "Usage: pulsedb init|seed|serve|stdio|check|checkpoint|backup|restore|compact|export-audit PATH",
     )?;
     let dir = PathBuf::from(args.next().ok_or("database directory required")?);
     let password = || env::var("PULSE_PASSWORD").map_err(|_| "PULSE_PASSWORD is required");
@@ -88,7 +136,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("Initialized");
         return Ok(());
     }
-    let db = if matches!(command.as_str(), "check" | "backup" | "restore" | "compact") {
+    let db = if matches!(
+        command.as_str(),
+        "check" | "backup" | "restore" | "compact" | "export-audit"
+    ) {
         Database::inspect_with_limits(&dir, pages, limits)?
     } else {
         Database::open_with_limits(&dir, pages, limits)?
@@ -120,6 +171,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "checkpoint seq {}",
             db.login("admin", &password()?)?.checkpoint()?
         ),
+        "export-audit" => {
+            let dest = args
+                .next()
+                .ok_or("supply an existing private archive directory")?;
+            println!(
+                "{}",
+                db.login("admin", &password()?)?
+                    .export_audit_snapshot(dest)?
+            );
+        }
         "compact" => {
             let dest = PathBuf::from(args.next().ok_or("supply a fresh destination")?);
             println!("{}", db.login("admin", &password()?)?.compact(&dest)?);
@@ -157,12 +218,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let policy = pulsedb::WebhookRegistry::from_env()?;
             let fixture = policy.has_fixture();
             let endpoints = policy.endpoint_count();
-            let db = db.with_webhooks(policy)?;
+            let (reclaim, blobs) = match env::var_os("PULSE_AUTO_RECLAIM")
+                .as_deref()
+                .map(|s| s.to_str())
+            {
+                None => (false, false),
+                Some(Some("generations")) => (true, false),
+                Some(Some("blobs")) => (true, true),
+                _ => return Err("PULSE_AUTO_RECLAIM expects generations or blobs".into()),
+            };
+            let automatic = pulsedb::AutomaticMaintenance {
+                wal_bytes: quota("PULSE_AUTO_CHECKPOINT_BYTES")?,
+                dirty_seconds: quota("PULSE_AUTO_CHECKPOINT_SECS")?,
+                reclaim,
+                blobs,
+                io_mib_per_sec: quota("PULSE_AUTO_RECLAIM_MIB_PER_SEC")?
+                    .map(u32::try_from)
+                    .transpose()?,
+            };
+            let db = db
+                .with_webhooks(policy)?
+                .with_automatic_maintenance(automatic)?;
+            let budget = quota("PULSE_AUDIT_EXPORT_BYTES")?;
+            let db = if let Some(path) = env::var_os("PULSE_AUDIT_EXPORT_DIR") {
+                db.with_audit_export(path, budget)?
+            } else if budget.is_some() || db.audit_export_enabled() {
+                return Err("PULSE_AUDIT_EXPORT_DIR required for audit export".into());
+            } else {
+                db
+            };
             let app = http::router(db.clone());
             let mut services = JoinSet::new();
             let http_db = db.clone();
             let http_stop = db.clone();
             let addresses = json!({"native":native.local_addr()?.to_string(),"http":http.local_addr()?.to_string(),"fixture":fixture,"endpoints":endpoints});
+            if automatic.enabled() {
+                services.spawn(background(db.clone(), false));
+            }
+            if db.audit_export_enabled() {
+                services.spawn(background(db.clone(), true));
+            }
             services.spawn(net::accept(db.clone(), native, tls));
             if fixture || endpoints > 0 {
                 services.spawn(pulsedb::dispatch_webhooks(db.clone()));

@@ -58,7 +58,9 @@ impl Database {
                 .wait_while(state, |s| s.active != 0)
                 .map_err(|_| Error::Unknown)?,
         );
-        self.0.log_or_halt().finish()
+        let exported = self.finish_export();
+        self.0.log_or_halt().finish()?;
+        exported
     }
 
     #[cfg(feature = "network")]

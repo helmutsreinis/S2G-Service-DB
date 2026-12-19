@@ -15,6 +15,11 @@ if not exist target\package\docs mkdir target\package\docs
 if not exist target\package\benchmarks mkdir target\package\benchmarks
 if not exist target\package\examples mkdir target\package\examples
 if not exist target\package\tests mkdir target\package\tests
+if not exist target\package\examples\storefront mkdir target\package\examples\storefront
+for %%f in (README.md app.js demo.mjs index.html server.mjs studio.mjs style.css) do copy /y examples\storefront\%%f target\package\examples\storefront\ >nul || exit /b 1
+copy /y tests\storefront.mjs target\package\tests\ >nul || exit /b 1
+copy /y tests\rotation.mjs target\package\tests\ >nul || exit /b 1
+copy /y benchmarks\rotation.mjs target\package\benchmarks\ >nul || exit /b 1
 copy /y examples\website.mjs target\package\examples\ >nul || exit /b 1
 copy /y tests\website.mjs target\package\tests\ >nul || exit /b 1
 copy /y examples\market.mjs target\package\examples\ >nul || exit /b 1
@@ -38,6 +43,7 @@ for %%f in (benchmarks\*.md benchmarks\compaction.json benchmarks\*.jsonl benchm
 set "PULSE_TEST_SERVER=%CD%\target\package\pulsedb.exe"
 cargo test --locked --features ui --test protocol || exit /b 1
 node target\package\tests\website.mjs target\package\pulsedb.exe || exit /b 1
+node target\package\tests\storefront.mjs target\package\pulsedb.exe || exit /b 1
 node target\package\tests\market.mjs target\package\pulsedb.exe || exit /b 1
 node target\package\tests\webhook-recovery.mjs target\package\pulsedb.exe || exit /b 1
 node target\package\tests\webhook-flow.mjs target\package\pulsedb.exe || exit /b 1
