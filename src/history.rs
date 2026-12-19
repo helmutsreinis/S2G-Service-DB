@@ -64,6 +64,7 @@ impl Completed {
     fn trim(
         &mut self,
         queue: &mut OrdMap<String, Arc<Value>>,
+        usage: &mut crate::webhooks::limits::Usage,
         count: u64,
         bytes: u64,
         status: &str,
@@ -77,6 +78,7 @@ impl Completed {
                 fail!("invalid terminal delivery")
             }
             queue.remove(&id);
+            usage.expire(&id, n)?;
             self.bytes = self
                 .bytes
                 .checked_sub(n)
@@ -210,12 +212,14 @@ impl State {
         }
         h.delivered.trim(
             &mut self.queue,
+            &mut self.outbox,
             h.limits.max_delivered,
             h.limits.max_terminal_bytes,
             "delivered",
         )?;
         h.dead.trim(
             &mut self.queue,
+            &mut self.outbox,
             h.limits.max_dead_letters,
             h.limits.max_terminal_bytes,
             "dead_letter",

@@ -221,6 +221,9 @@ try {
       await button("Delivery").click();
       await button("Refresh workers").click();
       await label("Parallel requests").fill("3");
+      await page
+        .getByRole("combobox", { name: "Delivery order" })
+        .selectOption("key");
       await label("Batch events").check();
       await label("Max events").fill("25");
       await label("Max bytes").fill("20480");
@@ -230,6 +233,12 @@ try {
       await page.getByText("Revision 3", { exact: true }).waitFor();
       await button("Delivery").click();
       assert.equal(await label("Parallel requests").inputValue(), "3");
+      assert.equal(
+        await page
+          .getByRole("combobox", { name: "Delivery order" })
+          .inputValue(),
+        "key",
+      );
       assert.equal(await label("Max events").inputValue(), "25");
       await label("Row key").fill("42");
       await button("Preview payload").click();
@@ -241,6 +250,31 @@ try {
       assert.deepEqual(batch.events[0].body, { item: 42 });
       assert.equal(received.length, width === 1340 ? 2 : 4);
       await fits();
+      await button("Delivery limits").click();
+      const rate = width === 1340 ? "30" : "15";
+      await label("Requests per second").fill(rate);
+      await label("Burst size").fill("4");
+      await label("Failures to open").fill("3");
+      await label("Cooldown (ms)").fill("1500");
+      await label("Pending events").fill("500");
+      await label("Total records").fill("3000");
+      await label("Reserved bytes").fill("16777216");
+      await button("Save limits").click();
+      await page
+        .getByRole("status")
+        .filter({ hasText: "Delivery limits saved" })
+        .waitFor();
+      await fits();
+      await button("Refresh metrics").click();
+      assert.equal(await label("Requests per second").inputValue(), rate);
+      assert.equal(await label("Burst size").inputValue(), "4");
+      await page
+        .getByRole("combobox", { name: "Destination host" })
+        .selectOption("issuer.example.invalid");
+      await page.getByText("Token issuer circuit").waitFor();
+      await fits();
+      await button("Webhook editor").click();
+      await page.getByText("Matches filters").waitFor();
       assert.deepEqual(errors, []);
       console.log("Webhook browser passed at " + width + "px");
     } catch (err) {

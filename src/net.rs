@@ -211,6 +211,7 @@ impl Client {
             None => Ok(r["ok"].clone()),
             Some("MAINTENANCE_BUSY") => Err(Error::MaintenanceBusy),
             Some("TEMP_LIMIT") => Err(Error::TempLimit),
+            Some("OUTBOX_FULL") => Err(Error::OutboxFull),
             Some("METADATA_LIMIT") => Err(Error::MetadataLimit),
             Some("DENIED") => Err(Error::Denied),
             Some("CONFLICT") => Err(Error::Conflict),

@@ -1,0 +1,2 @@
+{"platform":"windows","run":1,"rows":35000,"workers":4,"per_host":4,"per_hook":1,"batch":500,"delay_ms":0,"enqueue_ms":3367.77,"wal_bytes":21554506,"requests":70,"sizes":{"500":70},"peak":1,"restart_after":35,"receiver_ms":7327.32,"events_s":4776.65,"verified":35000,"pending":0}
+{"platform":"wsl","run":1,"rows":35000,"workers":4,"per_host":4,"per_hook":1,"batch":500,"delay_ms":0,"enqueue_ms":3889.24,"wal_bytes":21554506,"requests":70,"sizes":{"500":70},"peak":1,"restart_after":35,"receiver_ms":11978.47,"events_s":2921.91,"verified":35000,"pending":0}

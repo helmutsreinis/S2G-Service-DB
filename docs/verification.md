@@ -1,19 +1,20 @@
 # Native release verification
 
-Tested 19 December 2026 with synthetic stores. Seven new Rust tests cover numeric dispatch order, batch limits, revision isolation, atomic replay, partial-batch recovery, credential policy, token refresh and mutual TLS. Counts describe distinct passing tests per platform. The embedded run exercises shared tests again without the seven protocol cases, the standalone load driver's scheduling test or the nine network-only sender tests.
+Tested 19 December 2026 with synthetic stores. Six new Rust tests cover quota recovery and rollback, host authorization and bounds, ordered retries, batch grouping, token refill, stale completions, cancelled probes and independent hosts. Counts describe distinct passing tests per platform. The embedded run exercises shared tests again without the seven protocol cases, the standalone load driver's scheduling test or the thirteen network-only sender tests.
 
 | Check | Windows x64 | Ubuntu 24.04 x86-64 on WSL |
 | --- | --- | --- |
 | Rust 1.100.1, formatting and Clippy with warnings denied | Passed | Passed |
 | TypeScript check and production bundle with locked dependencies | Node 22.15.1, npm 11 | Node 22.22.2, npm 10 |
 | Native server, CLI and benchmark executable | Passed | Passed |
-| Console build suite | 144 passed, 0 failed | 144 passed, 0 failed |
+| Console build suite | 150 passed, 0 failed | 150 passed, 0 failed |
 | Default protocol demo | 7 passed | 7 passed |
 | Seven protocol cases repeated against standalone release binaries | 7 passed | 7 passed |
-| Tests with default features disabled | 127 passed, 0 failed | 127 passed, 0 failed |
+| Tests with default features disabled | 129 passed, 0 failed | 129 passed, 0 failed |
+| Held request, ordered retry, shared rate, circuit probe, socket reuse, capacity rejection, retention and replay | Passed | Passed |
 | Partial batch after lost acknowledgment and a 503 with Retry-After | Passed | Passed |
 | OAuth exchange and HTTPS receiver requiring a test client certificate | Passed | Passed |
-| Webhook editor, OAuth profile, local test, redirect rejection, replay, pause, batch preview and revision update | Chrome at 1340 and 390 px | Browser unverified |
+| Webhook editor, OAuth profile, local test, redirect rejection, replay, pause, batch preview, revision update, ordering and queue limits | Chrome at 1340 and 390 px | Browser unverified |
 | Embedded example with default features disabled | Passed | Passed |
 | Standalone stdio and Streamable HTTP MCP clients | Passed | Passed |
 | Node.js website example using a read-only product account | Passed | Passed |
@@ -35,13 +36,21 @@ cargo test --locked --test webhooks
 cargo test --locked --lib webhooks::
 node ui/management/webhook-smoke.mjs target/release/pulsedb
 node tests/webhook-recovery.mjs target/release/pulsedb
+node tests/webhook-flow.mjs target/release/pulsedb
+node benchmarks/traffic.mjs target/release/pulsedb
 node benchmarks/workers.mjs target/release/pulsedb
 node benchmarks/webhooks.mjs target/release/pulsedb
 ```
 
-The [release-server test](../tests/webhook-recovery.mjs) first checks invalid worker limits, missing credentials, malformed OAuth and invalid PEM input. It requires startup to fail without announcing readiness or printing the supplied synthetic credential. It then terminates the child server while the receiver holds a response open. The next offline writer adds a third event. On restart, the two original events keep their exact bytes and batch identifier through a 503 and a scheduled retry. Both histories show 503 then 204. The later event arrives separately. The [bulk check](../benchmarks/workers.md) also restarts between acknowledged batches.
+The [traffic test](../tests/webhook-flow.mjs) holds one response open while an update to the same key commits and a different key reaches the receiver. A 503 forces the first event to retry with its original ID, followed by the update. Two hooks share one rate limit. The test holds the single recovery probe beyond a token refill and checks no other request arrives. A full outbox rejects an entire two-hook insert. Trimming terminal history frees space. A separate byte limit blocks a test send and then a dead-letter replay. Raising it allows the same ID to succeed. Reopening verifies the policy and retained count. The [connection measurements](../benchmarks/traffic.md) count actual receiver sockets.
 
-The existing single-request benchmark caught a backlog ordering error when commit IDs crossed a decimal digit boundary. The derived pending index now compares numeric sequence and ordinal within each hook. The benchmark keeps its original order assertion. A regression test compares positions 99-1, 99-2, 99-10 and 100-1 and checks the legacy event format. Parallel completion and delayed retries can still reorder results.
+The PC08 compatibility run used [aa793f4](https://github.com/helmutsreinis/S2G-Service-DB/commit/aa793f462d50292ce60af80afdb098b1b983bfb4) to create a 16-row store on both platforms. This build opened it, saved an ordered batched subscription and queued an update. The earlier binary rejected the new WAL change and then rejected the PC08 store, backup and restore. This build verified 16 rows in all three directories. The console exercise used different rates at desktop and mobile widths because Save stays disabled until the administrator makes an edit.
+
+The [release-server test](../tests/webhook-recovery.mjs) first checks invalid worker limits, missing credentials, malformed OAuth and invalid PEM input. It requires startup to fail without announcing readiness or printing the supplied synthetic credential. It then terminates the child server while the receiver holds a response open. The next offline writer adds a third event. On restart, the two original events keep their exact bytes and batch identifier through a 503 and a scheduled retry. Both histories show 503 then 204. With hook ordering and two available slots, the later event arrives separately after the earlier batch succeeds. The receiver deduplicates by delivery ID and applies each event once, including across the server crash. The [bulk check](../benchmarks/workers.md) also restarts between acknowledged batches.
+
+## Previous worker checks
+
+The existing single-request benchmark caught a backlog ordering error when commit IDs crossed a decimal digit boundary. The derived pending index now compares numeric sequence and ordinal within each hook. The benchmark keeps its original order assertion. A regression test compares positions 99-1, 99-2, 99-10 and 100-1 and checks the legacy event format. Parallel completion and delayed retries can still reorder results for unordered subscriptions.
 
 In the PC07 compatibility run on both platforms, the previous release created a checkpoint with 16 rows. The new server registered a batched UPDATE hook and changed a product through its TLS client. A pending delivery appeared suspended without a receiver. The previous binary rejected WorkerHook replay and then the PC07 manifest. The new reader verified the 16 rows in the original, backup and restored store. A separate local demo setup initially raced a schema change with a worker acknowledgment and returned a transaction conflict. The setup now allows the test queue to drain before changing the schema.
 

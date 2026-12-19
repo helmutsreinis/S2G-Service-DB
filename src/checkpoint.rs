@@ -92,7 +92,7 @@ pub(super) fn read_segment(
 ) -> Result<State> {
     let mut file = checked_file(path, expected)?;
     let len = file.metadata()?.len();
-    if !matches!(version, "PC03" | "PC04" | "PC05" | "PC06" | "PC07") {
+    if !matches!(version, "PC03" | "PC04" | "PC05" | "PC06" | "PC07" | "PC08") {
         file.rewind()?;
         let mut state: State = decode(&mut file, len)?;
         state.pool = pool;
@@ -135,13 +135,17 @@ pub(super) fn read_segment(
     } else {
         pages::decode_directory(&pool, || decode(&mut file, size))?
     };
-    if (version == "PC07") != state.worker_hooks
-        || matches!(version, "PC06" | "PC07")
-            != state.hooks.values().any(|h| h.get("revision").is_some())
+    if (version == "PC08") != state.delivery_policy.is_some()
+        || version != "PC08"
+            && ((version == "PC07") != state.worker_hooks
+                || matches!(version, "PC06" | "PC07")
+                    != state.hooks.values().any(|h| h.get("revision").is_some()))
     {
         fail!("webhook catalog version mismatch")
     }
-    if !matches!(version, "PC06" | "PC07") && (version == "PC05") == state.procedures.is_empty() {
+    if !matches!(version, "PC06" | "PC07" | "PC08")
+        && (version == "PC05") == state.procedures.is_empty()
+    {
         fail!("procedure catalog version mismatch")
     }
     if layout.depth > pages::MAX_DEPTH || layout.parents.len() > layout.depth as usize {
@@ -231,7 +235,9 @@ impl Checkpoint {
         }
         segment.write_all(&size.to_le_bytes())?;
         // Old readers must not reinterpret a managed hook as a legacy insert.
-        let version = if s.worker_hooks {
+        let version = if s.delivery_policy.is_some() {
+            "PC08"
+        } else if s.worker_hooks {
             "PC07"
         } else if s.hooks.values().any(|h| h.get("revision").is_some()) {
             "PC06"

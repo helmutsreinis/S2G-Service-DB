@@ -56,8 +56,10 @@ impl Summaries {
         stats: &mut IoStats,
     ) -> Result<bool> {
         for (m, name) in roots.iter().zip(&self.roots) {
-            if !matches!(m.format.as_str(), "PC04" | "PC05" | "PC06" | "PC07")
-                || m.stem != *name
+            if !matches!(
+                m.format.as_str(),
+                "PC04" | "PC05" | "PC06" | "PC07" | "PC08"
+            ) || m.stem != *name
                 || self.segments.get(name).is_none_or(|g| g.digest != m.digest)
             {
                 return Ok(false);

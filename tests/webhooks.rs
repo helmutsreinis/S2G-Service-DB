@@ -122,6 +122,7 @@ fn only_human_admin_can_create_inspect_test_or_replay() -> Result<()> {
         ));
         for op in [
             "webhook_workspace",
+            "set_delivery_policy",
             "delivery_history",
             "hooks",
             "deliveries",
@@ -206,5 +207,86 @@ fn batch_limits_preview_and_transport_policy_are_checked_before_save() -> Result
     assert_eq!(v["body"]["events"][0]["deliveryId"], v["delivery"]);
     assert_eq!(v["body"]["events"][0]["body"], json!({"row":7}));
     assert!(queue(&mut a)?.is_empty());
+    Ok(())
+}
+
+fn outbox(a: &mut Session) -> Result<V> {
+    Ok(a.run(json!({"op":"webhook_workspace","workers_only":true}))?["queue"].take())
+}
+fn configure(a: &mut Session, policy: &V) -> Result<V> {
+    a.run(json!({"op":"set_delivery_policy","confirm":true,"limits":policy}))
+}
+#[test]
+fn quota_admission_is_atomic_and_rebuilt_across_checkpoint_and_wal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("store");
+    let mut a = setup(&path)?;
+    let mut c = config();
+    c["request"]["order"] = json!("key");
+    save(&mut a, &c, 0)?;
+    let mut policy = outbox(&mut a)?["limits"].clone();
+    policy["max_pending"] = json!(2);
+    policy["max_records"] = json!(3);
+    policy["hosts"]["fixture"] = json!({"rps":4,"burst":2,"failures":3,"cooldown_ms":1000});
+    assert_eq!(configure(&mut a, &policy)?["limits"]["revision"], 1);
+    assert!(configure(&mut a, &policy).is_err());
+    insert(&mut a, 1, "Riga")?;
+    a.checkpoint()?;
+    insert(&mut a, 2, "Lyon")?;
+    let before = outbox(&mut a)?;
+    assert_eq!(before["pending"], 2);
+    assert!(matches!(insert(&mut a, 3, "Delft"), Err(Error::OutboxFull)));
+    c["request"]["order"] = json!("hook");
+    assert!(save(&mut a, &c, 1).is_err());
+    drop(a);
+    let db = Database::open(&path)?;
+    let mut a = db.login("admin", PW)?;
+    let after = outbox(&mut a)?;
+    for field in ["pending", "records", "reserved_bytes", "limits"] {
+        assert_eq!(before[field], after[field]);
+    }
+    assert_eq!(db.stats()?["rows"], 2);
+    let mut policy = after["limits"].clone();
+    policy["max_pending"] = json!(3);
+    policy["max_bytes"] = json!(4096);
+    let changed = configure(&mut a, &policy)?;
+    assert!(matches!(insert(&mut a, 3, "Delft"), Err(Error::OutboxFull)));
+    let mut policy = changed["limits"].clone();
+    policy["max_bytes"] = json!(65536);
+    configure(&mut a, &policy)?;
+    a.sql("begin", V::Null)?;
+    insert(&mut a, 3, "Delft")?;
+    insert(&mut a, 4, "Austin")?;
+    assert!(matches!(a.sql("commit", V::Null), Err(Error::OutboxFull)));
+    assert_eq!(db.stats()?["rows"], 2);
+    insert(&mut a, 3, "Delft")?;
+    assert_eq!(db.stats()?["pending"], 3);
+    Ok(())
+}
+#[test]
+fn bad_thresholds_and_unapproved_destinations_cannot_change_policy() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut a = setup(&dir.path().join("store"))?;
+    let mut policy = outbox(&mut a)?["limits"].clone();
+    for (field, v) in [("max_pending", 0), ("max_records", 1), ("max_bytes", 4095)] {
+        let mut bad = policy.clone();
+        bad[field] = json!(v);
+        assert!(configure(&mut a, &bad).is_err());
+    }
+    let rule = json!({"rps":5,"burst":1,"failures":3,"cooldown_ms":500});
+    policy["hosts"] = json!({"unapproved.example.invalid":rule});
+    assert!(configure(&mut a, &policy).is_err());
+    policy["hosts"] = json!({"fixture":rule});
+    for (field, v) in [
+        ("rps", 0),
+        ("burst", 10001),
+        ("failures", 101),
+        ("cooldown_ms", 99),
+    ] {
+        let mut bad = policy.clone();
+        bad["hosts"]["fixture"][field] = json!(v);
+        assert!(configure(&mut a, &bad).is_err());
+    }
+    assert_eq!(outbox(&mut a)?["limits"]["revision"], 0);
     Ok(())
 }

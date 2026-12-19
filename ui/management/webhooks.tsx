@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import Limits from "./limits";
 type Data = Record<string, any>;
 type Api = (q: Data) => Promise<Data>;
 type Pair = [string, string];
@@ -12,6 +13,7 @@ type Condition = {
   kind: string;
 };
 type Route = {
+  order?: string;
   max_in_flight?: number;
   batch?: { max_events: number; max_bytes: number; flush_ms: number };
   mutual_tls?: boolean;
@@ -302,7 +304,9 @@ export function Webhooks({
   const [workspace, setWorkspace] = useState(initial),
     [selected, select] = useState(initial.hooks[0]?.id || "");
   const [epoch, reset] = useState(0);
+  const [limits, showLimits] = useState(false);
   function open(id: string) {
+    showLimits(false);
     select(id);
     reset((n) => n + 1);
   }
@@ -329,13 +333,21 @@ export function Webhooks({
         </select>
         <button onClick={() => open("")}>+ New webhook</button>
         <div className="spacer" />
+        <button aria-pressed={limits} onClick={() => showLimits(!limits)}>
+          {limits ? "Webhook editor" : "Delivery limits"}
+        </button>
         <button onClick={history}>View deliveries →</button>
       </div>
-      <Editor
-        key={epoch}
-        entry={workspace.hooks.find((h: Data) => h.id === selected)}
-        {...{ workspace, tables, api, reload }}
-      />
+      <div hidden={!limits}>
+        <Limits initial={workspace} api={api} active={limits} />
+      </div>
+      <div hidden={limits}>
+        <Editor
+          key={epoch}
+          entry={workspace.hooks.find((h: Data) => h.id === selected)}
+          {...{ workspace, tables, api, reload }}
+        />
+      </div>
     </div>
   );
 }
@@ -990,12 +1002,32 @@ function Editor({
                     }
                   />
                 </label>
-                <small>
-                  Server limit · {workers?.per_host} per host
-                  <br />
-                  Requests may finish out of order.
-                </small>
+                <label>
+                  Delivery order
+                  <select
+                    value={route.order || "unordered"}
+                    onChange={(e) =>
+                      patch({
+                        order:
+                          e.target.value === "unordered"
+                            ? undefined
+                            : e.target.value,
+                      })
+                    }
+                  >
+                    <option value="unordered">Unordered</option>
+                    <option value="hook">Per hook</option>
+                    <option value="key">Per primary key</option>
+                    <option value="transaction">Within each transaction</option>
+                  </select>
+                </label>
               </div>
+              <small>
+                Server limit · {workers?.per_host} per host.{" "}
+                {route.order && route.order !== "unordered"
+                  ? "Retries block later events in the same group until success or dead letter. Drain pending work before changing order."
+                  : "Requests may finish out of order."}
+              </small>
               <div className="wh-line wh-pairs">
                 <h3>Event batching</h3>
                 <label className="wh-check">
@@ -1341,9 +1373,9 @@ export function Deliveries({ initial, api }: { initial: Data; api: Api }) {
             {r.code ? " · HTTP " + r.code : ""}
           </summary>
           <p>
-            Revision {r.revision} · {r.operation || "INSERT"} · Queued{" "}
-            {when(r.queued_at)} · Attempt {r.attempts} / {r.max_attempts} ·
-            Replays {r.replays || 0}
+            Revision {r.revision} · {r.operation || "INSERT"} · Order{" "}
+            {r.order || "unordered"} · Queued {when(r.queued_at)} · Attempt{" "}
+            {r.attempts} / {r.max_attempts} · Replays {r.replays || 0}
           </p>
           {r.batch && (
             <p>

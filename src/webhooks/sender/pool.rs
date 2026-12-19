@@ -131,6 +131,7 @@ fn compatible(d: &V, other: &V) -> bool {
         && d["due"] == other["due"]
         && d["test"] == other["test"]
         && d["replays"] == other["replays"]
+        && d["lane"] == other["lane"]
 }
 #[derive(Default)]
 struct Reservations {
@@ -176,30 +177,38 @@ impl Reservations {
                         .map(|key| &key.id)
                 };
                 let mut skipped = BTreeSet::new();
+                let mut blocked = BTreeSet::new();
+                let mut heads = BTreeSet::new();
+                let mut groups = None;
                 for id in pending() {
-                    if self.keys.contains(id) {
+                    let d = &s.queue[id];
+                    // Visit the oldest member before looking at due time,
+                    // reservations, revision or authorization. A blocked head
+                    // must also block every later member of the same lane.
+                    let lane = d["lane"].as_str();
+                    if lane.is_some_and(|k| !heads.insert(k)) || self.keys.contains(id) {
                         continue;
                     }
-                    let d = &s.queue[id];
                     let class = (
                         hook,
+                        lane,
                         revision(d),
                         d["batch"]["id"].as_str(),
                         d["test"] == true,
                         d.get("replays").is_some(),
                     );
-                    if skipped.contains(&class) || !eligible(s, p, d) {
+                    if blocked.contains(&revision(d))
+                        || skipped.contains(&class)
+                        || !eligible(s, p, d)
+                    {
                         continue;
                     }
                     let route = request_of(d)?;
-                    let host = if route.url == "fixture" {
-                        "fixture".into()
-                    } else {
-                        target(&route.url)?
-                            .domain()
-                            .ok_or(Error::Denied)?
-                            .to_string()
-                    };
+                    let host = traffic::host(&route.url)?;
+                    if !p.runtime.traffic.ready(s, &host)? {
+                        blocked.insert(revision(d));
+                        continue;
+                    }
                     let mut hosts = BTreeSet::from([host]);
                     if route.auth == "oauth2" {
                         let profile = p
@@ -207,12 +216,14 @@ impl Reservations {
                             .iter()
                             .find(|e| e.secret_ref == route.secret_ref)
                             .ok_or(Error::Denied)?;
-                        hosts.insert(
-                            target(&profile.token_url)?
-                                .domain()
-                                .ok_or(Error::Denied)?
-                                .to_string(),
-                        );
+                        let issuer = traffic::host(&profile.token_url)?;
+                        if !credentials::cached(p, &route)
+                            && !p.runtime.traffic.ready(s, &format!("issuer:{issuer}"))?
+                        {
+                            blocked.insert(revision(d));
+                            continue;
+                        }
+                        hosts.insert(issuer);
                     }
                     if self.hooks.get(hook).copied().unwrap_or(0)
                         >= route.max_in_flight.unwrap_or(1)
@@ -220,7 +231,7 @@ impl Reservations {
                             self.hosts.get(host).copied().unwrap_or(0) >= p.runtime.per_host
                         })
                     {
-                        skipped.insert(class);
+                        blocked.insert(revision(d));
                         continue;
                     }
                     let mut job = Job {
@@ -279,12 +290,35 @@ impl Reservations {
                     .len();
                     let mut full = bytes >= b.max_bytes;
                     if !full {
-                        for key in pending() {
+                        // Build a per-lane view only for batched key/transaction
+                        // order. Avoid scanning the whole queue per distinct key.
+                        let candidates: Box<dyn Iterator<Item = &String> + '_> = if let Some(k) =
+                            lane
+                            && k != "hook"
+                        {
+                            let by_lane = groups.get_or_insert_with(|| {
+                                let mut map = BTreeMap::<&str, Vec<&String>>::new();
+                                for key in pending() {
+                                    if let Some(l) = s.queue[key]["lane"].as_str() {
+                                        map.entry(l).or_default().push(key);
+                                    }
+                                }
+                                map
+                            });
+                            Box::new(by_lane[k].iter().copied())
+                        } else {
+                            Box::new(pending())
+                        };
+                        for key in candidates {
                             if key == id || self.keys.contains(key) {
                                 continue;
                             }
                             let other = &s.queue[key];
                             if other.get("batch").is_some() || !compatible(d, other) {
+                                if lane.is_some() && d["lane"] == other["lane"] {
+                                    full = true;
+                                    break;
+                                }
                                 continue;
                             }
                             let n = 1 + serde_json::to_vec(&member(
@@ -538,6 +572,94 @@ mod tests {
                 .pick(&db.snapshot(), &p, clock_ms())?
                 .is_none()
         );
+        Ok(())
+    }
+    #[test]
+    fn ordered_lanes_hold_retries_allow_other_keys_and_release_dead_letters() -> Result<()> {
+        for mode in ["hook", "key", "transaction", "unordered"] {
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("store");
+            let (db, mut a) = setup(&path)?;
+            let mut r = json!(Request::default());
+            r["order"] = json!(mode);
+            r["max_in_flight"] = json!(2);
+            let config = json!({"table":"d.t","events":["INSERT","DELETE"],"groups":[],"fields":["id"],"template":null,"request":r});
+            a.run(json!({"op":"save_hook","name":"orders","revision":0,"config":config}))?;
+            a.sql("insert into d.t (id) values(1),(2)", V::Null)?;
+            a.run(json!({"op":"save_hook","name":"orders","revision":1,"replace":true,"config":config}))?;
+            a.sql("delete from d.t where id=1", V::Null)?;
+            let mut held = Reservations::default();
+            let p = db.webhook_registry();
+            let first = held.pick(&db.snapshot(), &p, clock_ms())?.unwrap();
+            held.reserve(&first);
+            let expected = match mode {
+                "hook" => None,
+                "transaction" => Some("DELETE"),
+                _ => Some("INSERT"),
+            };
+            let other = held.pick(&db.snapshot(), &p, clock_ms())?;
+            assert_eq!(
+                other
+                    .as_ref()
+                    .and_then(|j| j.items[0].1["operation"].as_str()),
+                expected
+            );
+            first.finish(
+                &db,
+                Outcome {
+                    retry_after: 90,
+                    ..outcome(503)
+                },
+                1,
+            )?;
+            held.release(&first);
+            a.checkpoint()?;
+            drop((a, db));
+            let db = Database::open(&path)?.with_webhooks(policy()?)?;
+            let candidate = held.pick(&db.snapshot(), &p, clock_ms())?;
+            assert_eq!(
+                candidate
+                    .as_ref()
+                    .and_then(|j| j.items[0].1["operation"].as_str()),
+                expected
+            );
+            if let Some(job) = candidate {
+                job.finish(&db, outcome(204), 1)?;
+            }
+            let next = held.pick(&db.snapshot(), &p, clock_ms())?;
+            assert_eq!(next.is_some(), mode == "unordered");
+            // Simulate an exhausted head without sleeping for the retry deadline.
+            let s = db.snapshot();
+            let mut head = first;
+            head.items[0].1 = s.queue[&head.items[0].0].clone();
+            head.finish(&db, outcome(400), 1)?;
+            assert!(held.pick(&db.snapshot(), &p, clock_ms())?.is_some());
+        }
+        Ok(())
+    }
+    #[test]
+    fn ordered_batch_never_combines_distinct_lanes() -> Result<()> {
+        for (mode, size) in [("key", 2), ("transaction", 2), ("hook", 3)] {
+            let tmp = tempfile::tempdir()?;
+            let (db, mut a) = setup(&tmp.path().join("store"))?;
+            let mut r = json!(Request::default());
+            r["order"] = json!(mode);
+            r["batch"] = json!({"max_events":5,"max_bytes":8192,"flush_ms":1000});
+            let config = json!({"table":"d.t","events":["INSERT","DELETE"],"groups":[],"fields":["id"],"template":{"only":"{{NEW.id}}"},"request":r});
+            a.run(json!({"op":"save_hook","name":"orders","revision":0,"config":config}))?;
+            a.sql("insert into d.t (id) values(1),(2)", V::Null)?;
+            a.sql("delete from d.t where id=1", V::Null)?;
+            let selected = Reservations::default()
+                .pick(&db.snapshot(), &db.webhook_registry(), clock_ms() + 2000)?
+                .unwrap();
+            assert_eq!(selected.items.len(), size);
+            assert!(
+                selected
+                    .items
+                    .iter()
+                    .all(|(_, d)| d["lane"] == selected.items[0].1["lane"])
+            );
+        }
         Ok(())
     }
     #[test]

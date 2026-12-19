@@ -36,6 +36,8 @@ pub mod net;
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("webhook queue limit reached, drain pending work or review retention and limits")]
+    OutboxFull,
     #[error("shared disk maintenance busy, retry later")]
     MaintenanceBusy,
     #[error("temporary disk quota exceeded")]
@@ -65,6 +67,7 @@ impl Error {
     /// Stable error class shared by native replies and per-write pipeline results.
     pub fn code(&self) -> &'static str {
         match self {
+            Self::OutboxFull => "OUTBOX_FULL",
             Self::MaintenanceBusy => "MAINTENANCE_BUSY",
             Self::TempLimit => "TEMP_LIMIT",
             Self::MetadataLimit => "METADATA_LIMIT",

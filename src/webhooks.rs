@@ -4,6 +4,8 @@ use crate::{Error, Result, commit::JsonBudget, engine::Txn, fail, model::*};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as V, json};
 use std::collections::{BTreeMap, BTreeSet};
+pub(crate) mod limits;
+use limits::DeliveryPolicy;
 
 #[cfg(feature = "network")]
 mod sender;
@@ -48,9 +50,25 @@ struct Batch {
     max_bytes: usize,
     flush_ms: u64,
 }
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+enum Order {
+    #[default]
+    Unordered,
+    Hook,
+    Key,
+    Transaction,
+}
+impl Order {
+    fn unordered(&self) -> bool {
+        *self == Self::Unordered
+    }
+}
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Request {
+    #[serde(default, skip_serializing_if = "Order::unordered")]
+    order: Order,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     batch: Option<Batch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,6 +91,7 @@ impl Default for Request {
     fn default() -> Self {
         Self {
             batch: None,
+            order: Order::default(),
             max_in_flight: None,
             mutual_tls: false,
             url: "fixture".into(),
@@ -509,11 +528,25 @@ fn queued(hook: &str, rev: u64, table: &str, route: &Request, event: &V, body: V
     if route.batch.is_some() {
         wire_preview(route, text(event, "deliveryId")?, &event["eventId"], &body)?;
     }
-    Ok(
-        json!({"hook":hook,"revision":rev,"table":table,"route":route,"body":body,"queued_ms":clock_ms(),
+    let mut item = json!({"hook":hook,"revision":rev,"table":table,"route":route,"body":body,"queued_ms":clock_ms(),
         "operation":event["operation"],"eventId":event["eventId"],"queued_at":now(),
-        "status":"pending","attempts":0,"due":0}),
-    )
+        "status":"pending","attempts":0,"due":0});
+    if event["test"] != true {
+        match route.order {
+            Order::Hook => item["lane"] = json!("hook"),
+            Order::Key => {
+                item["lane"] = json!(crate::storage::digest(&serde_json::to_vec(&(
+                    table,
+                    &event["key"]
+                ))?))
+            }
+            Order::Transaction => {
+                item["lane"] = json!(event["seq"].as_u64().ok_or(Error::Unknown)?.to_string())
+            }
+            Order::Unordered => {}
+        }
+    }
+    Ok(item)
 }
 fn audit(tx: &mut Txn, op: &str, k: &str, rev: u64, id: Option<&str>) -> Result<()> {
     tx.put(Change::Audit(json!({"action":op,"user":tx.actor,"hook":k,"revision":rev,"delivery":id,"time":now(),"seq":tx.s.seq+1})))
@@ -566,13 +599,44 @@ impl Txn {
             return Err(Error::Denied);
         }
         let op = text(q, "op")?;
+        if op == "set_delivery_policy" {
+            let mut next: DeliveryPolicy = parse(&q["limits"])?;
+            let current = self
+                .s
+                .delivery_policy
+                .as_deref()
+                .cloned()
+                .unwrap_or_default();
+            if q["confirm"] != true || next.revision != current.revision {
+                fail!("Confirm the current delivery policy revision")
+            }
+            next.validate()?;
+            for host in next.hosts.keys() {
+                if host != "fixture"
+                    && !current.hosts.contains_key(host)
+                    && !policy.approved.iter().any(|e| {
+                        [&e.url, &e.token_url].into_iter().any(|url| {
+                            url.strip_prefix("https://")
+                                .and_then(|v| v.split(['/', ':']).next())
+                                == Some(host.as_str())
+                        })
+                    })
+                {
+                    fail!("Choose an approved host")
+                }
+            }
+            next.revision += 1;
+            self.put(Change::DeliveryPolicy(next.clone()))?;
+            audit(self, op, "queue", next.revision, None)?;
+            return Ok(self.s.outbox_report());
+        }
         if op == "webhook_workspace" {
             #[cfg(feature = "network")]
-            let workers = policy.runtime.report();
+            let workers = policy.runtime.report(&self.s);
             #[cfg(not(feature = "network"))]
             let workers = V::Null;
             if q["workers_only"] == true {
-                return Ok(json!({"workers":workers}));
+                return Ok(json!({"workers":workers,"queue":self.s.outbox_report()}));
             }
             let mut list = Vec::new();
             for (k, h) in &self.s.hooks {
@@ -589,7 +653,7 @@ impl Txn {
                 );
             }
             return Ok(
-                json!({"hooks":list,"endpoints":policy.approved,"fixture":policy.address(),"workers":workers}),
+                json!({"hooks":list,"endpoints":policy.approved,"fixture":policy.address(),"workers":workers,"queue":self.s.outbox_report()}),
             );
         }
         if op == "delivery_history" {
@@ -625,7 +689,7 @@ impl Txn {
                 }
                 records.push(json!({"id":id,"hook":d["hook"],"revision":revision(d),"status":status,
                     "attempts":d["attempts"],"code":d["code"],"due":d["due"],"test":d["test"],"batch":d["batch"],
-                    "queued_at":d["queued_at"],"method":r.method,"url":r.url,"max_attempts":r.max_attempts,
+                    "queued_at":d["queued_at"],"order":r.order,"method":r.method,"url":r.url,"max_attempts":r.max_attempts,
                     "operation":d["operation"],"response":d["response"],"history":d["history"],"replays":d["replays"]}));
             }
             return Ok(json!({"counts":counts,"records":records,"total":total}));
@@ -651,6 +715,8 @@ impl Txn {
             }
             d["replays"] = json!(d["replays"].as_u64().unwrap_or(0) + 1);
             d.as_object_mut().ok_or(Error::Unknown)?.remove("batch");
+            // A confirmed manual replay is a separate operator action.
+            d.as_object_mut().ok_or(Error::Unknown)?.remove("lane");
             d["queued_ms"] = json!(clock_ms());
             d["status"] = json!("pending");
             d["attempts"] = json!(0);
@@ -695,9 +761,21 @@ impl Txn {
             if existing.is_none() && self.s.hooks.len() >= 1024 {
                 fail!("Webhook catalog limit")
             }
+            let old_order = prior["config"]["request"]
+                .get("order")
+                .map(parse::<Order>)
+                .transpose()?
+                .unwrap_or_default();
+            if old_order != c.request.order && self.s.pending_hooks.iter().any(|id| id.hook == k) {
+                fail!("Drain pending work before changing delivery order")
+            }
+            if !c.request.order.unordered() && self.s.delivery_policy.is_none() {
+                self.put(Change::DeliveryPolicy(Default::default()))?;
+            }
             let h = json!({"name":k,"table":c.table,"owner":self.actor,"enabled":prior["enabled"].as_bool().unwrap_or(true),
                 "revision":rev+1,"destination":"managed","config":c});
-            if c.request.batch.is_some()
+            if !c.request.order.unordered()
+                || c.request.batch.is_some()
                 || c.request.max_in_flight.is_some()
                 || matches!(c.request.auth.as_str(), "mtls" | "oauth2")
             {

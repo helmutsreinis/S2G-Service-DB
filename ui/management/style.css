@@ -512,6 +512,19 @@ b {
 .wh-concurrency {align-items:end}
 .wh-concurrency small {line-height:1.55}
 .wh-rule.wh-batch {border:0;padding:0}
+.wh-policy {margin:0;padding:0;border:0;min-width:0}
+.wh-layout.wh-policy-grid {grid-template-columns:repeat(2,minmax(0,1fr));align-items:stretch}
+.wh-policy-grid b,.wh-meter span,.wh-health strong {font-size:13px;font-weight:500;color:#d9e7f2}
+.wh-policy-grid small {line-height:1.55}
+.wh-health {border-top:1px solid var(--line);margin:18px 0 12px;padding-top:6px}
+.wh-meter {margin:19px 0}
+.wh-meter progress {display:block;width:100%;height:7px;appearance:none;border:0;border-radius:4px;overflow:hidden;background:var(--line)}
+.wh-meter progress::-webkit-progress-bar {background:var(--line)}
+.wh-meter progress::-webkit-progress-value {background:var(--green)}
+.wh-meter progress.full::-webkit-progress-value {background:#f1c486}
+.wh-meter progress::-moz-progress-bar {background:var(--green)}
+.wh-policy .wh-metrics strong {font-size:17px}
+@media(max-width:1100px){.wh-layout.wh-policy-grid {grid-template-columns:minmax(0,1fr)}}
 .wh label.wh-check {display:flex; align-items:center; min-width:0; padding:7px 10px; border:1px solid var(--line); border-radius:6px; cursor:pointer}
 .wh label.wh-check:has(input:checked) {background:#12312c; border-color:#315549; color:#9aedcc}
 .wh label.wh-check input {width:15px; min-height:15px; accent-color:var(--green);margin:0 4px 0 0}

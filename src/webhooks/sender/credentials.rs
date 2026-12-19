@@ -94,17 +94,34 @@ impl Runtime {
         Ok(())
     }
 }
+struct Pooled {
+    addresses: Vec<SocketAddr>,
+    client: reqwest::Client,
+}
+#[derive(Default)]
+pub(super) struct Clients {
+    by_endpoint: std::sync::Mutex<BTreeMap<(String, String), Pooled>>,
+    hits: AtomicUsize,
+    built: AtomicUsize,
+}
+impl Clients {
+    pub(super) fn report(&self) -> V {
+        json!({"hits":self.hits.load(Ordering::Relaxed),"built":self.built.load(Ordering::Relaxed)})
+    }
+}
 pub(super) async fn client(
     policy: &Registry,
     r: &Request,
     raw: &str,
 ) -> Result<(reqwest::Client, Url)> {
+    let mut addresses = Vec::new();
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .http1_only()
-        .pool_max_idle_per_host(0)
-        .timeout(Duration::from_millis(r.timeout_ms));
+        .retry(reqwest::retry::never())
+        .pool_max_idle_per_host(policy.runtime.per_host.min(policy.runtime.workers))
+        .pool_idle_timeout(Duration::from_secs(30));
     let url = if raw == "fixture" {
         Url::parse(&policy.address().ok_or(Error::Denied)?).map_err(|_| Error::Denied)?
     } else {
@@ -129,10 +146,14 @@ pub(super) async fn client(
             if addrs.is_empty() || addrs.len() > 32 || addrs.iter().any(|a| !public(a.ip())) {
                 return Err(Error::Denied);
             }
-            builder = builder.resolve_to_addrs(host, &addrs);
+            addresses = addrs;
+            addresses.sort_unstable();
+            addresses.dedup();
+            builder = builder.resolve_to_addrs(host, &addresses);
         }
         #[cfg(test)]
         if let Some((addr, ca)) = local {
+            addresses.push(*addr);
             builder = builder.resolve(host, *addr).tls_certs_only([ca.clone()]);
         }
         builder = builder.https_only(true);
@@ -146,22 +167,46 @@ pub(super) async fn client(
         }
         url
     };
-    Ok((
-        builder.build().map_err(|_| invalid("client unavailable"))?,
-        url,
-    ))
+    // Revalidate the full current DNS answer before every pool lookup. A
+    // different address set or credential reference cannot use an old socket.
+    let pools = &policy.runtime.clients;
+    let cache_key = (raw.to_owned(), r.secret_ref.clone());
+    let mut entries = pools.by_endpoint.lock().map_err(|_| Error::Unknown)?;
+    if let Some(entry) = entries.get(&cache_key)
+        && entry.addresses == addresses
+    {
+        pools.hits.fetch_add(1, Ordering::Relaxed);
+        return Ok((entry.client.clone(), url));
+    }
+    let client = builder.build().map_err(|_| invalid("client unavailable"))?;
+    pools.built.fetch_add(1, Ordering::Relaxed);
+    entries.insert(
+        cache_key,
+        Pooled {
+            addresses,
+            client: client.clone(),
+        },
+    );
+    Ok((client, url))
 }
 fn encode(v: &str) -> String {
     form_urlencoded::byte_serialize(v.as_bytes()).collect()
 }
-pub(super) async fn bearer(p: &Registry, r: &Request) -> Result<String> {
+pub(super) fn cached(p: &Registry, r: &Request) -> bool {
+    p.runtime
+        .oauth
+        .get(&r.secret_ref)
+        .and_then(|o| o.token.try_lock().ok())
+        .is_some_and(|slot| slot.as_ref().is_some_and(|t| t.expires > Instant::now()))
+}
+pub(super) async fn bearer(db: &Database, p: &Registry, r: &Request) -> Result<Option<String>> {
     let oauth = p.runtime.oauth.get(&r.secret_ref).ok_or(Error::Denied)?;
     // Single flight per profile. No lock is held for the business request.
     let mut slot = oauth.token.lock().await;
     if let Some(c) = slot.as_ref()
         && c.expires > Instant::now()
     {
-        return Ok(c.bearer.clone());
+        return Ok(Some(c.bearer.clone()));
     }
     *slot = None;
     let profile = p
@@ -169,6 +214,10 @@ pub(super) async fn bearer(p: &Registry, r: &Request) -> Result<String> {
         .iter()
         .find(|e| e.secret_ref == r.secret_ref && e.auth == "oauth2")
         .ok_or(Error::Denied)?;
+    let key = format!("issuer:{}", traffic::host(&profile.token_url)?);
+    let Some(permit) = p.runtime.traffic.enter(&db.snapshot(), key)? else {
+        return Ok(None);
+    };
     let (http, url) = client(p, r, &profile.token_url).await?;
     let body = {
         let mut form = form_urlencoded::Serializer::new(String::new());
@@ -192,6 +241,13 @@ pub(super) async fn bearer(p: &Registry, r: &Request) -> Result<String> {
         .await
         .map_err(|_| invalid("token transport"))?;
     if resp.status() != reqwest::StatusCode::OK {
+        let retry = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|h| h.to_str().ok())
+            .map(|s| backoff(s, std::time::SystemTime::now()))
+            .unwrap_or_default();
+        permit.complete(resp.status().as_u16(), retry);
         fail!("token exchange failed")
     }
     let mut bytes = Vec::new();
@@ -224,7 +280,8 @@ pub(super) async fn bearer(p: &Registry, r: &Request) -> Result<String> {
             });
         }
     }
-    Ok(grant.access_token)
+    permit.complete(200, 0);
+    Ok(Some(grant.access_token))
 }
 pub(super) async fn invalidate(p: &Registry, r: &Request, used: &str) {
     if let Some(oauth) = p.runtime.oauth.get(&r.secret_ref) {

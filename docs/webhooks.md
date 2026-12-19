@@ -126,11 +126,66 @@ Enable **Batch events** only when the receiver understands the versioned wrapper
 ```
 
 * A batch closes at 2–500 events, 1,024–4,194,304 encoded UTF-8 bytes including the wrapper, or 1–60,000 ms since the oldest queued member. Whichever threshold is reached first makes it eligible. If the next event would overflow the byte budget, the current group can leave early. A single event must fit with its wrapper or the originating transaction fails. Flush time is a scheduling threshold. Worker availability, durable commits and the scheduler's 20 ms polling interval affect actual send time. An offline backlog retains its original age.
-* PulseDB reserves pending IDs in memory under one coordinator for the exclusively opened store. It rotates across hooks and groups only compatible deliveries of one hook, table, revision, request profile and retry state. Ready row changes within a hook are selected by numeric commit sequence and event position. There is no strict completion order. Parallel attempts can finish out of order and even one slot allows a later event to pass a delayed retry. The revision stamped on queued work retains its own concurrency setting.
+* PulseDB reserves pending IDs in memory under one coordinator for the exclusively opened store. It rotates across hooks and groups only compatible deliveries of one hook, table, revision, request profile and retry state. Ready row changes within a hook are selected by numeric commit sequence and event position. Unordered hooks allow later events to pass delayed retries. See [delivery order](#delivery-order) for stronger guarantees. The revision stamped on queued work retains its own concurrency setting.
 * Each member has the shape `{"deliveryId":"…","eventId":"…","body":{}}`. The outer object contains `version: 1` and an `events` array. The inner body is the configured payload. Preview shows a single-member example. Test sends and manually replayed members always travel alone. Normal single-event mode keeps the original unwrapped contract.
 * For batches, `Idempotency-Key` and `X-PulseDB-Event-Id` carry the batch ID. `X-PulseDB-Batch-Size` is the event count. Timestamp, attempt and webhook headers apply to the entire request. For HMAC, replace the delivery ID with that batch ID in the signing input and sign the exact outer body bytes. Verify the signature before processing any member.
 * Before the first send, one durable commit records the batch ID, count and positions. A single response acknowledges or fails every member together, in one subsequent commit. Pending work resumes after shutdown. Automatic retries reconstruct the same body, member order and batch ID, even when new events arrive. A crash between remote acceptance and local acknowledgment can repeat a request. Apply all effects atomically or durably deduplicate by each member's delivery ID. Replaying a dead letter preserves its member ID and starts a fresh single-member batch with a distinct batch ID.
-* Worker commits can conflict with concurrent explicit transactions or catalog writes. Re-read state and retry an explicitly rejected transaction. Never assume that a lost response means a write failed. The pending index and queue are memory-resident. There are no distributed leases, ordered lanes, circuit breakers, per-second request quotas or cross-attempt connection reuse in this release.
+* Worker commits can conflict with concurrent explicit transactions or catalog writes. Re-read state and retry an explicitly rejected transaction. Never assume that a lost response means a write failed. The pending index and queue are memory-resident. The coordinator runs in one process with exclusive access to this store.
+
+## Delivery order
+
+In **Webhooks → Delivery**, choose **Delivery order** before enabling a hook. The API field is `request.order`. For example, choose `key` to deliver order 42's status updates in sequence while order 43 proceeds. Allow more than one parallel request if different groups should run concurrently.
+
+| Value | What must wait for an earlier attempt |
+| --- | --- |
+| `unordered` (default) | Nothing beyond normal worker and destination limits. A delayed retry can be overtaken even with one worker. |
+| `hook` | All later ordinary deliveries of this hook, including later revisions. |
+| `key` | Later changes for the same table and primary key on this hook. The key need not be in the payload. |
+| `transaction` | Later events from the same commit on this hook. Separate commits can overlap. |
+
+Order uses numeric commit sequence and event position. Within a group, an in-flight, suspended or delayed oldest event holds back later requests until it succeeds or reaches a dead letter. Compatible neighbors may travel in one batch, in order. A batch never combines different ordered groups. The receiver must process members in array order. Different hooks have independent sequences. Test sends and confirmed manual replays travel independently and cannot restore historical order. Drain pending work before changing modes. Keep deduplication at the receiver because a crash can still repeat a request.
+
+## Destination traffic and queue storage
+
+Open **Webhooks → Delivery limits** as a human administrator. Choose a destination host, set its rule, review the store-wide capacity, then **Save limits** and confirm. **Use defaults** removes the selected override when saved. **Refresh metrics** preserves unsaved edits. A stale revision must be discarded and reapplied. The host list comes from approved routes, their token issuers, saved overrides and the local fixture. A rule grants no permission to send.
+
+| Setting | Default | Permitted values |
+| --- | ---: | ---: |
+| Requests per second | 1,000 | 1–100,000 |
+| Burst size | 16 | 1–10,000 |
+| Failures to open | 5 | 1–100 |
+| Cooldown in milliseconds | 30,000 | 100–3,600,000 |
+| Pending events | 50,000 | 1 through total records |
+| Total records | 100,000 | 1–1,000,000 |
+| Reserved bytes | 167,772,160 | 4,096–201,326,592 |
+
+Each destination hostname shares a token bucket across hooks, paths, ports and credentials. It starts full and refills continuously up to the burst size. One request, including a batch or retry, consumes one token before resolving the destination. This controls average starts with a burst allowance. Server and hook concurrency limits still apply. The OAuth issuer has a separate bucket and circuit using its hostname's rule, even when it shares the receiver's hostname. Cached tokens do not require a new exchange.
+
+Transport failures, timeouts, HTTP 408, 429 and 5xx count toward the breaker. A retryable response with a valid positive Retry-After can open it early. The wait honors the receiver hint up to 12 hours and the configured cooldown on threshold or failed probe. The circuit blocks new starts while open. After cooldown the next eligible request becomes the only probe. A transient failure reopens the circuit. A non-transient response clears the failure streak, even if the request itself goes to dead letters. Already running attempts can finish. Waiting for capacity or cooldown does not spend the delivery's retry budget. Policy settings and queued retry times survive restart. Bucket balances, circuits, connection pools and counters reset.
+
+**Queue storage** includes pending and suspended deliveries, retained successes and dead letters across all hooks. The byte meter charges the delivery ID, framing and serialized data. Pending records reserve 3,072 bytes for changing attempt metadata alongside the stable fields. Terminal records use their actual JSON size. A new matching write, test or replay exceeding a limit fails with `OUTBOX_FULL`. An entire business transaction rolls back, including events created before the limit was reached. Lowering a limit never discards records. Existing work can still complete. Let the backlog drain and use [history retention](operations.md#history-limits-and-safe-retries) to release retained capacity. Budget for completed records even if pending is zero. The meter covers live logical queue data. WAL segments, backups, total memory and other checkpoint metadata have independent costs.
+
+To automate an edit, read `{"op":"webhook_workspace","workers_only":true}`, copy `queue.limits`, change the required fields and submit the full replacement with the current revision. This example assumes revision zero and no other host overrides.
+
+```json
+{
+  "op": "set_delivery_policy",
+  "confirm": true,
+  "limits": {
+    "revision": 0,
+    "max_pending": 500,
+    "max_records": 1000,
+    "max_bytes": 4194304,
+    "hosts": {
+      "fixture": { "rps": 12, "burst": 4, "failures": 3, "cooldown_ms": 5000 }
+    }
+  }
+}
+```
+
+The response contains the updated queue report. Read `workers.destinations` for receiver and `issuer:<host>` state, starts, available tokens, consecutive failures, opens and estimated wait. `workers.clients` counts HTTP clients built and cache hits across the server. An HTTP client may open multiple connections. The [traffic benchmark](../benchmarks/traffic.md) measures actual TCP connections at the receiver.
+
+HTTP/1.1 connections can be reused within one approved URL and credential reference. Before each external attempt PulseDB checks the complete current DNS answer and compares its sorted address set with the pinned pool. A changed set replaces that pool. Idle connections expire after 30 seconds, with at most the smaller of the per-host limit and worker count idle in each pool. Redirects, proxy inheritance and automatic HTTP client retries remain disabled.
 
 ## Boundaries and failure handling
 
@@ -143,6 +198,6 @@ Enable **Batch events** only when the receiver understands the versioned wrapper
 * Workers verify the owner and route again immediately before dispatch, after DNS and any token exchange. Disabling a route or pausing a hook cannot recall a request that crossed this boundary. Controls are restricted to human administrator sessions. Ordinary grants, MCP and agent sessions cannot authorize sends. This build has no delegated webhook roles, credential vault UI or AI approval workflow for delivery.
 * Choose 100–30,000 ms per attempt, 1–8 attempts and a first wait of 1–3,600 seconds. Delays double to a 12-hour cap. A 2xx response acknowledges delivery. Transport failures, timeouts, 408, 429 and 5xx retry. For retryable receiver responses, [Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3) accepts seconds or an HTTP date and can extend the delay up to 12 hours. Redirects, blocked addresses and other receiver errors go to dead letters except for the first OAuth 401. An offline or disallowed route appears suspended. Manual replay starts a fresh attempt budget with the same immutable payload and delivery ID. A crash before local acknowledgment can repeat a request.
 * Response inspection records HTTP status, elapsed milliseconds, attempt time and up to 16 KiB of counted response bytes. It never saves the remote body or headers. Those could include credentials or untrusted HTML. The attempt timeout includes DNS resolution, OAuth exchange, sending and reading the response.
-* Back up before using these features. [PC06](architecture.md) protects managed subscriptions. Saving a configuration with an explicit concurrency limit, batching, OAuth or mTLS introduces a WorkerHook log change and requires PC07 for subsequent checkpoints. Upgrade all readers before making that change. The original CLI and SQL syntax for a fixture-only insert hook continues to work.
+* Back up before using these features. [PC06](architecture.md) protects managed subscriptions. Saving a configuration with an explicit concurrency limit, batching, OAuth or mTLS introduces a WorkerHook log change and requires at least PC07 for subsequent checkpoints. Saving a store delivery policy or enabling ordered delivery writes a DeliveryPolicy change and requires PC08 for subsequent checkpoints, compacted copies and backups. Upgrade all readers before making that change. The original CLI and SQL syntax for a fixture-only insert hook continues to work.
 
 See the [server policy tests](../src/webhooks/sender.rs), [transaction tests](../tests/webhooks.rs), [browser exercise](../ui/management/webhook-smoke.mjs) and [worker measurements](../benchmarks/workers.md).

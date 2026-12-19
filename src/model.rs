@@ -430,6 +430,10 @@ pub struct State {
     pub hooks: OrdMap<String, V>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub worker_hooks: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) delivery_policy: Option<Arc<crate::webhooks::limits::DeliveryPolicy>>,
+    #[serde(skip)]
+    pub(crate) outbox: crate::webhooks::limits::Usage,
     #[serde(skip)]
     pub(crate) pending_hooks: OrdSet<PendingKey>,
     pub queue: OrdMap<String, Arc<V>>,
@@ -449,6 +453,7 @@ pub enum Change {
     Hook(String, V),
     ManagedHook(String, V),
     WorkerHook(String, V),
+    DeliveryPolicy(crate::webhooks::limits::DeliveryPolicy),
     Delivery(String, V),
     Plan(String, V),
     Audit(V),
@@ -540,6 +545,10 @@ impl State {
                     fail!("unknown procedure")
                 }
             }
+            DeliveryPolicy(policy) => {
+                policy.validate()?;
+                self.delivery_policy = Some(Arc::new(policy.clone()));
+            }
             WorkerHook(k, h) => {
                 self.worker_hooks = true;
                 self.hooks.insert(k.clone(), h.clone());
@@ -548,6 +557,8 @@ impl State {
                 self.hooks.insert(k.clone(), h.clone());
             }
             Delivery(k, d) => {
+                self.outbox
+                    .replace(k, self.queue.get(k).map(Arc::as_ref), d)?;
                 if d["status"] == "pending" {
                     self.pending_hooks.insert(PendingKey::new(k, d));
                 } else {

@@ -169,12 +169,7 @@ impl Database {
     ) -> Result<Self> {
         let mut log = Log::access(path, false, readonly)?;
         let mut s = log.load_checkpoint(Pool::limited(options, limits))?;
-        s.pending_hooks = s
-            .queue
-            .iter()
-            .filter(|(_, v)| v["status"] == "pending")
-            .map(|(k, v)| PendingKey::new(k, v))
-            .collect();
+        s.rebuild_outbox()?;
         log.replay(|c: Vec<Change>, seq| s.replay_frame(&c, path, seq))?;
         s.validate_procedures()?;
         if !s.users.contains_key("admin") {
@@ -1107,8 +1102,14 @@ impl Session {
                 )
             }
             "write_stats" if u.admin && !self.agent => self.db.write_stats(),
-            "webhook_workspace" | "delivery_history" | "save_hook" | "preview_hook"
-            | "test_hook" | "drop_hook" | "replay_hook" => {
+            "webhook_workspace"
+            | "set_delivery_policy"
+            | "delivery_history"
+            | "save_hook"
+            | "preview_hook"
+            | "test_hook"
+            | "drop_hook"
+            | "replay_hook" => {
                 self.authorized_admin()?;
                 let mut tx = make();
                 let result = tx.web_admin(&q, &self.db.0.webhooks)?;
@@ -1170,6 +1171,9 @@ impl Txn {
         &self.base.users[&self.actor]
     }
     pub fn put(&mut self, c: Change) -> Result<()> {
+        if let Change::Delivery(id, d) = &c {
+            self.s.admit(id, d)?;
+        }
         if self.changes.len() >= 200000 {
             fail!("transaction limit")
         }

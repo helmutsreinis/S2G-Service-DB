@@ -1,0 +1,9 @@
+{"run":1,"mode":"close","rps":1000,"burst":16,"verified":128,"sockets":128,"client_hits":127,"elapsed_ms":914.98,"intervals_s":138.8,"queued_bytes":442532,"retained_bytes":86182,"pending":0}
+{"run":1,"mode":"keep","rps":1000,"burst":16,"verified":128,"sockets":1,"client_hits":127,"elapsed_ms":855.37,"intervals_s":148.47,"queued_bytes":442532,"retained_bytes":86180,"pending":0}
+{"run":1,"mode":"limited","rps":20,"burst":1,"verified":21,"sockets":1,"client_hits":20,"elapsed_ms":1240.21,"intervals_s":16.13,"queued_bytes":72577,"retained_bytes":14113,"pending":0}
+{"run":2,"mode":"keep","rps":1000,"burst":16,"verified":128,"sockets":1,"client_hits":127,"elapsed_ms":858.06,"intervals_s":148.01,"queued_bytes":442532,"retained_bytes":86180,"pending":0}
+{"run":2,"mode":"close","rps":1000,"burst":16,"verified":128,"sockets":128,"client_hits":127,"elapsed_ms":849.52,"intervals_s":149.5,"queued_bytes":442532,"retained_bytes":86180,"pending":0}
+{"run":2,"mode":"limited","rps":20,"burst":1,"verified":21,"sockets":1,"client_hits":20,"elapsed_ms":1364.3,"intervals_s":14.66,"queued_bytes":72577,"retained_bytes":14113,"pending":0}
+{"run":3,"mode":"close","rps":1000,"burst":16,"verified":128,"sockets":128,"client_hits":127,"elapsed_ms":868.06,"intervals_s":146.3,"queued_bytes":442532,"retained_bytes":86180,"pending":0}
+{"run":3,"mode":"keep","rps":1000,"burst":16,"verified":128,"sockets":1,"client_hits":127,"elapsed_ms":853.09,"intervals_s":148.87,"queued_bytes":442532,"retained_bytes":86180,"pending":0}
+{"run":3,"mode":"limited","rps":20,"burst":1,"verified":21,"sockets":1,"client_hits":20,"elapsed_ms":1384.73,"intervals_s":14.44,"queued_bytes":72577,"retained_bytes":14113,"pending":0}

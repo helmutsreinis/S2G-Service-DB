@@ -24,6 +24,16 @@ let original,
   failure,
   rejectedAt;
 const accepted = Promise.withResolvers();
+// The receiver survives the server crash. Apply each delivery once even
+// when a lost acknowledgment causes an otherwise identical request.
+const applied = new Map();
+function applyOnce(members) {
+  for (const { deliveryId, body } of members) {
+    assert.ok(deliveryId);
+    if (!applied.has(deliveryId)) applied.set(deliveryId, body.order);
+    else assert.equal(applied.get(deliveryId), body.order);
+  }
+}
 const receiver = createServer(async (req, res) => {
   try {
     const chunks = [];
@@ -40,15 +50,21 @@ const receiver = createServer(async (req, res) => {
     );
     const members = JSON.parse(bytes).events;
     if (members.length === 1) {
+      assert.equal(stage, 3, "later commit overtook a retry");
       assert.equal(members[0].body.order, 3);
       assert.notEqual(id, original.id);
+      applyOnce(members);
       late++;
       res.writeHead(204).end();
       return;
     }
-    assert.deepEqual(members.map((m) => m.body.order).sort(), [1, 2]);
+    assert.deepEqual(
+      members.map((m) => m.body.order),
+      [1, 2],
+    );
     assert.equal(h["x-pulsedb-delivery-attempt"], stage === 2 ? "2" : "1");
     if (stage === 0) {
+      applyOnce(members);
       original = { bytes, id };
       stage++;
       accepted.resolve();
@@ -63,8 +79,11 @@ const receiver = createServer(async (req, res) => {
       return;
     }
     assert.equal(stage++, 2);
-    // Persisted deadlines use integer Unix seconds.
-    assert.ok(Date.now() - rejectedAt >= 1950);
+    // The host circuit enforces the full hint even when a persisted retry
+    // deadline rounded down to whole Unix seconds would be ready earlier.
+    assert.ok(Date.now() - rejectedAt >= 2950);
+    applyOnce(members);
+    assert.equal(applied.size, 2);
     res.writeHead(204).end();
   } catch (e) {
     failure = e;
@@ -149,6 +168,8 @@ try {
           timeout_ms: 15000,
           max_attempts: 3,
           delay_s: 1,
+          order: "hook",
+          max_in_flight: 2,
           batch: { max_events: 5, max_bytes: 16384, flush_ms: 300 },
         },
       },
@@ -188,9 +209,10 @@ try {
     }
     assert.equal(stage, 3);
     assert.equal(late, 1);
+    assert.deepEqual([...applied.values()], [1, 2, 3]);
   });
   console.log(
-    "Partial batch preserved after lost acknowledgment and 503 retry. Later event isolated.",
+    "Ordered partial batch preserved after lost acknowledgment and 503 retry. Receiver applied each member once.",
   );
 } finally {
   receiver.close();

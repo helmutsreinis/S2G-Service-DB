@@ -162,7 +162,10 @@ async fn oauth_single_flight_and_mandatory_mutual_tls() -> Result<()> {
         a.run(json!({"op":"save_hook","name":name,"revision":0,"config":{"table":"d.t","events":["INSERT"],"groups":[],"fields":["id"],"template":null,"request":route}}))?;
     }
     a.sql("insert into d.t (id) values(1)", V::Null)?;
-    let (one, two) = tokio::join!(credentials::bearer(&p, &r), credentials::bearer(&p, &r));
+    let (one, two) = tokio::join!(
+        credentials::bearer(&db, &p, &r),
+        credentials::bearer(&db, &p, &r)
+    );
     assert_eq!(one?, two?);
     let snapshot = db.snapshot();
     for (hook, route, code) in [
@@ -188,6 +191,9 @@ async fn oauth_single_flight_and_mandatory_mutual_tls() -> Result<()> {
         assert_eq!(result.code, code);
     }
     service.await.unwrap();
+    // Two token calls and two receiver calls reuse their own clients.
+    // The certificate-only profile on the same host gets a separate pool.
+    assert_eq!(p.runtime.clients.report(), json!({"built":3,"hits":2}));
     for op in [
         "webhook_workspace",
         "delivery_history",

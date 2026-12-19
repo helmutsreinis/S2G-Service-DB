@@ -221,9 +221,12 @@ mod credentials;
 mod pool;
 #[cfg(test)]
 mod tests_tls;
+mod traffic;
 use pool::{Job, worker};
 use std::sync::atomic::{AtomicUsize, Ordering};
 pub(super) struct Runtime {
+    clients: credentials::Clients,
+    traffic: traffic::Traffic,
     workers: usize,
     per_host: usize,
     // Keep outbox publications from racing one another. Network operations
@@ -243,6 +246,8 @@ impl Default for Runtime {
     fn default() -> Self {
         Self {
             workers: 4,
+            clients: Default::default(),
+            traffic: Default::default(),
             per_host: 2,
             publication: Default::default(),
             gate: Default::default(),
@@ -258,8 +263,9 @@ impl Default for Runtime {
     }
 }
 impl Runtime {
-    pub(super) fn report(&self) -> V {
-        json!({"limit":self.workers,"per_host":self.per_host,"active":self.active.load(Ordering::Relaxed),"peak":self.peak.load(Ordering::Relaxed),"requests":self.requests.load(Ordering::Relaxed),"events":self.events.load(Ordering::Relaxed)})
+    pub(super) fn report(&self, s: &State) -> V {
+        json!({"limit":self.workers,"per_host":self.per_host,"active":self.active.load(Ordering::Relaxed),"peak":self.peak.load(Ordering::Relaxed),"requests":self.requests.load(Ordering::Relaxed),"events":self.events.load(Ordering::Relaxed),
+        "destinations":self.traffic.report(s),"clients":self.clients.report()})
     }
 }
 fn concurrency(var: &str, fallback: usize) -> Result<usize> {
@@ -305,25 +311,33 @@ fn backoff(raw: &str, now: std::time::SystemTime) -> u64 {
 }
 async fn attempt(db: &Database, p: &Registry, job: &Job) -> Result<Option<Outcome>> {
     let r = &job.route;
-    let (client, mut url) = credentials::client(p, r, &r.url).await?;
-    if !r.query.is_empty() {
-        url.query_pairs_mut().extend_pairs(&r.query);
+    if !job.current(&db.snapshot(), p) {
+        return Ok(None);
     }
     let bytes = job.bytes()?;
     let d = &job.items[0].1;
     let id = job.id();
     let bearer = if r.auth == "oauth2" {
-        if !job.current(&db.snapshot(), p) {
-            return Ok(None);
-        }
-        match credentials::bearer(p, r).await {
-            Ok(t) => Some(t),
+        match credentials::bearer(db, p, r).await {
+            Ok(Some(t)) => Some(t),
+            Ok(None) => return Ok(None),
             Err(Error::Denied) => return Err(Error::Denied),
             Err(_) => return Ok(Some(Outcome::error("OAuth exchange failed"))),
         }
     } else {
         None
     };
+    let Some(permit) = p
+        .runtime
+        .traffic
+        .enter(&db.snapshot(), traffic::host(&r.url)?)?
+    else {
+        return Ok(None);
+    };
+    let (client, mut url) = credentials::client(p, r, &r.url).await?;
+    if !r.query.is_empty() {
+        url.query_pairs_mut().extend_pairs(&r.query);
+    }
     let stamp = now().to_string();
     let mut req = client
         .request(
@@ -372,6 +386,7 @@ async fn attempt(db: &Database, p: &Registry, job: &Job) -> Result<Option<Outcom
     .body(bytes);
     // Last authorization point after DNS and token exchange.
     if !job.current(&db.snapshot(), p) {
+        permit.cancel();
         return Ok(None);
     }
     p.runtime.requests.fetch_add(1, Ordering::Relaxed);
@@ -408,6 +423,7 @@ async fn attempt(db: &Database, p: &Registry, job: &Job) -> Result<Option<Outcom
             break;
         }
     }
+    permit.complete(code, retry_after);
     Ok(Some(out))
 }
 fn eligible(s: &State, p: &Registry, d: &V) -> bool {

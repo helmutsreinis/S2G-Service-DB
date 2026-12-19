@@ -33,7 +33,7 @@ export async function serveWebhookStore(
     assert.equal(fixture, online);
     assert.match(http, /^127\.0\.0\.1:\d+$/);
     let token;
-    async function api(body) {
+    async function api(body, expectedError) {
       const res = await fetch("http://" + http + (token ? "/api" : "/login"), {
         method: "POST",
         body: JSON.stringify(body),
@@ -46,6 +46,10 @@ export async function serveWebhookStore(
       });
       assert.equal(res.status, 200);
       const data = await res.json();
+      if (expectedError) {
+        assert.equal(data.error, expectedError);
+        return data;
+      }
       assert.ok(!data.error, data.message || data.error);
       return token ? data.ok : data.token;
     }
