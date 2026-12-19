@@ -19,10 +19,14 @@ copy /y examples\website.mjs target\package\examples\ >nul || exit /b 1
 copy /y tests\website.mjs target\package\tests\ >nul || exit /b 1
 copy /y examples\market.mjs target\package\examples\ >nul || exit /b 1
 copy /y tests\market.mjs target\package\tests\ >nul || exit /b 1
+copy /y tests\webhook-server.mjs target\package\tests\ >nul || exit /b 1
+copy /y tests\webhook-recovery.mjs target\package\tests\ >nul || exit /b 1
+copy /y benchmarks\workers.mjs target\package\benchmarks\ >nul || exit /b 1
 copy /y docs\*.md target\package\docs\ >nul || exit /b 1
 for %%f in (benchmarks\*.md benchmarks\compaction.json benchmarks\*.jsonl benchmarks\*.txt) do copy /y %%f target\package\benchmarks\ >nul || exit /b 1
 set "PULSE_TEST_SERVER=%CD%\target\package\pulsedb.exe"
 cargo test --locked --features ui --test protocol || exit /b 1
 node target\package\tests\website.mjs target\package\pulsedb.exe || exit /b 1
 node target\package\tests\market.mjs target\package\pulsedb.exe || exit /b 1
+node target\package\tests\webhook-recovery.mjs target\package\pulsedb.exe || exit /b 1
 echo Ready in target\package

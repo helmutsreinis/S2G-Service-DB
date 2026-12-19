@@ -505,6 +505,13 @@ b {
 .wh-preview .wh-line:first-child {margin-top:0}
 .wh-preview details {margin-bottom:20px}
 .wh-fields {margin:14px 0 22px}
+.wh-profile,.wh-history details {overflow-wrap:anywhere}
+.wh-metrics {display:grid;grid-template-columns:repeat(auto-fit,minmax(94px,1fr));gap:10px}
+.wh-metrics div {background:#0b1016;border-radius:7px;padding:12px 14px;border:1px solid #222d39}
+.wh-metrics strong {display:block;color:var(--green);font:600 19px/1.5 Consolas,monospace;margin-top:3px}
+.wh-concurrency {align-items:end}
+.wh-concurrency small {line-height:1.55}
+.wh-rule.wh-batch {border:0;padding:0}
 .wh label.wh-check {display:flex; align-items:center; min-width:0; padding:7px 10px; border:1px solid var(--line); border-radius:6px; cursor:pointer}
 .wh label.wh-check:has(input:checked) {background:#12312c; border-color:#315549; color:#9aedcc}
 .wh label.wh-check input {width:15px; min-height:15px; accent-color:var(--green);margin:0 4px 0 0}

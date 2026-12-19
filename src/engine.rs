@@ -169,6 +169,12 @@ impl Database {
     ) -> Result<Self> {
         let mut log = Log::access(path, false, readonly)?;
         let mut s = log.load_checkpoint(Pool::limited(options, limits))?;
+        s.pending_hooks = s
+            .queue
+            .iter()
+            .filter(|(_, v)| v["status"] == "pending")
+            .map(|(k, v)| PendingKey::new(k, v))
+            .collect();
         log.replay(|c: Vec<Change>, seq| s.replay_frame(&c, path, seq))?;
         s.validate_procedures()?;
         if !s.users.contains_key("admin") {
@@ -626,7 +632,7 @@ impl Database {
         let log = self.0.log.lock().map_err(|_| Error::Unknown)?;
         let s = self.snapshot();
         Ok(
-            json!({"seq":s.seq,"wal_bytes":log.bytes,"tables":s.tables.len(),"rows":s.tables.values().map(|t|t.rows.len()).sum::<usize>(),"events":s.events.len(),"pending":s.queue.values().filter(|v|v["status"]=="pending").count()}),
+            json!({"seq":s.seq,"wal_bytes":log.bytes,"tables":s.tables.len(),"rows":s.tables.values().map(|t|t.rows.len()).sum::<usize>(),"events":s.events.len(),"pending":s.pending_hooks.len()}),
         )
     }
 }

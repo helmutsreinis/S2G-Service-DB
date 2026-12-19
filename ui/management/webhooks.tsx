@@ -12,6 +12,9 @@ type Condition = {
   kind: string;
 };
 type Route = {
+  max_in_flight?: number;
+  batch?: { max_events: number; max_bytes: number; flush_ms: number };
+  mutual_tls?: boolean;
   url: string;
   method: string;
   auth: string;
@@ -34,6 +37,8 @@ const labels: Record<string, string> = {
   basic: "Basic",
   bearer: "Bearer",
   api_key: "API key",
+  oauth2: "OAuth 2.0",
+  mtls: "Mutual TLS",
 };
 const blank: Route = {
   ...local,
@@ -362,6 +367,7 @@ function Editor({
     const { headers, query, methods, ...r } = c?.request || blank;
     return r;
   });
+  const [workers, setWorkers] = useState<Data>(workspace.workers);
   const [headers, setHeaders] = useState<Pair[]>(
     Object.entries(c?.request.headers || {}),
   );
@@ -453,6 +459,7 @@ function Editor({
     (e) =>
       e.url === route.url &&
       e.auth === route.auth &&
+      !!e.mutual_tls === !!route.mutual_tls &&
       e.secret_ref === route.secret_ref,
   );
   function useDestination(index: number) {
@@ -461,6 +468,7 @@ function Editor({
     patch({
       url: e.url,
       auth: e.auth,
+      mutual_tls: e.mutual_tls || undefined,
       secret_ref: e.secret_ref,
       api_header: e.api_header,
       method: e.methods[0],
@@ -577,7 +585,20 @@ function Editor({
       say("Test queued · " + sent.delivery);
     });
   }
-  const tabs = ["Request", "Events & filters", "Payload", "Retries"];
+  const tabs = [
+    "Request",
+    "Events & filters",
+    "Payload",
+    "Delivery",
+    "Retries",
+  ];
+  const batchLimits = [
+    ["Max events", "max_events", 2, 500],
+    ["Max bytes", "max_bytes", 1024, 4194304],
+    ["Flush interval (ms)", "flush_ms", 1, 60000],
+  ] as const;
+  const batch = route.batch;
+  const cert = route.auth === "mtls" || route.mutual_tls;
   const retryMs = [
     ["Timeout (ms)", "timeout_ms", 100, 30000],
     ["Max attempts", "max_attempts", 1, 8],
@@ -718,7 +739,8 @@ function Editor({
                       (e, i) =>
                         e.url === route.url && (
                           <option value={i} key={i}>
-                            {labels[e.auth]} · {e.secret_ref}
+                            {labels[e.auth]}
+                            {e.mutual_tls ? " + mTLS" : ""} · {e.secret_ref}
                           </option>
                         ),
                     )}
@@ -739,6 +761,29 @@ function Editor({
                       " / Query · " +
                       (selected.query.join(", ") || "none")}
               </small>
+              {selected && (cert || selected.token_url) && (
+                <div className="wh-group wh-profile">
+                  {selected.token_url && (
+                    <>
+                      <h3>OAuth client credentials</h3>
+                      <p>{selected.token_url}</p>
+                      <p>Scope · {selected.scope || "Issuer default"}</p>
+                    </>
+                  )}
+                  {cert && (
+                    <p>
+                      Client certificate · {selected.secret_ref}
+                      {selected.token_url
+                        ? " · Presented to both endpoints"
+                        : ""}
+                    </p>
+                  )}
+                  <small>
+                    Only the server can access credentials. Preview makes no
+                    network requests.
+                  </small>
+                </div>
+              )}
               <Pairs
                 label="header"
                 value={headers}
@@ -896,6 +941,115 @@ function Editor({
               </small>
             </>
           )}
+          {tab === "Delivery" && (
+            <>
+              <div className="wh-line">
+                <h3>Delivery workers</h3>
+                <button
+                  onClick={() =>
+                    work(async () =>
+                      setWorkers(
+                        (
+                          await api({
+                            op: "webhook_workspace",
+                            workers_only: true,
+                          })
+                        ).workers,
+                      ),
+                    )
+                  }
+                >
+                  Refresh workers
+                </button>
+              </div>
+              {workers && (
+                <div className="wh-metrics">
+                  {[
+                    ["Active", workers.active + " / " + workers.limit],
+                    ["Peak", workers.peak],
+                    ["Requests", workers.requests],
+                    ["Events", workers.events],
+                  ].map(([label, n]) => (
+                    <div key={label}>
+                      <small>{label}</small>
+                      <strong>{n}</strong>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="wh-grid wh-concurrency">
+                <label>
+                  Parallel requests
+                  <input
+                    type="number"
+                    min={1}
+                    max={16}
+                    value={route.max_in_flight ?? 1}
+                    onChange={(e) =>
+                      patch({ max_in_flight: Number(e.target.value) })
+                    }
+                  />
+                </label>
+                <small>
+                  Server limit · {workers?.per_host} per host
+                  <br />
+                  Requests may finish out of order.
+                </small>
+              </div>
+              <div className="wh-line wh-pairs">
+                <h3>Event batching</h3>
+                <label className="wh-check">
+                  <input
+                    type="checkbox"
+                    checked={!!batch}
+                    onChange={(e) =>
+                      patch({
+                        batch: e.target.checked
+                          ? {
+                              max_events: 50,
+                              max_bytes: 1048576,
+                              flush_ms: 1000,
+                            }
+                          : undefined,
+                      })
+                    }
+                  />
+                  Batch events
+                </label>
+              </div>
+              {batch ? (
+                <>
+                  <div className="wh-rule wh-batch">
+                    {batchLimits.map(([label, k, min, max]) => (
+                      <label key={k}>
+                        {label}
+                        <input
+                          type="number"
+                          min={min}
+                          max={max}
+                          value={batch[k]}
+                          onChange={(e) =>
+                            patch({
+                              batch: { ...batch, [k]: Number(e.target.value) },
+                            })
+                          }
+                        />
+                      </label>
+                    ))}
+                  </div>
+                  <small>
+                    The first limit reached sends the batch. One response covers
+                    every event. Retries keep the same batch ID and body.
+                  </small>
+                </>
+              ) : (
+                <small>Each matching event sends a separate request.</small>
+              )}
+              <p>
+                Worker counts include attempts across all hooks since startup.
+              </p>
+            </>
+          )}
           {tab === "Retries" && (
             <>
               <div className="wh-grid">
@@ -923,8 +1077,9 @@ function Editor({
               </p>
               <small>
                 2xx acknowledges a delivery. Connection failures, 408, 429 and
-                5xx are retried. Other failures go to dead letters. Receivers
-                should deduplicate by Idempotency-Key.
+                5xx are retried within the attempt limit. Retry-After can extend
+                the delay up to 12 hours. A first OAuth 401 clears the token for
+                a retry. Receivers should deduplicate by Idempotency-Key.
               </small>
             </>
           )}
@@ -992,12 +1147,22 @@ function Editor({
                 {k}: {v}
               </div>
             ))}
-            <div>
-              {secrets}: <i>generated at dispatch</i>
-            </div>
+            {route.auth !== "mtls" && (
+              <div>
+                {secrets}: <i>generated at dispatch</i>
+              </div>
+            )}
+            {cert && <div>mTLS · {route.secret_ref}</div>}
+            {batch && <div>X-PulseDB-Batch-Size: 1 (test)</div>}
             <div>
               Idempotency-Key:{" "}
-              <i>{preview?.result.delivery || "delivery ID"}</i>
+              <i>
+                {batch
+                  ? preview
+                    ? "batch-" + preview.result.delivery + "-0"
+                    : "batch ID"
+                  : preview?.result.delivery || "delivery ID"}
+              </i>
             </div>
           </div>
           <details>
@@ -1180,6 +1345,12 @@ export function Deliveries({ initial, api }: { initial: Data; api: Api }) {
             {when(r.queued_at)} · Attempt {r.attempts} / {r.max_attempts} ·
             Replays {r.replays || 0}
           </p>
+          {r.batch && (
+            <p>
+              Batch {r.batch.id} · Event {r.batch.position + 1} of{" "}
+              {r.batch.count}
+            </p>
+          )}
           {r.status === "suspended" && (
             <p>Check hook status, owner, credentials and destination policy.</p>
           )}

@@ -13,6 +13,12 @@ pub use sender::{dispatch, dispatch_fixture, verify_signature};
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Endpoint {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    token_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    scope: String,
+    #[serde(default)]
+    mutual_tls: bool,
     url: String,
     auth: String,
     secret_ref: String,
@@ -27,6 +33,8 @@ struct Endpoint {
 }
 #[derive(Default)]
 pub struct Registry {
+    #[cfg(feature = "network")]
+    runtime: sender::Runtime,
     approved: Vec<Endpoint>,
     #[cfg(feature = "network")]
     secrets: BTreeMap<String, String>,
@@ -35,7 +43,20 @@ pub struct Registry {
 }
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
+struct Batch {
+    max_events: usize,
+    max_bytes: usize,
+    flush_ms: u64,
+}
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 struct Request {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch: Option<Batch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_in_flight: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mutual_tls: bool,
     url: String,
     method: String,
     auth: String,
@@ -51,6 +72,9 @@ struct Request {
 impl Default for Request {
     fn default() -> Self {
         Self {
+            batch: None,
+            max_in_flight: None,
+            mutual_tls: false,
             url: "fixture".into(),
             method: "POST".into(),
             auth: "hmac".into(),
@@ -109,6 +133,16 @@ fn method(m: &str) -> bool {
 }
 impl Registry {
     fn check(&self, r: &Request, table: &str) -> Result<()> {
+        if r.max_in_flight.is_some_and(|n| !(1..=16).contains(&n)) {
+            fail!("Choose between 1 and 16 concurrent requests")
+        }
+        if let Some(b) = &r.batch
+            && (!(2..=500).contains(&b.max_events)
+                || !(1024..=4194304).contains(&b.max_bytes)
+                || !(1..=60000).contains(&b.flush_ms))
+        {
+            fail!("Batches require 2–500 events, 1024–4194304 bytes and 1–60000 ms")
+        }
         if !method(&r.method)
             || !(100..=30000).contains(&r.timeout_ms)
             || !(1..=8).contains(&r.max_attempts)
@@ -152,6 +186,7 @@ impl Registry {
             }
         }
         if r.url == "fixture"
+            && !r.mutual_tls
             && r.auth == "hmac"
             && r.secret_ref == "fixture"
             && r.api_header.is_empty()
@@ -160,6 +195,7 @@ impl Registry {
         }
         if self.approved.iter().any(|e| {
             e.url == r.url
+                && e.mutual_tls == r.mutual_tls
                 && e.auth == r.auth
                 && e.secret_ref == r.secret_ref
                 && e.api_header == r.api_header
@@ -447,10 +483,37 @@ fn request_of(d: &V) -> Result<Request> {
         parse(&d["route"])
     }
 }
-fn queued(hook: &str, rev: u64, table: &str, route: &Request, event: &V, body: V) -> V {
-    json!({"hook":hook,"revision":rev,"table":table,"route":route,"body":body,
+fn clock_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+fn member(id: &str, event: &V, body: &V) -> V {
+    json!({"deliveryId":id,"eventId":event,"body":body})
+}
+fn batch_body(events: Vec<V>) -> V {
+    json!({"version":1,"events":events})
+}
+fn wire_preview(r: &Request, id: &str, event: &V, body: &V) -> Result<V> {
+    if let Some(b) = &r.batch {
+        let out = batch_body(vec![member(id, event, body)]);
+        limit(&out, b.max_bytes)
+            .map_err(|_| invalid("A single event exceeds the batch byte limit"))?;
+        Ok(out)
+    } else {
+        Ok(body.clone())
+    }
+}
+fn queued(hook: &str, rev: u64, table: &str, route: &Request, event: &V, body: V) -> Result<V> {
+    if route.batch.is_some() {
+        wire_preview(route, text(event, "deliveryId")?, &event["eventId"], &body)?;
+    }
+    Ok(
+        json!({"hook":hook,"revision":rev,"table":table,"route":route,"body":body,"queued_ms":clock_ms(),
         "operation":event["operation"],"eventId":event["eventId"],"queued_at":now(),
-        "status":"pending","attempts":0,"due":0})
+        "status":"pending","attempts":0,"due":0}),
+    )
 }
 fn audit(tx: &mut Txn, op: &str, k: &str, rev: u64, id: Option<&str>) -> Result<()> {
     tx.put(Change::Audit(json!({"action":op,"user":tx.actor,"hook":k,"revision":rev,"delivery":id,"time":now(),"seq":tx.s.seq+1})))
@@ -495,7 +558,7 @@ impl Txn {
         let body = c.payload(meta.clone(), &old, &new)?;
         self.put(Change::Delivery(
             id,
-            queued(hook, revision(h), &event.table, &c.request, &meta, body),
+            queued(hook, revision(h), &event.table, &c.request, &meta, body)?,
         ))
     }
     pub fn web_admin(&mut self, q: &V, policy: &Registry) -> Result<V> {
@@ -504,6 +567,13 @@ impl Txn {
         }
         let op = text(q, "op")?;
         if op == "webhook_workspace" {
+            #[cfg(feature = "network")]
+            let workers = policy.runtime.report();
+            #[cfg(not(feature = "network"))]
+            let workers = V::Null;
+            if q["workers_only"] == true {
+                return Ok(json!({"workers":workers}));
+            }
             let mut list = Vec::new();
             for (k, h) in &self.s.hooks {
                 if h["removed"] == true {
@@ -519,7 +589,7 @@ impl Txn {
                 );
             }
             return Ok(
-                json!({"hooks":list,"endpoints":policy.approved,"fixture":policy.address()}),
+                json!({"hooks":list,"endpoints":policy.approved,"fixture":policy.address(),"workers":workers}),
             );
         }
         if op == "delivery_history" {
@@ -554,7 +624,7 @@ impl Txn {
                     continue;
                 }
                 records.push(json!({"id":id,"hook":d["hook"],"revision":revision(d),"status":status,
-                    "attempts":d["attempts"],"code":d["code"],"due":d["due"],"test":d["test"],
+                    "attempts":d["attempts"],"code":d["code"],"due":d["due"],"test":d["test"],"batch":d["batch"],
                     "queued_at":d["queued_at"],"method":r.method,"url":r.url,"max_attempts":r.max_attempts,
                     "operation":d["operation"],"response":d["response"],"history":d["history"],"replays":d["replays"]}));
             }
@@ -580,6 +650,8 @@ impl Txn {
                 fail!("Only a confirmed, authorized dead letter can be replayed")
             }
             d["replays"] = json!(d["replays"].as_u64().unwrap_or(0) + 1);
+            d.as_object_mut().ok_or(Error::Unknown)?.remove("batch");
+            d["queued_ms"] = json!(clock_ms());
             d["status"] = json!("pending");
             d["attempts"] = json!(0);
             d["due"] = json!(0);
@@ -625,7 +697,14 @@ impl Txn {
             }
             let h = json!({"name":k,"table":c.table,"owner":self.actor,"enabled":prior["enabled"].as_bool().unwrap_or(true),
                 "revision":rev+1,"destination":"managed","config":c});
-            self.put(Change::ManagedHook(k.clone(), h.clone()))?;
+            if c.request.batch.is_some()
+                || c.request.max_in_flight.is_some()
+                || matches!(c.request.auth.as_str(), "mtls" | "oauth2")
+            {
+                self.put(Change::WorkerHook(k.clone(), h.clone()))?;
+            } else {
+                self.put(Change::ManagedHook(k.clone(), h.clone()))?;
+            }
             audit(self, op, &k, rev + 1, None)?;
             return Ok(h);
         }
@@ -664,7 +743,8 @@ impl Txn {
         let body = c.payload(meta.clone(), &old, &new)?;
         let matches = c.matches(&old, &new);
         let available = policy.available(&c.request, &c.table);
-        let preview = json!({"matches":matches,"body":body,"key":meta["key"],"available":available,"delivery":id});
+        let wire = wire_preview(&c.request, &id, &meta["eventId"], &body)?;
+        let preview = json!({"matches":matches,"body":wire,"key":meta["key"],"available":available,"delivery":id});
         if op == "preview_hook" {
             return Ok(preview);
         }
@@ -679,7 +759,7 @@ impl Txn {
         {
             fail!("Save and preview a matching, enabled hook before confirming a new test")
         }
-        let mut d = queued(&k, rev, &c.table, &c.request, &meta, body);
+        let mut d = queued(&k, rev, &c.table, &c.request, &meta, body)?;
         d["test"] = json!(true);
         self.put(Change::Delivery(id.clone(), d))?;
         audit(self, op, &k, rev, Some(&id))?;

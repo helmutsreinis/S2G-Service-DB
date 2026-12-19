@@ -112,6 +112,8 @@ impl Registry {
                 |k| std::env::var(format!("PULSE_HOOK_SECRET_{k}")).ok(),
             )?;
         }
+        policy.runtime.workers = concurrency("PULSE_HOOK_WORKERS", 4)?;
+        policy.runtime.per_host = concurrency("PULSE_HOOK_PER_HOST", 2)?;
         Ok(policy)
     }
     fn local(addr: SocketAddr, key: String) -> Result<Self> {
@@ -148,7 +150,10 @@ impl Registry {
                     .any(|t| table("", t).as_ref().ok() != Some(t))
                 || e.methods.is_empty()
                 || e.methods.iter().any(|m| !method(m))
-                || !matches!(e.auth.as_str(), "hmac" | "basic" | "bearer" | "api_key")
+                || !matches!(
+                    e.auth.as_str(),
+                    "hmac" | "basic" | "bearer" | "api_key" | "oauth2" | "mtls"
+                )
                 || (if e.auth == "api_key" {
                     !custom_header(&e.api_header)
                 } else {
@@ -160,18 +165,15 @@ impl Registry {
                 fail!("invalid approved route, methods, parameters or credential reference")
             }
             let v = secret(k).ok_or_else(|| invalid("missing endpoint credential"))?;
-            if v.is_empty()
-                || v.len() > 4096
-                || v.trim() != v
-                || !v.is_ascii()
-                || HeaderValue::from_str(&v).is_err()
-                || (e.auth == "hmac" && v.len() < 32)
-                || (e.auth == "basic"
-                    && v.split_once(':')
-                        .is_none_or(|(u, p)| u.is_empty() || p.is_empty()))
-                || self.secrets.insert(k.clone(), v).is_some()
-            {
-                fail!("use a distinct valid credential reference per endpoint")
+            self.runtime.configure(e, &v)?;
+            // Token credentials and private keys live only in their typed profiles.
+            let value = if matches!(e.auth.as_str(), "mtls" | "oauth2") {
+                String::new()
+            } else {
+                v
+            };
+            if self.secrets.insert(k.clone(), value).is_some() {
+                fail!("use distinct credential references")
             }
         }
         self.approved = entries;
@@ -215,11 +217,67 @@ fn auth(
         _ => return Err(Error::Denied),
     })
 }
+mod credentials;
+mod pool;
+#[cfg(test)]
+mod tests_tls;
+use pool::{Job, worker};
+use std::sync::atomic::{AtomicUsize, Ordering};
+pub(super) struct Runtime {
+    workers: usize,
+    per_host: usize,
+    // Keep outbox publications from racing one another. Network operations
+    // never hold this guard, and foreground commits use their own WAL lock.
+    publication: tokio::sync::Mutex<()>,
+    pub(super) gate: tokio::sync::Mutex<()>,
+    active: AtomicUsize,
+    peak: AtomicUsize,
+    requests: AtomicUsize,
+    events: AtomicUsize,
+    identities: BTreeMap<String, reqwest::Identity>,
+    oauth: BTreeMap<String, credentials::OAuth>,
+    #[cfg(test)]
+    test_tls: Option<(SocketAddr, reqwest::Certificate)>,
+}
+impl Default for Runtime {
+    fn default() -> Self {
+        Self {
+            workers: 4,
+            per_host: 2,
+            publication: Default::default(),
+            gate: Default::default(),
+            active: Default::default(),
+            peak: Default::default(),
+            requests: Default::default(),
+            events: Default::default(),
+            identities: Default::default(),
+            oauth: Default::default(),
+            #[cfg(test)]
+            test_tls: None,
+        }
+    }
+}
+impl Runtime {
+    pub(super) fn report(&self) -> V {
+        json!({"limit":self.workers,"per_host":self.per_host,"active":self.active.load(Ordering::Relaxed),"peak":self.peak.load(Ordering::Relaxed),"requests":self.requests.load(Ordering::Relaxed),"events":self.events.load(Ordering::Relaxed)})
+    }
+}
+fn concurrency(var: &str, fallback: usize) -> Result<usize> {
+    match std::env::var_os(var) {
+        None => Ok(fallback),
+        Some(v) => v
+            .to_str()
+            .and_then(|s| s.parse().ok())
+            .filter(|n| (1..=16).contains(n))
+            .ok_or_else(|| invalid("worker limits must be 1..16")),
+    }
+}
 struct Outcome {
     code: u16,
     kind: &'static str,
     bytes: usize,
     truncated: bool,
+    retry_after: u64,
 }
 impl Outcome {
     fn error(kind: &'static str) -> Self {
@@ -228,43 +286,44 @@ impl Outcome {
             kind,
             bytes: 0,
             truncated: false,
+            retry_after: 0,
         }
     }
 }
-async fn attempt(
-    db: &Database,
-    p: &Registry,
-    r: &Request,
-    id: &str,
-    d: &V,
-) -> Result<Option<Outcome>> {
-    let mut builder = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .http1_only()
-        .pool_max_idle_per_host(0)
-        .timeout(Duration::from_millis(r.timeout_ms));
-    let mut url = if r.url == "fixture" {
-        Url::parse(&p.address().ok_or(Error::Denied)?).map_err(|_| Error::Denied)?
-    } else {
-        let url = target(&r.url)?;
-        let host = url.domain().ok_or(Error::Denied)?;
-        let addrs =
-            tokio::net::lookup_host((host, url.port_or_known_default().ok_or(Error::Denied)?))
-                .await?
-                .take(33)
-                .collect::<Vec<_>>();
-        if addrs.is_empty() || addrs.len() > 32 || addrs.iter().any(|a| !public(a.ip())) {
-            return Ok(Some(Outcome::error("blocked address")));
-        }
-        builder = builder.https_only(true).resolve_to_addrs(host, &addrs);
-        url
-    };
+fn backoff(raw: &str, now: std::time::SystemTime) -> u64 {
+    raw.parse::<u64>()
+        .ok()
+        .or_else(|| {
+            httpdate::parse_http_date(raw)
+                .ok()?
+                .duration_since(now)
+                .ok()
+                .map(|d| d.as_secs())
+        })
+        .unwrap_or(0)
+        .min(43200)
+}
+async fn attempt(db: &Database, p: &Registry, job: &Job) -> Result<Option<Outcome>> {
+    let r = &job.route;
+    let (client, mut url) = credentials::client(p, r, &r.url).await?;
     if !r.query.is_empty() {
         url.query_pairs_mut().extend_pairs(&r.query);
     }
-    let client = builder.build().map_err(|_| invalid("client unavailable"))?;
-    let bytes = serde_json::to_vec(&d["body"])?;
+    let bytes = job.bytes()?;
+    let d = &job.items[0].1;
+    let id = job.id();
+    let bearer = if r.auth == "oauth2" {
+        if !job.current(&db.snapshot(), p) {
+            return Ok(None);
+        }
+        match credentials::bearer(p, r).await {
+            Ok(t) => Some(t),
+            Err(Error::Denied) => return Err(Error::Denied),
+            Err(_) => return Ok(Some(Outcome::error("OAuth exchange failed"))),
+        }
+    } else {
+        None
+    };
     let stamp = now().to_string();
     let mut req = client
         .request(
@@ -278,45 +337,69 @@ async fn attempt(
             d["attempts"].as_u64().unwrap_or(0) + 1,
         )
         .header("Idempotency-Key", id)
-        .header(
+        .header("X-PulseDB-Webhook-Id", &job.hook);
+    if r.batch.is_some() {
+        req = req
+            .header("X-PulseDB-Event-Id", id)
+            .header("X-PulseDB-Batch-Size", job.items.len())
+    } else {
+        req = req.header(
             "X-PulseDB-Event-Id",
             d["eventId"]
                 .as_str()
                 .or(d["body"]["eventId"].as_str())
                 .ok_or(Error::Denied)?,
         )
-        .header("X-PulseDB-Webhook-Id", text(d, "hook")?);
+    }
     if d["test"] == true {
         req = req.header("X-PulseDB-Test", "true")
     }
     for (key, value) in &r.headers {
         req = req.header(key, value)
     }
-    let req = auth(
-        req,
-        r,
-        p.secrets.get(&r.secret_ref).ok_or(Error::Denied)?,
-        &stamp,
-        id,
-        &bytes,
-    )?
-    .body(bytes);
-    // Last authorization point after DNS, immediately before dispatch.
-    {
-        let s = db.snapshot();
-        if !eligible(&s, p, d) || s.queue.get(id).is_none_or(|v| **v != *d) {
-            return Ok(None);
-        }
+    let req = match &bearer {
+        Some(token) => req.bearer_auth(token),
+        None if r.auth == "mtls" => req,
+        None => auth(
+            req,
+            r,
+            p.secrets.get(&r.secret_ref).ok_or(Error::Denied)?,
+            &stamp,
+            id,
+            &bytes,
+        )?,
     }
+    .body(bytes);
+    // Last authorization point after DNS and token exchange.
+    if !job.current(&db.snapshot(), p) {
+        return Ok(None);
+    }
+    p.runtime.requests.fetch_add(1, Ordering::Relaxed);
+    p.runtime
+        .events
+        .fetch_add(job.items.len(), Ordering::Relaxed);
     let mut resp = req.send().await.map_err(|_| invalid("transport"))?;
+    let code = resp.status().as_u16();
+    let retry_after = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|h| h.to_str().ok())
+        .map(|s| backoff(s, std::time::SystemTime::now()))
+        .unwrap_or_default();
     let mut out = Outcome {
-        code: resp.status().as_u16(),
+        code,
         kind: "HTTP",
         bytes: 0,
         truncated: false,
+        retry_after,
     };
-    // Keep only bounded metadata. An endpoint could echo credentials in any
-    // response body, reason phrase or header.
+    if code == 401
+        && let Some(token) = bearer
+    {
+        credentials::invalidate(p, r, &token).await;
+        out.kind = "OAuth token rejected";
+    }
+    // Never log a remote body or a token echoed by a receiver.
     while let Ok(Some(chunk)) = resp.chunk().await {
         out.bytes += chunk.len();
         if out.bytes > 16384 {
@@ -344,82 +427,6 @@ pub async fn dispatch(db: Database) -> Result<()> {
     let p = db.webhook_registry();
     worker(db, p).await
 }
-async fn worker(db: Database, p: Arc<Registry>) -> Result<()> {
-    let mut last = String::new();
-    loop {
-        let next = {
-            let s = db.snapshot();
-            let pick = |after: bool| {
-                s.queue
-                    .iter()
-                    .find(|(k, d)| (*k > &last) == after && eligible(&s, &p, d))
-            };
-            pick(true)
-                .or_else(|| pick(false))
-                .map(|(id, d)| (id.clone(), d.clone()))
-        };
-        let Some((id, item)) = next else {
-            tokio::time::sleep(Duration::from_millis(75)).await;
-            continue;
-        };
-        last.clone_from(&id);
-        let mut d = (*item).clone();
-        let r = request_of(&d)?;
-        let start = Instant::now();
-        let out = match tokio::time::timeout(
-            Duration::from_millis(r.timeout_ms),
-            attempt(&db, &p, &r, &id, &d),
-        )
-        .await
-        {
-            Ok(Ok(Some(out))) => out,
-            Ok(Ok(None)) => continue,
-            Ok(Err(_)) => Outcome::error("transport error"),
-            Err(_) => Outcome::error("timeout"),
-        };
-        let code = out.code;
-        let n = d["attempts"].as_u64().unwrap_or(0) + 1;
-        d["attempts"] = json!(n);
-        d["code"] = json!(code);
-        let response = json!({"at":now(),"code":code,"kind":out.kind,"ms":start.elapsed().as_millis(),"bytes":out.bytes,"truncated":out.truncated,"attempt":n});
-        let mut history = d["history"].take().as_array().cloned().unwrap_or_default();
-        history.push(response.clone());
-        if history.len() > 8 {
-            history.remove(0);
-        }
-        d["history"] = V::Array(history);
-        d["response"] = response;
-        let retry = matches!(code, 0 | 408 | 429 | 500..=599)
-            && n < r.max_attempts
-            && out.kind != "blocked address";
-        d["status"] = json!(if (200..300).contains(&code) {
-            "delivered"
-        } else if retry {
-            "pending"
-        } else {
-            "dead_letter"
-        });
-        let delay = if d.get("route").is_none() {
-            [5, 30, 120, 600, 1800, 7200, 43200, 43200][(n - 1).min(7) as usize]
-        } else {
-            (r.delay_s << ((n - 1).min(7))).min(43200)
-        };
-        d["due"] = json!(if retry { now() + delay } else { 0 });
-        loop {
-            let mut tx = db.begin("admin".into(), String::new(), false);
-            if tx.s.queue.get(&id) != Some(&item) {
-                break;
-            }
-            tx.put(Change::Delivery(id.clone(), d.clone()))?;
-            match db.publish(tx) {
-                Ok(_) => break,
-                Err(Error::Conflict) => tokio::task::yield_now().await,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

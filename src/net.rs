@@ -23,7 +23,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX: usize = 4 << 20;
 // Keep ring for portable builds without a CMake dependency. It only supplies classical TLS.
 #[allow(deprecated)]
-fn crypto() -> rustls::crypto::CryptoProvider {
+pub(crate) fn crypto() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 pub fn provider() {

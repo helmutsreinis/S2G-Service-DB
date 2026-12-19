@@ -17,6 +17,8 @@ argon2 = "0.5"
 rand = "0.8"
 sha2 = "0.10"
 hmac = { version = "0.12", optional = true }
+form_urlencoded = { version = "1", optional = true }
+httpdate = { version = "1", optional = true }
 hex = "0.4"
 rust_decimal = "1"
 tempfile = "3"
@@ -34,7 +36,7 @@ lz4_flex = { version = "0.14", default-features = false, features = ["std", "saf
 
 [features]
 default = ["network"]
-network = ["dep:hmac", "dep:tokio", "dep:rmcp", "dep:axum", "dep:reqwest", "dep:tokio-rustls", "dep:rcgen", "dep:tower", "dep:sysinfo"]
+network = ["dep:form_urlencoded", "dep:httpdate", "dep:hmac", "dep:tokio", "dep:rmcp", "dep:axum", "dep:reqwest", "dep:tokio-rustls", "dep:rcgen", "dep:tower", "dep:sysinfo"]
 ui = ["network"]
 
 [[bin]]

@@ -8,9 +8,9 @@ For a website backend, see [connecting a website](docs/operations.md#connecting-
 
 ### Webhook editor
 
-Open **Webhooks** to choose an approved URL, method, authentication profile, headers, query parameters, source events, grouped filters, projected fields, JSON template and retry policy. Preview a real row locally, then confirm a test request. **Deliveries** shows attempt timing, status, suspended work and replayable dead letters. See the [market walkthrough and server policy](docs/webhooks.md), [signature contract](docs/operations.md#local-signed-webhook) and [benchmarks](benchmarks/webhooks.md).
+Open **Webhooks** to choose an approved URL, method, authentication profile, headers, query parameters, source events, grouped filters, projected fields, JSON template and retry policy. **Delivery** sets the hook's parallel request limit and optional batching by count, encoded bytes or time. It also shows server-wide worker utilization. Preview a real row locally, then confirm a test request. **Deliveries** shows attempt timing, status, suspended work and replayable dead letters. See the [market walkthrough and server policy](docs/webhooks.md), [signature contract](docs/operations.md#local-signed-webhook) and [worker benchmarks](benchmarks/workers.md).
 
-External routes are disabled until an operator provisions exact HTTPS destinations and server-side credentials. Only the opt-in loopback fixture permits HTTP. The editor requires a human administrator session. Back up before saving your first managed hook. Earlier versions cannot open its log or PC06 catalog.
+External routes are disabled until an operator provisions exact HTTPS destinations and server-side credentials. Profiles support HMAC, Bearer, Basic, API key, OAuth client credentials, mutual TLS and OAuth with a client certificate. Only the opt-in loopback fixture permits HTTP. The editor requires a human administrator session. Back up before saving your first managed hook. Back up again before enabling advanced delivery settings on a PC06 store. These settings require a PC07 reader.
 
 ### Restricted procedures and session controls
 
@@ -76,7 +76,7 @@ Rows and secondary indexes share a bounded page cache. In the [earlier Linux ind
 
 Open **Writes** to create a checkpoint and inspect page reuse, index size in entries, cache use, scratch space, snapshots and history limits. Recent row bodies can spill. The directory, pending keys, merge buffers and retained metadata still require memory. Set [history limits](docs/operations.md#history-limits-and-safe-retries) only after upgrading retry clients. [Operating limits](docs/operations.md#row-memory-and-temporary-space) explain import and temporary storage budgets.
 
-**Format upgrade** — This release reads PC01 through PC06. New checkpoints, backups and compacted copies use PC06 for managed webhooks, PC05 for procedures without managed hooks and PC04 otherwise. Upgrade every reader and keep a verified backup before saving the first managed hook or procedure. Earlier binaries reject the corresponding WAL changes and manifests. Never remove individual files from a live store.
+**Format upgrade** — This release reads PC01 through PC07. New checkpoints, backups and compacted copies use PC07 after saving an explicit webhook concurrency limit, batching, OAuth or mTLS, PC06 for other managed webhooks, PC05 for procedures without managed hooks and PC04 otherwise. Upgrade every reader and keep a verified backup before saving the first managed hook or procedure. Earlier binaries reject the corresponding WAL changes and manifests. Never remove individual files from a live store.
 
 ### Write performance
 

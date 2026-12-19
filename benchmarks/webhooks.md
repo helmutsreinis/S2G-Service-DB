@@ -1,5 +1,7 @@
 # Managed webhook measurements
 
+These are historical single-delivery results from the original editor release. For the worker and batch comparison see [parallel webhook delivery](workers.md).
+
 [Driver](webhooks.mjs) · [Windows trials](webhooks-windows.jsonl) · [Ubuntu WSL trials](webhooks-wsl.jsonl)
 
 The driver uses Node.js 22 on the same host as a separate optimized Rust server. It submits individual autocommit inserts through the authenticated loopback console API, then checks the outbox. The second workload runs a real signed local receiver. Both use a fresh database for every independent trial and a single producer. No remote destination is contacted.

@@ -376,6 +376,37 @@ pub(crate) struct RowEvent {
     pub seq: u64,
     pub table: String,
 }
+// Delivery IDs are strings, but commit positions are numeric. Sorting the
+// serialized IDs would move sequence 100 ahead of 99 in a backlogged hook.
+#[derive(Clone, Default, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct PendingKey {
+    pub hook: String,
+    position: Option<(u64, u64)>,
+    pub id: String,
+}
+impl PendingKey {
+    pub fn new(id: &str, d: &V) -> Self {
+        let event = d["eventId"]
+            .as_str()
+            .or_else(|| d["body"]["eventId"].as_str());
+        let position = event.and_then(|s| {
+            let (seq, ordinal) = s.split_once('-')?;
+            Some((seq.parse().ok()?, ordinal.parse().ok()?))
+        });
+        Self {
+            hook: d["hook"].as_str().unwrap_or_default().into(),
+            position,
+            id: id.into(),
+        }
+    }
+    #[cfg(feature = "network")]
+    pub fn first(hook: &str) -> Self {
+        Self {
+            hook: hook.into(),
+            ..Default::default()
+        }
+    }
+}
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct State {
     #[serde(skip)]
@@ -397,6 +428,10 @@ pub struct State {
     #[serde(default, skip_serializing_if = "OrdMap::is_empty")]
     pub procedures: OrdMap<String, Arc<crate::procedure::Procedure>>,
     pub hooks: OrdMap<String, V>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worker_hooks: bool,
+    #[serde(skip)]
+    pub(crate) pending_hooks: OrdSet<PendingKey>,
     pub queue: OrdMap<String, Arc<V>>,
     pub plans: OrdMap<String, V>,
     pub audit: Vector<Arc<V>>,
@@ -413,6 +448,7 @@ pub enum Change {
     Procedure(String, Option<crate::procedure::Procedure>),
     Hook(String, V),
     ManagedHook(String, V),
+    WorkerHook(String, V),
     Delivery(String, V),
     Plan(String, V),
     Audit(V),
@@ -504,10 +540,19 @@ impl State {
                     fail!("unknown procedure")
                 }
             }
+            WorkerHook(k, h) => {
+                self.worker_hooks = true;
+                self.hooks.insert(k.clone(), h.clone());
+            }
             Hook(k, h) | ManagedHook(k, h) => {
                 self.hooks.insert(k.clone(), h.clone());
             }
             Delivery(k, d) => {
+                if d["status"] == "pending" {
+                    self.pending_hooks.insert(PendingKey::new(k, d));
+                } else {
+                    self.pending_hooks.remove(&PendingKey::new(k, d));
+                }
                 if d["status"] == "pending"
                     && self
                         .queue

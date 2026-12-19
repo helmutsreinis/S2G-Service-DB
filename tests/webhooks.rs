@@ -167,3 +167,44 @@ fn unsafe_fields_rejected_without_catalog_changes() -> Result<()> {
     assert_eq!(a.run(json!({"op":"hooks"}))?, json!({}));
     Ok(())
 }
+
+#[test]
+fn batch_limits_preview_and_transport_policy_are_checked_before_save() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut a = setup(&tmp.path().join("store"))?;
+    insert(&mut a, 7, "Riga")?;
+    let mut c = config();
+    c["request"]["batch"] = json!({"max_events":500,"max_bytes":4194304,"flush_ms":60000});
+    c["request"]["max_in_flight"] = json!(16);
+    c["template"] = json!({"row":"{{NEW.id}}"});
+    for (field, val) in [
+        ("max_events", 1),
+        ("max_events", 501),
+        ("max_bytes", 1023),
+        ("max_bytes", 4194305),
+        ("flush_ms", 0),
+        ("flush_ms", 60001),
+    ] {
+        let mut bad = c.clone();
+        bad["request"]["batch"][field] = json!(val);
+        assert!(save(&mut a, &bad, 0).is_err());
+    }
+    for (field, val) in [
+        ("max_in_flight", json!(0)),
+        ("max_in_flight", json!(17)),
+        ("mutual_tls", json!(true)),
+        ("token_url", json!("https://example.invalid/token")),
+        ("client_pem", json!("never")),
+    ] {
+        let mut bad = c.clone();
+        bad["request"][field] = val;
+        assert!(save(&mut a, &bad, 0).is_err());
+    }
+    save(&mut a, &c, 0)?;
+    let v=a.run(json!({"op":"preview_hook","sample":"abcdef1234567890","name":"orders","revision":1,"id":7,"event":"INSERT","config":c}))?;
+    assert_eq!(v["body"]["version"], 1);
+    assert_eq!(v["body"]["events"][0]["deliveryId"], v["delivery"]);
+    assert_eq!(v["body"]["events"][0]["body"], json!({"row":7}));
+    assert!(queue(&mut a)?.is_empty());
+    Ok(())
+}

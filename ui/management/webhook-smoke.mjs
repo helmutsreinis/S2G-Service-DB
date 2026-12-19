@@ -66,7 +66,20 @@ try {
         secret_ref: "WAREHOUSE",
         tables: ["retail.products"],
       },
+      {
+        url: "https://hooks.example.invalid/orders",
+        token_url: "https://issuer.example.invalid/token",
+        scope: "orders.write",
+        methods: ["POST"],
+        auth: "oauth2",
+        secret_ref: "ISSUER",
+        tables: ["retail.products"],
+      },
     ]),
+    PULSE_HOOK_SECRET_ISSUER: JSON.stringify({
+      client_id: "sample",
+      client_secret: randomBytes(32).toString("hex"),
+    }),
     PULSE_HOOK_SECRET_WAREHOUSE: randomBytes(32).toString("hex"),
   });
   for (const step of ["init", "seed", "checkpoint"])
@@ -132,6 +145,16 @@ try {
           opt.env.PULSE_HOOK_SECRET_WAREHOUSE,
         ),
       );
+      await label("Approved URL").selectOption("2");
+      await page.getByText("OAuth client credentials").waitFor();
+      await page.getByText("https://issuer.example.invalid/token").waitFor();
+      assert.equal(await label("Credential reference").inputValue(), "ISSUER");
+      assert.ok(
+        !(await page.locator("body").innerText()).includes(
+          JSON.parse(opt.env.PULSE_HOOK_SECRET_ISSUER).client_secret,
+        ),
+      );
+      await fits();
       await label("Approved URL").selectOption("0");
       await label("Method").selectOption("PATCH");
       await button("+ Add header").click();
@@ -195,6 +218,28 @@ try {
       await label("Max attempts").fill("4");
       await button("Save changes").click();
       await page.getByText("Revision 2", { exact: true }).waitFor();
+      await button("Delivery").click();
+      await button("Refresh workers").click();
+      await label("Parallel requests").fill("3");
+      await label("Batch events").check();
+      await label("Max events").fill("25");
+      await label("Max bytes").fill("20480");
+      await label("Flush interval (ms)").fill("400");
+      await fits();
+      await button("Save changes").click();
+      await page.getByText("Revision 3", { exact: true }).waitFor();
+      await button("Delivery").click();
+      assert.equal(await label("Parallel requests").inputValue(), "3");
+      assert.equal(await label("Max events").inputValue(), "25");
+      await label("Row key").fill("42");
+      await button("Preview payload").click();
+      await page.getByText("Matches filters").waitFor();
+      const batch = JSON.parse(
+        await page.locator(".wh-preview .wh-code").last().innerText(),
+      );
+      assert.equal(batch.events.length, 1);
+      assert.deepEqual(batch.events[0].body, { item: 42 });
+      assert.equal(received.length, width === 1340 ? 2 : 4);
       await fits();
       assert.deepEqual(errors, []);
       console.log("Webhook browser passed at " + width + "px");

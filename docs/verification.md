@@ -1,17 +1,19 @@
 # Native release verification
 
-Tested 19 December 2026 with synthetic stores. Seven new Rust tests cover managed webhook enrollment, permission checks, filters, templates, route approval, response limits, history and replay. Counts describe distinct passing tests per platform. The embedded run exercises shared tests again without the seven protocol cases, the standalone load driver's scheduling test or the three network-only sender tests.
+Tested 19 December 2026 with synthetic stores. Seven new Rust tests cover numeric dispatch order, batch limits, revision isolation, atomic replay, partial-batch recovery, credential policy, token refresh and mutual TLS. Counts describe distinct passing tests per platform. The embedded run exercises shared tests again without the seven protocol cases, the standalone load driver's scheduling test or the nine network-only sender tests.
 
 | Check | Windows x64 | Ubuntu 24.04 x86-64 on WSL |
 | --- | --- | --- |
 | Rust 1.100.1, formatting and Clippy with warnings denied | Passed | Passed |
 | TypeScript check and production bundle with locked dependencies | Node 22.15.1, npm 11 | Node 22.22.2, npm 10 |
 | Native server, CLI and benchmark executable | Passed | Passed |
-| Console build suite | 137 passed, 0 failed | 137 passed, 0 failed |
+| Console build suite | 144 passed, 0 failed | 144 passed, 0 failed |
 | Default protocol demo | 7 passed | 7 passed |
 | Seven protocol cases repeated against standalone release binaries | 7 passed | 7 passed |
-| Tests with default features disabled | 126 passed, 0 failed | 126 passed, 0 failed |
-| Webhook editor, local test, redirect rejection, replay, pause and revision update | Chrome at 1340 and 390 px | Browser unverified |
+| Tests with default features disabled | 127 passed, 0 failed | 127 passed, 0 failed |
+| Partial batch after lost acknowledgment and a 503 with Retry-After | Passed | Passed |
+| OAuth exchange and HTTPS receiver requiring a test client certificate | Passed | Passed |
+| Webhook editor, OAuth profile, local test, redirect rejection, replay, pause, batch preview and revision update | Chrome at 1340 and 390 px | Browser unverified |
 | Embedded example with default features disabled | Passed | Passed |
 | Standalone stdio and Streamable HTTP MCP clients | Passed | Passed |
 | Node.js website example using a read-only product account | Passed | Passed |
@@ -24,7 +26,7 @@ TypeScript checks and production bundle builds ran on both platforms. The final 
 
 ## Current checks
 
-The [editor smoke test](../ui/management/webhook-smoke.mjs) selects an approved synthetic HTTPS profile without sending to it. It switches to a loopback-only receiver, configures a filter and JSON payload, verifies a signed PATCH with a public header and encoded query, rejects a redirect, replays the original delivery ID, then pauses, resumes and edits the hook. A separate [sender test](../src/webhooks/sender.rs) checks bounded metadata for an oversized response and confirms that modifying the preview invalidates the test send. It exercises credential construction in memory. All HTTP deliveries went to controlled local receivers. Public DNS, remote TLS handshakes and third-party authentication remain unverified.
+The [editor smoke test](../ui/management/webhook-smoke.mjs) selects approved synthetic Bearer and OAuth HTTPS profiles without sending to either. It switches to a loopback-only receiver, configures a filter and JSON payload, verifies a signed PATCH with a public header and encoded query, rejects a redirect, replays the original delivery ID, then pauses, resumes and edits the hook. A separate [sender test](../src/webhooks/sender.rs) checks bounded metadata for an oversized response and confirms that modifying the preview invalidates the test send. The [TLS exercise](../src/webhooks/sender/tests_tls.rs) issues ephemeral certificates, requires mutual TLS on the local issuer and receiver, checks the encoded client credentials and scope, and observes two callers sharing one token. A receiver 401 triggers cache invalidation. The next request obtains a new token. The same test verifies a separate certificate-only route. Only test builds can direct this exact reserved hostname to the local TLS fixture. All HTTP deliveries went to controlled local receivers. Public DNS, remote TLS handshakes and third-party authentication remain unverified.
 
 Run these checks from the repository root after building the release server and console. On Windows append `.exe` to the server path.
 
@@ -32,10 +34,20 @@ Run these checks from the repository root after building the release server and 
 cargo test --locked --test webhooks
 cargo test --locked --lib webhooks::
 node ui/management/webhook-smoke.mjs target/release/pulsedb
+node tests/webhook-recovery.mjs target/release/pulsedb
+node benchmarks/workers.mjs target/release/pulsedb
 node benchmarks/webhooks.mjs target/release/pulsedb
 ```
 
-In the compatibility run on both platforms, [57aae16](https://github.com/helmutsreinis/S2G-Service-DB/commit/57aae16b969e9c5119b237f6eaf794e1acd4e88c) created a 16-row store and checkpoint. The new server registered a managed UPDATE hook and changed a product through its TLS client. A pending delivery remained suspended without a receiver. The older reader rejected the new WAL variant and then rejected the PC06 store, backup and restore. The updated reader verified all sixteen rows in each. See the [operator guide](webhooks.md).
+The [release-server test](../tests/webhook-recovery.mjs) first checks invalid worker limits, missing credentials, malformed OAuth and invalid PEM input. It requires startup to fail without announcing readiness or printing the supplied synthetic credential. It then terminates the child server while the receiver holds a response open. The next offline writer adds a third event. On restart, the two original events keep their exact bytes and batch identifier through a 503 and a scheduled retry. Both histories show 503 then 204. The later event arrives separately. The [bulk check](../benchmarks/workers.md) also restarts between acknowledged batches.
+
+The existing single-request benchmark caught a backlog ordering error when commit IDs crossed a decimal digit boundary. The derived pending index now compares numeric sequence and ordinal within each hook. The benchmark keeps its original order assertion. A regression test compares positions 99-1, 99-2, 99-10 and 100-1 and checks the legacy event format. Parallel completion and delayed retries can still reorder results.
+
+In the PC07 compatibility run on both platforms, the previous release created a checkpoint with 16 rows. The new server registered a batched UPDATE hook and changed a product through its TLS client. A pending delivery appeared suspended without a receiver. The previous binary rejected WorkerHook replay and then the PC07 manifest. The new reader verified the 16 rows in the original, backup and restored store. A separate local demo setup initially raced a schema change with a worker acknowledgment and returned a transaction conflict. The setup now allows the test queue to drain before changing the schema.
+
+## Previous managed hook checks
+
+In the PC06 compatibility run on both platforms, [57aae16](https://github.com/helmutsreinis/S2G-Service-DB/commit/57aae16b969e9c5119b237f6eaf794e1acd4e88c) created a 16-row store and checkpoint. The new server registered a managed UPDATE hook and changed a product through its TLS client. A pending delivery remained suspended without a receiver. The older reader rejected the new WAL variant and then rejected the PC06 store, backup and restore. The updated reader verified all sixteen rows in each. See the [operator guide](webhooks.md).
 
 The first Ubuntu embedded run reported `directory locked` during the immediate reopen in `disk_full_in_continuation_leaves_original_log_appendable`. Three consecutive isolated repetitions passed, followed by a clean full embedded rerun. The cause was not established. The exclusive lock was left intact. A Windows link attempt against the running demo failed, so the verified binaries were built in a separate target directory. An early sender test omitted required history settings and the browser exercise initially selected the wrong history entry after a redirect. Both test setups were corrected before the final passes.
 
