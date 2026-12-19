@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
-import { withDemo } from "../examples/storefront/demo.mjs";
+import { withDemo, pickupMigration } from "../examples/storefront/demo.mjs";
 import { connect } from "../examples/storefront/server.mjs";
 
 async function browserTest(url, update) {
@@ -62,6 +62,7 @@ async function browserTest(url, update) {
     await click("Next scene");
     await page.locator("#feature").click();
     assert.equal(await modal.locator("h2").innerText(), "Amber glass pendant");
+    await modal.getByText(/Ready for pickup in 2 business days/).waitFor();
     await page.keyboard.press("Escape");
     await click("Search");
     await page.fill("#query", "bowl");
@@ -104,64 +105,90 @@ async function browserTest(url, update) {
     await browser.close();
   }
 }
-await withDemo(process.argv[2], async ({ url }, reader, admin) => {
-  const query = await connect(reader);
-  const control = await connect(admin);
-  const catalogue = () => fetch(url + "/catalogue");
-  const read = async () => await (await catalogue()).json();
-  const data = await read();
-  assert.equal(data.products.length, 18);
-  assert.deepEqual(
-    data.hubs.map((h) => h.city),
-    ["Rīga", "Tallinn", "Vilnius"],
-  );
-  assert.deepEqual(data.products.find((p) => p.id === 3).stock, {
-    1: 37,
-    2: 44,
-    3: 51,
-  });
-  assert.equal(data.products.find((p) => p.id === 2).cents, 7950);
-  for (const path of ["/", "/catalogue", "/app.js", "/style.css"]) {
-    const res = await fetch(url + path);
-    assert.equal(res.status, 200);
-    const body = await res.text();
-    assert.doesNotMatch(
-      body,
-      /reorder_at|market\.products|market\.customers|Authorization/i,
+await withDemo(
+  process.argv[2],
+  async ({ url }, reader, admin) => {
+    const query = await connect(reader);
+    const control = await connect(admin);
+    const catalogue = () => fetch(url + "/catalogue");
+    const read = async () => await (await catalogue()).json();
+    const data = await read();
+    assert.equal(data.products.length, 18);
+    assert.ok(data.products.every((p) => p.pickupDays === 2));
+    assert.equal((await control(pickupMigration)).applied, false);
+    assert.equal((await control({ op: "migrations" })).length, 1);
+    await assert.rejects(query(pickupMigration), { code: "DENIED" });
+    await assert.rejects(control({ ...pickupMigration, name: "changed" }), {
+      code: "MIGRATION_MISMATCH",
+    });
+    for (const [sql, code] of [
+      ["create database market", "DATABASE_EXISTS"],
+      ["create table market.products(id int primary key)", "TABLE_EXISTS"],
+      [
+        "create table missing.products(id int primary key)",
+        "DATABASE_NOT_FOUND",
+      ],
+      [
+        "create table if not exists market.products(id int primary key)",
+        "SCHEMA_MISMATCH",
+      ],
+    ])
+      await assert.rejects(control({ op: "sql", sql }), { code });
+    assert.deepEqual(
+      data.hubs.map((h) => h.city),
+      ["Rīga", "Tallinn", "Vilnius"],
     );
-    assert.ok(
-      !body.includes(reader.password) && !body.includes(admin.password),
+    assert.deepEqual(data.products.find((p) => p.id === 3).stock, {
+      1: 37,
+      2: 44,
+      3: 51,
+    });
+    assert.equal(data.products.find((p) => p.id === 2).cents, 7950);
+    for (const path of ["/", "/catalogue", "/app.js", "/style.css"]) {
+      const res = await fetch(url + path);
+      assert.equal(res.status, 200);
+      const body = await res.text();
+      assert.doesNotMatch(
+        body,
+        /reorder_at|market\.products|market\.customers|Authorization/i,
+      );
+      assert.ok(
+        !body.includes(reader.password) && !body.includes(admin.password),
+      );
+    }
+    assert.equal((await fetch(url + "/api")).status, 404);
+    assert.equal((await fetch(url + "/catalogue?query=test")).status, 404);
+    assert.equal(
+      (await fetch(url + "/catalogue", { method: "POST" })).status,
+      405,
     );
-  }
-  assert.equal((await fetch(url + "/api")).status, 404);
-  assert.equal((await fetch(url + "/catalogue?query=test")).status, 404);
-  assert.equal(
-    (await fetch(url + "/catalogue", { method: "POST" })).status,
-    405,
-  );
-  await assert.rejects(
-    query({ op: "sql", sql: "select email from market.customers" }),
-    /DENIED/,
-  );
-  await assert.rejects(
-    query({ op: "sql", sql: "select reorder_at from market.stock" }),
-    /DENIED/,
-  );
-  const change = {
-    op: "update",
-    table: "market.stock",
-    id: 41,
-    row: { available: 1 },
-  };
-  await assert.rejects(query(change), /DENIED/);
-  const update = () => control(change);
-  if (process.argv.includes("--browser")) await browserTest(url, update);
-  else await update();
-  assert.equal((await read()).products.find((p) => p.id === 14).stock[2], 1);
-  await control({ op: "sql", sql: "alter user storefront revoke sessions" });
-  const rejected = await catalogue();
-  assert.equal(rejected.status, 503);
-  assert.deepEqual(await rejected.json(), { error: "Catalogue unavailable" });
-  await control({ op: "logout" });
-});
+    await assert.rejects(
+      query({ op: "sql", sql: "select email from market.customers" }),
+      /DENIED/,
+    );
+    await assert.rejects(
+      query({ op: "sql", sql: "select reorder_at from market.stock" }),
+      /DENIED/,
+    );
+    const change = {
+      op: "update",
+      table: "market.stock",
+      id: 41,
+      row: { available: 1 },
+    };
+    await assert.rejects(query(change), /DENIED/);
+    const update = () => control(change);
+    if (process.argv.includes("--browser")) await browserTest(url, update);
+    else await update();
+    assert.equal((await read()).products.find((p) => p.id === 14).stock[2], 1);
+    await control({ op: "sql", sql: "alter user storefront revoke sessions" });
+    const rejected = await catalogue();
+    assert.equal(rejected.status, 503);
+    assert.deepEqual(await rejected.json(), { error: "Catalogue unavailable" });
+    await control({ op: "logout" });
+  },
+  process.argv
+    .find((a) => a.startsWith("--upgrade-from="))
+    ?.slice("--upgrade-from=".length),
+);
 console.log("Storefront checks passed.");

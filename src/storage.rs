@@ -182,6 +182,7 @@ impl Log {
                     | "PC09"
                     | "PC10"
                     | "PC11"
+                    | "PC12"
             )
             || generation(pieces[1])? != seq
         {
@@ -196,7 +197,7 @@ impl Log {
         )?;
         if !matches!(
             pieces[0],
-            "PC03" | "PC04" | "PC05" | "PC06" | "PC07" | "PC08" | "PC09" | "PC10" | "PC11"
+            "PC03" | "PC04" | "PC05" | "PC06" | "PC07" | "PC08" | "PC09" | "PC10" | "PC11" | "PC12"
         ) && state.manifest_version() != pieces[0]
         {
             fail!("checkpoint version mismatch")

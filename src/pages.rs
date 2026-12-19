@@ -573,6 +573,10 @@ pub(crate) fn advance(staged: &mut State, old: &State, new: &State) -> Result<()
     if old.seq == new.seq {
         return Ok(());
     }
+    // A rewritten table no longer has the checkpoint's physical base.
+    if old.schema_epoch() != new.schema_epoch() {
+        return Err(Error::Conflict);
+    }
     let mut next = new.clone();
     next.generation = staged.generation;
     for (name, table) in &mut next.tables {

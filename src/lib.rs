@@ -3,6 +3,7 @@ mod budget;
 pub use budget::StorageLimits;
 mod commit;
 pub use commit::CommitOptions;
+mod ddl;
 mod engine;
 mod events;
 mod webhooks;
@@ -37,6 +38,30 @@ pub mod net;
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("database exists")]
+    DatabaseExists,
+    #[error("database not found")]
+    DatabaseNotFound,
+    #[error("no database selected")]
+    NoDatabaseSelected,
+    #[error("table exists")]
+    TableExists,
+    #[error("table not found")]
+    TableNotFound,
+    #[error("column exists")]
+    ColumnExists,
+    #[error("column not found")]
+    ColumnNotFound,
+    #[error("index exists")]
+    IndexExists,
+    #[error("index not found")]
+    IndexNotFound,
+    #[error("schema mismatch")]
+    SchemaMismatch,
+    #[error("dependency exists")]
+    DependencyExists,
+    #[error("migration mismatch")]
+    MigrationMismatch,
     #[error("database is shutting down")]
     ShuttingDown,
     #[error("statement cancelled before commit, start a new transaction")]
@@ -74,6 +99,18 @@ impl Error {
     /// Stable error class shared by native replies and per-write pipeline results.
     pub fn code(&self) -> &'static str {
         match self {
+            Self::DatabaseExists => "DATABASE_EXISTS",
+            Self::DatabaseNotFound => "DATABASE_NOT_FOUND",
+            Self::NoDatabaseSelected => "NO_DATABASE_SELECTED",
+            Self::TableExists => "TABLE_EXISTS",
+            Self::TableNotFound => "TABLE_NOT_FOUND",
+            Self::ColumnExists => "COLUMN_EXISTS",
+            Self::ColumnNotFound => "COLUMN_NOT_FOUND",
+            Self::IndexExists => "INDEX_EXISTS",
+            Self::IndexNotFound => "INDEX_NOT_FOUND",
+            Self::SchemaMismatch => "SCHEMA_MISMATCH",
+            Self::DependencyExists => "DEPENDENCY_EXISTS",
+            Self::MigrationMismatch => "MIGRATION_MISMATCH",
             Self::ShuttingDown => "SHUTTING_DOWN",
             Self::Cancelled => "CANCELLED",
             Self::OutboxFull => "OUTBOX_FULL",

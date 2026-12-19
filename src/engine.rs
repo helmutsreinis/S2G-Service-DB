@@ -119,6 +119,7 @@ struct Inner {
     webhooks: Arc<crate::WebhookRegistry>,
     logins: crate::login::Logins,
     checkpoint: Mutex<()>,
+    migration: Mutex<()>,
     maintenance: crate::maintenance::Maintenance,
     automatic: automation::Scheduler,
     archive: export::Archive,
@@ -273,6 +274,7 @@ impl Database {
             webhooks: Default::default(),
             logins: Default::default(),
             checkpoint: Mutex::new(()),
+            migration: Mutex::new(()),
             maintenance: Default::default(),
             automatic: Default::default(),
             archive: Default::default(),
@@ -1173,6 +1175,14 @@ impl Session {
             self.tx = None;
             return Ok(json!(true));
         }
+        if self
+            .tx
+            .as_ref()
+            .is_some_and(|t| t.base.schema_epoch() != current.schema_epoch())
+        {
+            self.tx = None;
+            return Err(Error::Conflict);
+        }
         if self.tx.as_ref().is_some_and(|t| {
             t.expires.is_some_and(|d| now() >= d)
                 || t.base.revision() != current.revision()
@@ -1210,6 +1220,9 @@ impl Session {
                     | "plans"
                     | "procedures"
                     | "describe_procedure"
+                    | "databases"
+                    | "migrations"
+                    | "indexes"
             )
         {
             fail!("read-only inspection")
@@ -1241,6 +1254,7 @@ impl Session {
             && matches!(
                 op,
                 "approve"
+                    | "migrate"
                     | "preview_access"
                     | "apply_access"
                     | "issue_service_key"
@@ -1299,6 +1313,9 @@ impl Session {
             }
             "use" => {
                 let d = name(text(&q, "database")?)?;
+                if u.admin && !self.tx.as_ref().map_or(&current, |t| &t.s).dbs.contains(&d) {
+                    return Err(Error::DatabaseNotFound);
+                }
                 let catalog = self.tx.as_ref().map(|t| &t.s).unwrap_or(&current);
                 if !(u.admin
                     || catalog.tables.keys().any(|t| {
@@ -1453,6 +1470,7 @@ impl Txn {
                 let access = self.access(&t, READ)?;
                 let mut schema = self.s.get(&t)?.schema.clone();
                 schema.fields.retain(|c, _| access.readable(c));
+                schema.defaults.retain(|c, _| access.readable(c));
                 schema.sizes.retain(|c, _| access.readable(c));
                 schema.unique.retain(|c| access.readable(c));
                 schema.required.retain(|c| access.readable(c));
@@ -1575,7 +1593,19 @@ impl Txn {
     }
     fn admin(&mut self, q: &V) -> Result<V> {
         let op = text(q, "op")?;
+        let guard = match q.get("if_not_exists") {
+            None => false,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| invalid("invalid if_not_exists"))?,
+        };
         match op {
+            "databases" => return Ok(json!(self.s.dbs)),
+            "migrations" => return Ok(self.s.migrations()),
+            "indexes" => return self.s.index_list(&self.target(q)?),
+            "migrate" => return self.migrate(q),
+            "drop_table" | "truncate" | "drop_index" | "rename_column" | "drop_column"
+            | "add_column" | "rename_table" => return self.alter(q),
             "retain_audit" => {
                 let limits = crate::history::AuditLimits::parse(q, &self.s)?;
                 self.put(Change::AuditLimits(limits))?;
@@ -1599,16 +1629,20 @@ impl Txn {
             "database" => {
                 let d = name(text(q, "name")?)?;
                 if self.s.dbs.contains(&d) {
-                    fail!("database exists")
+                    if guard {
+                        return Ok(json!(false));
+                    }
+                    return Err(Error::DatabaseExists);
                 }
                 self.put(Change::Database(d))?
             }
             "create" | "collection" => {
                 let t = self.target(q)?;
-                if !self.s.dbs.contains(t.split('.').next().unwrap_or_default())
-                    || self.s.tables.contains_key(&t)
-                {
-                    fail!("invalid database or existing table")
+                if !self.s.dbs.contains(t.split('.').next().unwrap_or_default()) {
+                    return Err(Error::DatabaseNotFound);
+                }
+                if !guard && self.s.tables.contains_key(&t) {
+                    return Err(Error::TableExists);
                 }
                 let mut schema: Schema = if op == "collection" {
                     Schema {
@@ -1662,13 +1696,22 @@ impl Txn {
                         fail!("reference a matching primary key")
                     }
                 }
+                schema.validate_defaults()?;
+                if let Some(existing) = self.s.tables.get(&t) {
+                    if serde_json::to_value(&existing.schema)? != serde_json::to_value(&schema)? {
+                        return Err(Error::SchemaMismatch);
+                    }
+                    return Ok(json!(false));
+                }
+                if !schema.defaults.is_empty() {
+                    self.put(Change::Ddl(crate::ddl::Edit::Defaults))?;
+                }
                 self.put(Change::Create(t, schema))?
             }
             "index" => {
                 let t = self.target(q)?;
                 let c = text(q, "column")?.to_lowercase();
-                self.s.get(&t)?;
-                self.put(Change::Index(t, c))?
+                return self.add_index(&t, &c, q, guard);
             }
             "role" | "member" | "unmember" | "user" | "grant" | "deny" | "revoke" | "enable"
             | "disable" | "password" | "revoke_sessions" => {
@@ -1910,6 +1953,11 @@ impl Txn {
         if !insert && patch.contains_key(&schema.pk) {
             fail!("key updates unsupported")
         }
+        if insert {
+            for (k, v) in &schema.defaults {
+                patch.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
         if insert && schema.required.iter().any(|c| !patch.contains_key(c)) {
             fail!("required field missing")
         }
@@ -1919,54 +1967,12 @@ impl Txn {
                     fail!("required field")
                 }
                 if !schema.collection && !schema.fields.contains_key(c) {
-                    fail!("unknown field")
+                    return Err(Error::ColumnNotFound);
                 }
                 continue;
             }
             if !schema.collection {
-                let ty = schema
-                    .fields
-                    .get(c)
-                    .ok_or_else(|| invalid("unknown column"))?;
-                let ok = match ty.as_str() {
-                    "int" => v.as_i64().is_some_and(|n| i32::try_from(n).is_ok()),
-                    "bigint" => v.is_i64(),
-                    "boolean" | "bool" => v.is_boolean(),
-                    "decimal" => {
-                        let num = dec(v).ok_or_else(|| invalid("invalid decimal"))?;
-                        *v = V::Number(serde_json::Number::from_str(&num.normalize().to_string())?);
-                        true
-                    }
-                    "double" => v.as_f64().is_some(),
-                    "json" => true,
-                    "blob" | "binary" => v.as_str().is_some_and(|s| {
-                        base64::engine::general_purpose::STANDARD.decode(s).is_ok()
-                    }),
-                    "varchar" | "text" | "uuid" | "date" | "datetime" | "timestamp" => {
-                        v.is_string()
-                    }
-                    _ => false,
-                };
-                if !ok {
-                    fail!("invalid type for {c}")
-                }
-                if let Some(&(width, scale)) = schema.sizes.get(c) {
-                    if ty == "decimal" {
-                        let n = dec(v).ok_or_else(|| invalid("decimal"))?;
-                        if n.scale() > scale
-                            || n.trunc().abs().to_string().trim_start_matches('0').len()
-                                > (width - scale) as usize
-                        {
-                            fail!("decimal precision")
-                        }
-                    }
-                    if ty == "varchar"
-                        && v.as_str()
-                            .is_some_and(|s| s.chars().count() > width as usize)
-                    {
-                        fail!("varchar length")
-                    }
-                }
+                schema.validate_cell(c, v)?;
             }
 
             for fk in schema.foreign.iter().filter(|f| &f.col == c) {
@@ -2009,5 +2015,50 @@ impl Txn {
             self.put(Change::Write(t, k, Some(patch)))?;
         }
         Ok(json!({"id":id}))
+    }
+}
+
+impl Schema {
+    pub(crate) fn validate_cell(&self, c: &str, v: &mut V) -> Result<()> {
+        let schema = self;
+        let ty = schema.fields.get(c).ok_or(Error::ColumnNotFound)?;
+        let ok = match ty.as_str() {
+            "int" => v.as_i64().is_some_and(|n| i32::try_from(n).is_ok()),
+            "bigint" => v.is_i64(),
+            "boolean" | "bool" => v.is_boolean(),
+            "decimal" => {
+                let num = dec(v).ok_or_else(|| invalid("invalid decimal"))?;
+                *v = V::Number(serde_json::Number::from_str(&num.normalize().to_string())?);
+                true
+            }
+            "double" => v.as_f64().is_some(),
+            "json" => true,
+            "blob" | "binary" => v
+                .as_str()
+                .is_some_and(|s| base64::engine::general_purpose::STANDARD.decode(s).is_ok()),
+            "varchar" | "text" | "uuid" | "date" | "datetime" | "timestamp" => v.is_string(),
+            _ => false,
+        };
+        if !ok {
+            fail!("invalid type for {c}")
+        }
+        if let Some(&(width, scale)) = schema.sizes.get(c) {
+            if ty == "decimal" {
+                let n = dec(v).ok_or_else(|| invalid("decimal"))?;
+                if n.scale() > scale
+                    || n.trunc().abs().to_string().trim_start_matches('0').len()
+                        > (width - scale) as usize
+                {
+                    fail!("decimal precision")
+                }
+            }
+            if ty == "varchar"
+                && v.as_str()
+                    .is_some_and(|s| s.chars().count() > width as usize)
+            {
+                fail!("varchar length")
+            }
+        }
+        Ok(())
     }
 }

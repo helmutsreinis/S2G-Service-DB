@@ -26,6 +26,9 @@ pub fn name(s: &str) -> Result<String> {
     Ok(s.to_ascii_lowercase())
 }
 pub fn table(db: &str, t: &str) -> Result<String> {
+    if db.is_empty() && !t.contains('.') {
+        return Err(Error::NoDatabaseSelected);
+    }
     let (d, t) = t.split_once('.').unwrap_or((db, t));
     Ok(format!("{}.{}", name(d)?, name(t)?))
 }
@@ -189,6 +192,8 @@ pub fn mask(level: &str) -> Result<u8> {
 pub struct Schema {
     #[serde(default)]
     pub sizes: Map<String, (u32, u32)>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub defaults: Row,
     pub pk: String,
     pub fields: Map<String, String>,
     pub required: Set<String>,
@@ -363,7 +368,7 @@ impl Table {
 
 // Preserve the original JSON field names, order and value types on disk.
 // Avoid a five-field JSON tree and repeated field names per retained event.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct RowEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<Arc<str>>,
@@ -407,6 +412,8 @@ impl PendingKey {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct State {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ddl: Option<Arc<crate::ddl::Catalog>>,
     #[serde(skip)]
     pub blob_epoch: Arc<()>,
     #[serde(skip)]
@@ -453,6 +460,7 @@ pub struct State {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Change {
+    Ddl(crate::ddl::Edit),
     Receipt(String, V),
     Database(String),
     Create(String, Schema),
@@ -515,7 +523,7 @@ impl State {
         self.tables
             .get(t)
             .map(Arc::as_ref)
-            .ok_or_else(|| invalid("unknown table"))
+            .ok_or(Error::TableNotFound)
     }
     pub(crate) fn create_index(&mut self, t: &str, c: &str, prepared: Option<Index>) -> Result<()> {
         self.create_index_with(t, c, prepared, None)
@@ -542,6 +550,7 @@ impl State {
                 self.receipts.insert(k.clone(), Arc::new(v.clone()));
                 self.record_receipt(k)?;
             }
+            Ddl(edit) => self.edit_schema(edit)?,
             Database(d) => {
                 self.dbs.insert(d.clone());
             }

@@ -11,11 +11,13 @@ cargo build --release --locked --bin pulsedb
 node examples/storefront/demo.mjs target/release/pulsedb.exe
 ```
 
-Open the loopback URL printed in the terminal. The launcher creates a temporary store, seeds the fixture, creates a restricted account and starts the site. Press Ctrl+C to stop the two servers and remove the temporary store. Each launch selects an available port. Saved pieces, the location and the list stay in browser storage for that origin, so a new port starts with a fresh list. If storage is disabled, they last until you reload.
+Open the loopback URL printed in the terminal. The launcher creates a temporary store, seeds the fixture, applies the [pickup migration](../../docs/migrations.md) twice to verify idempotence, creates a restricted account and starts the site. Press Ctrl+C to stop the two servers and remove the temporary store. Each launch selects an available port. Saved pieces, the location and the list stay in browser storage for that origin, so a new port starts with a fresh list. If storage is disabled, they last until you reload.
 
 No npm dependencies are needed for the site. [studio.mjs](studio.mjs) generates the product and room illustrations from local SVG shapes.
 
 ## Connect an existing local demo
+
+Apply the versioned `pickupMigration` from [demo.mjs](demo.mjs) to the synthetic market fixture as an administrator before connecting the reader. This example assumes no prior migration ledger. If you already have migrations, assign the next version. Grant read access to `pickup_days` alongside the existing product columns.
 
 For an already populated `market` fixture, set `PULSE_HTTP_PORT` to its loopback HTTP port, `PULSE_STORE_USER` to a dedicated reader and `PULSE_STORE_PASSWORD` to its password in the server process environment. Run `node examples/storefront/server.mjs`. Never use the administrator account for this mode. This command leaves the existing database running when you close the site.
 
@@ -23,7 +25,7 @@ Follow [demo.mjs](demo.mjs) for the read grants and column policies. Leave write
 
 | Table | Read columns |
 | --- | --- |
-| `market.products` | `id`, `sku`, `name`, `price`, `specs` |
+| `market.products` | `id`, `sku`, `name`, `price`, `specs`, `pickup_days` |
 | `market.stock` | `id`, `productid`, `warehouseid`, `available` |
 | `market.warehouses` | `id`, `city` |
 
@@ -38,6 +40,8 @@ Run the integration test against a disposable store. It checks the public respon
 ```sh
 node tests/storefront.mjs target/release/pulsedb.exe
 ```
+
+To exercise an upgrade, append `--upgrade-from=path/to/previous/pulsedb.exe` to the integration test. The test seeds with the earlier binary, shuts down, reopens the same store with the new binary and verifies the migration. It checks structured errors, permissions and the pickup lead time.
 
 The optional browser test uses Chrome and the existing management console's `playwright-core` dev dependency. Run `npm ci --prefix ui/management` if those dependencies are missing. Set `CHROME_CHANNEL=msedge` to use an installed Edge browser instead. Set `STORE_SCREENSHOTS=1` to save local screenshots in the ignored `examples/storefront/.run/` directory.
 

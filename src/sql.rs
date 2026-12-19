@@ -125,6 +125,45 @@ impl Parser<'_> {
             "begin" | "rollback" | "commit" => json!({"op":op}),
             "use" => json!({"op":"use","database":self.next()?}),
             "create" => return self.create(),
+            "truncate" => {
+                self.need("table")?;
+                json!({"op":"truncate","table":self.next()?})
+            }
+            "drop" if self.eat("table") => {
+                json!({"op":"drop_table","if_exists":self.guard(false)?,"table":self.next()?})
+            }
+            "drop" if self.eat("index") => {
+                let guard = self.guard(false)?;
+                let index = self.next()?;
+                self.need("on")?;
+                json!({"op":"drop_index","index":index,"table":self.next()?,"if_exists":guard})
+            }
+            "alter" if self.eat("table") => {
+                let table = self.next()?;
+                if self.eat("rename") {
+                    if self.eat("column") {
+                        let column = self.next()?;
+                        self.need("to")?;
+                        json!({"op":"rename_column","table":table,"column":column,"to":self.next()?})
+                    } else {
+                        self.need("to")?;
+                        json!({"op":"rename_table","table":table,"to":self.next()?})
+                    }
+                } else if self.eat("drop") {
+                    self.need("column")?;
+                    json!({"op":"drop_column","table":table,"if_exists":self.guard(false)?,"column":self.next()?})
+                } else {
+                    self.need("add")?;
+                    self.need("column")?;
+                    let guard = self.guard(true)?;
+                    let mut schema = Schema::default();
+                    self.column(&mut schema)?;
+                    json!({"op":"add_column","table":table,"if_not_exists":guard,"schema":schema})
+                }
+            }
+            "show" if self.eat("databases") => json!({"op":"databases"}),
+            "show" if self.eat("migrations") => json!({"op":"migrations"}),
+            "describe" if self.eat("table") => json!({"op":"describe","table":self.next()?}),
             "drop" => {
                 self.need("procedure")?;
                 json!({"op":"drop_procedure","name":self.next()?})
@@ -293,10 +332,84 @@ impl Parser<'_> {
         let (pk, id) = self.primary()?;
         Ok(json!({"op":if preview{"preview"}else{"delete"},"table":t,"pk":pk,"id":id}))
     }
+    fn guard(&mut self, create: bool) -> Result<bool> {
+        if !self.eat("if") {
+            return Ok(false);
+        }
+        if create {
+            self.need("not")?;
+        }
+        self.need("exists")?;
+        Ok(true)
+    }
+    fn column(&mut self, s: &mut Schema) -> Result<()> {
+        let c = name(&self.next()?)?;
+        let ty = self.next()?;
+        if !matches!(
+            ty.as_str(),
+            "int"
+                | "bigint"
+                | "boolean"
+                | "bool"
+                | "decimal"
+                | "double"
+                | "uuid"
+                | "varchar"
+                | "text"
+                | "date"
+                | "datetime"
+                | "timestamp"
+                | "json"
+                | "binary"
+                | "blob"
+        ) {
+            fail!("unsupported type")
+        }
+        if self.eat("(") {
+            let n = self.next()?.parse::<u32>().map_err(|_| invalid("size"))?;
+            let scale = if self.eat(",") {
+                self.next()?.parse::<u32>().map_err(|_| invalid("scale"))?
+            } else {
+                0
+            };
+            if n == 0 || scale > n || ty == "decimal" && n > 28 {
+                fail!("invalid precision")
+            }
+            self.need(")")?;
+            s.sizes.insert(c.clone(), (n, scale));
+        }
+        if s.fields.insert(c.clone(), ty).is_some() {
+            fail!("duplicate column")
+        }
+        loop {
+            if self.eat("primary") {
+                self.need("key")?;
+                if !s.pk.is_empty() {
+                    fail!("duplicate primary key")
+                }
+                s.pk = c.clone()
+            } else if self.eat("not") {
+                self.need("null")?;
+                s.required.insert(c.clone());
+            } else if self.eat("default") {
+                if s.defaults.insert(c.clone(), self.val()?).is_some() {
+                    fail!("duplicate default")
+                }
+            } else if self.eat("unique") {
+                s.unique.insert(c.clone());
+            } else {
+                break;
+            }
+        }
+
+        Ok(())
+    }
     fn create(&mut self) -> Result<V> {
         let kind = self.next()?;
+        let guard = matches!(kind.as_str(), "database" | "table" | "collection" | "index")
+            && self.guard(true)?;
         let t = self.next()?;
-        Ok(match kind.as_str() {
+        let mut result = match kind.as_str() {
             "procedure" => return self.procedure(t),
             "role" => json!({"op":"role","user":t}),
             "database" => json!({"op":"database","name":t}),
@@ -315,7 +428,7 @@ impl Parser<'_> {
                 self.need("(")?;
                 let cols = self.list()?;
                 self.need(")")?;
-                json!({"op":"index","table":tab,"column":cols.join(",")})
+                json!({"op":"index","index":t,"table":tab,"column":cols.join(",")})
             }
             "table" => {
                 let mut s = Schema::default();
@@ -355,60 +468,7 @@ impl Parser<'_> {
                         s.pk = self.next()?;
                         self.need(")")?;
                     } else {
-                        let c = name(&self.next()?)?;
-                        let ty = self.next()?;
-                        if !matches!(
-                            ty.as_str(),
-                            "int"
-                                | "bigint"
-                                | "boolean"
-                                | "bool"
-                                | "decimal"
-                                | "double"
-                                | "uuid"
-                                | "varchar"
-                                | "text"
-                                | "date"
-                                | "datetime"
-                                | "timestamp"
-                                | "json"
-                                | "binary"
-                                | "blob"
-                        ) {
-                            fail!("unsupported type")
-                        }
-                        if self.eat("(") {
-                            let n = self.next()?.parse::<u32>().map_err(|_| invalid("size"))?;
-                            let scale = if self.eat(",") {
-                                self.next()?.parse::<u32>().map_err(|_| invalid("scale"))?
-                            } else {
-                                0
-                            };
-                            if n == 0 || scale > n || ty == "decimal" && n > 28 {
-                                fail!("invalid precision")
-                            }
-                            self.need(")")?;
-                            s.sizes.insert(c.clone(), (n, scale));
-                        }
-                        if s.fields.insert(c.clone(), ty).is_some() {
-                            fail!("duplicate column")
-                        }
-                        loop {
-                            if self.eat("primary") {
-                                self.need("key")?;
-                                if !s.pk.is_empty() {
-                                    fail!("duplicate primary key")
-                                }
-                                s.pk = c.clone()
-                            } else if self.eat("not") {
-                                self.need("null")?;
-                                s.required.insert(c.clone());
-                            } else if self.eat("unique") {
-                                s.unique.insert(c.clone());
-                            } else {
-                                break;
-                            }
-                        }
+                        self.column(&mut s)?;
                     }
                     if !self.eat(",") {
                         break;
@@ -444,7 +504,11 @@ impl Parser<'_> {
                 h
             }
             _ => fail!("unsupported CREATE"),
-        })
+        };
+        if guard {
+            result["if_not_exists"] = json!(true);
+        }
+        Ok(result)
     }
     fn alias(&mut self) -> Result<Option<String>> {
         if self.eat("as") {

@@ -23,7 +23,8 @@ export async function connect({ port, user, password }) {
     });
     if (!r.ok) throw Error("PulseDB HTTP " + r.status);
     const v = await r.json();
-    if (v.error) throw Error("PulseDB " + v.error);
+    if (v.error)
+      throw Object.assign(Error("PulseDB " + v.error), { code: v.error });
     return token ? v.ok : v.token;
   }
   token = await send({ user, password });
@@ -33,7 +34,7 @@ export async function connect({ port, user, password }) {
 
 // Single joined snapshot for the product and quantity seen by customers.
 const query = `SELECT p.id AS item, p.sku AS sku, p.name AS product,
-  p.price AS price, p.specs AS specs, s.warehouseid AS hub, s.available AS units
+  p.price AS price, p.specs AS specs, p.pickup_days AS days, s.warehouseid AS hub, s.available AS units
   FROM market.products p JOIN market.stock s ON p.id = s.productid LIMIT 100`;
 async function catalogue(run) {
   const hubs = await run({
@@ -50,8 +51,10 @@ async function catalogue(run) {
   )
     throw Error("Unexpected market data");
   const items = new Map();
-  for (const { item, sku, product, price, specs, hub, units } of rows) {
+  for (const { item, sku, product, price, specs, hub, units, days } of rows) {
     if (
+      !Number.isSafeInteger(days) ||
+      days < 0 ||
       !Number.isSafeInteger(item) ||
       !Number.isSafeInteger(hub) ||
       !Number.isSafeInteger(units) ||
@@ -73,6 +76,7 @@ async function catalogue(run) {
         name: product,
         cents: Math.round(price * 100),
         category: specs.collection,
+        pickupDays: days,
         warranty: specs.care?.warranty_months,
         stock: {},
       });
@@ -83,7 +87,9 @@ async function catalogue(run) {
   return { hubs, products: [...items.values()] };
 }
 
-export async function startStorefront(options) {
+export async function startStorefront(options, listenPort = 0) {
+  if (!Number.isInteger(listenPort) || listenPort < 0 || listenPort > 65535)
+    throw Error("Invalid storefront port");
   const files = new Map();
   for (const [file, type] of [
     ["index.html", "text/html"],
@@ -148,7 +154,7 @@ export async function startStorefront(options) {
   }
   try {
     await refresh();
-    site.listen(0, "127.0.0.1");
+    site.listen(listenPort, "127.0.0.1");
     await once(site, "listening");
     return { url: "http://127.0.0.1:" + site.address().port, close };
   } catch (e) {

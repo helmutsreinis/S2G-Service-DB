@@ -11,7 +11,17 @@ import { pathToFileURL } from "node:url";
 import { populate } from "../market.mjs";
 import { connect, running, startStorefront } from "./server.mjs";
 
-export async function withDemo(executable, visit) {
+export const pickupMigration = {
+  op: "migrate",
+  version: 1,
+  name: "forma_pickup",
+  statements: [
+    "CREATE DATABASE IF NOT EXISTS market",
+    "ALTER TABLE market.products ADD COLUMN IF NOT EXISTS pickup_days INT NOT NULL DEFAULT 2",
+  ],
+};
+
+export async function withDemo(executable, visit, bootstrapExecutable) {
   const exe = resolve(executable || "target/release/pulsedb");
   const password = randomBytes(32).toString("hex");
   const root = realpathSync(tmpdir());
@@ -20,30 +30,41 @@ export async function withDemo(executable, visit) {
   const env = { PATH: "" };
   if (process.platform === "win32") env.SystemRoot = process.env.SystemRoot;
   let child;
+  const bootstrap = bootstrapExecutable ? resolve(bootstrapExecutable) : exe;
   try {
-    execFileSync(exe, ["init", dir], {
+    execFileSync(bootstrap, ["init", dir], {
       env: { ...env, PULSE_PASSWORD: password },
       windowsHide: true,
     });
-    child = spawn(exe, ["serve", dir], {
-      env: { ...env, PULSE_SHUTDOWN_STDIN: "1" },
-      windowsHide: true,
-      stdio: ["pipe", "pipe", "inherit"],
-    });
-    const lines = createInterface({ input: child.stdout });
-    const address = await Promise.race([
-      once(lines, "line").then(([line]) => JSON.parse(line).http),
-      once(child, "exit").then(() => {
-        throw Error("Server stopped before startup.");
-      }),
-      new Promise((_, reject) =>
-        setTimeout(() => reject(Error("Startup timeout")), 20000).unref(),
-      ),
-    ]);
-    if (!/^127\.0\.0\.1:\d+$/.test(address))
-      throw Error("Expected loopback listener.");
-    const port = Number(address.split(":")[1]);
+    async function start(binary) {
+      child = spawn(binary, ["serve", dir], {
+        env: { ...env, PULSE_SHUTDOWN_STDIN: "1" },
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "inherit"],
+      });
+      const lines = createInterface({ input: child.stdout });
+      const address = await Promise.race([
+        once(lines, "line").then(([line]) => JSON.parse(line).http),
+        once(child, "exit").then(() => {
+          throw Error("Server stopped before startup.");
+        }),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(Error("Startup timeout")), 20000).unref(),
+        ),
+      ]);
+      if (!/^127\.0\.0\.1:\d+$/.test(address))
+        throw Error("Expected loopback listener.");
+      return Number(address.split(":")[1]);
+    }
+    let port = await start(bootstrap);
     await populate(port, password);
+    if (bootstrap !== exe) {
+      const ended = once(child, "exit");
+      child.stdin.end("shutdown\n");
+      const [code] = await ended;
+      if (code !== 0) throw Error("Original store did not stop cleanly");
+      port = await start(exe);
+    }
     const admin = { port, user: "admin", password };
     const reader = {
       port,
@@ -52,9 +73,20 @@ export async function withDemo(executable, visit) {
     };
     const run = await connect(admin);
     try {
+      const initial = await run(pickupMigration);
+      const repeated = await run(pickupMigration);
+      if (
+        !initial.applied ||
+        repeated.applied ||
+        initial.migration.commit_seq !== repeated.migration.commit_seq
+      )
+        throw Error("Unexpected migration state");
       await run({ op: "user", user: reader.user, password: reader.password });
       for (const [table, read] of [
-        ["market.products", ["id", "sku", "name", "price", "specs"]],
+        [
+          "market.products",
+          ["id", "sku", "name", "price", "specs", "pickup_days"],
+        ],
         ["market.warehouses", ["id", "city"]],
         ["market.stock", ["id", "productid", "warehouseid", "available"]],
       ]) {

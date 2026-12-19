@@ -1,0 +1,453 @@
+//! Administrator-only schema edits and store-wide ordered migrations.
+//! Replay uses validated edits, never SQL or a caller-provided checksum.
+use crate::{Error, Result, engine::Txn, fail, model::*};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value as V, json};
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub(crate) struct Catalog {
+    epoch: u64,
+    ledger: imbl::Vector<Arc<V>>,
+    names: BTreeMap<String, BTreeMap<String, String>>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) enum Edit {
+    Defaults,
+    Migration(V),
+    Name(String, String, String),
+    Unindex(String, String),
+    Drop(String),
+    Rename(String, String),
+    Truncate(String),
+    // Only non-key, unindexed scalar columns may be rewritten.
+    Column(String, Box<Schema>, Option<String>, Option<String>),
+}
+impl Schema {
+    pub(crate) fn validate_defaults(&mut self) -> Result<()> {
+        let mut defaults = std::mem::take(&mut self.defaults);
+        for (c, v) in &mut defaults {
+            if !self.fields.contains_key(c)
+                || c == &self.pk
+                || v.is_null()
+                || v.is_array()
+                || v.is_object()
+                || v.to_string().len() > 1024
+            {
+                fail!("expected a non-key scalar default up to 1024 bytes")
+            }
+            self.validate_cell(c, v)?;
+        }
+        self.defaults = defaults;
+        Ok(())
+    }
+}
+impl State {
+    pub(crate) fn schema_epoch(&self) -> u64 {
+        self.ddl.as_ref().map_or(0, |c| c.epoch)
+    }
+    pub(crate) fn migrations(&self) -> V {
+        self.ddl
+            .as_ref()
+            .map_or_else(|| json!([]), |c| json!(c.ledger))
+    }
+    fn named(&self, t: &str) -> Option<&BTreeMap<String, String>> {
+        self.ddl.as_ref()?.names.get(t)
+    }
+    pub(crate) fn index_list(&self, t: &str) -> Result<V> {
+        let tab = self.get(t)?;
+        Ok(V::Array(
+            tab.idx
+                .keys()
+                .map(|cols| {
+                    let label = self
+                        .named(t)
+                        .and_then(|names| names.iter().find(|(_, v)| *v == cols))
+                        .map(|(k, _)| k);
+                    json!({"name":label,"columns":cols.split(',').collect::<Vec<_>>()})
+                })
+                .collect(),
+        ))
+    }
+    pub(crate) fn edit_schema(&mut self, e: &Edit) -> Result<()> {
+        let cat = Arc::make_mut(self.ddl.get_or_insert_with(Default::default));
+        let bad = || invalid("invalid schema edit");
+        match e {
+            Edit::Defaults => return Ok(()),
+            Edit::Migration(row) => {
+                if row["version"] != cat.ledger.len() + 1 || row["commit_seq"] != self.seq + 1 {
+                    return Err(Error::MigrationMismatch);
+                }
+                cat.ledger.push_back(Arc::new(row.clone()));
+                return Ok(());
+            }
+            Edit::Name(t, n, c) => {
+                cat.names
+                    .entry(t.clone())
+                    .or_default()
+                    .insert(n.clone(), c.clone());
+                return Ok(());
+            }
+            Edit::Unindex(t, c) => {
+                if let Some(names) = cat.names.get_mut(t) {
+                    names.retain(|_, v| v != c);
+                }
+                Arc::make_mut(self.tables.get_mut(t).ok_or_else(bad)?)
+                    .idx
+                    .remove(c)
+                    .ok_or_else(bad)?;
+            }
+            Edit::Drop(t) => {
+                self.tables.remove(t).ok_or_else(bad)?;
+                cat.names.remove(t);
+                self.events.retain(|v| v.table != *t);
+                self.streams.trimmed.remove(t);
+            }
+            Edit::Rename(t, to) => {
+                let tab = self.tables.remove(t).ok_or_else(bad)?;
+                self.tables.insert(to.clone(), tab);
+                if let Some(names) = cat.names.remove(t) {
+                    cat.names.insert(to.clone(), names);
+                }
+                for event in &mut self.events {
+                    if event.table == *t {
+                        Arc::make_mut(event).table = to.clone();
+                    }
+                }
+                if let Some(last) = self.streams.trimmed.remove(t) {
+                    self.streams.trimmed.insert(to.clone(), last);
+                }
+            }
+            Edit::Truncate(t) => {
+                let tab = Arc::make_mut(self.tables.get_mut(t).ok_or_else(bad)?);
+                tab.rows = Default::default();
+                for index in tab.idx.values_mut() {
+                    *index = Default::default();
+                }
+                self.events.retain(|v| v.table != *t);
+                self.streams.trimmed.remove(t);
+            }
+            Edit::Column(t, schema, from, to) => {
+                let tab = Arc::make_mut(self.tables.get_mut(t).ok_or_else(bad)?);
+                let default = to.as_ref().and_then(|c| schema.defaults.get(c));
+                if from.is_some() || default.is_some() {
+                    let original = tab.rows.clone();
+                    for entry in original.iter() {
+                        let (key, _, row) = entry?;
+                        let mut fields: Row =
+                            row.iter().map(|(c, v)| (c.to_owned(), v.clone())).collect();
+                        let value = match from {
+                            Some(c) => fields.remove(c),
+                            None => default.cloned(),
+                        };
+                        if let (Some(c), Some(v)) = (to, value) {
+                            fields.insert(c.clone(), v);
+                        }
+                        tab.rows.put(
+                            &key,
+                            true,
+                            Some(Arc::new(fields.into())),
+                            self.seq + 1,
+                            &self.pool,
+                        )?;
+                    }
+                }
+                tab.schema = (**schema).clone();
+            }
+        }
+        cat.epoch = self.seq + 1;
+        Ok(())
+    }
+}
+
+impl Txn {
+    pub(crate) fn migrate(&mut self, q: &V) -> Result<V> {
+        let version = q["version"]
+            .as_u64()
+            .filter(|v| (1..=4096).contains(v))
+            .ok_or_else(|| invalid("migration version must be 1..4096"))?;
+        let label = name(text(q, "name")?)?;
+        let steps = q["statements"]
+            .as_array()
+            .filter(|a| (1..=128).contains(&a.len()))
+            .ok_or_else(|| invalid("expected 1..128 DDL statements"))?;
+        let encoded = serde_json::to_vec(steps)?;
+        if encoded.len() > 1 << 20 {
+            fail!("migration exceeds 1 MiB")
+        }
+        let checksum = crate::storage::digest(&encoded);
+        let count = self.s.ddl.as_ref().map_or(0, |c| c.ledger.len());
+        if let Some(row) = self
+            .s
+            .ddl
+            .as_ref()
+            .and_then(|c| c.ledger.get(version as usize - 1))
+        {
+            if row["checksum"] != checksum || row["name"] != label {
+                return Err(Error::MigrationMismatch);
+            }
+            return Ok(json!({"applied":false,"migration":row}));
+        }
+        if version != count as u64 + 1 {
+            return Err(Error::MigrationMismatch);
+        }
+        let start = Instant::now();
+        for step in steps {
+            self.check_cancel()?;
+            let stmt = crate::sql::parse(
+                step.as_str()
+                    .ok_or_else(|| invalid("expected SQL string"))?,
+                &V::Null,
+            )?;
+            if !matches!(
+                text(&stmt, "op")?,
+                "database"
+                    | "create"
+                    | "collection"
+                    | "index"
+                    | "drop_table"
+                    | "drop_index"
+                    | "add_column"
+                    | "drop_column"
+                    | "rename_column"
+                    | "rename_table"
+                    | "truncate"
+            ) {
+                fail!("migration expects schema statements only")
+            }
+            if let Some(t) = stmt["table"].as_str()
+                && !t.contains('.')
+            {
+                return Err(Error::NoDatabaseSelected);
+            }
+            self.execute(&stmt)?;
+        }
+        let row = json!({"name":label,"version":version,"checksum":checksum,"applied_by":self.actor,"applied_at":now(),"duration_ms":start.elapsed().as_millis(),"commit_seq":self.s.seq+1});
+        self.put(Change::Ddl(Edit::Migration(row.clone())))?;
+        self.audit("migrate")?;
+        Ok(json!({"applied":true,"migration":row}))
+    }
+    pub(crate) fn add_index(&mut self, t: &str, c: &str, q: &V, guard: bool) -> Result<V> {
+        let tab = self.s.get(t)?;
+        let label = q
+            .get("index")
+            .map(|_| name(text(q, "index")?))
+            .transpose()?;
+        if let Some(old) = label.as_ref().and_then(|n| self.s.named(t)?.get(n)) {
+            if !guard {
+                return Err(Error::IndexExists);
+            }
+            if old != c {
+                return Err(Error::SchemaMismatch);
+            }
+            return Ok(json!(false));
+        }
+        if tab.idx.contains_key(c) {
+            if guard {
+                return Ok(json!(false));
+            }
+            return Err(Error::IndexExists);
+        }
+        if !tab.schema.collection && c.split(',').any(|k| !tab.schema.fields.contains_key(k)) {
+            return Err(Error::ColumnNotFound);
+        }
+        self.put(Change::Index(t.into(), c.into()))?;
+        self.audit("index")?;
+        if let Some(n) = label {
+            self.put(Change::Ddl(Edit::Name(t.into(), n, c.into())))?;
+        }
+        Ok(json!(true))
+    }
+
+    pub(crate) fn alter(&mut self, q: &V) -> Result<V> {
+        let op = text(q, "op")?;
+        let t = self.target(q)?;
+        let guard = match q.get("if_exists") {
+            None => false,
+            Some(v) => v.as_bool().ok_or_else(|| invalid("invalid if_exists"))?,
+        };
+        let Some(tab) = self.s.tables.get(&t) else {
+            if guard && op == "drop_table" {
+                return Ok(json!(false));
+            }
+            return Err(Error::TableNotFound);
+        };
+        let mut schema = tab.schema.clone();
+        let scoped = matches!(op, "drop_table" | "rename_table" | "truncate");
+        if scoped
+            && (self
+                .s
+                .tables
+                .values()
+                .any(|other| other.schema.foreign.iter().any(|f| f.parent == t))
+                || self
+                    .s
+                    .users
+                    .values()
+                    .any(|u| u.rights.contains_key(&t) || u.deny.contains_key(&t))
+                || self
+                    .s
+                    .streams
+                    .cursors
+                    .keys()
+                    .any(|k| k.split(':').nth(1) == Some(&t))
+                || self.s.plans.values().any(|p| p["table"] == t)
+                || self.s.tenant_column(&t).is_some())
+        {
+            return Err(Error::DependencyExists);
+        }
+        if !matches!(op, "add_column" | "drop_index")
+            && self.s.hooks.values().any(|h| h["table"] == t)
+        {
+            return Err(Error::DependencyExists);
+        }
+        if self
+            .changes
+            .iter()
+            .any(|c| matches!(c,Change::Write(table,_,_) if table==&t))
+        {
+            fail!("apply schema edits before row writes")
+        }
+        let edit = match op {
+            "drop_table" => Edit::Drop(t.clone()),
+            "truncate" => Edit::Truncate(t.clone()),
+            "rename_table" => {
+                let db = t.split_once('.').ok_or(Error::DatabaseNotFound)?.0;
+                let to = format!("{}.{}", db, name(text(q, "to")?)?);
+                if self.s.tables.contains_key(&to) {
+                    return Err(Error::TableExists);
+                }
+                Edit::Rename(t.clone(), to)
+            }
+            "drop_index" => {
+                let label = text(q, "index")?;
+                let Some(cols) = self
+                    .s
+                    .named(&t)
+                    .and_then(|names| names.get(label))
+                    .cloned()
+                    .or_else(|| tab.idx.contains_key(label).then(|| label.to_owned()))
+                else {
+                    if guard {
+                        return Ok(json!(false));
+                    }
+                    return Err(Error::IndexNotFound);
+                };
+                if schema.unique.contains(&cols) || schema.foreign.iter().any(|f| f.col == cols) {
+                    return Err(Error::DependencyExists);
+                }
+                Edit::Unindex(t.clone(), cols)
+            }
+            "add_column" => {
+                let mut add: Schema = serde_json::from_value(q["schema"].clone())?;
+                if add.fields.len() != 1
+                    || add.collection
+                    || schema.collection
+                    || !add.pk.is_empty()
+                    || !add.foreign.is_empty()
+                    || !add.unique.is_empty()
+                {
+                    fail!("expected one non-key column")
+                }
+                let (c, ty) = add.fields.first_key_value().ok_or(Error::ColumnNotFound)?;
+                let c = name(c)?;
+                if !add.fields.contains_key(&c)
+                    || !matches!(
+                        ty.as_str(),
+                        "int"
+                            | "bigint"
+                            | "boolean"
+                            | "bool"
+                            | "decimal"
+                            | "double"
+                            | "uuid"
+                            | "varchar"
+                            | "text"
+                            | "date"
+                            | "datetime"
+                            | "timestamp"
+                            | "json"
+                            | "binary"
+                            | "blob"
+                    )
+                    || add.required.iter().any(|k| k != &c)
+                    || add.sizes.iter().any(|(k, (w, s))| {
+                        k != &c || *w == 0 || s > w || ty == "decimal" && *w > 28
+                    })
+                {
+                    fail!("invalid column definition")
+                }
+                let ty = ty.clone();
+                add.validate_defaults()?;
+                if let Some(old) = schema.fields.get(&c) {
+                    if q["if_not_exists"] != true {
+                        return Err(Error::ColumnExists);
+                    }
+                    if *old != ty
+                        || schema.sizes.get(&c) != add.sizes.get(&c)
+                        || schema.required.contains(&c) != add.required.contains(&c)
+                        || schema.defaults.get(&c) != add.defaults.get(&c)
+                    {
+                        return Err(Error::SchemaMismatch);
+                    }
+                    return Ok(json!(false));
+                }
+                if !add.required.is_empty() && add.defaults.is_empty() && tab.rows.len() > 0 {
+                    fail!("nonempty table requires a default for a required column")
+                }
+                schema.fields.insert(c.clone(), ty);
+                schema.sizes.extend(add.sizes);
+                schema.required.extend(add.required);
+                schema.defaults.extend(add.defaults);
+                Edit::Column(t.clone(), Box::new(schema), None, Some(c))
+            }
+            "drop_column" | "rename_column" => {
+                let c = name(text(q, "column")?)?;
+                let Some(ty) = schema.fields.remove(&c) else {
+                    if guard && op == "drop_column" {
+                        return Ok(json!(false));
+                    }
+                    return Err(Error::ColumnNotFound);
+                };
+                if c == schema.pk || tab.idx.keys().any(|idx| idx.split(',').any(|k| k == c)) {
+                    return Err(Error::DependencyExists);
+                }
+                let to = if op == "rename_column" {
+                    Some(name(text(q, "to")?)?)
+                } else {
+                    None
+                };
+                let size = schema.sizes.remove(&c);
+                let required = schema.required.remove(&c);
+                let default = schema.defaults.remove(&c);
+                if let Some(n) = &to {
+                    if schema.fields.insert(n.clone(), ty).is_some() {
+                        return Err(Error::ColumnExists);
+                    }
+                    if let Some(v) = size {
+                        schema.sizes.insert(n.clone(), v);
+                    }
+                    if required {
+                        schema.required.insert(n.clone());
+                    }
+                    if let Some(v) = default {
+                        schema.defaults.insert(n.clone(), v);
+                    }
+                }
+                Edit::Column(t.clone(), Box::new(schema), Some(c), to)
+            }
+            _ => fail!("unknown schema operation"),
+        };
+        self.put(Change::Ddl(edit))?;
+        if let Some(policy) = &self.s.policy {
+            policy
+                .validate(&self.s)
+                .map_err(|_| Error::DependencyExists)?;
+        }
+        self.s
+            .validate_procedures()
+            .map_err(|_| Error::DependencyExists)?;
+        self.put(Change::Audit(json!({"action":op,"table":t})))?;
+        Ok(json!(true))
+    }
+}

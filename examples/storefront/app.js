@@ -148,6 +148,7 @@ function detail(p) {
     `<div class="photo">${image(p)}</div>
   <div class="row"><small>${escapeText(p.sku)} · ${escapeText(p.category)}</small><strong>${price(p.cents)}</strong></div>
   ${p.warranty ? `<small>${p.warranty}-month warranty</small>` : ""}
+  <p>Ready for pickup in ${p.pickupDays} business ${p.pickupDays === 1 ? "day" : "days"} when in stock.</p>
   <h3>Choose pickup location</h3>${places("select", p)}
   <button class="primary" data-action="add" data-id="${p.id}" ${maxed ? "disabled" : ""}>${maxed ? "No more available here" : "Add to pickup list"}</button>`,
   );

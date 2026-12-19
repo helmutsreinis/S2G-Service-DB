@@ -5,7 +5,18 @@ use super::*;
 
 fn action(op: &str) -> &str {
     match op {
-        "preview_access"
+        "migrate"
+        | "migrations"
+        | "indexes"
+        | "databases"
+        | "rename_column"
+        | "drop_column"
+        | "add_column"
+        | "drop_index"
+        | "rename_table"
+        | "drop_table"
+        | "truncate"
+        | "preview_access"
         | "apply_access"
         | "issue_service_key"
         | "rotate_service_key"
@@ -142,6 +153,12 @@ impl Database {
 
 impl Session {
     pub(super) fn run_inner(&mut self, q: V, statement: Option<&Statement>) -> Result<V> {
+        let owner = self.db.clone();
+        let _migration = if q["op"] == "migrate" {
+            Some(owner.0.migration.lock().map_err(|_| Error::Unknown)?)
+        } else {
+            None
+        };
         let current = self.db.snapshot();
         let actor = &self.actor;
         let known = current
@@ -247,11 +264,23 @@ impl Session {
                 "contains_denial"
             }
             Err(Error::Denied) => "denied",
-            Err(Error::Invalid(_) | Error::Json(_) | Error::Conflict)
-                if current.policy.is_some() =>
-            {
-                "rejected"
-            }
+            Err(
+                Error::Invalid(_)
+                | Error::Json(_)
+                | Error::Conflict
+                | Error::DatabaseExists
+                | Error::DatabaseNotFound
+                | Error::NoDatabaseSelected
+                | Error::TableExists
+                | Error::TableNotFound
+                | Error::ColumnExists
+                | Error::ColumnNotFound
+                | Error::IndexExists
+                | Error::IndexNotFound
+                | Error::SchemaMismatch
+                | Error::DependencyExists
+                | Error::MigrationMismatch,
+            ) if current.policy.is_some() => "rejected",
             _ => return result,
         };
         self.db.record_access(
