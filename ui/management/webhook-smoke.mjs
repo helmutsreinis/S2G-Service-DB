@@ -57,8 +57,17 @@ try {
   await once(receiver, "listening");
   Object.assign(opt.env, {
     PULSE_HOOK_KEY: key,
+    PULSE_HOOK_SECRET_NORTH: randomBytes(32).toString("hex"),
     PULSE_FIXTURE_ADDR: "127.0.0.1:" + receiver.address().port,
     PULSE_HOOK_ENDPOINTS: JSON.stringify([
+      {
+        url: "https://hooks.example.invalid/north",
+        methods: ["POST"],
+        auth: "hmac",
+        secret_ref: "NORTH",
+        tables: ["retail.scoped"],
+        binding: { principal: "north_export", tenant: "north" },
+      },
       {
         url: "https://hooks.example.invalid/orders",
         methods: ["PUT"],
@@ -96,6 +105,28 @@ try {
     channel: process.env.BROWSER_CHANNEL || "chrome",
     headless: true,
   });
+  // Configure the protected source once. Only preview this endpoint.
+  const table = "retail.scoped";
+  const request = await browser.newContext();
+  const post = async (q, token) => {
+    const reply = await request.request.post(url + (token ? "/api" : "/login"), {
+      headers: token ? { Authorization: "Bearer " + token } : {},
+      data: q,
+    });
+    const data = await reply.json();
+    assert.ok(!data.error, data.error);
+    return data.token;
+  };
+  const token = await post({user:"admin", password:pw});
+  for (const q of [
+    {op:"sql",sql:"create table retail.scoped(id int primary key, org text not null, title text)"},
+    {op:"protect_table",table,column:"org"},
+    {op:"issue_service_key",table,user:"north_export",level:"r",tenant:"north",expires:Math.floor(Date.now()/1000)+3600},
+    {op:"set_columns",table,user:"north_export",read:["id","title"],write:[]},
+    {op:"insert_many",table,rows:[{id:1,org:"south",title:"Other"},{id:2,org:"north",title:"Own"}]},
+    {op:"logout"},
+  ]) await post(q,token);
+  await request.close();
   for (const width of [1340, 390]) {
     const page = await browser.newPage({ viewport: { width, height: 900 } });
     page.setDefaultTimeout(10000);
@@ -275,6 +306,25 @@ try {
       await fits();
       await button("Webhook editor").click();
       await page.getByText("Matches filters").waitFor();
+      await button("+ New webhook").click();
+      await label("Hook name").fill("tenant_" + width);
+      await label("Source table").selectOption(table);
+      await page.getByText(/Choose an approved destination bound to a tenant/).waitFor();
+      assert.equal(await button("Create webhook").isDisabled(), true);
+      await label("Approved URL").selectOption("1");
+      await page.getByText("north_export", {exact:true}).waitFor();
+      await fits();
+      await button("Payload").click();
+      await label("org").uncheck();
+      await label("id").check();
+      await label("title").check();
+      await button("Preview payload").click();
+      await page.getByText("Matches filters").waitFor();
+      const scoped = JSON.parse(await page.locator(".wh-preview .wh-code").last().innerText());
+      assert.equal(scoped.key, 2);
+      assert.deepEqual(scoped.current, {id:2,title:"Own"});
+      assert.equal(await button("Send test").isDisabled(), true);
+      await fits();
       assert.deepEqual(errors, []);
       console.log("Webhook browser passed at " + width + "px");
     } catch (err) {

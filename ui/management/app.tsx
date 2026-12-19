@@ -35,14 +35,16 @@ const Brand = () => (
     PulseDB
   </h1>
 );
-function WriteReport({ report, busy, checkpoint, reclaim, inspect }: {
+function WriteReport({ report, busy, checkpoint, reclaim, inspect, retainAudit }: {
   report: Data;
   busy: boolean;
   checkpoint: () => void;
   reclaim: (request: Data) => void;
   inspect: () => void;
+  retainAudit: (q: Data) => void;
 }) {
   const { options, writes: w, halted, checkpoint: cp, snapshots, memory, pages, maintenance } = report;
+  const audit = report.history.audit_storage;
   const [blobs, includeBlobs] = useState(false);
   const [paced, pace] = useState(false);
   const [adaptive, adapt] = useState(false);
@@ -87,24 +89,24 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect }: {
         </div>
         <div>
           <dt>Disk syncs</dt>
-          <dd>{w.groups.toLocaleString()}</dd>
+          <dd>{w.flushes.toLocaleString()}</dd>
         </div>
         <div>
-          <dt>Writes per sync</dt>
-          <dd>{avg(w.frames, w.groups)}</dd>
+          <dt>Frames per sync</dt>
+          <dd>{avg(w.frames + w.audit_frames, w.flushes)}</dd>
         </div>
         <div>
           <dt>Mean queue delay</dt>
-          <dd>{avg(w.queue_ns / 1e6, w.frames)} ms</dd>
+          <dd>{avg(w.queue_ns / 1e6, w.frames + w.audit_frames)} ms</dd>
         </div>
       </dl>
       <h3>Time per group</h3>
-      {w.groups ? (
+      {w.flushes ? (
         stages.map(([label, ns]) => (
           <div className="stage" key={label}>
             <span>{label}</span>
             <meter aria-label={label} min={0} max={total || 1} value={ns} />
-            <strong>{avg(ns / 1000, w.groups)} µs</strong>
+            <strong>{avg(ns / 1000, w.flushes)} µs</strong>
           </div>
         ))
       ) : (
@@ -112,7 +114,7 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect }: {
       )}
       <p>
         The bars show each stage’s share of measured processing time. Queue
-        delay is measured separately for each committed write.
+        delay is measured separately for each committed frame.
       </p>
       <h3>Group settings</h3>
       <p>
@@ -121,7 +123,7 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect }: {
         maximum collection wait
       </p>
       <p>
-        Largest observed group · {count(w.peak_group, "write")}. WAL growth ·{" "}
+        Largest write group · {count(w.peak_group, "write")}. Write frames ·{" "}
         {w.bytes.toLocaleString()} bytes.
       </p>
       <p>Blob commits · {count(report.blob_directory.barriers, "directory barrier")}.
@@ -274,10 +276,44 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect }: {
         {" "}and wrote {pages.index_build.written_bytes.toLocaleString()} bytes to temporary files.
         {" "}Merges released {pages.index_build.trimmed_bytes.toLocaleString()} bytes before closing their inputs.
         {" "}{pages.index_build.waits.toLocaleString()} builds waited for a slot.</p>
+      <h3>Durable auditing</h3>
+      <dl>
+        <div><dt>Decision frames</dt><dd>{w.audit_frames.toLocaleString()}</dd></div>
+        <div><dt>Decision syncs</dt><dd>{w.audit_groups.toLocaleString()}</dd></div>
+        <div><dt>Decisions per sync</dt><dd>{avg(w.audit_frames, w.audit_groups)}</dd></div>
+        <div><dt>Largest audit group</dt><dd>{w.peak_audit_group.toLocaleString()}</dd></div>
+      </dl>
+      <p>Separate decisions added {w.audit_bytes.toLocaleString()} WAL bytes.
+        {" "}A single sync can include writes and decisions.</p>
       <h3>History retention</h3>
       <p>Change event limit · {report.history.max_events?.toLocaleString() ?? "Unlimited"}.
         {" "}Receipt limit · {report.history.limits?.max_receipts.toLocaleString() ?? "Unlimited"}.
-        {" "}Audit limit · {report.history.limits?.max_audit.toLocaleString() ?? "Unlimited"}.</p>
+        {" "}Audit limit · {audit.effective_max_entries?.toLocaleString() ?? "Unlimited"}.</p>
+      <p>Audit storage · {audit.entries.toLocaleString()} entries · {audit.bytes.toLocaleString()} bytes
+        {audit.limits ? " of " + audit.limits.max_bytes.toLocaleString() : " with no byte limit"}.
+        {" "}{audit.evicted.toLocaleString()} expired since the audit budget was enabled.</p>
+      <details>
+        <summary>Change audit limits</summary>
+        <p>Oldest entries expire immediately when either limit is reached.
+          {" "}A lower history count still applies. Archive required records first.</p>
+        <form key={audit.limits?.revision ?? 0} onSubmit={e => {
+          e.preventDefault();
+          const fields = new FormData(e.currentTarget);
+          const max_entries = Number(fields.get("entries"));
+          const max_bytes = Number(fields.get("bytes"));
+          if (confirm("Keep up to " + max_entries.toLocaleString() + " entries and " +
+              max_bytes.toLocaleString() + " bytes? Older audit records may expire immediately.")) {
+            retainAudit({ op: "retain_audit", revision: audit.limits?.revision ?? 0,
+              max_entries, max_bytes, accept_expiry: true });
+          }
+        }}>
+          <label>Maximum entries<input name="entries" type="number" min={1} max={1000000}
+            defaultValue={audit.limits?.max_entries ?? 100000} required /></label>
+          <label>Maximum bytes<input name="bytes" type="number" min={4096} max={134217728}
+            defaultValue={audit.limits?.max_bytes ?? 33554432} required /></label>
+          <button type="submit" disabled={busy || halted}>Review audit limits</button>
+        </form>
+      </details>
       {report.history.removed && (
         <p>Expired since activation · {report.history.removed.receipts.toLocaleString()} receipts,
           {" "}{report.history.removed.delivered.toLocaleString()} successful deliveries and
@@ -735,6 +771,10 @@ function App() {
             {page === "Writes" && result && (
               <WriteReport report={result} busy={busy}
                 checkpoint={() => action({ op: "checkpoint" })}
+                retainAudit={q => work(async () => {
+                  await api(q);
+                  set(await api({op:"write_stats"}));
+                })}
                 reclaim={cleanup => work(async () => {
                   const reclamation = await api({ op: "reclaim", ...cleanup });
                   set({ ...(await api({ op: "write_stats" })), reclamation, cleanup });

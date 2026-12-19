@@ -108,3 +108,82 @@ fn explicit_policy_protects_active_plans_pending_work_and_readers() -> Result<()
     assert_eq!(db.stats()?["pending"], 5);
     Ok(())
 }
+
+#[test]
+fn audit_budget_counts_exact_serialized_bytes_across_recovery_and_backup() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("store");
+    let copy = dir.path().join("copy");
+    let db = Database::create(&path, PW)?;
+    let mut a = db.login("admin", PW)?;
+    let stats = |s: &mut pulsedb::Session| -> Result<V> {
+        Ok(s.run(json!({"op":"history_stats"}))?["audit_storage"].clone())
+    };
+    assert_eq!(
+        stats(&mut a)?["limits"],
+        json!({"revision":1,"max_entries":100000,"max_bytes":33554432})
+    );
+    let limits = json!({"op":"retain_audit","revision":1,"max_entries":100,"max_bytes":4096,"accept_expiry":true});
+    for (field, v) in [
+        ("accept_expiry", json!(false)),
+        ("revision", json!(0)),
+        ("max_bytes", json!(4095)),
+        ("max_entries", json!(0)),
+    ] {
+        let mut bad = limits.clone();
+        bad[field] = v;
+        assert!(a.run(bad).is_err());
+    }
+    a.sql("begin", V::Null)?;
+    assert!(a.run(limits.clone()).is_err());
+    a.sql("rollback", V::Null)?;
+    a.run(json!({"op":"user","user":"viewer","password":PW}))?;
+    assert!(matches!(
+        db.login("viewer", PW)?.run(limits.clone()),
+        Err(Error::Denied)
+    ));
+    a.run(limits.clone())?;
+    assert!(matches!(a.run(limits.clone()), Err(Error::Conflict)));
+    for i in 0..50 {
+        a.sql(&format!("create database a{i}"), V::Null)?;
+        if i == 37 {
+            a.checkpoint()?;
+        }
+    }
+    let before = stats(&mut a)?;
+    let rows = a.run(json!({"op":"audit"}))?;
+    assert_eq!(before["bytes"], serde_json::to_vec(&rows)?.len());
+    assert!(before["bytes"].as_u64().unwrap() <= 4096);
+    assert_eq!(before["entries"], rows.as_array().unwrap().len());
+    assert_eq!(
+        before["entries"].as_u64().unwrap() + before["evicted"].as_u64().unwrap(),
+        53
+    );
+    assert_eq!(before["newest_seq"], rows[0]["seq"]);
+    assert_eq!(
+        before["oldest_seq"],
+        rows.as_array().unwrap().last().unwrap()["seq"]
+    );
+    a.backup(&copy)?;
+    drop((db, a));
+    for path in [path, copy] {
+        let db = Database::open(&path)?;
+        let mut a = db.login("admin", PW)?;
+        assert_eq!(stats(&mut a)?, before);
+        assert_eq!(a.run(json!({"op":"audit"}))?, rows);
+        let mut smaller = limits.clone();
+        smaller["revision"] = json!(2);
+        smaller["max_entries"] = json!(3);
+        assert_eq!(a.run(smaller)?["entries"], 3);
+        assert_eq!(a.run(json!({"op":"audit"}))?[0]["action"], "retain_audit");
+        a.run(policy())?;
+        let report = stats(&mut a)?;
+        assert_eq!(report["entries"], 2);
+        assert_eq!(report["effective_max_entries"], 2);
+        assert_eq!(
+            report["bytes"],
+            serde_json::to_vec(&a.run(json!({"op":"audit"}))?)?.len()
+        );
+    }
+    Ok(())
+}

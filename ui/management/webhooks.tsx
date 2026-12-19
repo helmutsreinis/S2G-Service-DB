@@ -13,6 +13,7 @@ type Condition = {
   kind: string;
 };
 type Route = {
+  binding?: { principal: string; tenant: string };
   order?: string;
   max_in_flight?: number;
   batch?: { max_events: number; max_bytes: number; flush_ms: number };
@@ -376,7 +377,7 @@ function Editor({
   const [fields, setFields] = useState<string[]>(c?.fields || h?.fields || []);
   const [events, setEvents] = useState<string[]>(c?.events || ["INSERT"]);
   const [route, setRoute] = useState<Route>(() => {
-    const { headers, query, methods, ...r } = c?.request || blank;
+    const { headers, query, methods, ...r } = c?.request || { ...blank, binding: workspace.fixture_binding || undefined };
     return r;
   });
   const [workers, setWorkers] = useState<Data>(workspace.workers);
@@ -464,7 +465,7 @@ function Editor({
     setRoute({ ...route, ...values });
   }
   const endpoints: Data[] = [
-    local,
+    { ...local, binding: workspace.fixture_binding || undefined },
     ...workspace.endpoints.filter((e: Data) => e.tables.includes(table)),
   ];
   const selected = endpoints.find(
@@ -472,13 +473,16 @@ function Editor({
       e.url === route.url &&
       e.auth === route.auth &&
       !!e.mutual_tls === !!route.mutual_tls &&
-      e.secret_ref === route.secret_ref,
+      e.secret_ref === route.secret_ref &&
+      e.binding?.principal === route.binding?.principal &&
+      e.binding?.tenant === route.binding?.tenant,
   );
   function useDestination(index: number) {
     const e = endpoints[index];
     if (!e) return;
     patch({
       url: e.url,
+      binding: e.binding,
       auth: e.auth,
       mutual_tls: e.mutual_tls || undefined,
       secret_ref: e.secret_ref,
@@ -488,6 +492,8 @@ function Editor({
     setHeaders([]);
     setQuery([]);
   }
+  const protectedTable = !!workspace.protected_tables?.[table];
+  const scopeMismatch = protectedTable !== !!route.binding;
   const fixture = route.url === "fixture";
   const destination = fixture
     ? workspace.fixture || "Local fixture offline"
@@ -567,7 +573,7 @@ function Editor({
         ...draft,
         id,
         event,
-        previous: previous.trim() ? jsonValue(previous) : null,
+        previous: !route.binding && previous.trim() ? jsonValue(previous) : null,
         sample: crypto.randomUUID().replaceAll("-", ""),
       };
       const result = await api({ ...input, op: "preview_hook" });
@@ -730,6 +736,7 @@ function Editor({
                         {i
                           ? e.url + " · " + e.secret_ref
                           : workspace.fixture || "Local fixture · offline"}
+                        {e.binding && " · " + e.binding.tenant + " / " + e.binding.principal}
                       </option>
                     ))}
                   </select>
@@ -773,6 +780,18 @@ function Editor({
                       " / Query · " +
                       (selected.query.join(", ") || "none")}
               </small>
+              {route.binding && (
+                <p>Tenant <strong>{route.binding.tenant}</strong> · Service account{" "}
+                  <strong>{route.binding.principal}</strong>. Only readable fields can be selected or filtered.</p>
+              )}
+              {scopeMismatch && (
+                <p role="alert">{protectedTable
+                  ? "Choose an approved destination bound to a tenant and service account."
+                  : "This destination requires a tenant-protected table."}</p>
+              )}
+              {!dirty && entry?.authorized === false && (
+                <p role="alert">Delivery suspended. Check account status, grants and readable fields.</p>
+              )}
               {selected && (cert || selected.token_url) && (
                 <div className="wh-group wh-profile">
                   {selected.token_url && (
@@ -1146,7 +1165,7 @@ function Editor({
             <small>{dirty ? "Unsaved changes" : "Saved"}</small>
             <button
               className="primary"
-              disabled={!dirty || !table || !selected}
+              disabled={!dirty || !table || !selected || scopeMismatch}
               onClick={save}
             >
               {h ? "Save changes" : "Create webhook"}
@@ -1231,7 +1250,7 @@ function Editor({
               />
             </label>
           </div>
-          {event === "UPDATE" && (
+          {event === "UPDATE" && !route.binding && (
             <label>
               Previous row (optional JSON)
               <textarea
@@ -1245,7 +1264,7 @@ function Editor({
             </label>
           )}
           <div className="wh-line">
-            <button onClick={sample} disabled={!table || !event}>
+            <button onClick={sample} disabled={!table || !event || !selected || scopeMismatch}>
               Preview payload
             </button>
             <button
@@ -1377,6 +1396,7 @@ export function Deliveries({ initial, api }: { initial: Data; api: Api }) {
             {r.order || "unordered"} · Queued {when(r.queued_at)} · Attempt{" "}
             {r.attempts} / {r.max_attempts} · Replays {r.replays || 0}
           </p>
+          {r.binding && <p>Tenant {r.binding.tenant} · Service account {r.binding.principal}</p>}
           {r.batch && (
             <p>
               Batch {r.batch.id} · Event {r.batch.position + 1} of{" "}

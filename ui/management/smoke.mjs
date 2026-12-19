@@ -83,6 +83,14 @@ try {
     await page.getByText(/Page cache uses/).waitFor();
     await page.getByText("Index pages", { exact: true }).waitFor();
     await page.getByText("History retention", { exact: true }).waitFor();
+    await page.getByText("Durable auditing", { exact: true }).waitFor();
+    await page.getByText("Change audit limits", { exact: true }).click();
+    const budget = width === 1340 ? 90000 : 80000;
+    await page.getByLabel("Maximum entries", { exact: true }).fill(String(budget));
+    page.once("dialog", dialog => dialog.accept());
+    await page.getByRole("button", { name: "Review audit limits" }).click();
+    await page.getByText(new RegExp("Audit limit · " + (budget/1000) + ".?000")).waitFor();
+    await page.getByRole("button", { name: "Refresh", exact: true }).waitFor();
     await page.getByText("Index cache", { exact: true }).waitFor();
     await page.getByText("Row misses", { exact: true }).waitFor();
     await page.getByText(/Temporary indexes use/).waitFor();

@@ -187,6 +187,7 @@ fn pipeline_rejects_bad_envelopes_before_admission() -> Result<()> {
     ] {
         assert!(s.run(bad).is_err());
     }
+    assert_eq!(db.write_stats()?["peak_queue"], 0);
     let envelope = run(json!([add]));
     s.sql("begin", V::Null)?;
     assert!(s.run(envelope.clone()).is_err());
@@ -198,7 +199,18 @@ fn pipeline_rejects_bad_envelopes_before_admission() -> Result<()> {
             .is_err()
     );
     assert_eq!(db.stats()?["rows"], 0);
-    assert_eq!(db.write_stats()?["peak_queue"], 0);
+    // The transaction and agent refusals each enqueue a durable decision.
+    // No command from either pipeline entered a mutation group.
+    let stats = db.write_stats()?;
+    assert_eq!(stats["peak_queue"], 1);
+    assert_eq!(stats["queue_depth"], 0);
+    assert_eq!(stats["writes"]["frames"], 0);
+    assert_eq!(stats["writes"]["groups"], 0);
+    assert_eq!(stats["writes"]["audit_frames"], 2);
+    let decisions = s.run(json!({"op":"audit","action":"write_pipeline","outcome":"denied"}))?;
+    assert_eq!(decisions.as_array().unwrap().len(), 2);
+    assert_eq!(decisions[0]["agent"], true);
+    assert_eq!(decisions[1]["agent"], false);
     Ok(())
 }
 

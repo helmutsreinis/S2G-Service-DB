@@ -26,15 +26,24 @@ use std::{
 
 use std::{collections::VecDeque, sync::mpsc};
 struct Work {
+    item: Item,
+    queued: Instant,
+    reply: mpsc::Sender<Notice>,
+}
+// Only engine code can construct a decision, including for unknown users.
+// A client command always goes through normal session validation.
+enum Item {
+    Mutation(Mutation),
+    Decision(V),
+}
+struct Mutation {
     statement: Option<Statement>,
     expires: u64,
-    queued: Instant,
     actor: String,
     db: String,
     agent: bool,
     generation: u64,
     q: V,
-    reply: mpsc::Sender<Notice>,
 }
 enum Notice {
     Lead,
@@ -43,6 +52,8 @@ enum Notice {
 #[derive(Default)]
 struct Queue {
     active: bool,
+    // Preserve a slot for a frame that may be deferred by the byte limit.
+    deferred_slot: bool,
     peak: usize,
     jobs: VecDeque<Work>,
 }
@@ -53,19 +64,27 @@ impl Queue {
         q: V,
         statement: Option<&Statement>,
     ) -> mpsc::Receiver<Notice> {
-        let (reply, rx) = mpsc::channel();
-        self.jobs.push_back(Work {
+        self.enqueue(Item::Mutation(Mutation {
             statement: statement.cloned(),
             actor: session.actor.clone(),
             db: session.selected.clone(),
             agent: session.agent,
             generation: session.generation,
             expires: session.expires,
-            queued: Instant::now(),
             q,
+        }))
+    }
+    fn enqueue(&mut self, item: Item) -> mpsc::Receiver<Notice> {
+        let (reply, rx) = mpsc::channel();
+        self.jobs.push_back(Work {
+            item,
+            queued: Instant::now(),
             reply,
         });
         rx
+    }
+    fn occupied(&self) -> usize {
+        self.jobs.len() + usize::from(self.deferred_slot)
     }
     fn observe_depth(&mut self) {
         self.peak = self.peak.max(self.jobs.len());
@@ -78,6 +97,9 @@ struct Handoff<'a>(&'a Inner);
 impl Drop for Handoff<'_> {
     fn drop(&mut self) {
         let mut queue = self.0.pending.lock().unwrap_or_else(|e| e.into_inner());
+        // Wake blocked decisions even on fail-stop or an unwinding leader.
+        queue.deferred_slot = false;
+        self.0.space.notify_all();
         if let Some(next) = queue.jobs.front() {
             // The blocking caller owns its receiver until completion.
             let _ = next.reply.send(Notice::Lead);
@@ -95,6 +117,7 @@ struct Inner {
     maintenance: crate::maintenance::Maintenance,
     snapshots: crate::snapshots::Registry,
     full: Condvar,
+    space: Condvar,
     options: CommitOptions,
     readonly: bool,
     pending: Mutex<Queue>,
@@ -169,12 +192,17 @@ impl Database {
     ) -> Result<Self> {
         let admin = User::new(password, true, false)?;
         let mut log = Log::open(path.as_ref(), true)?;
-        let changes = vec![Change::Account("admin".into(), admin)];
+        let changes = vec![
+            Change::Account("admin".into(), admin),
+            Change::AuditLimits(Default::default()),
+        ];
         let mut s = State {
             pool: Pool::limited(options, limits),
             ..Default::default()
         };
-        s.change(&changes[0])?;
+        for change in &changes {
+            s.change(change)?;
+        }
         s.seq = log.commit(&changes)?;
         Ok(Self::wrap(log, s))
     }
@@ -215,6 +243,7 @@ impl Database {
         if let Some(policy) = &s.policy {
             policy.validate(&s)?;
         }
+        s.rebuild_audit()?;
         s.rebuild_outbox()?;
         log.replay(|c: Vec<Change>, seq| s.replay_frame(&c, path, seq))?;
         s.validate_procedures()?;
@@ -238,6 +267,7 @@ impl Database {
             snapshots: Default::default(),
             readonly: log.readonly,
             full: Condvar::new(),
+            space: Condvar::new(),
             options: CommitOptions::default(),
             pending: Mutex::default(),
             dir: log.dir.clone(),
@@ -370,7 +400,7 @@ impl Database {
         let _request = self.0.maintenance.foreground();
         let originals = tx.changes.len();
         tx.check_cancel()?;
-        tx.events()?;
+        tx.events(&self.0.webhooks)?;
         // The guard keeps these names protected while syncing outside
         // the WAL lock. A later conflict can leave only unreferenced files.
         if tx.blob_writer.is_some() {
@@ -383,7 +413,7 @@ impl Database {
         if tx.s.seq != log.seq {
             tx.changes.truncate(originals);
             tx.rebase(self.snapshot())?;
-            tx.events()?;
+            tx.events(&self.0.webhooks)?;
         } else {
             // A checkpoint can replace the physical base without advancing seq.
             // Keep the new layout even for an already open explicit transaction.
@@ -449,7 +479,7 @@ impl Database {
     }
     fn reserve(&self, count: usize) -> Result<std::sync::MutexGuard<'_, Queue>> {
         let queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
-        if queue.jobs.len() + count > 128 {
+        if queue.occupied() + count > 128 {
             fail!("writer queue full")
         }
         Ok(queue)
@@ -560,23 +590,27 @@ impl Database {
         let mut buf = std::mem::take(&mut log.buffer);
         buf.clear();
         for _ in 0..options.max_group {
-            let Some(job) = self
-                .0
-                .pending
-                .lock()
-                .map_err(|_| Error::Unknown)?
-                .jobs
-                .pop_front()
-            else {
-                break;
-            };
             let offset = buf.len();
+            let job = {
+                let mut queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
+                let Some(job) = queue.jobs.pop_front() else {
+                    break;
+                };
+                queue.deferred_slot = offset > 0;
+                job
+            };
             let mut times = WriteStats {
                 queue_ns: nanos(job.queued.elapsed()),
                 ..Default::default()
             };
             let start = Instant::now();
-            match self.prepare(&job, &state, &mut buf, &mut times) {
+            let prepared = match &job.item {
+                Item::Mutation(w) => self.prepare(w, &state, &mut buf, &mut times),
+                Item::Decision(entry) => {
+                    Self::prepare_decision(entry, &state, &mut buf, &mut times)
+                }
+            };
+            match prepared {
                 Err(e) => replies.push((job.reply, Err(e))),
                 Ok((next, v, external)) => {
                     // A frame cannot be split. Defer it to the next group and
@@ -584,13 +618,15 @@ impl Database {
                     if offset > 0 && buf.len() > options.max_bytes {
                         buf.truncate(offset);
                         let mut queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
+                        queue.deferred_slot = false;
                         queue.jobs.push_front(job);
                         queue.observe_depth();
                         break;
                     }
                     // A later job can depend on this tentative state. Seal
                     // before exposing it, only after ruling out deferral.
-                    if let Some(s) = &job.statement
+                    if let Item::Mutation(w) = &job.item
+                        && let Some(s) = &w.statement
                         && let Err(e) = s.seal()
                     {
                         buf.truncate(offset);
@@ -598,6 +634,10 @@ impl Database {
                         continue;
                     }
                     if buf.len() > offset {
+                        if matches!(job.item, Item::Decision(_)) {
+                            timing.audit_frames += 1;
+                            timing.audit_bytes += (buf.len() - offset) as u64;
+                        }
                         sync_blobs |= external;
                         timing.queue_ns += times.queue_ns;
                         timing.prepare_ns += nanos(start.elapsed());
@@ -613,8 +653,9 @@ impl Database {
                 }
             }
         }
+        self.0.space.notify_all();
         if !buf.is_empty() {
-            let frames = state.seq - start_seq;
+            let frames = state.seq - start_seq - timing.audit_frames;
             if sync_blobs && let Err(error) = state.pool.blobs.sync(&self.0.dir) {
                 for (reply, _) in replies {
                     let _ = reply.send(Notice::Done(Err(invalid(
@@ -633,12 +674,17 @@ impl Database {
             self.0.publish_view(&mut log, state)?;
             let stats = &mut log.writes;
             stats.publish_ns += nanos(begin.elapsed());
-            stats.groups += 1;
+            stats.flushes += 1;
+            stats.groups += u64::from(frames != 0);
+            stats.audit_groups += u64::from(timing.audit_frames != 0);
+            stats.audit_frames += timing.audit_frames;
+            stats.audit_bytes += timing.audit_bytes;
+            stats.peak_audit_group = stats.peak_audit_group.max(timing.audit_frames);
             stats.waits += timing.waits;
             stats.wait_ns += timing.wait_ns;
             stats.max_overshoot_ns = stats.max_overshoot_ns.max(timing.max_overshoot_ns);
             stats.frames += frames;
-            stats.bytes += buf.len() as u64;
+            stats.bytes += buf.len() as u64 - timing.audit_bytes;
             stats.peak_group = stats.peak_group.max(frames as usize);
             stats.queue_ns += timing.queue_ns;
             stats.prepare_ns += timing.prepare_ns;
@@ -658,7 +704,7 @@ impl Database {
     }
     fn prepare(
         &self,
-        w: &Work,
+        w: &Mutation,
         base: &Arc<State>,
         buf: &mut Vec<u8>,
         times: &mut WriteStats,
@@ -727,7 +773,7 @@ impl Database {
         }
         times.apply_ns = tx.apply_ns;
         let begin = Instant::now();
-        tx.events()?;
+        tx.events(&self.0.webhooks)?;
         if base.expired(&w.actor) || now() >= w.expires.min(deadline) {
             return Err(Error::Denied);
         }
@@ -1181,6 +1227,7 @@ impl Session {
                     | "ack_changes"
                     | "retain_changes"
                     | "retain_history"
+                    | "retain_audit"
             )
         {
             fail!("operation requires autocommit")
@@ -1494,6 +1541,12 @@ impl Txn {
     fn admin(&mut self, q: &V) -> Result<V> {
         let op = text(q, "op")?;
         match op {
+            "retain_audit" => {
+                let limits = crate::history::AuditLimits::parse(q, &self.s)?;
+                self.put(Change::AuditLimits(limits))?;
+                self.put(Change::Audit(json!({"action":op,"limits":limits})))?;
+                return Ok(self.s.audit_stats());
+            }
             "retain_changes" | "retain_history" => {
                 let max = q["max_events"]
                     .as_u64()

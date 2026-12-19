@@ -12,9 +12,39 @@ mod sender;
 #[cfg(feature = "network")]
 pub use sender::{dispatch, dispatch_fixture, verify_signature};
 
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    principal: String,
+    tenant: String,
+}
+impl Binding {
+    #[cfg(feature = "network")]
+    fn validate(&self) -> Result<()> {
+        if name(&self.principal)? != self.principal {
+            fail!("use a canonical service account name")
+        }
+        crate::security::tenant_value(Some(&json!(self.tenant)))?;
+        Ok(())
+    }
+    fn access<'a>(&self, state: &'a State, table: &str) -> Result<crate::security::Access<'a>> {
+        if !state.is_service(&self.principal) || state.tenant(&self.principal) != Some(&self.tenant)
+        {
+            return Err(Error::Denied);
+        }
+        let access = state.access(&self.principal, table, READ)?;
+        if access.scope.is_none() || !access.readable(&state.get(table)?.schema.pk) {
+            return Err(Error::Denied);
+        }
+        Ok(access)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Endpoint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<Binding>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     token_url: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -38,6 +68,7 @@ pub struct Registry {
     #[cfg(feature = "network")]
     runtime: sender::Runtime,
     approved: Vec<Endpoint>,
+    fixture_binding: Option<Binding>,
     #[cfg(feature = "network")]
     secrets: BTreeMap<String, String>,
     #[cfg(feature = "network")]
@@ -67,6 +98,8 @@ impl Order {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Request {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<Binding>,
     #[serde(default, skip_serializing_if = "Order::unordered")]
     order: Order,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -90,6 +123,7 @@ struct Request {
 impl Default for Request {
     fn default() -> Self {
         Self {
+            binding: None,
             batch: None,
             order: Order::default(),
             max_in_flight: None,
@@ -205,6 +239,7 @@ impl Registry {
             }
         }
         if r.url == "fixture"
+            && r.binding == self.fixture_binding
             && !r.mutual_tls
             && r.auth == "hmac"
             && r.secret_ref == "fixture"
@@ -214,6 +249,7 @@ impl Registry {
         }
         if self.approved.iter().any(|e| {
             e.url == r.url
+                && e.binding == r.binding
                 && e.mutual_tls == r.mutual_tls
                 && e.auth == r.auth
                 && e.secret_ref == r.secret_ref
@@ -325,9 +361,7 @@ impl Config {
     fn checked(v: &V, s: &State, policy: &Registry) -> Result<Self> {
         limit(v, 16384)?;
         let c: Self = parse(v)?;
-        if s.tenant_column(&c.table).is_some() {
-            return Err(Error::Denied);
-        }
+        c.access(s)?;
         policy.check(&c.request, &c.table)?;
         let schema = &s.get(&c.table)?.schema;
         if c.events.is_empty()
@@ -392,6 +426,42 @@ impl Config {
             c.render(&V::Null, &V::Null)?;
         }
         Ok(c)
+    }
+    fn dependencies(&self) -> Vec<String> {
+        let mut cols = self.fields.clone();
+        for r in self.groups.iter().flatten() {
+            if !cols.contains(&r.field) {
+                cols.push(r.field.clone())
+            }
+        }
+        cols
+    }
+    fn access<'a>(&self, s: &'a State) -> Result<crate::security::Access<'a>> {
+        match (&self.request.binding, s.tenant_column(&self.table)) {
+            (None, None) => Ok(Default::default()),
+            (Some(binding), Some(_)) => {
+                let access = binding.access(s, &self.table)?;
+                for col in self
+                    .fields
+                    .iter()
+                    .chain(self.groups.iter().flatten().map(|r| &r.field))
+                {
+                    // Field lookup normalizes identifiers. Accept only the
+                    // canonical top-level name, also for document fields.
+                    if name(col)? != *col || !access.readable(col) {
+                        return Err(Error::Denied);
+                    }
+                }
+                Ok(access)
+            }
+            _ => Err(Error::Denied),
+        }
+    }
+    fn capture(&self, item: &mut V, owner: &V) {
+        if self.request.binding.is_some() {
+            item["required_fields"] = json!(self.dependencies());
+            item["owner"] = owner.clone();
+        }
     }
     fn render(&self, old: &V, new: &V) -> Result<V> {
         fn replace(
@@ -482,25 +552,35 @@ impl Config {
 fn revision(h: &V) -> u64 {
     h["revision"].as_u64().unwrap_or_default()
 }
-fn allowed(s: &State, h: &V, d: &V) -> bool {
-    h["enabled"] == true
-        && h["removed"] != true
-        && h["owner"]
-            .as_str()
-            .and_then(|u| s.users.get(u))
-            .is_some_and(|u| {
-                u.active
-                    && u.admin
-                    && !u.ai
-                    && d["table"]
-                        .as_str()
-                        .or(h["table"].as_str())
-                        .is_some_and(|t| {
-                            s.tenant_column(t).is_none()
-                                && s.tables.contains_key(t)
-                                && u.can_with(t, READ, 0)
-                        })
-            })
+fn administrator(s: &State, who: &V) -> bool {
+    who.as_str()
+        .and_then(|u| s.users.get(u))
+        .is_some_and(|u| u.active && u.admin && !u.ai)
+}
+// Historical authority is frozen with the route. An edit cannot launder
+// a queued payload through a different principal or a narrower field list.
+fn allowed(s: &State, h: &V, d: &V, r: &Request) -> bool {
+    if h["enabled"] != true || h["removed"] == true || !administrator(s, &h["owner"]) {
+        return false;
+    }
+    let Some(table) = d["table"].as_str().or(h["table"].as_str()) else {
+        return false;
+    };
+    match (&r.binding, s.tenant_column(table)) {
+        (None, None) => s.tables.contains_key(table) && d.get("required_fields").is_none(),
+        (Some(b), Some(_)) => {
+            administrator(s, &d["owner"])
+                && b.access(s, table).is_ok_and(|a| {
+                    d["required_fields"].as_array().is_some_and(|fields| {
+                        !fields.is_empty()
+                            && fields
+                                .iter()
+                                .all(|f| f.as_str().is_some_and(|col| a.readable(col)))
+                    })
+                })
+        }
+        _ => false,
+    }
 }
 fn request_of(d: &V) -> Result<Request> {
     if d.get("route").is_none() {
@@ -556,7 +636,26 @@ fn queued(hook: &str, rev: u64, table: &str, route: &Request, event: &V, body: V
     Ok(item)
 }
 fn audit(tx: &mut Txn, op: &str, k: &str, rev: u64, id: Option<&str>) -> Result<()> {
-    tx.put(Change::Audit(json!({"action":op,"user":tx.actor,"hook":k,"revision":rev,"delivery":id,"time":now(),"seq":tx.s.seq+1})))
+    let mut entry = json!({"action":op,"hook":k,"revision":rev,"delivery":id});
+    let binding = if let Some(id) = id {
+        tx.s.queue.get(id).map(|d| &d["route"]["binding"])
+    } else if op == "drop_hook" {
+        tx.base
+            .hooks
+            .get(k)
+            .map(|h| &h["config"]["request"]["binding"])
+    } else if op == "save_hook" {
+        tx.s.hooks
+            .get(k)
+            .map(|h| &h["config"]["request"]["binding"])
+    } else {
+        None
+    };
+    if let Some(binding) = binding.filter(|b| !b.is_null()) {
+        entry["tenant"] = binding["tenant"].clone();
+        entry["service"] = binding["principal"].clone();
+    }
+    tx.put(Change::Audit(entry))
 }
 impl Txn {
     pub fn managed_event(
@@ -564,6 +663,7 @@ impl Txn {
         hook: &str,
         h: &V,
         event: &RowEvent,
+        policy: &Registry,
         old: Option<&Record>,
         new: Option<&Record>,
     ) -> Result<()> {
@@ -573,14 +673,19 @@ impl Txn {
         {
             return Ok(());
         }
-        let c: Config = parse(&h["config"])?;
-        let mut cols = c.fields.clone();
-        for r in c.groups.iter().flatten() {
-            if !cols.contains(&r.field) {
-                cols.push(r.field.clone())
-            }
+        if h["config"]["request"]["binding"]["tenant"].as_str() != event.tenant.as_deref() {
+            return Ok(());
         }
-        let cols = json!(cols);
+        let c: Config = parse(&h["config"])?;
+        if event.tenant.is_some()
+            && (!administrator(&self.s, &h["owner"])
+                || c.table != event.table
+                || c.access(&self.s).is_err()
+                || policy.check(&c.request, &c.table).is_err())
+        {
+            return Ok(());
+        }
+        let cols = json!(c.dependencies());
         let read = |row: Option<&Record>| {
             row.map(|r| self.project(r, &cols))
                 .transpose()
@@ -592,14 +697,16 @@ impl Txn {
         }
         let id = format!("{hook}-{}", event.id);
         let mut meta = json!(event);
+        // The routing label is internal. It enters a payload only as an
+        // explicitly selected and readable column.
+        meta.as_object_mut().ok_or(Error::Unknown)?.remove("tenant");
         meta["deliveryId"] = json!(id);
         meta["webhookId"] = json!(hook);
         meta["webhookRevision"] = h["revision"].clone();
         let body = c.payload(meta.clone(), &old, &new)?;
-        self.put(Change::Delivery(
-            id,
-            queued(hook, revision(h), &event.table, &c.request, &meta, body)?,
-        ))
+        let mut d = queued(hook, revision(h), &event.table, &c.request, &meta, body)?;
+        c.capture(&mut d, &h["owner"]);
+        self.put(Change::Delivery(id, d))
     }
     pub fn web_admin(&mut self, q: &V, policy: &Registry) -> Result<V> {
         if self.agent || !self.user().admin || self.user().ai {
@@ -655,12 +762,16 @@ impl Txn {
                 } else {
                     Request::default()
                 };
+                let permitted = h
+                    .get("config")
+                    .is_none_or(|v| parse::<Config>(v).is_ok_and(|c| c.access(&self.s).is_ok()))
+                    && administrator(&self.s, &h["owner"]);
                 list.push(
-                    json!({"id":k,"hook":h,"available":policy.available(&r,text(h,"table")?)}),
+                    json!({"id":k,"hook":h,"authorized":permitted,"available":permitted && policy.available(&r,text(h,"table")?)}),
                 );
             }
             return Ok(
-                json!({"hooks":list,"endpoints":policy.approved,"fixture":policy.address(),"workers":workers,"queue":self.s.outbox_report()}),
+                json!({"hooks":list,"endpoints":policy.approved,"fixture":policy.address(),"fixture_binding":policy.fixture_binding,"protected_tables":self.s.policy.as_ref().map(|p| &p.tables),"workers":workers,"queue":self.s.outbox_report()}),
             );
         }
         if op == "delivery_history" {
@@ -676,7 +787,7 @@ impl Txn {
                 let r = request_of(d)?;
                 let status = if d["status"] == "pending"
                     && !self.s.hooks.get(text(d, "hook")?).is_some_and(|h| {
-                        allowed(&self.s, h, d)
+                        allowed(&self.s, h, d, &r)
                             && policy.available(&r, d["table"].as_str().unwrap_or_default())
                     }) {
                     "suspended"
@@ -695,7 +806,7 @@ impl Txn {
                     continue;
                 }
                 records.push(json!({"id":id,"hook":d["hook"],"revision":revision(d),"status":status,
-                    "attempts":d["attempts"],"code":d["code"],"due":d["due"],"test":d["test"],"batch":d["batch"],
+                    "binding":r.binding,"attempts":d["attempts"],"code":d["code"],"due":d["due"],"test":d["test"],"batch":d["batch"],
                     "queued_at":d["queued_at"],"order":r.order,"method":r.method,"url":r.url,"max_attempts":r.max_attempts,
                     "operation":d["operation"],"response":d["response"],"history":d["history"],"replays":d["replays"]}));
             }
@@ -715,7 +826,7 @@ impl Txn {
             if d["status"] != "dead_letter"
                 || q["confirm"] != true
                 || q["replays"].as_u64() != Some(d["replays"].as_u64().unwrap_or_default())
-                || !allowed(&self.s, h, &d)
+                || !allowed(&self.s, h, &d, &r)
                 || !policy.available(&r, d["table"].as_str().unwrap_or_default())
             {
                 fail!("Only a confirmed, authorized dead letter can be replayed")
@@ -781,7 +892,9 @@ impl Txn {
             }
             let h = json!({"name":k,"table":c.table,"owner":self.actor,"enabled":prior["enabled"].as_bool().unwrap_or(true),
                 "revision":rev+1,"destination":"managed","config":c});
-            if !c.request.order.unordered()
+            if c.request.binding.is_some() {
+                self.put(Change::TenantHook(k.clone(), h.clone()))?;
+            } else if !c.request.order.unordered()
                 || c.request.batch.is_some()
                 || c.request.max_in_flight.is_some()
                 || matches!(c.request.auth.as_str(), "mtls" | "oauth2")
@@ -796,17 +909,33 @@ impl Txn {
         // Preview reads one real row. No network activity. Test must match the
         // saved revision and the exact payload the administrator reviewed.
         let tab = self.s.get(&c.table)?;
+        let access = c.access(&self.s)?;
+        if access.scope.is_some() && !q["previous"].is_null() {
+            fail!("tenant previews require a stored sample")
+        }
         let row = if q["id"].is_null() {
-            tab.rows.values().next().transpose()?
+            let mut found = None;
+            for row in tab.rows.values() {
+                self.check_cancel()?;
+                let row = row?;
+                if access.visible(&row) {
+                    found = Some(row);
+                    break;
+                }
+            }
+            found
         } else {
             tab.rows.get(&key(&q["id"])?)?
         }
+        .filter(|row| access.visible(row))
         .ok_or_else(|| invalid("No sample row. Insert a row or choose another primary key"))?;
         let event = text(q, "event")?;
         if !c.events.iter().any(|e| e == event) {
             fail!("Choose a subscribed event")
         }
-        let row = self.project(&row, &V::Null)?;
+        let mut cols = c.dependencies();
+        cols.push(tab.schema.pk.clone());
+        let row = self.project(&row, &json!(cols))?;
         let old = if event == "INSERT" {
             V::Null
         } else if event == "UPDATE" && q["previous"].is_object() {
@@ -839,12 +968,14 @@ impl Txn {
             || q["confirm"] != true
             || q["preview"] != preview
             || prior["enabled"] != true
+            || !administrator(&self.s, &prior["owner"])
             || prior["config"] != json!(c)
             || self.s.queue.contains_key(&id)
         {
             fail!("Save and preview a matching, enabled hook before confirming a new test")
         }
         let mut d = queued(&k, rev, &c.table, &c.request, &meta, body)?;
+        c.capture(&mut d, &prior["owner"]);
         d["test"] = json!(true);
         self.put(Change::Delivery(id.clone(), d))?;
         audit(self, op, &k, rev, Some(&id))?;

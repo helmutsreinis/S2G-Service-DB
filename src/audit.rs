@@ -69,6 +69,7 @@ fn action(op: &str) -> &str {
         | "grant_execute"
         | "revoke_execute"
         | "retain_history"
+        | "retain_audit"
         | "retain_changes"
         | "hooks"
         | "deliveries"
@@ -102,18 +103,40 @@ impl Database {
         if self.0.readonly {
             return Ok(());
         }
-        let mut log = self.0.log_or_halt();
-        if log.poisoned {
-            return Err(Error::Unknown);
-        }
-        let mut s = self.snapshot();
         let entry = json!({"user":user,"agent":agent,"tenant":tenant,"action":action(op),"outcome":outcome,"table":table,
-            "seq":s.seq+1,"time":now(),"correlation_id":token()});
-        let changes = [Change::Audit(entry)];
-        Arc::make_mut(&mut s).change(&changes[0])?;
-        let seq = log.commit(&changes)?;
-        Arc::make_mut(&mut s).seq = seq;
-        self.0.publish_view(&mut log, s)
+            "time":now(),"correlation_id":token()});
+        let _request = self.0.maintenance.foreground();
+        // Decisions are mandatory even when a full pipeline just rejected
+        // a command. Wait outside the log lock and never drop a decision.
+        let queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
+        let mut queue = self
+            .0
+            .space
+            .wait_while(queue, |q| q.occupied() >= 128)
+            .map_err(|_| Error::Unknown)?;
+        let rx = queue.enqueue(Item::Decision(entry));
+        let lead = self.admit(queue);
+        self.finish_write(rx, lead).map(|_| ())
+    }
+
+    pub(super) fn prepare_decision(
+        entry: &V,
+        base: &Arc<State>,
+        buf: &mut Vec<u8>,
+        times: &mut WriteStats,
+    ) -> Result<(Arc<State>, V, bool)> {
+        let seq = base.seq + 1;
+        let mut entry = entry.clone();
+        entry["seq"] = json!(seq);
+        let change = Change::Audit(entry);
+        let mut next = base.clone();
+        let state = Arc::make_mut(&mut next);
+        state.change(&change)?;
+        state.seq = seq;
+        let begin = Instant::now();
+        Log::encode_into(buf, seq, &[change])?;
+        times.encode_ns = nanos(begin.elapsed());
+        Ok((next, V::Null, false))
     }
 }
 
@@ -239,6 +262,27 @@ impl Session {
             outcome,
             target.as_deref(),
         )?;
+        // A revocation can have committed while this decision waited for
+        // the writer. Withhold the result even if the audit itself succeeded.
+        if outcome == "read" {
+            let live = self.db.snapshot();
+            if live.revision() != current.revision()
+                || !Arc::ptr_eq(&current.users, &live.users)
+                || live.expired(&self.actor)
+                || now() >= self.expires.min(deadline)
+            {
+                self.tx = None;
+                self.db.record_access(
+                    &self.actor,
+                    self.agent,
+                    current.tenant(&self.actor),
+                    &op,
+                    "revoked",
+                    None,
+                )?;
+                return Err(Error::Denied);
+            }
+        }
         result
     }
 }

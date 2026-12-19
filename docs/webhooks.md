@@ -77,6 +77,31 @@ The startup JSON gives the number of enabled external profiles in `endpoints` an
 
 References use uppercase letters, digits and underscores, up to 48 characters. Static header credentials are ASCII, up to 4,096 bytes. HMAC profiles use the [signature contract](operations.md#local-signed-webhook). The other profiles send their own credential instead of a signature. The fixture accepts HMAC only. Automatic headers include `Content-Type: application/json`, `X-PulseDB-Timestamp`, `X-PulseDB-Event-Id`, `X-PulseDB-Webhook-Id`, `X-PulseDB-Delivery-Attempt` and `Idempotency-Key`.
 
+## Tenant-bound destinations
+
+Only a human administrator can manage delivery. Retire prior ordinary hooks before protecting a table. Create a dedicated, expiring read-only [service account](security.md#time-limits-and-service-keys) on that protected table. Give it only the columns required for the primary key, projection and filters. Keep the service key out of the endpoint policy and webhook editor. The sender checks account rights internally and uses a separate outbound credential.
+
+For example, the `north_feed` account in the security guide reads `id` and `title` in `shop.orders`. An operator can add the following object to `PULSE_HOOK_ENDPOINTS`, supply a distinct signing secret through `PULSE_HOOK_SECRET_NORTH_ORDERS` and restart the server. Replace the reserved URL with the intended receiver. Upgrade readers and back up first. Saving the first scoped hook introduces `TenantHook` and requires PC10.
+
+```json
+{
+  "url": "https://hooks.example.invalid/v1/north/orders",
+  "auth": "hmac",
+  "secret_ref": "NORTH_ORDERS",
+  "methods": ["POST"],
+  "tables": ["shop.orders"],
+  "binding": {"principal":"north_feed","tenant":"north"}
+}
+```
+
+In **Webhooks → Request**, choose the protected table and matching URL. Verify the displayed tenant and service account. Select readable fields and configure filters. The API requires the same `binding` object inside `config.request`. The table, method, destination and credentials must match one approved entry. Headers and query parameters never grant a tenant scope. An unbound profile works only on ordinary tables. Legacy hooks remain unavailable for protected tables.
+
+* Matching checks the committed tenant before reading filter or payload fields. Inserts and updates use the current label. Deletes use the previous label. Only explicitly selected readable fields enter the row projection. The standard envelope includes the primary key and global event identifiers. The routing label stays internal unless selected as a field.
+* Preview chooses the first visible sample or a specific visible key. A missing and an out-of-scope key give the same response. A protected UPDATE preview uses the same stored row on both sides. Supplying a synthetic previous row is disabled. A test send still requires an enabled, saved revision and exact matching preview.
+* Missing approval, disabled or expired accounts, denials and lost field permissions suspend existing work. New events during a suspension are skipped. There is no backfill. Each queued item retains its original tenant, service account, owner, route and all required columns, including filter-only columns. Changing the hook cannot expand these rights or redirect an old item.
+* Every batch member must still be authorized at dispatch. The final check happens after DNS and any token exchange. A request handed to the transport can finish. Retries and confirmed manual replays recheck authorization. Restoring approval and rights allows pending retries to resume. Rotating a key keeps the same service identity. Revoking it disables delivery until that identity is authorized again. Inspect **Deliveries** for the saved tenant and service account.
+* For an isolated signed loopback test, set `PULSE_FIXTURE_BINDING` to the same JSON binding object alongside the fixture address and key. This specializes the fixture to that one identity. See the [local receiver exercise](../tests/webhook-tenants.mjs).
+
 ## OAuth client credentials and mutual TLS
 
 Use the following two profiles as a policy template. The hostnames are reserved for examples. The operator owns both URLs. The editor displays approved profiles and never asks for private keys or client secrets.
@@ -198,6 +223,6 @@ HTTP/1.1 connections can be reused within one approved URL and credential refere
 * Workers verify the owner and route again immediately before dispatch, after DNS and any token exchange. Disabling a route or pausing a hook cannot recall a request that crossed this boundary. Controls are restricted to human administrator sessions. Ordinary grants, MCP and agent sessions cannot authorize sends. This build has no delegated webhook roles, credential vault UI or AI approval workflow for delivery.
 * Choose 100–30,000 ms per attempt, 1–8 attempts and a first wait of 1–3,600 seconds. Delays double to a 12-hour cap. A 2xx response acknowledges delivery. Transport failures, timeouts, 408, 429 and 5xx retry. For retryable receiver responses, [Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3) accepts seconds or an HTTP date and can extend the delay up to 12 hours. Redirects, blocked addresses and other receiver errors go to dead letters except for the first OAuth 401. An offline or disallowed route appears suspended. Manual replay starts a fresh attempt budget with the same immutable payload and delivery ID. A crash before local acknowledgment can repeat a request.
 * Response inspection records HTTP status, elapsed milliseconds, attempt time and up to 16 KiB of counted response bytes. It never saves the remote body or headers. Those could include credentials or untrusted HTML. The attempt timeout includes DNS resolution, OAuth exchange, sending and reading the response.
-* Back up before using these features. [PC06](architecture.md) protects managed subscriptions. Saving a configuration with an explicit concurrency limit, batching, OAuth or mTLS introduces a WorkerHook log change and requires at least PC07 for subsequent checkpoints. Saving a store delivery policy or enabling ordered delivery writes a DeliveryPolicy change and requires PC08 for subsequent checkpoints, compacted copies and backups. Upgrade all readers before making that change. The original CLI and SQL syntax for a fixture-only insert hook continues to work.
+* Back up before using these features. [PC06](architecture.md) protects managed subscriptions. Saving a configuration with an explicit concurrency limit, batching, OAuth or mTLS introduces a WorkerHook log change and requires at least PC07 for subsequent checkpoints. Saving a store delivery policy or enabling ordered delivery writes a DeliveryPolicy change and requires at least PC08 for subsequent checkpoints, compacted copies and backups. Upgrade all readers before making that change. The original CLI and SQL syntax for a fixture-only insert hook continues to work.
 
 See the [server policy tests](../src/webhooks/sender.rs), [transaction tests](../tests/webhooks.rs), [browser exercise](../ui/management/webhook-smoke.mjs) and [worker measurements](../benchmarks/workers.md).

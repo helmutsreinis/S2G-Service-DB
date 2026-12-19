@@ -70,7 +70,7 @@ pub fn matches(h: &V, row: &Row) -> bool {
     true
 }
 impl Txn {
-    pub fn events(&mut self) -> Result<()> {
+    pub fn events(&mut self, policy: &crate::WebhookRegistry) -> Result<()> {
         let touched: BTreeSet<_> = self
             .changes
             .iter()
@@ -134,10 +134,10 @@ impl Txn {
                     continue;
                 }
                 if h["destination"] == "managed" {
-                    self.managed_event(n, h, &event, old.as_deref(), new.as_deref())?;
+                    self.managed_event(n, h, &event, policy, old.as_deref(), new.as_deref())?;
                     continue;
                 }
-                if op != "INSERT" {
+                if event.tenant.is_some() || op != "INSERT" {
                     continue;
                 }
                 let Some(row) = &new else { continue };

@@ -439,6 +439,14 @@ pub struct State {
     pub queue: OrdMap<String, Arc<V>>,
     pub plans: OrdMap<String, V>,
     pub audit: Vector<Arc<V>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_limits: Option<crate::history::AuditLimits>,
+    #[serde(default)]
+    pub audit_evicted: u64,
+    #[serde(skip)]
+    pub audit_charge: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scoped_hooks: bool,
     pub events: Vector<Arc<RowEvent>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -454,6 +462,8 @@ pub enum Change {
     Hook(String, V),
     ManagedHook(String, V),
     WorkerHook(String, V),
+    TenantHook(String, V),
+    AuditLimits(crate::history::AuditLimits),
     DeliveryPolicy(crate::webhooks::limits::DeliveryPolicy),
     Delivery(String, V),
     Plan(String, V),
@@ -567,6 +577,13 @@ impl State {
                 policy.validate()?;
                 self.delivery_policy = Some(Arc::new(policy.clone()));
             }
+            TenantHook(k, h) => {
+                if self.policy.is_none() {
+                    return Err(Error::Denied);
+                }
+                self.scoped_hooks = true;
+                self.hooks.insert(k.clone(), h.clone());
+            }
             WorkerHook(k, h) => {
                 self.worker_hooks = true;
                 self.hooks.insert(k.clone(), h.clone());
@@ -599,10 +616,8 @@ impl State {
                 }
                 self.plans.insert(k.clone(), p.clone());
             }
-            Audit(v) => {
-                self.audit.push_back(Arc::new(v.clone()));
-                self.trim_history()?;
-            }
+            AuditLimits(limits) => self.configure_audit(*limits)?,
+            Audit(v) => self.push_audit(v)?,
             Event(v) => {
                 self.events.push_back(v.clone());
                 self.trim_events()?;

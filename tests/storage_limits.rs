@@ -284,7 +284,7 @@ fn bad_retained_checkpoint_or_log_blocks_retirement() -> Result<()> {
     let roots = files(&path, "active");
     let prior = &roots[roots.len() - 2];
     let marker = fs::read_to_string(prior)?;
-    fs::write(prior, marker.replace("PC04", "PC03"))?;
+    fs::write(prior, marker.replace("PC10", "PC03"))?;
     assert!(s.reclaim(true).is_err());
     fs::write(prior, &marker)?;
     let stem = marker.split_whitespace().nth(1).unwrap();

@@ -1,0 +1,6 @@
+{"platform":"windows","run":1,"rows":8192,"batch":128,"delivered":4096,"requests":32,"ingest_ms":520.706,"total_ms":1505.014,"delivered_per_s":2721.569,"wal_bytes":13196729,"recovered":true}
+{"platform":"windows","run":2,"rows":8192,"batch":128,"delivered":4096,"requests":32,"ingest_ms":446.983,"total_ms":1301.433,"delivered_per_s":3147.3,"wal_bytes":13196473,"recovered":true}
+{"platform":"windows","run":3,"rows":8192,"batch":128,"delivered":4096,"requests":32,"ingest_ms":437.314,"total_ms":1267.228,"delivered_per_s":3232.252,"wal_bytes":13196473,"recovered":true}
+{"platform":"wsl","run":1,"rows":8192,"batch":128,"delivered":4096,"requests":32,"ingest_ms":505.125,"total_ms":1653.093,"delivered_per_s":2477.78,"wal_bytes":13196729,"recovered":true}
+{"platform":"wsl","run":2,"rows":8192,"batch":128,"delivered":4096,"requests":32,"ingest_ms":467.897,"total_ms":1547.507,"delivered_per_s":2646.839,"wal_bytes":13196473,"recovered":true}
+{"platform":"wsl","run":3,"rows":8192,"batch":128,"delivered":4096,"requests":32,"ingest_ms":453.715,"total_ms":1535.422,"delivered_per_s":2667.671,"wal_bytes":13196473,"recovered":true}

@@ -1,35 +1,55 @@
 # Native release verification
 
-Tested 19 December 2026 with synthetic stores. Nine new shared Rust tests cover authorization, isolation and auditing. A new protocol test exercises a tenant-bound service identity. A Windows-only adapter test checks embedded NUL rejection. Counts describe distinct passing tests per platform. The embedded run exercises shared tests again without the ten protocol cases, the standalone load driver's scheduling test or the thirteen network-only sender tests.
+Tested 19 December 2026 with synthetic stores. New Rust tests cover group failure, saturation, retention, endpoint approval and batched tenant revocation. Counts describe distinct passing tests per platform. The embedded run exercises shared tests again without the ten protocol cases, the standalone load driver's scheduling test or the fifteen network-only sender tests.
 
 | Check | Windows x64 | Ubuntu 24.04 x86-64 on WSL |
 | --- | --- | --- |
 | Rust 1.100.1, formatting and Clippy with warnings denied | Passed | Passed |
 | TypeScript check and production bundle with locked dependencies | Node 22.15.1, npm 11 | Node 22.22.2, npm 10 |
 | Native server, CLI and benchmark executable | Passed | Passed |
-| Console build suite | 176 passed, 0 failed | 175 passed, 0 failed |
+| Console build suite | 181 passed, 0 failed | 180 passed, 0 failed |
 | Default protocol demo | 10 passed | 10 passed |
 | Ten protocol cases repeated against standalone release binaries | 10 passed | 10 passed |
-| Tests with default features disabled | 152 passed, 0 failed | 151 passed, 0 failed |
+| Tests with default features disabled | 155 passed, 0 failed | 154 passed, 0 failed |
 | Held request, ordered retry, shared rate, circuit probe, socket reuse, capacity rejection, retention and replay | Passed | Passed |
 | Service key scope and revocation across native TLS, HTTP and MCP | Passed | Passed |
 | Policy WAL and PC09 rejection by the previous reader, cleanup and restore by the new reader | Passed | Passed |
+| Independent upgrade from PC09 via audit limits or a tenant hook, old reader rejection and restore | Passed | Passed |
+| Signed tenant delivery, revocation during a request, approval mismatch and retry after restart | Passed | Passed |
 | Statement timeout, scoped cancellation, held delivery and orderly exit | Passed | Passed |
 | Cross-version store, retirement, backup and restore with 12 external values | Passed | Passed |
 | Partial batch after lost acknowledgment and a 503 with Retry-After | Passed | Passed |
 | OAuth exchange and HTTPS receiver requiring a test client certificate | Passed | Passed |
-| Webhook editor, OAuth profile, local test, redirect rejection, replay, pause, batch preview, revision update, ordering and queue limits | Chrome at 1340 and 390 px | Browser unverified |
+| Webhook editor, tenant selection and preview, OAuth profile, local test, redirect rejection, replay, pause, batch preview, revision update, ordering and queue limits | Chrome at 1340 and 390 px | Browser unverified |
 | Embedded example with default features disabled | Passed | Passed |
 | Standalone stdio and Streamable HTTP MCP clients | Passed | Passed |
 | Node.js website example using a read-only product account | Passed | Passed |
 | Node.js market example with 6,001 rows and three procedures | Passed | Passed |
-| Browser sign-in, browse, SQL, live join cancellation at 390 px, procedure inspection and call preparation, write timing, checkpoint creation, page reuse, cache allocation, temporary index counters, sorter waits, recovery counts, storage limits, blob selection, pacing, reference summaries, WAL and directory counters, blob barriers, directory merge counts, shared disk coordination, peak queue position, adaptive pacing and pause limits, adaptive blob batch size, cleanup preview and apply, retention, snapshot inspection, access previews, tenant assignment, audit filtering and sign-out | Chrome at 1340 and 390 px | Browser unverified |
+| Browser sign-in, browse, SQL, live join cancellation at 390 px, procedure inspection and call preparation, write timing, checkpoint creation, page reuse, cache allocation, temporary index counters, sorter waits, recovery counts, storage limits, blob selection, pacing, reference summaries, WAL and directory counters, blob barriers, directory merge counts, shared disk coordination, peak queue position, adaptive pacing and pause limits, adaptive blob batch size, cleanup preview and apply, retention, snapshot inspection, access previews, tenant assignment, audit filtering, audit budget changes and sign-out | Chrome at 1340 and 390 px | Browser unverified |
 | Offline init, seed, checkpoint, backup, restore, check with empty PATH | Passed | Passed |
 | Opt-in log benchmark, ignored by ordinary test runs | Ran separately | Ran separately |
 
 TypeScript checks and production bundle builds ran on both platforms. The final bundles were byte-identical. Windows used a separate release target because a running console held the prior executable open. Ubuntu used a fresh source copy, a separate Rust installation and cached compiler artifacts. The ten protocol tests also ran against standalone release executables. Both systems share a development host. No .NET executable is part of the build scripts or runtime. The console is served from bundled assets. Browser automation requires Node.js and Chrome.
 
 ## Security checks
+
+[Group commit fault tests](../src/faults.rs) stop the writer while three protected reads and one insert queue. All four frames sync together. An injected error after sync returns `UNKNOWN` to every caller. Reopening recovers all decisions and the write. A second test submits 132 decisions to the 128-slot queue with a 1,024-byte group target and counts all 132 committed decisions in the live snapshot. The [history test](../tests/history.rs) checks the precise serialized array length, changed limits, stale revisions, checkpoint plus WAL replay, backup and the existing history cap.
+
+An earlier [pipeline test](../tests/transactions.rs) expected the queue peak to remain zero even after rejecting agent and transaction requests. Both platforms now queue those denials. The test verifies zero queue use for malformed input and exactly two durable denials, zero mutation frames and unchanged rows after the authorization checks.
+
+The [upgrade check](../tests/audit-compat.mjs) opens an existing PC09 database from [b89abdf](https://github.com/helmutsreinis/S2G-Service-DB/commit/b89abdfe7dd286964a1904c43d13681891058d1c). That reader still opens the unchanged store after a checkpoint. It rejects the new `AuditLimits` and `TenantHook` changes on separate copies and both PC10 checkpoints, even when the scoped hook was retired. The current reader also verifies the retained suffix in a backup and restore.
+
+The [tenant receiver](../tests/webhook-tenants.mjs) verifies signatures, scoped preview and sample delivery, update and delete images, and an in-flight response that fails after access is removed. Reopening under a different approved tenant leaves the original retry suspended. Restoring approval sends identical bytes and ID. A [batch test](../src/webhooks/sender/pool.rs) also removes access to an old filter column after editing a hook. It checks pending and dead-letter authorization, including after a checkpoint. Browser tests change the budget, block an ordinary route on a protected table and preview a tenant row at both widths using a reserved hostname without sending to it.
+
+```sh
+cargo test --locked --features ui --lib -- mixed_group mandatory_decisions protected_batches endpoint_approval
+cargo test --locked --test history --test transactions
+node tests/audit-compat.mjs previous-pc09/pulsedb target/release/pulsedb
+node tests/webhook-tenants.mjs target/release/pulsedb
+node ui/management/webhook-smoke.mjs target/release/pulsedb
+```
+
+See the [concurrent audit measurements](../benchmarks/audit.md) for per-platform latency, sync counts and restart checks.
 
 [Security integration tests](../tests/security.rs) use two tenants with matching indexed values and a separate auditor. They check projection, aggregate, predicate, join, JSON path, EXPLAIN, schema, procedure and webhook boundaries. Cases include hidden fields on empty results, forged labels, invalid enrollment, a cross-tenant foreign key, a mixed pipeline, a multirow rollback, a delete and reinsert, an expiring grant during a transaction, stale permission previews and a change of tenant during a session. Saved consumers, historical deletes, backup and restart retain their scope.
 

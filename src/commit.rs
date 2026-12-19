@@ -51,6 +51,12 @@ impl CommitOptions {
 /// request. Append, sync and publication are wall time per group.
 #[derive(Default, Debug, Serialize)]
 pub(crate) struct WriteStats {
+    /// Physical syncs. A mixed group contributes to both group counters.
+    pub flushes: u64,
+    pub audit_groups: u64,
+    pub audit_frames: u64,
+    pub audit_bytes: u64,
+    pub peak_audit_group: u64,
     pub groups: u64,
     pub frames: u64,
     pub bytes: u64,

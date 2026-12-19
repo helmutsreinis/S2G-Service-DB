@@ -32,8 +32,9 @@ impl Job {
         Ok(data)
     }
     pub(super) fn current(&self, s: &State, p: &Registry) -> bool {
-        eligible(s, p, &self.items[0].1)
-            && self.items.iter().all(|(id, d)| s.queue.get(id) == Some(d))
+        self.items
+            .iter()
+            .all(|(id, d)| s.queue.get(id) == Some(d) && eligible(s, p, d))
     }
     fn claim(&mut self, db: &Database, p: &Registry) -> Result<bool> {
         if self.route.batch.is_none() || self.items[0].1.get("batch").is_some() {
@@ -127,6 +128,8 @@ fn compatible(d: &V, other: &V) -> bool {
         && d["revision"] == other["revision"]
         && d["table"] == other["table"]
         && d["route"] == other["route"]
+        && d["owner"] == other["owner"]
+        && d["required_fields"] == other["required_fields"]
         && d["attempts"] == other["attempts"]
         && d["due"] == other["due"]
         && d["test"] == other["test"]
@@ -489,6 +492,124 @@ mod tests {
         let legacy = json!({"body":{"eventId":"99-10"},"hook":"orders"});
         assert!(keys.contains(&PendingKey::new("99-10", &legacy)));
     }
+    #[test]
+    fn protected_batches_reauthorize_the_captured_scope_after_edit_and_restart() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("store");
+        let p = || -> Result<Registry> {
+            let mut registry = policy()?;
+            registry.fixture_binding = Some(Binding {
+                principal: "east_export".into(),
+                tenant: "east".into(),
+            });
+            Ok(registry)
+        };
+        let db = Database::create(&path, KEY)?.with_webhooks(p()?)?;
+        let mut a = db.login("admin", KEY)?;
+        let t = "d.orders";
+        a.sql("create database d", V::Null)?;
+        a.sql("create table d.orders(id int primary key, org text not null, title text, flag int, private text)", V::Null)?;
+        a.run(json!({"op":"protect_table","table":t,"column":"org"}))?;
+        let user = "east_export";
+        let service = a.run(json!({"op":"issue_service_key","user":user,"table":t,"level":"r","tenant":"east","expires":now()+3600}))?;
+        let restrict =
+            |read: V| json!({"op":"set_columns","table":t,"user":user,"read":read,"write":[]});
+        let full = restrict(json!(["id", "title", "flag"]));
+        a.run(full.clone())?;
+        let registry = db.webhook_registry();
+        let route = Request {
+            binding: registry.fixture_binding.clone(),
+            batch: Some(Batch {
+                max_events: 2,
+                max_bytes: 8192,
+                flush_ms: 1000,
+            }),
+            ..Default::default()
+        };
+        let mut q = json!({"op":"save_hook","name":"orders","revision":0,"config":{
+            "table":t,"fields":["title"],"events":["INSERT","UPDATE","DELETE"],"request":route,
+            "groups":[[{"source":"NEW","field":"flag","op":"eq","value":1}]],"template":null
+        }});
+        let mut service_session = db.login(user, text(&service, "api_key")?)?;
+        assert!(matches!(service_session.run(q.clone()), Err(Error::Denied)));
+        for (ptr, value) in [
+            ("/config/fields/0", json!("private")),
+            ("/config/groups/0/0/field", json!("private")),
+            ("/config/request/binding", V::Null),
+            ("/config/request/binding/principal", json!("admin")),
+            ("/config/request/binding/tenant", json!("west")),
+        ] {
+            let mut bad = q.clone();
+            *bad.pointer_mut(ptr).unwrap() = value;
+            assert!(matches!(a.run(bad), Err(Error::Denied)));
+        }
+        a.run(q.clone())?;
+        let insert = |id, org: &str| json!({"op":"insert","table":t,"row":{"id":id,"org":org,"title":org,"flag":1,"private":"hidden"}});
+        a.run(insert(1, "west"))?;
+        a.run(insert(2, "east"))?;
+        a.run(insert(3, "east"))?;
+        q["revision"] = json!(1);
+        q["replace"] = json!(true);
+        let mut sample = q.clone();
+        sample["op"] = json!("preview_hook");
+        sample["sample"] = json!("sample_for_orders");
+        sample["event"] = json!("UPDATE");
+        let preview = a.run(sample.clone())?;
+        assert_eq!(preview["key"], 2);
+        sample["id"] = json!(1);
+        assert!(a.run(sample.clone()).is_err());
+        sample["id"] = json!(2);
+        sample["previous"] = json!({"flag":1});
+        assert!(a.run(sample).is_err());
+        let held = Reservations::default();
+        let mut job = held.pick(&db.snapshot(), &registry, clock_ms())?.unwrap();
+        assert_eq!(job.items.len(), 2);
+        assert!(job.claim(&db, &registry)?);
+        let raw = String::from_utf8(job.bytes()?).unwrap();
+        for forbidden in ["west", "hidden", "tenant", "private", "flag", "east_export"] {
+            assert!(!raw.contains(forbidden));
+        }
+        assert!(!job.current(&db.snapshot(), &policy()?));
+        q["config"]["fields"] = json!(["id"]);
+        q["config"]["groups"] = json!([]);
+        a.run(q)?;
+        // The current hook no longer filters on flag. Losing the right to
+        // read that field must still suspend the already claimed batch.
+        a.run(restrict(json!(["id", "title"])))?;
+        assert!(!job.current(&db.snapshot(), &registry));
+        assert_eq!(
+            a.run(json!({"op":"delivery_history"}))?["counts"]["suspended"],
+            2
+        );
+        a.checkpoint()?;
+        drop((a, db, service_session));
+        let db = Database::open(&path)?.with_webhooks(p()?)?;
+        let mut a = db.login("admin", KEY)?;
+        assert!(held.pick(&db.snapshot(), &registry, clock_ms())?.is_none());
+        a.run(full)?;
+        assert!(job.current(&db.snapshot(), &registry));
+        job.finish(&db, outcome(422), 1)?;
+        let replay =
+            json!({"op":"replay_hook","delivery":job.items[0].0,"confirm":true,"replays":0});
+        a.run(json!({"op":"deny","user":user,"scope":t,"level":"r"}))?;
+        assert!(a.run(replay.clone()).is_err());
+        a.run(json!({"op":"revoke","denial":true,"user":user,"scope":t,"level":"r"}))?;
+        a.run(replay)?;
+        let pending = held
+            .pick(&db.snapshot(), &registry, clock_ms() + 2000)?
+            .unwrap();
+        assert_eq!(pending.items[0].1["body"], job.items[0].1["body"]);
+        a.run(json!({"op":"revoke_service_key","user":user}))?;
+        assert!(!pending.current(&db.snapshot(), &registry));
+        a.run(insert(4, "east"))?;
+        assert_eq!(a.run(json!({"op":"delivery_history"}))?["total"], 2);
+        assert_eq!(
+            a.run(json!({"op":"audit","action":"replay_hook","tenant":"east"}))?[0]["service"],
+            user
+        );
+        Ok(())
+    }
+
     #[test]
     fn partial_batch_survives_checkpoint_restart_and_later_arrivals() -> Result<()> {
         let tmp = tempfile::tempdir()?;

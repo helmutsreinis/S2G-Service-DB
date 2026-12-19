@@ -105,6 +105,15 @@ impl Registry {
                 std::env::var("PULSE_HOOK_KEY").map_err(|_| invalid("missing fixture key"))?;
             policy = Self::local(addr, key)?;
         }
+        if let Some(raw) = std::env::var_os("PULSE_FIXTURE_BINDING") {
+            if policy.fixture.is_none() {
+                fail!("tenant fixture requires a loopback receiver")
+            }
+            let binding: Binding = serde_json::from_str(raw.to_str().ok_or(Error::Denied)?)
+                .map_err(|_| invalid("invalid fixture binding"))?;
+            binding.validate()?;
+            policy.fixture_binding = Some(binding);
+        }
         if let Some(raw) = std::env::var_os("PULSE_HOOK_ENDPOINTS") {
             policy.load(
                 raw.to_str()
@@ -138,6 +147,9 @@ impl Registry {
         }
         for e in &entries {
             target(&e.url)?;
+            if let Some(binding) = &e.binding {
+                binding.validate()?;
+            }
             let k = &e.secret_ref;
             if k.is_empty()
                 || k.len() > 48
@@ -433,8 +445,9 @@ fn eligible(s: &State, p: &Registry, d: &V) -> bool {
     let Some(h) = d["hook"].as_str().and_then(|k| s.hooks.get(k)) else {
         return false;
     };
-    allowed(s, h, d)
-        && request_of(d).is_ok_and(|r| p.available(&r, d["table"].as_str().unwrap_or_default()))
+    request_of(d).is_ok_and(|r| {
+        allowed(s, h, d, &r) && p.available(&r, d["table"].as_str().unwrap_or_default())
+    })
 }
 pub async fn dispatch_fixture(db: Database, addr: SocketAddr, key: String) -> Result<()> {
     worker(db, Arc::new(Registry::local(addr, key)?)).await
@@ -486,6 +499,43 @@ mod tests {
         assert!(public("1.1.1.1".parse().unwrap()));
         assert!(public("2606:4700:4700::1111".parse().unwrap()));
     }
+    #[test]
+    fn endpoint_approval_requires_the_exact_tenant_and_principal() -> Result<()> {
+        crate::net::provider();
+        let mut p = Registry::default();
+        let url = "https://hooks.example.com/export";
+        let entries = json!([{"url":url,"auth":"hmac","secret_ref":"EXPORT","tables":["d.t"],"methods":["POST"],
+            "binding":{"principal":"east_export","tenant":"east"}}]);
+        let secret = |_: &str| Some("only-a-synthetic-signing-key-for-tests".into());
+        p.load(&entries.to_string(), secret)?;
+        let mut r = Request {
+            url: url.into(),
+            secret_ref: "EXPORT".into(),
+            ..Default::default()
+        };
+        assert!(p.check(&r, "d.t").is_err());
+        r.binding = Some(Binding {
+            principal: "east_export".into(),
+            tenant: "east".into(),
+        });
+        p.check(&r, "d.t")?;
+        for (principal, tenant) in [("west_export", "east"), ("east_export", "west")] {
+            r.binding = Some(Binding {
+                principal: principal.into(),
+                tenant: tenant.into(),
+            });
+            assert!(p.check(&r, "d.t").is_err());
+        }
+        let mut invalid = entries;
+        invalid[0]["binding"]["tenant"] = json!("*");
+        assert!(
+            Registry::default()
+                .load(&invalid.to_string(), secret)
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn routes_bind_credentials_to_table_method_and_exact_url() -> Result<()> {
         crate::net::provider();

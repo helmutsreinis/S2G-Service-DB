@@ -1122,3 +1122,115 @@ fn cancellation_cannot_hide_unknown_sync_outcome() -> Result<()> {
     assert!(matches!(db.shutdown(), Err(Error::Unknown)));
     Ok(())
 }
+
+#[test]
+fn mixed_group_holds_reads_until_sync_and_replays_every_decision() -> Result<()> {
+    for fault in [false, true] {
+        let (dir, db, mut a) = store(Default::default())?;
+        a.sql("create collection test.private", V::Null)?;
+        a.run(json!({"op":"protect_table","table":"test.private","column":"org"}))?;
+        let mut sessions = Vec::new();
+        for _ in 0..4 {
+            sessions.push(db.login("admin", PW)?);
+        }
+        let start_seq = db.snapshot().seq;
+        let mut log = db.0.log.lock().unwrap();
+        if fault {
+            log.fault = Some(Fault::AfterSync);
+        }
+        let mut jobs = vec![];
+        for (i, mut session) in sessions.into_iter().enumerate() {
+            jobs.push(thread::spawn(move || {
+                if i == 1 {
+                    session.run(insert(1, "mixed"))
+                } else {
+                    session.run(json!({"op":"select","table":"test.items"}))
+                }
+            }));
+            let start = Instant::now();
+            while db.0.pending.lock().unwrap().jobs.len() < jobs.len() {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                thread::yield_now();
+            }
+        }
+        assert!(jobs.iter().all(|j| !j.is_finished()));
+        drop(log);
+        for (i, job) in jobs.into_iter().enumerate() {
+            let r = job.join().unwrap();
+            if fault {
+                assert!(matches!(r, Err(Error::Unknown)));
+            } else if i == 1 {
+                assert_eq!(r?["id"], 1);
+            } else {
+                assert_eq!(r?, json!([]));
+            }
+        }
+        let stats = db.write_stats()?;
+        assert_eq!(stats["halted"], fault);
+        if !fault {
+            let w = &stats["writes"];
+            assert_eq!(w["peak_audit_group"], 3);
+            assert_eq!(w["audit_frames"], 7);
+            assert_eq!(w["audit_groups"], 5);
+            assert_eq!(w["groups"], 1);
+            assert_eq!(w["flushes"], 5);
+        } else {
+            assert!(matches!(
+                a.run(json!({"op":"select","table":"test.items"})),
+                Err(Error::Unknown)
+            ));
+        }
+        drop((a, db));
+        let db = Database::open(dir.path().join("store"))?;
+        let snap = db.snapshot();
+        assert_eq!(snap.seq, start_seq + 4);
+        let seqs = snap
+            .audit
+            .iter()
+            .filter(|v| v["action"] == "select")
+            .map(|v| v["seq"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(seqs, [start_seq + 1, start_seq + 3, start_seq + 4]);
+        assert_eq!(db.stats()?["rows"], 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn mandatory_decisions_survive_queue_saturation_and_byte_splits() -> Result<()> {
+    let (_dir, db, _a) = store(CommitOptions {
+        max_bytes: 1024,
+        ..Default::default()
+    })?;
+    let log = db.0.log.lock().unwrap();
+    let mut jobs = vec![];
+    for _ in 0..132 {
+        let db = db.clone();
+        jobs.push(thread::spawn(move || {
+            db.record_access("admin", false, None, "select", "read", Some("test.items"))
+        }));
+    }
+    let start = Instant::now();
+    while db.0.pending.lock().unwrap().jobs.len() < 128 {
+        assert!(start.elapsed() < Duration::from_secs(15));
+        thread::yield_now();
+    }
+    drop(log);
+    for job in jobs {
+        job.join().unwrap()?;
+    }
+    let stats = db.write_stats()?;
+    assert_eq!(stats["peak_queue"], 128);
+    assert_eq!(stats["writes"]["audit_frames"], 132);
+    assert!(stats["writes"]["audit_groups"].as_u64().unwrap() > 30);
+    assert_eq!(stats["queue_depth"], 0);
+    assert_eq!(
+        db.snapshot()
+            .audit
+            .iter()
+            .filter(|a| a["outcome"] == "read")
+            .count(),
+        132
+    );
+    Ok(())
+}

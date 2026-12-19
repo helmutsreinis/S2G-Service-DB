@@ -47,6 +47,57 @@ impl Limits {
     }
 }
 
+/// Compact JSON array size, including separators and brackets. The charge
+/// is rebuilt once per checkpoint load, then maintained at both ends.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AuditLimits {
+    revision: u64,
+    max_entries: u64,
+    max_bytes: u64,
+}
+impl Default for AuditLimits {
+    fn default() -> Self {
+        Self {
+            revision: 1,
+            max_entries: 100_000,
+            max_bytes: 32 << 20,
+        }
+    }
+}
+impl AuditLimits {
+    fn validate(self) -> Result<()> {
+        if self.revision == 0
+            || !(1..=1_000_000).contains(&self.max_entries)
+            || !(4096..=128 << 20).contains(&self.max_bytes)
+        {
+            fail!("audit limits require 1..1000000 entries and 4096..134217728 bytes")
+        }
+        Ok(())
+    }
+    pub fn parse(q: &Value, state: &State) -> Result<Self> {
+        if q["accept_expiry"] != true {
+            fail!("confirm accept_expiry before trimming audit records")
+        }
+        let revision = state.audit_limits.map_or(0, |a| a.revision);
+        if q["revision"].as_u64() != Some(revision) {
+            return Err(Error::Conflict);
+        }
+        let limits = Self {
+            revision: revision.checked_add(1).ok_or(Error::Unknown)?,
+            max_entries: q["max_entries"].as_u64().unwrap_or_default(),
+            max_bytes: q["max_bytes"].as_u64().unwrap_or_default(),
+        };
+        limits.validate()?;
+        Ok(limits)
+    }
+}
+fn charge(entry: &Value) -> Result<u64> {
+    let mut size = Count(1);
+    serde_json::to_writer(&mut size, entry)?;
+    Ok(size.0)
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Completed {
     ids: Vector<(String, u64)>,
@@ -101,6 +152,76 @@ pub(crate) struct History {
     plans_removed: u64,
 }
 impl State {
+    fn audit_bytes(&self) -> u64 {
+        self.audit_charge.max(1) + 1
+    }
+    fn audit_count_limit(&self) -> u64 {
+        self.history
+            .as_ref()
+            .map_or(u64::MAX, |h| h.limits.max_audit)
+            .min(self.audit_limits.map_or(u64::MAX, |a| a.max_entries))
+    }
+    pub fn rebuild_audit(&mut self) -> Result<()> {
+        self.audit_charge = 0;
+        for entry in &self.audit {
+            self.audit_charge += charge(entry)?;
+        }
+        if let Some(limits) = self.audit_limits {
+            limits.validate()?;
+            if self.audit_bytes() > limits.max_bytes
+                || self.audit.len() as u64 > self.audit_count_limit()
+            {
+                fail!("audit catalog exceeds configured limits")
+            }
+        }
+        Ok(())
+    }
+    pub fn configure_audit(&mut self, limits: AuditLimits) -> Result<()> {
+        limits.validate()?;
+        if self.audit_limits.map_or(0, |a| a.revision).checked_add(1) != Some(limits.revision) {
+            fail!("invalid audit revision")
+        }
+        self.audit_limits = Some(limits);
+        self.trim_audit()
+    }
+    pub fn push_audit(&mut self, entry: &Value) -> Result<()> {
+        let n = charge(entry)?;
+        if self.audit_limits.is_some_and(|a| n + 1 > a.max_bytes) {
+            fail!("audit entry exceeds configured limit")
+        }
+        self.audit_charge += n;
+        self.audit.push_back(Arc::new(entry.clone()));
+        self.trim_audit()
+    }
+    fn trim_audit(&mut self) -> Result<()> {
+        let count = self.audit_count_limit();
+        let bytes = self.audit_limits.map_or(u64::MAX, |a| a.max_bytes);
+        while self.audit.len() as u64 > count || self.audit_bytes() > bytes {
+            let item = self
+                .audit
+                .pop_front()
+                .ok_or_else(|| invalid("missing audit entry"))?;
+            self.audit_charge = self
+                .audit_charge
+                .checked_sub(charge(&item)?)
+                .ok_or_else(|| invalid("invalid audit charge"))?;
+            if self.audit_limits.is_some() {
+                self.audit_evicted = self.audit_evicted.saturating_add(1);
+            }
+            if let Some(h) = &mut self.history {
+                let h = Arc::make_mut(h);
+                h.audit_removed = h.audit_removed.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+    pub fn audit_stats(&self) -> Value {
+        let count = self.audit_count_limit();
+        json!({"limits":self.audit_limits,"entries":self.audit.len(),"bytes":self.audit_bytes(),
+            "effective_max_entries":(count != u64::MAX).then_some(count),
+            "evicted":self.audit_evicted,"oldest_seq":self.audit.front().map(|v| &v["seq"]),
+            "newest_seq":self.audit.back().map(|v| &v["seq"])})
+    }
     // Pre-policy entries have no recorded commit order. Adopt them at the
     // activation sequence, with deterministic key order for ties.
     pub fn configure_history(&mut self, limits: Limits, cutoff: u64) -> Result<()> {
@@ -193,14 +314,12 @@ impl State {
         Ok(())
     }
     pub fn trim_history(&mut self) -> Result<()> {
+        self.trim_audit()?;
         let Some(h) = &mut self.history else {
             return Ok(());
         };
         let h = Arc::make_mut(h);
-        while self.audit.len() as u64 > h.limits.max_audit {
-            self.audit.pop_front();
-            h.audit_removed += 1;
-        }
+
         while h.receipts.len() as u64 > h.limits.max_receipts {
             let (seq, id) = h
                 .receipts
@@ -250,7 +369,7 @@ impl State {
     }
     pub fn history_stats(&self) -> Value {
         let mut stats = json!({"window":self.window(),"max_events":self.streams.limit,
-            "events":self.events.len(),"audit":self.audit.len(),"receipts":self.receipts.len(),
+            "events":self.events.len(),"audit":self.audit.len(),"audit_storage":self.audit_stats(),"receipts":self.receipts.len(),
             "plans":self.plans.len(),"deliveries":self.queue.len(),"limits":null});
         if let Some(h) = &self.history {
             stats["limits"] = json!(h.limits);
