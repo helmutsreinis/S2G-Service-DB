@@ -263,6 +263,41 @@ impl Parser<'_> {
             "update" => {
                 let t = self.next()?;
                 self.need("set")?;
+                // Narrow arithmetic form. The guard must cover exactly the decrement.
+                if self.words.get(self.pos + 1).is_some_and(|s| s == "=")
+                    && self
+                        .words
+                        .get(self.pos + 2)
+                        .is_some_and(|s| s == self.peek())
+                    && self
+                        .words
+                        .get(self.pos + 3)
+                        .is_some_and(|s| s.starts_with('-'))
+                {
+                    let column = self.next()?;
+                    self.need("=")?;
+                    self.need(&column)?;
+                    // The lexer keeps a leading minus with a numeric literal.
+                    let amount = if self.eat("-") {
+                        self.val()?
+                    } else {
+                        let token = self.next()?;
+                        let n = token[1..]
+                            .parse::<i64>()
+                            .map_err(|_| invalid("expected decrement quantity"))?;
+                        json!(n)
+                    };
+                    let (pk, id) = self.primary()?;
+                    self.need("and")?;
+                    self.need(&column)?;
+                    self.need(">=")?;
+                    if self.val()? != amount {
+                        fail!("decrement and guard must match")
+                    }
+                    return Ok(
+                        json!({"op":"decrement","table":t,"pk":pk,"id":id,"column":column,"amount":amount}),
+                    );
+                }
                 let mut row = Row::new();
                 loop {
                     let k = self.next()?;

@@ -51,7 +51,63 @@ fn args(t: &str, v: V) -> CallToolRequestParams {
     CallToolRequestParams::new(t.to_owned()).with_arguments(v.as_object().unwrap().clone())
 }
 fn body(r: &rmcp::model::CallToolResult) -> V {
-    serde_json::from_str(&r.content[0].raw.as_text().unwrap().text).unwrap()
+    let value: V = serde_json::from_str(&r.content[0].raw.as_text().unwrap().text).unwrap();
+    assert_eq!(r.is_error.unwrap_or(false), value.get("error").is_some());
+    value
+}
+#[tokio::test]
+async fn stable_native_identity_survives_restart_and_rejects_mismatched_keys() -> R<()> {
+    provider();
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("store");
+    drop(Database::create(&dir, PW)?);
+    let cert_path = tmp.path().join("identity.der");
+    let key_path = tmp.path().join("private.der");
+    let identity = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+    let pinned = identity.cert.der().to_vec();
+    std::fs::write(&cert_path, &pinned)?;
+    std::fs::write(&key_path, identity.signing_key.serialize_der())?;
+    let launch = || {
+        server()
+            .arg("serve")
+            .arg(&dir)
+            .env("PULSE_TLS_CERT_DER", &cert_path)
+            .env("PULSE_TLS_KEY_DER", &key_path)
+            .kill_on_drop(true)
+            .stdout(Stdio::piped())
+            .spawn()
+    };
+    for _ in 0..2 {
+        let mut child = launch()?;
+        let line = timeout(
+            Duration::from_secs(30),
+            BufReader::new(child.stdout.take().unwrap())
+                .lines()
+                .next_line(),
+        )
+        .await??
+        .ok_or("no readiness")?;
+        let ready: V = serde_json::from_str(&line)?;
+        assert_eq!(std::fs::read(dir.join("server.der"))?, pinned);
+        let mut client = Client::connect(
+            ready["native"].as_str().unwrap().parse()?,
+            pinned.clone(),
+            "admin",
+            PW,
+        )
+        .await?;
+        client.run(json!({"op":"list"})).await?;
+        child.kill().await?;
+    }
+    let wrong = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+    std::fs::write(&key_path, wrong.signing_key.serialize_der())?;
+    assert!(
+        !timeout(Duration::from_secs(15), launch()?.wait())
+            .await??
+            .success()
+    );
+    assert_eq!(std::fs::read(dir.join("server.der"))?, pinned);
+    Ok(())
 }
 fn fixture(path: &Path) -> R<()> {
     let db = Database::create(path, PW)?;

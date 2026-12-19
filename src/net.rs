@@ -31,19 +31,44 @@ pub fn provider() {
 }
 pub fn tls(dir: &Path) -> Result<TlsAcceptor> {
     provider();
-    let k = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
-        .map_err(|_| invalid("certificate generation"))?;
-    let cert = k.cert.der().clone();
+    let (cert, key) = match (
+        std::env::var_os("PULSE_TLS_CERT_DER"),
+        std::env::var_os("PULSE_TLS_KEY_DER"),
+    ) {
+        (None, None) => {
+            let k = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+                .map_err(|_| invalid("certificate generation"))?;
+            (k.cert.der().clone(), k.signing_key.serialize_der())
+        }
+        (Some(cert), Some(key)) => {
+            let cert = CertificateDer::from(std::fs::read(cert)?);
+            let mut roots = rustls::RootCertStore::empty();
+            roots
+                .add(cert.clone())
+                .map_err(|_| invalid("invalid TLS certificate"))?;
+            let parsed = rustls::server::ParsedCertificate::try_from(&cert)
+                .map_err(|_| invalid("invalid TLS certificate"))?;
+            rustls::client::verify_server_name(
+                &parsed,
+                &ServerName::try_from("localhost").unwrap(),
+            )
+            .map_err(|_| invalid("expected localhost certificate"))?;
+            (cert, std::fs::read(key)?)
+        }
+        _ => fail!("set both PULSE_TLS_CERT_DER and PULSE_TLS_KEY_DER"),
+    };
     let conf = rustls::ServerConfig::builder_with_provider(Arc::new(crypto()))
         .with_safe_default_protocol_versions()
         .map_err(|_| invalid("TLS versions"))?
         .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.clone()],
-            PrivatePkcs8KeyDer::from(k.signing_key.serialize_der()).into(),
-        )
+        .with_single_cert(vec![cert.clone()], PrivatePkcs8KeyDer::from(key).into())
         .map_err(|_| invalid("TLS config"))?;
-    std::fs::write(dir.join("server.der"), cert.as_ref())?;
+    let mut public = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::Write::write_all(&mut public, cert.as_ref())?;
+    public.as_file().sync_all()?;
+    public
+        .persist(dir.join("server.der"))
+        .map_err(|e| e.error)?;
     Ok(TlsAcceptor::from(Arc::new(conf)))
 }
 async fn read(io: &mut (impl AsyncRead + Unpin)) -> Result<V> {
@@ -70,7 +95,13 @@ async fn send(io: &mut (impl AsyncWrite + Unpin), v: &V) -> Result<()> {
 }
 pub async fn login(db: Database, v: V) -> Result<Handle> {
     static GATE: Semaphore = Semaphore::const_new(4);
-    let permit = GATE.try_acquire().map_err(|_| Error::Denied)?;
+    static WAITING: Semaphore = Semaphore::const_new(64);
+    let waiting = WAITING.try_acquire().map_err(|_| Error::LoginBusy)?;
+    let permit = timeout(Duration::from_secs(3), GATE.acquire())
+        .await
+        .map_err(|_| Error::LoginBusy)?
+        .map_err(|_| Error::LoginBusy)?;
+    drop(waiting);
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let session = db.login(text(&v, "user")?, text(&v, "password")?)?;
@@ -153,6 +184,10 @@ async fn connection(db: Database, socket: TcpStream, acceptor: TlsAcceptor) {
         }
         let h = match login(db.clone(), auth).await {
             Ok(h) => h,
+            Err(Error::LoginBusy) => {
+                send(&mut io, &response(Err(Error::LoginBusy))).await?;
+                return Err(Error::LoginBusy);
+            }
             Err(_) => {
                 send(&mut io, &response(Err(Error::Denied))).await?;
                 return Err(Error::Denied);
@@ -221,7 +256,11 @@ impl Client {
                 &json!({"version":1,"user":user,"password":password}),
             )
             .await?;
-            if read(&mut io).await?["ok"] != 1 {
+            let auth = read(&mut io).await?;
+            if auth["error"] == "LOGIN_BUSY" {
+                return Err(Error::LoginBusy);
+            }
+            if auth["ok"] != 1 {
                 return Err(Error::Denied);
             }
             Ok(Client {
@@ -256,6 +295,10 @@ impl Client {
         self.uncertain = false;
         match r["error"].as_str() {
             None => Ok(r["ok"].clone()),
+            Some("LOGIN_BUSY") => Err(Error::LoginBusy),
+            Some("DUPLICATE_KEY") => Err(Error::DuplicateKey),
+            Some("FOREIGN_KEY") => Err(Error::ForeignKey),
+            Some("NOT_NULL") => Err(Error::NotNull),
             Some("MAINTENANCE_BUSY") => Err(Error::MaintenanceBusy),
             Some("TEMP_LIMIT") => Err(Error::TempLimit),
             Some("OUTBOX_FULL") => Err(Error::OutboxFull),

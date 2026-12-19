@@ -1238,6 +1238,7 @@ impl Session {
                 op,
                 "insert"
                     | "insert_many"
+                    | "decrement"
                     | "update"
                     | "patch"
                     | "delete"
@@ -1521,6 +1522,7 @@ impl Txn {
                 Ok(V::Array(rows))
             }
             "select" | "explain" => self.query(q),
+            "decrement" => self.decrement(q),
             "insert" | "update" => self.write(q),
             "insert_many" if !self.agent => {
                 let rows = q["rows"]
@@ -1921,6 +1923,44 @@ impl Txn {
         }
         Ok(value)
     }
+    fn decrement(&mut self, q: &V) -> Result<V> {
+        let t = self.target(q)?;
+        let access = self.access(&t, READ | UPDATE)?;
+        let tab = self.s.get(&t)?;
+        let col = name(text(q, "column")?)?;
+        access.read(&tab.schema.pk)?;
+        access.read(&col)?;
+        access.write(&col)?;
+        if col == tab.schema.pk
+            || !matches!(
+                tab.schema.fields.get(&col).map(String::as_str),
+                Some("int" | "bigint")
+            )
+        {
+            fail!("decrement requires a non-key integer column")
+        }
+        let amount = q["amount"]
+            .as_i64()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| invalid("positive integer quantity required"))?;
+        let available = tab
+            .rows
+            .get(&key(&q["id"])?)?
+            .filter(|row| access.visible(row))
+            .and_then(|row| row.get(&col).and_then(V::as_i64));
+        let Some(value) = available.filter(|n| *n >= amount) else {
+            // A failed guard reveals a read. Explicit transactions audit it
+            // independently, even on rollback. Autocommit records it here.
+            if self.pin.is_none() && self.base.policy.is_some() {
+                self.put(Change::Audit(
+                    json!({"action":"decrement","table":t,"affected":0}),
+                ))?;
+            }
+            return Ok(json!({"affected":0}));
+        };
+        self.write(&json!({"op":"update","table":t,"id":q["id"],"row":{(col):value-amount}}))?;
+        Ok(json!({"affected":1}))
+    }
     fn write(&mut self, q: &V) -> Result<V> {
         let insert = q["op"] == "insert";
         let t = self.target(q)?;
@@ -1958,7 +1998,10 @@ impl Txn {
             if access.scope.is_some() {
                 return Err(Error::Denied);
             }
-            fail!("duplicate or missing key")
+            if insert {
+                return Err(Error::DuplicateKey);
+            }
+            fail!("missing key")
         }
         if old.as_deref().is_some_and(|r| !access.visible(r)) {
             return Err(Error::Denied);
@@ -1987,12 +2030,12 @@ impl Txn {
             }
         }
         if insert && schema.required.iter().any(|c| !patch.contains_key(c)) {
-            fail!("required field missing")
+            return Err(Error::NotNull);
         }
         for (c, v) in &mut patch {
             if v.is_null() {
                 if schema.required.contains(c) {
-                    fail!("required field")
+                    return Err(Error::NotNull);
                 }
                 if !schema.collection && !schema.fields.contains_key(c) {
                     return Err(Error::ColumnNotFound);
@@ -2021,7 +2064,7 @@ impl Txn {
                         return Err(Error::Denied);
                     }
                 } else if !parent.rows.contains_key(&key(v)?)? {
-                    fail!("foreign key")
+                    return Err(Error::ForeignKey);
                 }
             }
             *v = external(&self.dir, v, &self.s.pool, &mut self.blob_writer)?;
@@ -2031,7 +2074,7 @@ impl Txn {
                         if access.scope.is_some() {
                             return Err(Error::Denied);
                         }
-                        fail!("unique constraint")
+                        return Err(Error::DuplicateKey);
                     }
                 }
             }

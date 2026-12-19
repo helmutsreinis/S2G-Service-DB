@@ -17,6 +17,8 @@ This is a local, single-node prototype. Run the commands in README.md from the w
 | 13 · Administration | ui/management, including access previews, tenant and column controls, audit filters, retention editing and decision sync metrics, procedure inspection and call preparation, administrator write timings, cache allocation, sorter contention, recovery reuse, index build scratch space, quota counters, checkpoint creation, automatic cleanup and export status, shared disk wait times, adaptive pause limits, peak queue position, adaptive blob batch limits, directory sync timing, protected writes, WAL and directory reuse, reference summaries, verification pacing and opt-in blob cleanup, page reuse, history limits, snapshot inspection and browser smoke at 1340 and 390 pixels | Relationship graph, webhook delivery graphs, continuous telemetry and MCP tool inspector. |
 | 14–16 · Verification | tests/, benches/, src/bench.rs, benchmarks/ | Random-key and long-duration checkpoint tests, detailed allocation accounting and equivalent external database comparisons. |
 
+See the [independent shop findings](docs/shop-findings.md) for all 16 observations, verification scope and follow-up priorities.
+
 ## P0 integration checklist
 
 The following paths run together on a single development host. Each row describes the tested scope. The table above tracks the missing extensions.

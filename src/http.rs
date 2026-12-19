@@ -10,6 +10,7 @@ use axum::{
 use rmcp::{
     ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    model::{CallToolResult, Content},
     schemars, tool, tool_handler, tool_router,
     transport::streamable_http_server::{
         StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -52,56 +53,63 @@ impl Tools {
             tool_router: Self::tool_router(),
         }
     }
-    async fn call(&self, q: V) -> String {
-        let r = response(dispatch(self.session.clone(), q).await).to_string();
-        if r.len() > 65536 {
-            json!({"error":"result limit, narrow the projection"}).to_string()
+    async fn call(&self, q: V) -> CallToolResult {
+        let reply = response(dispatch(self.session.clone(), q).await);
+        let text = reply.to_string();
+        if text.len() > 65536 {
+            CallToolResult::error(vec![Content::text(
+                json!({"error":"result limit, narrow the projection"}).to_string(),
+            )])
+        } else if reply.get("error").is_some() {
+            CallToolResult::error(vec![Content::text(text)])
         } else {
-            r
+            CallToolResult::success(vec![Content::text(text)])
         }
     }
 }
 #[tool_router]
 impl Tools {
     #[tool(description = "Discover authorized tables and collections as database.table names")]
-    async fn list_tables(&self) -> String {
+    async fn list_tables(&self) -> CallToolResult {
         self.call(json!({"op":"list"})).await
     }
     #[tool(description = "Get a table's keys, fields and visible foreign keys")]
-    async fn describe_table(&self, Parameters(p): Parameters<Target>) -> String {
+    async fn describe_table(&self, Parameters(p): Parameters<Target>) -> CallToolResult {
         self.call(json!({"op":"describe","table":p.table})).await
     }
     #[tool(description = "Fetch one authorized record by primary key")]
-    async fn get_record(&self, Parameters(p): Parameters<Lookup>) -> String {
+    async fn get_record(&self, Parameters(p): Parameters<Lookup>) -> CallToolResult {
         self.call(json!({"op":"get","table":p.table,"id":p.id}))
             .await
     }
     #[tool(
         description = "List dependent keys reachable through cascade relationships, up to 100 rows"
     )]
-    async fn get_record_tree(&self, Parameters(p): Parameters<Lookup>) -> String {
+    async fn get_record_tree(&self, Parameters(p): Parameters<Lookup>) -> CallToolResult {
         self.call(json!({"op":"tree","table":p.table,"id":p.id}))
             .await
     }
     #[tool(description = "Read only SELECT using qualified table names and @parameter values")]
-    async fn execute_readonly_sql(&self, Parameters(p): Parameters<Sql>) -> String {
+    async fn execute_readonly_sql(&self, Parameters(p): Parameters<Sql>) -> CallToolResult {
         match crate::sql::parse(&p.sql, &p.params.unwrap_or_default()) {
             Ok(q) if q["op"] == "select" || q["op"] == "explain" => self.call(q).await,
-            _ => json!({"error":"SELECT only"}).to_string(),
+            _ => CallToolResult::error(vec![Content::text(
+                json!({"error":"SELECT only"}).to_string(),
+            )]),
         }
     }
     #[tool(description = "Preview an authorized cascade without changing data")]
-    async fn preview_delete(&self, Parameters(p): Parameters<Lookup>) -> String {
+    async fn preview_delete(&self, Parameters(p): Parameters<Lookup>) -> CallToolResult {
         self.call(json!({"op":"preview","table":p.table,"id":p.id}))
             .await
     }
     #[tool(description = "Request independent review of an exact cascade, no deletion")]
-    async fn submit_delete(&self, Parameters(p): Parameters<Lookup>) -> String {
+    async fn submit_delete(&self, Parameters(p): Parameters<Lookup>) -> CallToolResult {
         self.call(json!({"op":"submit","table":p.table,"id":p.id}))
             .await
     }
     #[tool(description = "Delete records atomically using an approved single-use plan")]
-    async fn execute_approved_delete(&self, Parameters(p): Parameters<Plan>) -> String {
+    async fn execute_approved_delete(&self, Parameters(p): Parameters<Plan>) -> CallToolResult {
         self.call(json!({"op":"execute","plan":p.plan})).await
     }
 }
@@ -148,8 +156,16 @@ impl Web {
     }
 }
 async fn signin(State(web): State<Web>, Json(v): Json<V>) -> Response {
-    let Ok(h) = login(web.db, v).await else {
-        return StatusCode::UNAUTHORIZED.into_response();
+    let h = match login(web.db, v).await {
+        Ok(h) => h,
+        Err(crate::Error::LoginBusy) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error":"LOGIN_BUSY"})),
+            )
+                .into_response();
+        }
+        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
     };
     let key = token();
     let Ok(mut map) = web.tokens.lock() else {

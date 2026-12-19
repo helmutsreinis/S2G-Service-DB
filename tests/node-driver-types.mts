@@ -21,11 +21,16 @@ export async function read(options: PoolOptions) {
       void tx.transaction;
       return rows[0]?.available;
     });
+    const orders = await db.getMany<{ id: bigint | number }>(
+      "market.orders",
+      [9007199254740993n],
+      ["id"],
+    );
     const results = await db.sql<{ id: number }[]>(
       "select id from market.stock where id=@id",
       { id: 4 },
     );
-    return { available, results, wait: db.stats().maxWaitMs };
+    return { available, orders, results, wait: db.stats().maxWaitMs };
   } catch (error) {
     if (error instanceof PulseError && error.code === "DENIED") return null;
     throw error;

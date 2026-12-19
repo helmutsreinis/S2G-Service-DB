@@ -2,6 +2,8 @@
 
 PulseDB queues each matching committed row change. Delivery can send individual events or combine them into durable batches. The server administrator approves routes and loads credentials before startup. A signed-in, non-agent database administrator configures the subscriptions, previews payloads, and decides when to send a test. No browser, polling script or forwarding service is needed to dispatch committed events.
 
+For a new `save_hook`, supply `revision: 0` and omit `replace`. To edit an existing hook, load its latest revision from `webhook_workspace` and submit the full configuration with that revision and `replace: true`. A fresh revision alone does not authorize replacement. Refresh and review changes if the revision is stale.
+
 ## Walk through the market example
 
 1. Open **Webhooks → + New webhook** on the [market store](../README.md#explore-a-larger-synthetic-store). Name it `order_dispatch` and select `market.orders`. The top selector switches between saved hooks. Editing the form has no effect until you save.

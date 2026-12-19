@@ -17,7 +17,25 @@ function integer(value, max) {
 }
 const MAX = 4 << 20;
 function frame(value, limit) {
-  const payload = Buffer.from(JSON.stringify(value));
+  const payload = Buffer.from(
+    JSON.stringify(value, (_, v) => {
+      if (typeof v === "bigint") {
+        if (v < -(1n << 63n) || v >= 1n << 64n)
+          throw new PulseError("INTEGER_RANGE");
+        return JSON.rawJSON(v.toString());
+      }
+      if (
+        typeof v === "number" &&
+        (!Number.isFinite(v) ||
+          (Number.isInteger(v) && !Number.isSafeInteger(v)))
+      )
+        throw new PulseError(
+          "UNSAFE_INTEGER",
+          "Use bigint for exact integers outside the safe Number range",
+        );
+      return v;
+    }),
+  );
   if (payload.length > limit) throw new PulseError("FRAME_LIMIT");
   const prefix = Buffer.alloc(4);
   prefix.writeUInt32BE(payload.length);
@@ -72,7 +90,19 @@ class Connection {
       };
       const n = (await read(4)).readUInt32BE();
       if (n === 0 || n > MAX) throw new Error("Invalid frame");
-      const reply = JSON.parse((await read(n)).toString("utf8"));
+      const reply = JSON.parse(
+        (await read(n)).toString("utf8"),
+        (_, v, context) => {
+          if (
+            typeof v === "number" &&
+            Number.isInteger(v) &&
+            !Number.isSafeInteger(v) &&
+            /^-?\d+$/.test(context.source)
+          )
+            return BigInt(context.source);
+          return v;
+        },
+      );
       if (
         reply.request !== id ||
         (typeof reply.error !== "string" && !Object.hasOwn(reply, "ok"))
@@ -162,6 +192,11 @@ export function createPool({
   timeout = 10000,
   acquireTimeout = 15000,
 }) {
+  if (
+    typeof JSON.rawJSON !== "function" ||
+    JSON.parse("0", (_, v, c) => c?.source) !== "0"
+  )
+    throw new Error("PulseDB requires Node.js 22+ with lossless JSON support");
   if (!user || !password) throw new TypeError("Credentials required");
   const cfg = {
     port: integer(port, 65535),

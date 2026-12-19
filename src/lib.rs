@@ -38,6 +38,14 @@ pub mod net;
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("login capacity busy, retry later")]
+    LoginBusy,
+    #[error("duplicate key")]
+    DuplicateKey,
+    #[error("foreign key constraint")]
+    ForeignKey,
+    #[error("required field missing or null")]
+    NotNull,
     #[error("database exists")]
     DatabaseExists,
     #[error("database not found")]
@@ -99,6 +107,10 @@ impl Error {
     /// Stable error class shared by native replies and per-write pipeline results.
     pub fn code(&self) -> &'static str {
         match self {
+            Self::LoginBusy => "LOGIN_BUSY",
+            Self::DuplicateKey => "DUPLICATE_KEY",
+            Self::ForeignKey => "FOREIGN_KEY",
+            Self::NotNull => "NOT_NULL",
             Self::DatabaseExists => "DATABASE_EXISTS",
             Self::DatabaseNotFound => "DATABASE_NOT_FOUND",
             Self::NoDatabaseSelected => "NO_DATABASE_SELECTED",

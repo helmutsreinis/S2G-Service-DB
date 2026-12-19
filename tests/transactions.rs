@@ -3,6 +3,79 @@ use serde_json::{Value as V, json};
 const PASSWORD: &str = "only-for-isolated-tests";
 
 #[test]
+fn guarded_stock_is_atomic_scoped_and_recoverable() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("store");
+    let db = Database::create(&path, PASSWORD)?;
+    let mut a = db.login("admin", PASSWORD)?;
+    a.sql("create database d", V::Null)?;
+    a.sql(
+        "create table d.stock(id int primary key, org text not null, qty bigint, hidden int)",
+        V::Null,
+    )?;
+    a.sql("insert into d.stock(id,org,qty,hidden) values(1,'east',10,7),(2,'west',10,7),(3,'east',null,7)",V::Null)?;
+    a.run(json!({"op":"user","user":"shop","password":PASSWORD}))?;
+    a.sql("grant rw on d.stock to shop", V::Null)?;
+    a.run(json!({"op":"protect_table","table":"d.stock","column":"org"}))?;
+    a.run(json!({"op":"set_tenant","user":"shop","tenant":"east"}))?;
+    a.run(json!({"op":"set_columns","table":"d.stock","user":"shop","read":["id","qty"],"write":["qty"]}))?;
+    let mut s = db.login("shop", PASSWORD)?;
+    let sql = "update d.stock set qty=qty-@q where id=@id and qty>=@q";
+    for id in [2, 3, 4] {
+        assert_eq!(s.sql(sql, json!({"id":id,"q":1}))?, json!({"affected":0}));
+    }
+    assert!(matches!(
+        s.sql(
+            "update d.stock set hidden=hidden-1 where id=1 and hidden>=1",
+            V::Null
+        ),
+        Err(Error::Denied)
+    ));
+    for q in [json!(-1), json!(0), json!(1.5), V::Null] {
+        assert!(s.sql(sql, json!({"id":1,"q":q})).is_err());
+    }
+    assert!(
+        s.sql(
+            "update d.stock set qty=qty-4 where id=1 and qty>=1",
+            V::Null
+        )
+        .is_err()
+    );
+    s.sql("begin", V::Null)?;
+    assert_eq!(s.sql(sql, json!({"id":1,"q":2}))?, json!({"affected":1}));
+    s.sql("rollback", V::Null)?;
+    let cmd = json!({"op":"decrement","table":"d.stock","column":"qty","id":1,"amount":3,"operation_id":"once"});
+    for _ in 0..2 {
+        assert_eq!(s.run(cmd.clone())?, json!({"affected":1}));
+    }
+    s.sql("begin", V::Null)?;
+    s.sql(sql, json!({"id":1,"q":5}))?;
+    a.sql(
+        "update d.stock set qty = qty - 2 where id=1 and qty>=2",
+        V::Null,
+    )?;
+    assert!(matches!(s.sql("commit", V::Null), Err(Error::Conflict)));
+    assert_eq!(s.sql(sql, json!({"id":1,"q":6}))?, json!({"affected":0}));
+    drop((a, s, db));
+    let db = Database::open(&path)?;
+    let mut a = db.login("admin", PASSWORD)?;
+    assert_eq!(
+        a.sql("select qty from d.stock order by qty", V::Null)?
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    for (id, qty) in [(1, 5), (2, 10)] {
+        assert_eq!(
+            a.run(json!({"op":"get","table":"d.stock","id":id}))?["qty"],
+            qty
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn multirow_insert_is_one_atomic_frame_and_validates_every_row() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("store");
@@ -147,7 +220,7 @@ fn pipeline_splits_retries_rejections_and_reopen() -> Result<()> {
     let results = s.run(cmd.clone())?;
     assert_eq!(
         results,
-        json!([{"ok":{"id":1}},{"ok":{"id":1}},{"error":"INVALID"},
+        json!([{"ok":{"id":1}},{"ok":{"id":1}},{"error":"DUPLICATE_KEY"},
         {"ok":{"id":3}},{"ok":{"id":3}},{"ok":{"id":4}}])
     );
     let stats = db.write_stats()?;

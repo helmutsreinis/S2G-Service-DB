@@ -874,7 +874,7 @@ impl Txn {
             if (existing.is_some() && q["replace"] != true)
                 || (existing.is_none() && q["replace"] == true)
             {
-                fail!("Refresh before replacing a webhook")
+                fail!("Use replace: true with the current revision for an existing webhook only")
             }
             if existing.is_none() && self.s.hooks.len() >= 1024 {
                 fail!("Webhook catalog limit")

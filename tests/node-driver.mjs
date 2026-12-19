@@ -11,6 +11,20 @@ const checkout = (pool, input) => createCheckout(pool).submit(input);
 await withDemo(
   process.argv[2],
   async (site, reader, admin, w, crash) => {
+    const warm = Array.from({ length: 12 }, () =>
+      createPool({ ...w, size: 1 }),
+    );
+    try {
+      const start = performance.now();
+      await Promise.all(warm.map((p) => p.ready()));
+      console.log(
+        "12 simultaneous valid logins passed in",
+        Math.round(performance.now() - start),
+        "ms",
+      );
+    } finally {
+      for (const p of warm) p.close();
+    }
     const query = "select id,price from market.products where id=@id";
     const bad = createPool({ ...w, certificate: rootCertificates[0] });
     try {
@@ -208,6 +222,48 @@ await withDemo(
         password: admin.password,
       });
       try {
+        await verify.sql(
+          "create table market.exact_probe(id bigint primary key, n bigint not null unique)",
+        );
+        const large = 9007199254740993n;
+        await verify.sql(
+          "insert into market.exact_probe(id,n) values(@id,@n)",
+          { id: large, n: -(1n << 63n) },
+        );
+        await verify.sql(
+          "insert into market.exact_probe(id,n) values(2,9223372036854775807)",
+        );
+        assert.deepEqual(
+          await verify.getMany("market.exact_probe", [large, 2]),
+          [
+            { id: large, n: -(1n << 63n) },
+            { id: 2, n: (1n << 63n) - 1n },
+          ],
+        );
+        const sent = verify.stats().requests;
+        for (const [id, code] of [
+          [Number(large), "UNSAFE_INTEGER"],
+          [1n << 64n, "INTEGER_RANGE"],
+        ]) {
+          await assert.rejects(verify.getMany("market.exact_probe", [id]), {
+            code,
+          });
+        }
+        assert.equal(verify.stats().requests, sent);
+        for (const [sql, code] of [
+          ["insert into market.exact_probe(id,n) values(2,8)", "DUPLICATE_KEY"],
+          [
+            "insert into market.exact_probe(id,n) values(3,9223372036854775807)",
+            "DUPLICATE_KEY",
+          ],
+          ["insert into market.exact_probe(id,n) values(3,null)", "NOT_NULL"],
+          [
+            "insert into market.demo_charges(id,cents) values('absent',1)",
+            "FOREIGN_KEY",
+          ],
+        ]) {
+          await assert.rejects(verify.sql(sql), { code });
+        }
         // A projected response can exceed the frame limit even with only
         // one stored row. Reject it before the native transport closes.
         await verify.sql(

@@ -6,11 +6,13 @@ See [tenant access and auditing](security.md) for tenant and column rules, scope
 
 `pulsedb serve PATH [native-port] [http-port]` binds both listeners to 127.0.0.1. Zero requests an available port. Use the printed addresses. Native TLS clients trust only the current `PATH/server.der` and check the localhost server name. Protect the file against substitution. The server accepts at most 128 native sockets. Authentication has four concurrent worker permits. A native frame has a four-byte big-endian size followed by at most 4 MiB of JSON. The first frame supplies version 1, user and password. Later frames pair a request number with a command. Use the [Rust client](../src/net.rs) for framing, timeout handling and typed `get`.
 
+By default the native server generates a fresh localhost identity on each launch. For stable pinning, provision a self-signed localhost server certificate with a localhost DNS subject alternative name and a matching unencrypted PKCS#8 private key. Set `PULSE_TLS_CERT_DER` and `PULSE_TLS_KEY_DER` to **paths** to those two DER files. Keep the key outside the store and source tree with access limited to the service account. Configure a fixed native port when reusing an existing pool. The server requires both files together and publishes its public certificate by atomic replacement. To rotate, stop the server, replace the pair, restart and distribute the new trusted pin. Recreate clients with the new pin. HTTP tokens still expire on restart.
+
 Local HTTP accepts Host localhost or 127.0.0.1. Browser Origin must match. GET /health returns ready. POST /login accepts a JSON object with user and password. Send the returned token as an Authorization Bearer header on POST /api and /mcp. POST /api returns an object with ok or error. Log out with the logout operation. Credentials should be provided by a private client, never embedded in URLs, scripts, transcripts or connection profiles. The management console stores its token in memory. HTTP is for a trusted local machine only.
 
 ### Login limits and revocation
 
-The native and HTTP login messages have a 4 KiB limit. The embedded engine tracks failures and in-flight verification attempts in a shared 30-second window for each open store. Five reservations for a normalized account or 64 across the store block another verification until a slot is free. A successful login releases only its own slot. Timeouts use the local monotonic clock. The counters clear when the store closes. Four password checks at a time are admitted by the network layer. Unknown and inactive accounts use the bootstrap verifier for a dummy check and receive the same denial as a wrong password.
+The native and HTTP login messages have a 4 KiB limit. The embedded engine tracks failures and in-flight verification attempts in a shared 30-second window for each open store. Five reservations for a normalized account or 64 across the store block another verification until a slot is free. A successful login releases only its own slot. Timeouts use the local monotonic clock. The counters clear when the store closes. The network layer runs four password checks concurrently and allows up to 64 waiters for three seconds. Saturation returns `LOGIN_BUSY` on native TLS or HTTP 503 with the same error code. Back off with jitter before another login. Treat `DENIED` as a refusal, never a request to retry. Unknown and inactive accounts use the bootstrap verifier for a dummy check and receive the same denial as a wrong password.
 
 Administrators can invalidate an account’s existing sessions without changing its password.
 
@@ -20,7 +22,20 @@ ALTER USER editor REVOKE SESSIONS
 
 The equivalent command is `{"op":"revoke_sessions","user":"editor"}`. It must run outside a transaction. The new account generation is durable. Existing sessions fail subsequent commands, including commits of staged transactions. Reconnect with the current credentials to start a new session. This does not cancel already running commands or forcibly close sockets. A revoked HTTP token can still occupy a slot until logout or expiry. Use disable or password rotation if credentials might have been disclosed. The rate window can also temporarily block legitimate users. Keep the listeners local.
 
-### Connecting a website
+## Guarded stock updates
+
+```sql
+UPDATE market.stock SET available = available - @qty
+WHERE id = @key AND available >= @qty
+```
+
+This form supports one non-key INT or BIGINT column, one primary-key equality and a positive integer amount equal to the threshold. Both read and update rights are required. The JSON command is `{"op":"decrement","table":"market.stock","id":4,"column":"available","amount":1}`. Autocommit evaluates under the writer and returns `{"affected":1}` on success or `{"affected":0}` for missing, hidden, null or insufficient stock. It accepts a native operation_id for replay subject to normal receipt retention.
+
+See the [stock benchmark](../benchmarks/stock.md) for a direct comparison. Keep stock, lines, order and payment intent in one explicit transaction for checkout. Abort the transaction on zero affected rows. A concurrent change can still return CONFLICT at commit. Reconcile UNKNOWN through the order key. General expressions, arbitrary predicates and multi-statement guarded batches remain unsupported.
+
+Row inserts now distinguish DUPLICATE_KEY (primary or unique), FOREIGN_KEY (missing parent) and NOT_NULL (missing or null required field). Missing primary keys and malformed requests remain INVALID. Restrictions that hide key conflicts still return DENIED.
+
+## Connecting a website
 
 Keep the database on the development host. The browser calls the website's own backend. Have the backend authorize the visitor and execute a specific operation such as fetching one product by ID. Keep database credentials, tokens and arbitrary SQL out of the browser. The console and database listeners are local development tools.
 

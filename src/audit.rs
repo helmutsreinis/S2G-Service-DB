@@ -61,6 +61,7 @@ fn action(op: &str) -> &str {
         | "describe"
         | "list"
         | "insert"
+        | "decrement"
         | "update"
         | "insert_many"
         | "patch"
@@ -195,25 +196,26 @@ impl Session {
             q
         };
         let op = action(text(&q, "op")?).to_owned();
-        let read = matches!(
-            op.as_str(),
-            "get"
-                | "get_many"
-                | "select"
-                | "explain"
-                | "changes"
-                | "consumer_status"
-                | "tree"
-                | "preview"
-                | "describe"
-                | "delivery_history"
-                | "webhook_workspace"
-                | "deliveries"
-                | "preview_hook"
-                | "security_policy"
-                | "list"
-                | "audit"
-        );
+        let read = (op == "decrement" && self.tx.is_some())
+            || matches!(
+                op.as_str(),
+                "get"
+                    | "get_many"
+                    | "select"
+                    | "explain"
+                    | "changes"
+                    | "consumer_status"
+                    | "tree"
+                    | "preview"
+                    | "describe"
+                    | "delivery_history"
+                    | "webhook_workspace"
+                    | "deliveries"
+                    | "preview_hook"
+                    | "security_policy"
+                    | "list"
+                    | "audit"
+            );
         let sensitive =
             read && current.policy.is_some() && !matches!(op.as_str(), "list" | "audit");
         let deadline = if read {
@@ -270,6 +272,9 @@ impl Session {
                 Error::Invalid(_)
                 | Error::Json(_)
                 | Error::Conflict
+                | Error::DuplicateKey
+                | Error::ForeignKey
+                | Error::NotNull
                 | Error::DatabaseExists
                 | Error::DatabaseNotFound
                 | Error::NoDatabaseSelected

@@ -45,7 +45,7 @@ export interface Session {
   /** Preserves key order. Missing and hidden rows are null. */
   getMany<Row extends object = Record<string, unknown>>(
     table: string,
-    ids: readonly (string | number)[],
+    ids: readonly (string | number | bigint)[],
     select?: readonly string[],
   ): Promise<(Row | null)[]>;
 }
