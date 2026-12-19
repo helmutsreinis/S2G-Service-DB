@@ -11,7 +11,7 @@ pub(crate) struct Streams {
     pub limit: Option<u64>,
 }
 
-fn position(s: &str) -> Result<(u64, u64)> {
+pub(crate) fn position(s: &str) -> Result<(u64, u64)> {
     let bad = || invalid("invalid cursor");
     let (a, b) = s.split_once('-').ok_or_else(bad)?;
     let (seq, index) = (a.parse().map_err(|_| bad())?, b.parse().map_err(|_| bad())?);
@@ -158,14 +158,7 @@ impl Txn {
         } else {
             self.s.event_start(&t, cursor, after)?
         };
-        let events = (start..self.s.events.len())
-            .map(|i| &self.s.events[i])
-            .filter(|e| e.table == t);
-        if op == "consumer_status" {
-            return Ok(
-                json!({"cursor":saved,"lag":events.count(),"max_events":self.s.streams.limit}),
-            );
-        }
+        let status = op == "consumer_status";
         let limit = match q.get("limit") {
             Some(v) => v
                 .as_u64()
@@ -173,6 +166,25 @@ impl Txn {
                 .ok_or_else(|| invalid("limit 1..1000"))?,
             None => 1000,
         };
-        Ok(json!(events.take(limit as usize).collect::<Vec<_>>()))
+        let mut events = Vec::new();
+        let mut lag = 0usize;
+        for i in start..self.s.events.len() {
+            self.check_cancel()?;
+            let event = &self.s.events[i];
+            if event.table == t {
+                if status {
+                    lag += 1;
+                } else {
+                    events.push(event);
+                    if events.len() == limit as usize {
+                        break;
+                    }
+                }
+            }
+        }
+        if status {
+            return Ok(json!({"cursor":saved,"lag":lag,"max_events":self.s.streams.limit}));
+        }
+        Ok(json!(events))
     }
 }

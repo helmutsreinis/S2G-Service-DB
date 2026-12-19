@@ -281,6 +281,7 @@ impl Table {
         seq: u64,
         pool: &Arc<crate::pool::Pool>,
         prepared: Option<Index>,
+        statement: Option<&crate::Statement>,
     ) -> Result<()> {
         if self.idx.contains_key(c) {
             fail!("index exists")
@@ -296,7 +297,7 @@ impl Table {
         }
         let idx = match prepared {
             Some(idx) => idx,
-            None => self.rows.build_index(seq, pool, c)?,
+            None => self.rows.build_index(seq, pool, c, statement)?,
         };
         self.idx.insert(c.into(), idx);
         Ok(())
@@ -503,11 +504,21 @@ impl State {
             .ok_or_else(|| invalid("unknown table"))
     }
     pub(crate) fn create_index(&mut self, t: &str, c: &str, prepared: Option<Index>) -> Result<()> {
+        self.create_index_with(t, c, prepared, None)
+    }
+    pub(crate) fn create_index_with(
+        &mut self,
+        t: &str,
+        c: &str,
+        prepared: Option<Index>,
+        statement: Option<&crate::Statement>,
+    ) -> Result<()> {
         Arc::make_mut(self.tables.get_mut(t).ok_or_else(|| invalid("table"))?).index(
             c,
             self.seq + 1,
             &self.pool,
             prepared,
+            statement,
         )
     }
     pub fn change(&mut self, c: &Change) -> Result<()> {

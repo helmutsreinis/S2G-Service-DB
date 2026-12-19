@@ -225,10 +225,25 @@ For inner and left equality joins the executor can probe a primary or single-col
 | Autocommit read | One published snapshot with current permissions. |
 | Explicit transaction | BEGIN captures a snapshot. Later reads see private writes. Other sessions cannot see them before commit. |
 | Concurrent autocommit mutation | Revalidated in queue order against preceding accepted changes. |
-| Explicit updates on existing rows | After an intervening commit, reapply patches under the log lock only if every target still has its original row identity and the accounts have not changed. Recompute the net events at the new sequence. The transaction keeps its original read snapshot until commit. |
-| Other explicit writes and catalog changes | Inserting, deleting, changing a primary, unique or foreign key, or modifying metadata retains the whole-database sequence check. A conflict requires retrying the entire transaction. |
-| Disconnect or rollback | Private state is discarded. On any statement failure issue ROLLBACK and start over. An execution error can abort the transaction. |
+| Explicit row changes | Revalidate writes and relationship dependencies under the log mutex after intervening commits. Reapply compatible changes in statement order and recompute events at the new sequence. |
+| Catalog, policy or approval changes | Keep the store-wide sequence check. A conflict requires retrying the entire transaction. Primary key updates remain unsupported. |
+| Cancellation | A successful cancellation discards the active transaction. After a grouped write has been accepted into tentative state or an explicit commit has been sealed, the coordinator owns the outcome. |
+| Disconnect or rollback | Dropping a session discards private state. Already submitted commands may complete. HTTP sessions can outlive a disconnected request. |
 | Unknown client outcome | Reconnect and verify. For a structured single mutation, keep the same operation ID and original operation sequence on every retry. |
+
+### Commit dependencies
+
+The [write validator](../src/revalidate.rs) compares every affected key against the original snapshot, including the row version. A key inserted and then deleted by other transactions can be absent in both snapshots. The engine checks for intervening deletes in the retained event suffix once per transaction with new keys. It conservatively conflicts if relevant events were evicted or over 65,536 newer events would have to be examined under the lock.
+
+Private changes replay in order against the new committed root. This lets a transaction release a unique key before reusing it and insert a parent before its child. A referenced parent changed by another transaction forces a retry. Each deletion checks the current reverse indexes for new or modified children, including children in new tables. The writer cannot silently broaden a cascade. The revalidated delete audit receives the final sequence. Staged bytes, net row events and webhook admission are recomputed. The new state becomes visible only after the WAL flush. Account changes conservatively invalidate a rebase. Ordinary read predicates are outside the write set, so write skew remains possible.
+
+### Cancellation and shutdown boundaries
+
+The [statement control](../src/statement.rs) and commit coordinator race to change an open statement into a cancelled or sealed one. Group preparation can be discarded up to the point where later members can depend on its state. A frame deferred by the byte limit remains cancellable. Explicit commits seal after dependency checks and before WAL encoding. A late cancellation cannot turn a successful or uncertain commit into a rollback. A cancellation that wins releases private state and snapshot pins when the command unwinds.
+
+[Admission](../src/drain.rs) and closure use the same mutex. A blocking caller holds its permit through completion even after a network disconnect. The dispatcher has its own permit and stops reserving jobs during shutdown. Native listener tasks join active connections. The [supervisor](../src/main.rs) checks the log only after the admitted work drains. These changes preserve the existing disk and wire frame versions.
+
+### Snapshot lifetime and retention
 
 Resident rows use sorted, exactly sized arrays of shared cells. A field update reuses untouched cells across row versions. A retained change uses a typed record with its event ID, key, operation, sequence and table. Both formats serialize with the original field names. Recent row and index keys and historical records use structurally shared collections. Updating one row copies changed tree paths. Indexes on unaffected columns are skipped. The sparse directory, catalog and uncheckpointed keys remain resident. Long readers can pin old versions and temporary files. Distributed consensus and replication remain open.
 
@@ -239,6 +254,8 @@ Explicit transactions count encoded changes as they are staged, including array 
 The snapshot registry holds weak handles to explicit transactions and in-flight checkpoints. Its oldest sequence is a diagnostic for long-lived readers. Autocommit requests and backups can still have short-term references. Durable manifests, retained changes, pending deliveries and shared payloads have separate lifetimes. No storage is reclaimed on the strength of the registry alone.
 
 The engine does not detect every read/write dependency. Transactions making decisions from the same snapshot and updating different rows can exhibit write skew. Cross-row invariants need explicit constraints. A stale patch cannot overwrite a row that was updated and then restored, because its last-write sequence changed. The rebase path relies on immutable table definitions. Adding schema alterations will require catalog version checks.
+
+### Accounts and authorization
 
 The bootstrap administrator can manage users, policies, plans and delivery rules. Other identities start with no grants. Direct and nested role grants are combined across database and object scopes. Any applicable DENY masks corresponding rights. Roles cannot log in. Cycles are rejected. Password changes and account disabling invalidate existing sessions. Changed grants are checked on subsequent requests and can invalidate an open transaction. Sessions expire after an hour. Password verifiers use salted Argon2id. Audit capture is partial.
 

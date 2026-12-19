@@ -125,12 +125,21 @@ impl Batch {
 }
 
 impl Rows {
-    pub fn build_index(&self, seq: u64, pool: &Arc<Pool>, columns: &str) -> Result<Rows> {
+    pub fn build_index(
+        &self,
+        seq: u64,
+        pool: &Arc<Pool>,
+        columns: &str,
+        statement: Option<&crate::Statement>,
+    ) -> Result<Rows> {
         let mut permit = pool.sorter()?;
         let batch = &mut permit.batch;
         let mut levels: Vec<Vec<Rows>> = Vec::new();
         let single = !columns.contains(',');
         for row in self.entries() {
+            if let Some(s) = statement {
+                s.check()?;
+            }
             let (pk, _, row) = row?;
             let value = match row {
                 RowRef::Disk(block, i) if single => projected(block.frame(i).2, columns)?,
@@ -154,7 +163,7 @@ impl Rows {
                     if !ready(&levels[i]) {
                         break;
                     }
-                    run = merge(std::mem::take(&mut levels[i]), pool, seq, None)?;
+                    run = merge(std::mem::take(&mut levels[i]), pool, seq, None, statement)?;
                     i += 1;
                 }
             }
@@ -180,18 +189,24 @@ impl Rows {
             for run in level {
                 pending.push(run);
                 if ready(&pending) {
-                    let merged = merge(std::mem::take(&mut pending), pool, seq, None)?;
+                    let merged = merge(std::mem::take(&mut pending), pool, seq, None, statement)?;
                     pending.push(merged);
                 }
             }
         }
-        merge(pending, pool, seq, Some(batch))
+        merge(pending, pool, seq, Some(batch), statement)
     }
 }
 
 // Only one page and one next key per input. The scan bypasses cache
 // admission and verifies CRC, order and framing before any key is used.
-fn merge(runs: Vec<Rows>, pool: &Arc<Pool>, seq: u64, tail: Option<&mut Batch>) -> Result<Rows> {
+fn merge(
+    runs: Vec<Rows>,
+    pool: &Arc<Pool>,
+    seq: u64,
+    tail: Option<&mut Batch>,
+    statement: Option<&crate::Statement>,
+) -> Result<Rows> {
     let expected =
         runs.iter().map(Rows::len).sum::<usize>() + tail.as_ref().map_or(0, |t| t.slots.len());
     let last = tail.is_some();
@@ -210,6 +225,11 @@ fn merge(runs: Vec<Rows>, pool: &Arc<Pool>, seq: u64, tail: Option<&mut Batch>) 
         }
     }
     let ordered = std::iter::from_fn(|| {
+        if let Some(s) = statement
+            && let Err(e) = s.check()
+        {
+            return Some(Err(e));
+        }
         let Reverse((key, i)) = heap.pop()?;
         match cursors[i].next() {
             Some(Ok(next)) => heap.push(Reverse((next, i))),
@@ -315,7 +335,7 @@ mod tests {
                 })
                 .collect::<Result<Vec<_>>>()
         };
-        let merged = merge(make()?, &pool, 1, None)?;
+        let merged = merge(make()?, &pool, 1, None, None)?;
         assert_eq!(merged.verify_members()?, FAN_IN);
         drop(merged);
         let runs = make()?;
@@ -325,7 +345,7 @@ mod tests {
             file.rewind()?;
             file.write_all(&[255])?;
         }
-        assert!(merge(runs, &pool, 1, None).is_err());
+        assert!(merge(runs, &pool, 1, None, None).is_err());
         assert_eq!(pool.stats()?["index_build"]["merges"], 1);
         assert_eq!(pool.stats()?["index_build"]["scratch_bytes"], 0);
         Ok(())

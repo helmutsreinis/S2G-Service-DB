@@ -782,3 +782,191 @@ async fn wire_history_rejects_an_expired_retry() -> R<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn authenticated_cancellation_releases_the_connection_and_transaction() -> R<()> {
+    provider();
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("store");
+    fixture(&dir)?;
+    {
+        let db = Database::open(&dir)?;
+        let mut s = db.login("admin", PW)?;
+        s.sql(
+            "create table retail.work(id int primary key, tag int)",
+            V::Null,
+        )?;
+        let rows: Vec<_> = (0..990).map(|id| json!({"id":id,"tag":1})).collect();
+        s.run(json!({"op":"insert_many","table":"retail.work","rows":rows}))?;
+    }
+    let mut child = server()
+        .arg("serve")
+        .arg(&dir)
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let ready: V = serde_json::from_str(
+        &timeout(
+            Duration::from_secs(20),
+            BufReader::new(child.stdout.take().unwrap())
+                .lines()
+                .next_line(),
+        )
+        .await??
+        .ok_or("no readiness")?,
+    )?;
+    let addr = ready["native"].as_str().unwrap().parse()?;
+    let cert = std::fs::read(dir.join("server.der"))?;
+    let mut writer = Client::connect(addr, cert.clone(), "admin", PW).await?;
+    let mut control = Client::connect(addr, cert.clone(), "admin", PW).await?;
+    let mut other = Client::connect(addr, cert, "reader", PW).await?;
+    let sql = "select count(*) as n from retail.work a join retail.work b on a.tag=b.tag";
+    let query = json!({"op":"sql","sql":sql,"statement_timeout_ms":1});
+    assert!(matches!(
+        writer.run(query).await,
+        Err(pulsedb::Error::Cancelled)
+    ));
+    writer.sql("begin", V::Null).await?;
+    writer
+        .sql("insert into retail.work(id,tag) values(999,2)", V::Null)
+        .await?;
+    let id = "cancel-at-the-right-principal";
+    let waiter = tokio::spawn(async move {
+        let result = writer
+            .run(json!({"op":"sql","sql":sql,"statement_id":id}))
+            .await;
+        (result, writer)
+    });
+    timeout(Duration::from_secs(5), async {
+        loop {
+            assert!(!other.cancel_statement(id).await?);
+            if control.cancel_statement(id).await? {
+                break;
+            }
+            assert!(
+                !waiter.is_finished(),
+                "statement completed without cancellation"
+            );
+            tokio::task::yield_now().await;
+        }
+        pulsedb::Result::Ok(())
+    })
+    .await??;
+    let (result, mut writer) = timeout(Duration::from_secs(5), waiter).await??;
+    assert!(matches!(result, Err(pulsedb::Error::Cancelled)));
+    assert!(!control.cancel_statement(id).await?);
+    assert!(writer.sql("commit", V::Null).await.is_err());
+    assert_eq!(
+        writer
+            .sql("select count(*) as n from retail.work", V::Null)
+            .await?,
+        json!([{"n":990}])
+    );
+    assert_eq!(
+        control.run(json!({"op":"write_stats"})).await?["snapshots"]["transactions"],
+        0
+    );
+    child.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_drains_delivery_and_rejects_uncommitted_state() -> R<()> {
+    use tokio::io::AsyncWriteExt;
+    provider();
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("store");
+    fixture(&dir)?;
+    let socket = TcpListener::bind("127.0.0.1:0").await?;
+    let receiver = socket.local_addr()?;
+    let (notify, mut accepted) = tokio::sync::mpsc::channel(2);
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let signal = release.clone();
+    let app = Router::new().route(
+        "/events",
+        post(move |h: HeaderMap, b: Bytes| {
+            let release = release.clone();
+            let notify = notify.clone();
+            async move {
+                let id = h["idempotency-key"].to_str().unwrap();
+                assert!(pulsedb::verify_signature(
+                    KEY.as_bytes(),
+                    h["x-pulsedb-timestamp"].to_str().unwrap(),
+                    id,
+                    &b,
+                    h["x-pulsedb-signature"].to_str().unwrap()
+                ));
+                notify.send(id.to_owned()).await.unwrap();
+                release.notified().await;
+                "ok"
+            }
+        }),
+    );
+    let receiver_task = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let mut child = server()
+        .arg("serve")
+        .arg(&dir)
+        .kill_on_drop(true)
+        .env("PULSE_SHUTDOWN_STDIN", "1")
+        .env("PULSE_FIXTURE_ADDR", receiver.to_string())
+        .env("PULSE_HOOK_KEY", KEY)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let ready: V = serde_json::from_str(
+        &timeout(
+            Duration::from_secs(20),
+            BufReader::new(child.stdout.take().unwrap())
+                .lines()
+                .next_line(),
+        )
+        .await??
+        .ok_or("no readiness")?,
+    )?;
+    let addr = ready["native"].as_str().unwrap().parse()?;
+    let cert = std::fs::read(dir.join("server.der"))?;
+    let mut admin = Client::connect(addr, cert, "admin", PW).await?;
+    admin.sql(demo::HOOK, V::Null).await?;
+    admin.sql("insert into retail.products(id,name,purchaseprice) values(80,'Samsung',3),(81,'Samsung',4)",V::Null).await?;
+    let id = timeout(Duration::from_secs(10), accepted.recv())
+        .await?
+        .ok_or("no delivery")?;
+    admin.sql("begin", V::Null).await?;
+    admin
+        .sql(
+            "insert into retail.products(id,name) values(82,'private')",
+            V::Null,
+        )
+        .await?;
+    // An unauthenticated peer may be stalled in a fragmented TLS handshake.
+    let _idle = tokio::net::TcpStream::connect(addr).await?;
+    child.stdin.take().unwrap().write_all(b"shutdown\n").await?;
+    let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
+    let msg = timeout(Duration::from_secs(3), log.next_line())
+        .await??
+        .ok_or("no drain notice")?;
+    assert!(msg.contains("Draining"), "{msg}");
+    assert!(child.try_wait()?.is_none());
+    signal.notify_one();
+    assert!(
+        timeout(Duration::from_secs(10), child.wait())
+            .await??
+            .success()
+    );
+    receiver_task.abort();
+    assert!(accepted.try_recv().is_err());
+    let db = Database::open(&dir)?;
+    let mut s = db.login("admin", PW)?;
+    assert_eq!(
+        s.run(json!({"op":"deliveries"}))?[id]["status"],
+        "delivered"
+    );
+    assert_eq!(db.stats()?["pending"], 1);
+    assert!(
+        s.run(json!({"op":"get","table":"retail.products","id":82}))?
+            .is_null()
+    );
+    s.integrity()?;
+    Ok(())
+}

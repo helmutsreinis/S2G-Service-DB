@@ -58,6 +58,7 @@ impl Txn {
         let mut sample = vec![];
         let mut footprint = Vec::new();
         while let Some((table, k)) = queue.pop_front() {
+            self.check_cancel()?;
             if !seen.insert((table.clone(), k.clone())) {
                 continue;
             }
@@ -80,6 +81,7 @@ impl Txn {
             for (ct, ch) in &self.s.tables {
                 for f in ch.schema.foreign.iter().filter(|f| f.parent == table) {
                     for ck in ch.lookup(&f.col, pk)? {
+                        self.check_cancel()?;
                         let ck = ck?;
                         if f.action == "cascade" {
                             queue.push_back((ct.clone(), ck));
@@ -98,6 +100,7 @@ impl Txn {
         }
         let mut updates: Map<(String, String), Row> = Map::new();
         for (r, f) in pending {
+            self.check_cancel()?;
             if !seen.contains(&r) {
                 self.user().check(&r.0, UPDATE | READ)?;
                 if f.action == "restrict" {

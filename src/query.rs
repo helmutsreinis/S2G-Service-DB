@@ -288,6 +288,7 @@ impl Txn {
             !aggregate && group.is_empty() && q["order"].as_array().is_none_or(Vec::is_empty);
         let mut result_bytes = 0usize;
         'scan: for r in rows {
+            self.check_cancel()?;
             if unordered && output.len() >= max {
                 break;
             }
@@ -311,6 +312,9 @@ impl Txn {
             'outer: loop {
                 let other = if let Some(row) = inner.as_mut().and_then(Iterator::next) {
                     work += 1;
+                    if work % 64 == 0 {
+                        self.check_cancel()?;
+                    }
                     if work > 1000000 {
                         fail!("join budget")
                     }
@@ -398,6 +402,7 @@ impl Txn {
             }
         }
         for acc in groups.values() {
+            self.check_cancel()?;
             let mut row = json!({});
             for (i, c) in cols.iter().enumerate() {
                 let (v, n) = &acc[i];
@@ -413,6 +418,7 @@ impl Txn {
         }
         if let Some(order) = q["order"].as_array() {
             for col in order.iter().rev() {
+                self.check_cancel()?;
                 let k = col[0].as_str().ok_or_else(|| invalid("order"))?;
                 if output.first().is_some_and(|r| r.get(k).is_none()) {
                     fail!("order by projected field")

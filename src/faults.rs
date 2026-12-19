@@ -935,6 +935,8 @@ fn history_retains_pending_and_bounds_terminal_bytes_on_replay() -> Result<()> {
         "accept_expiry":true,"expire_dead_letters":true,"expire_slow":true});
     let put = |id: &str, status: &str, n: usize| -> Result<()> {
         let mut tx = Txn {
+            statement: None,
+            expires: None,
             blob_writer: None,
             pin: None,
             apply_ns: 0,
@@ -1033,5 +1035,89 @@ fn failed_view_publication_stops_writes_until_reopen() -> Result<()> {
         assert_eq!(reopened.stats()?["seq"], initial + 1);
         assert_eq!(reopened.stats()?["rows"], 1);
     }
+    Ok(())
+}
+
+#[test]
+fn queued_cancellation_and_drain_preserve_the_other_commit() -> Result<()> {
+    let (dir, db, mut first) = store(Default::default())?;
+    let mut second = db.login("admin", PW)?;
+    let mut control = db.login("admin", PW)?;
+    let lock = db.0.log.lock().unwrap();
+    let wait = |n| {
+        let start = Instant::now();
+        while db.0.pending.lock().unwrap().jobs.len() < n {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::yield_now();
+        }
+    };
+    let id = "cancel-before-append";
+    let mut q = insert(1, "shared");
+    q["statement_id"] = json!(id);
+    let a = thread::spawn(move || first.run(q));
+    wait(1);
+    let b = thread::spawn(move || second.run(insert(2, "shared")));
+    wait(2);
+    assert!(control.cancel_statement(id)?);
+    db.stop_admission();
+    assert!(matches!(
+        control.run(insert(3, "late")),
+        Err(Error::ShuttingDown)
+    ));
+    let closing = db.clone();
+    let drain = thread::spawn(move || closing.shutdown());
+    assert!(!drain.is_finished());
+    drop(lock);
+    assert!(matches!(a.join().unwrap(), Err(Error::Cancelled)));
+    b.join().unwrap()?;
+    drain.join().unwrap()?;
+    db.shutdown()?;
+    assert_eq!(db.write_stats()?["queue_depth"], 0);
+    drop((db, control));
+    let db = Database::open(dir.path().join("store"))?;
+    assert_eq!(db.stats()?["rows"], 1);
+    let mut s = db.login("admin", PW)?;
+    assert_eq!(
+        s.sql("select id from test.items", V::Null)?,
+        json!([{"id":2}])
+    );
+    assert_eq!(db.stats()?["events"], 1);
+    Ok(())
+}
+
+#[test]
+fn cancellation_after_sync_cannot_change_either_outcome() -> Result<()> {
+    let (dir, db, mut s) = store(Default::default())?;
+    for explicit in [false, true] {
+        let handle = Statement::new();
+        db.0.log.lock().unwrap().fault = Some(Fault::CancelAfterSync(handle.clone()));
+        let q = if explicit {
+            s.sql("begin", V::Null)?;
+            s.sql("insert into test.items(id,label) values(2,'two')", V::Null)?;
+            json!({"op":"commit"})
+        } else {
+            insert(1, "one")
+        };
+        s.run_cancellable(q, &handle)?;
+        assert!(!handle.cancel());
+    }
+    drop((db, s));
+    let again = Database::open(dir.path().join("store"))?;
+    assert_eq!(again.stats()?["rows"], 2);
+    assert_eq!(again.stats()?["events"], 2);
+    Ok(())
+}
+
+#[test]
+fn cancellation_cannot_hide_unknown_sync_outcome() -> Result<()> {
+    let (_dir, db, mut s) = store(Default::default())?;
+    let handle = Statement::new();
+    db.0.log.lock().unwrap().fault = Some(Fault::AfterSync);
+    assert!(matches!(
+        s.run_cancellable(insert(1, "one"), &handle),
+        Err(Error::Unknown)
+    ));
+    assert!(!handle.cancel());
+    assert!(matches!(db.shutdown(), Err(Error::Unknown)));
     Ok(())
 }

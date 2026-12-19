@@ -1,0 +1,129 @@
+//! Revalidate a private write set at its new position in the commit order.
+//! The caller holds the writer lock. No observer can see the replay scratch state.
+use super::*;
+use std::collections::BTreeSet;
+
+fn unchanged(base: &State, current: &State, table: &str, k: &str) -> Result<Option<u64>> {
+    let original = base.get(table)?.rows.version(k)?;
+    if current.get(table)?.rows.version(k)? != original {
+        return Err(Error::Conflict);
+    }
+    Ok(original)
+}
+
+// Rows absent from both roots can still have been inserted and deleted
+// between them. Check the retained suffix once for all new keys. If the
+// evidence has expired or would require a long scan under the lock, retry.
+fn check_absences(current: &State, since: u64, keys: &BTreeSet<(&str, &str)>) -> Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    for (name, _) in keys {
+        if let Some(last) = current.streams.trimmed.get(*name)
+            && crate::streams::position(last)?.0 > since
+        {
+            return Err(Error::Conflict);
+        }
+    }
+    for (i, event) in current
+        .events
+        .iter()
+        .rev()
+        .take_while(|e| e.seq > since)
+        .enumerate()
+    {
+        if i >= 65536
+            || event.operation == "DELETE"
+                && keys.contains(&(event.table.as_str(), key(&event.key)?.as_str()))
+        {
+            return Err(Error::Conflict);
+        }
+    }
+    Ok(())
+}
+
+// The cascade already staged every required delete and nullification.
+// Detect new children, including children in a table created after BEGIN.
+// Never expand a previously authorized plan here.
+fn check_inbound(current: &State, since: u64, table: &str, k: &str) -> Result<()> {
+    let id = serde_json::from_str(k)?;
+    for child in current.tables.values() {
+        for fk in child.schema.foreign.iter().filter(|fk| fk.parent == table) {
+            for other in child.lookup(&fk.col, &id)? {
+                if child.rows.version(&other?)?.is_none_or(|seq| seq > since) {
+                    return Err(Error::Conflict);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Txn {
+    pub(super) fn rebase(&mut self, current: Arc<State>) -> Result<()> {
+        if !Arc::ptr_eq(&self.base.users, &current.users) {
+            return Err(Error::Conflict);
+        }
+        let mut next = current.clone();
+        let mut inserted = BTreeSet::new();
+        // Recompute the byte charge too. A delete audit can gain digits
+        // when the commit moves across a sequence-number boundary.
+        if let Some(pin) = &self.pin {
+            pin.restore(0);
+        }
+        for change in &mut self.changes {
+            if let Some(s) = &self.statement {
+                s.check()?;
+            }
+            if let Change::Audit(entry) = change {
+                entry["seq"] = json!(current.seq + 1);
+            }
+            match &*change {
+                Change::Write(table, k, patch) => {
+                    let before = unchanged(&self.base, &current, table, k)?;
+                    let tab = next.get(table)?;
+                    if let Some(values) = patch {
+                        if before.is_none() {
+                            inserted.insert((table.as_str(), k.as_str()));
+                        }
+                        // Look at the evolving private state: an earlier change
+                        // can free a unique key or create the required parent.
+                        for col in &tab.schema.unique {
+                            if let Some(value) = values.get(col).filter(|v| !v.is_null()) {
+                                for other in tab.lookup(col, value)? {
+                                    if other? != *k {
+                                        return Err(Error::Conflict);
+                                    }
+                                }
+                            }
+                        }
+                        for fk in &tab.schema.foreign {
+                            if let Some(value) = values.get(&fk.col).filter(|v| !v.is_null()) {
+                                let target = key(value)?;
+                                if fk.parent == *table && target == *k {
+                                    continue;
+                                }
+                                unchanged(&self.base, &current, &fk.parent, &target)?;
+                                if !next.get(&fk.parent)?.rows.contains_key(&target)? {
+                                    return Err(Error::Conflict);
+                                }
+                            }
+                        }
+                    } else {
+                        check_inbound(&current, self.base.seq, table, k)?;
+                    }
+                }
+                Change::Audit(entry) if entry["action"] == "delete" => {}
+                _ => return Err(Error::Conflict),
+            }
+            if let Some(pin) = &self.pin {
+                pin.charge(change)?;
+            }
+            Arc::make_mut(&mut next).change(change)?;
+        }
+        check_absences(&current, self.base.seq, &inserted)?;
+        self.base = current;
+        self.s = next;
+        Ok(())
+    }
+}

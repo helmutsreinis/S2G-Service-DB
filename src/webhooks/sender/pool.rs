@@ -401,6 +401,7 @@ async fn deliver(db: Database, p: Arc<Registry>, mut job: Job) -> Result<Job> {
 }
 
 pub(super) async fn worker(db: Database, p: Arc<Registry>) -> Result<()> {
+    let _admitted = db.enter()?;
     let live = db.webhook_registry();
     let _gate = live
         .runtime
@@ -410,14 +411,29 @@ pub(super) async fn worker(db: Database, p: Arc<Registry>) -> Result<()> {
     let mut tasks = JoinSet::new();
     let mut held = Reservations::default();
     loop {
-        while tasks.len() < p.runtime.workers {
+        while !db.closing() && tasks.len() < p.runtime.workers {
             let Some(job) = held.pick(&db.snapshot(), &p, clock_ms())? else {
                 break;
             };
+            if db.closing() {
+                break;
+            }
             held.reserve(&job);
             tasks.spawn(deliver(db.clone(), p.clone(), job));
         }
+        if db.closing() {
+            // Finish attempts already reserved, including durable acknowledgments.
+            // Leave all other jobs, timers and partial batches for the next open.
+            let mut outcome = Ok(());
+            while let Some(done) = tasks.join_next().await {
+                if outcome.is_ok() {
+                    outcome = done.map_err(|_| Error::Unknown).and_then(|r| r.map(|_| ()));
+                }
+            }
+            return outcome;
+        }
         tokio::select! {
+            _=db.stopping()=>{},
             Some(result)=tasks.join_next(), if !tasks.is_empty()=>{
                 let job=result.map_err(|_|Error::Unknown)??;
                 held.release(&job);

@@ -379,6 +379,8 @@ function App() {
     [table, select] = useState(""),
     [Filter, filter] = useState("");
   const [sql, edit] = useState("SHOW TABLES"),
+    [running, setRunning] = useState(""),
+    [cancelStatus, setCancelStatus] = useState(""),
     [params, bind] = useState("{}"),
     [result, set] = useState<any>(null),
     [stats, metrics] = useState<Data>({}),
@@ -420,11 +422,27 @@ function App() {
     work(async () => {
       const start = performance.now();
       set(null);
-      const v = await api({ op, sql: text, params: JSON.parse(params) });
-      timing(performance.now() - start);
-      set(v);
+      const statement_id = crypto.randomUUID();
+      setRunning(statement_id);
+      setCancelStatus("");
+      try {
+        const v = await api({ op, sql: text, params: JSON.parse(params), statement_id });
+        timing(performance.now() - start);
+        set(v);
+      } finally {
+        setRunning("");
+      }
       await refresh();
     });
+  }
+  async function cancelQuery() {
+    setCancelStatus("Requesting cancellation…");
+    try {
+      const reply = await api({ op: "cancel", statement_id: running });
+      setCancelStatus(reply.cancelled ? "Cancelling…" : "Waiting for statement outcome");
+    } catch (e) {
+      setCancelStatus((e as Error).message);
+    }
   }
   function open(next: string) {
     if (busy) return;
@@ -603,7 +621,14 @@ function App() {
                   >
                     ▶ &nbsp; Run SQL
                   </button>
+                  {running && (
+                    <button onClick={cancelQuery} disabled={cancelStatus === "Cancelling…"}
+                      title="Cancelling also discards the current transaction">
+                      Cancel statement
+                    </button>
+                  )}
                 </div>
+                {running && <p role="status">{cancelStatus || "Cancelling discards the current transaction."}</p>}
                 {schema.pk && (
                   <details>
                     <summary>Schema and relationships</summary>

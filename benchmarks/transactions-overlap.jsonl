@@ -1,0 +1,12 @@
+{"platform":"windows","build":"c8bb137","run":1,"pairs":48,"retries":48,"protectedKeys":8,"deadlines":[],"verified":112,"ms":484.893,"pairs_s":98.991,"p50_ms":10,"p95_ms":11.39}
+{"platform":"windows","build":"c8bb137","run":2,"pairs":48,"retries":48,"protectedKeys":8,"deadlines":[],"verified":112,"ms":477.964,"pairs_s":100.426,"p50_ms":9.682,"p95_ms":12.77}
+{"platform":"windows","build":"c8bb137","run":3,"pairs":48,"retries":48,"protectedKeys":8,"deadlines":[],"verified":112,"ms":455.378,"pairs_s":105.407,"p50_ms":9.304,"p95_ms":11.943}
+{"platform":"windows","build":"updated","run":1,"pairs":48,"retries":0,"protectedKeys":8,"fullJoinMs":1097.585,"deadlines":[5.962,5.73,5.873,5.753,5.583],"verified":112,"ms":400.244,"pairs_s":119.927,"p50_ms":8.223,"p95_ms":9.494}
+{"platform":"windows","build":"updated","run":2,"pairs":48,"retries":0,"protectedKeys":8,"fullJoinMs":1087.906,"deadlines":[5.991,5.856,5.634,5.987,5.787],"verified":112,"ms":402.183,"pairs_s":119.349,"p50_ms":8.281,"p95_ms":9.188}
+{"platform":"windows","build":"updated","run":3,"pairs":48,"retries":0,"protectedKeys":8,"fullJoinMs":1102.8,"deadlines":[6.061,6.006,5.823,5.778,5.966],"verified":112,"ms":417.172,"pairs_s":115.06,"p50_ms":8.579,"p95_ms":10.855}
+{"platform":"wsl","build":"c8bb137","run":1,"pairs":48,"retries":48,"protectedKeys":8,"deadlines":[],"verified":112,"ms":896.538,"pairs_s":53.539,"p50_ms":18.423,"p95_ms":21.85}
+{"platform":"wsl","build":"c8bb137","run":2,"pairs":48,"retries":48,"protectedKeys":8,"deadlines":[],"verified":112,"ms":856.83,"pairs_s":56.02,"p50_ms":17.591,"p95_ms":19.11}
+{"platform":"wsl","build":"c8bb137","run":3,"pairs":48,"retries":48,"protectedKeys":8,"deadlines":[],"verified":112,"ms":849.961,"pairs_s":56.473,"p50_ms":17.466,"p95_ms":19.939}
+{"platform":"wsl","build":"updated","run":1,"pairs":48,"retries":0,"protectedKeys":8,"fullJoinMs":627.105,"deadlines":[6.21,6.08,5.933,6.133,6.226],"verified":112,"ms":807.095,"pairs_s":59.473,"p50_ms":16.615,"p95_ms":18.477}
+{"platform":"wsl","build":"updated","run":2,"pairs":48,"retries":0,"protectedKeys":8,"fullJoinMs":612.565,"deadlines":[5.824,5.987,5.868,5.76,6.135],"verified":112,"ms":818.961,"pairs_s":58.611,"p50_ms":16.864,"p95_ms":18.342}
+{"platform":"wsl","build":"updated","run":3,"pairs":48,"retries":0,"protectedKeys":8,"fullJoinMs":616.74,"deadlines":[6.259,5.808,5.924,6.042,5.751],"verified":112,"ms":3775.515,"pairs_s":12.713,"p50_ms":84.6,"p95_ms":150.821}

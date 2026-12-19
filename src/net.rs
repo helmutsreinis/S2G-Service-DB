@@ -80,9 +80,24 @@ pub async fn login(db: Database, v: V) -> Result<Handle> {
     .map_err(|_| Error::Denied)?
 }
 pub async fn dispatch(h: Handle, q: V) -> Result<V> {
-    tokio::task::spawn_blocking(move || h.lock().map_err(|_| Error::Unknown)?.run(q))
-        .await
-        .map_err(|_| Error::Unknown)?
+    // A disconnected receiver must not release the permit while its blocking
+    // task is still running. Leave capacity to interrupt busy statements.
+    static COMMANDS: Semaphore = Semaphore::const_new(128);
+    static CONTROLS: Semaphore = Semaphore::const_new(8);
+    let pool = if q["op"] == "cancel" {
+        &CONTROLS
+    } else {
+        &COMMANDS
+    };
+    let permit = pool
+        .try_acquire()
+        .map_err(|_| invalid("command capacity reached"))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        h.lock().map_err(|_| Error::Unknown)?.run(q)
+    })
+    .await
+    .map_err(|_| Error::Unknown)?
 }
 pub fn response(r: Result<V>) -> V {
     match r {
@@ -98,44 +113,76 @@ pub fn response(r: Result<V>) -> V {
     }
 }
 pub async fn accept(db: Database, listener: TcpListener, acceptor: TlsAcceptor) -> Result<()> {
-    let permits = Arc::new(Semaphore::new(128));
+    let mut connections = tokio::task::JoinSet::new();
+    let mut result = Ok(());
     loop {
-        let (socket, _) = listener.accept().await?;
-        socket.set_nodelay(true)?;
-        let Ok(permit) = permits.clone().try_acquire_owned() else {
-            continue;
+        tokio::select! {
+            biased;
+            _ = db.stopping() => break,
+            Some(done) = connections.join_next(), if !connections.is_empty() => {
+                if done.is_err() { result = Err(Error::Unknown); break; }
+            }
+            next = listener.accept() => {
+                let (socket, _) = match next {
+                    Ok(pair) => pair,
+                    Err(e) => { result = Err(e.into()); break; }
+                };
+                if connections.len() >= 128 || socket.set_nodelay(true).is_err() {
+                    continue;
+                }
+                connections.spawn(connection(db.clone(), socket, acceptor.clone()));
+            }
+        }
+    }
+    drop(listener);
+    db.stop_admission();
+    while let Some(done) = connections.join_next().await {
+        if done.is_err() {
+            result = Err(Error::Unknown);
+        }
+    }
+    result
+}
+
+async fn connection(db: Database, socket: TcpStream, acceptor: TlsAcceptor) {
+    let handshake = async {
+        let mut io = acceptor.accept(socket).await?;
+        let auth = read_bounded(&mut io, 4096).await?;
+        if auth["version"] != 1 {
+            return Err(Error::Denied);
+        }
+        let h = match login(db.clone(), auth).await {
+            Ok(h) => h,
+            Err(_) => {
+                send(&mut io, &response(Err(Error::Denied))).await?;
+                return Err(Error::Denied);
+            }
         };
-        let db = db.clone();
-        let acc = acceptor.clone();
-        tokio::spawn(async move {
-            let _permit = permit;
-            let Ok(Ok(mut io)) = timeout(TIMEOUT, acc.accept(socket)).await else {
-                return;
-            };
-            let Ok(Ok(auth)) = timeout(TIMEOUT, read_bounded(&mut io, 4096)).await else {
-                return;
-            };
-            if auth["version"] != 1 {
-                return;
+        send(&mut io, &json!({"ok":1})).await?;
+        Ok((io, h))
+    };
+    let (mut io, h) = tokio::select! {
+        _=db.stopping()=>return,
+        ready=timeout(TIMEOUT,handshake)=>match ready {
+            Ok(Ok(pair))=>pair,
+            _=>return,
+        }
+    };
+    loop {
+        let request = tokio::select! {
+            biased;
+            _=db.stopping()=>break,
+            r=timeout(Duration::from_secs(300),read(&mut io))=>match r {
+                Ok(Ok(q))=>q,
+                _=>break,
             }
-            let h = match login(db, auth).await {
-                Ok(h) => h,
-                Err(_) => {
-                    let _ = send(&mut io, &response(Err(Error::Denied))).await;
-                    return;
-                }
-            };
-            if send(&mut io, &json!({"ok":1})).await.is_err() {
-                return;
-            }
-            while let Ok(Ok(request)) = timeout(Duration::from_secs(300), read(&mut io)).await {
-                let mut value = response(dispatch(h.clone(), request["command"].clone()).await);
-                value["request"] = request["request"].clone();
-                if !matches!(timeout(TIMEOUT, send(&mut io, &value)).await, Ok(Ok(()))) {
-                    break;
-                }
-            }
-        });
+        };
+        // Shutdown interrupts idle reads, never execution or the final reply.
+        let mut value = response(dispatch(h.clone(), request["command"].clone()).await);
+        value["request"] = request["request"].clone();
+        if !matches!(timeout(TIMEOUT, send(&mut io, &value)).await, Ok(Ok(()))) {
+            break;
+        }
     }
 }
 pub struct Client {
@@ -215,11 +262,20 @@ impl Client {
             Some("METADATA_LIMIT") => Err(Error::MetadataLimit),
             Some("DENIED") => Err(Error::Denied),
             Some("CONFLICT") => Err(Error::Conflict),
+            Some("CANCELLED") => Err(Error::Cancelled),
+            Some("SHUTTING_DOWN") => Err(Error::ShuttingDown),
             Some("RECEIPT_EXPIRED") => Err(Error::ReceiptExpired),
             Some("CURSOR_EXPIRED") => Err(Error::CursorExpired),
             Some("UNKNOWN") => Err(Error::Unknown),
             _ => Err(invalid(r["message"].as_str().unwrap_or("request failed"))),
         }
+    }
+    /// Cancel a named statement on another connection using the same account.
+    pub async fn cancel_statement(&mut self, id: &str) -> Result<bool> {
+        let v = self.run(json!({"op":"cancel","statement_id":id})).await?;
+        v["cancelled"]
+            .as_bool()
+            .ok_or_else(|| invalid("invalid cancellation response"))
     }
     pub async fn get<T: serde::de::DeserializeOwned>(
         &mut self,

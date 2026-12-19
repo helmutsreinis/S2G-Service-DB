@@ -1,0 +1,6 @@
+{"platform":"wsl","build":"updated","run":1,"pairs":48,"retries":0,"protectedKeys":8,"fullJoinMs":689.141,"deadlines":[6.159,5.874,5.902,6.061,7.787],"verified":112,"ms":913.069,"pairs_s":52.57,"p50_ms":18.432,"p95_ms":21.246}
+{"platform":"wsl","build":"updated","run":2,"pairs":48,"retries":0,"protectedKeys":8,"fullJoinMs":641.033,"deadlines":[5.77,5.642,7.004,5.759,5.848],"verified":112,"ms":881.532,"pairs_s":54.451,"p50_ms":18.367,"p95_ms":20.377}
+{"platform":"wsl","build":"updated","run":3,"pairs":48,"retries":0,"protectedKeys":8,"fullJoinMs":608.864,"deadlines":[6.054,6.281,6.546,6.561,6.386],"verified":112,"ms":797.313,"pairs_s":60.202,"p50_ms":16.542,"p95_ms":17.892}
+{"platform":"wsl","build":"c8bb137","run":1,"pairs":48,"retries":48,"protectedKeys":8,"deadlines":[],"verified":112,"ms":950.677,"pairs_s":50.49,"p50_ms":19.651,"p95_ms":21.951}
+{"platform":"wsl","build":"c8bb137","run":2,"pairs":48,"retries":48,"protectedKeys":8,"deadlines":[],"verified":112,"ms":918.936,"pairs_s":52.234,"p50_ms":18.361,"p95_ms":23.887}
+{"platform":"wsl","build":"c8bb137","run":3,"pairs":48,"retries":48,"protectedKeys":8,"deadlines":[],"verified":112,"ms":838.508,"pairs_s":57.245,"p50_ms":17.499,"p95_ms":19.001}

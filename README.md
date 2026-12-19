@@ -185,7 +185,9 @@ The total is 39.99. The preview reports nine dependent and root records combined
 {"op":"sql","sql":"SELECT Id, Name FROM Customers WHERE Metadata.address.country = @country","params":{"country":"LV"}}
 ```
 
-Stop the server with Ctrl+C after finishing active requests. It stops accepting work without a full client drain. Uncommitted sessions are lost. Check the directory offline with `pulsedb check PATH`, then use `pulsedb serve PATH` to reopen it. Each start generates a new public certificate file and chooses new ports by default. Never copy a live directory as a backup.
+Use **Cancel statement** in the SQL workspace or set a [statement deadline](docs/operations.md#statement-cancellation) through the API. Cancellation discards any active transaction. A commit that has crossed its cancellation boundary continues to completion. The [transaction benchmarks](benchmarks/transactions.md) compare independent inserts and conflicting keys across concurrent sessions.
+
+Stop the server with Ctrl+C or SIGTERM on Unix. [Graceful shutdown](docs/operations.md#graceful-shutdown) stops admission, drains accepted commands and active webhook attempts, and checks the final WAL flush. Open private transactions are discarded. Wait for exit. Check the directory offline with `pulsedb check PATH`, then use `pulsedb serve PATH` to reopen it. Each start generates a new public certificate file and chooses new ports by default. Never copy a live directory as a backup.
 
 ### Explore a larger synthetic store
 

@@ -18,6 +18,7 @@ pub(crate) enum Fault {
     PartialFrame,
     SyncError,
     AfterSync,
+    CancelAfterSync(crate::Statement),
     BeforeManifest,
     ManifestDirectory,
     AfterManifest,
@@ -73,6 +74,15 @@ fn number(b: &[u8]) -> Result<u32> {
     ))
 }
 impl Log {
+    pub(crate) fn finish(&mut self) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Unknown);
+        }
+        if !self.readonly {
+            self.wal.sync_all()?;
+        }
+        Ok(())
+    }
     pub fn open(path: &Path, create: bool) -> Result<Self> {
         Self::access(path, create, false)
     }
@@ -299,6 +309,10 @@ impl Log {
         let begin = Instant::now();
         self.wal.sync_all().map_err(|_| Error::Unknown)?;
         let sync = nanos(begin.elapsed());
+        #[cfg(test)]
+        if let Some(Fault::CancelAfterSync(s)) = &self.fault {
+            assert!(!s.cancel(), "late cancellation won after sync");
+        }
         #[cfg(test)]
         if matches!(self.fault, Some(Fault::AfterSync)) {
             return Err(Error::Unknown);

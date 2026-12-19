@@ -1,10 +1,17 @@
+#[path = "drain.rs"]
+mod drain;
 #[cfg(test)]
 #[path = "faults.rs"]
 mod faults;
+#[path = "revalidate.rs"]
+mod revalidate;
+#[path = "statement.rs"]
+mod statement;
 use crate::commit::{CommitOptions, WriteStats, nanos};
 use crate::{Error, PageOptions, Result, fail, model::*, pages, pool::Pool, storage::*};
 use base64::Engine;
 use serde_json::{Value as V, json};
+pub use statement::Statement;
 use std::str::FromStr;
 use std::{
     path::{Path, PathBuf},
@@ -17,6 +24,7 @@ use std::{
 
 use std::{collections::VecDeque, sync::mpsc};
 struct Work {
+    statement: Option<Statement>,
     expires: u64,
     queued: Instant,
     actor: String,
@@ -37,9 +45,15 @@ struct Queue {
     jobs: VecDeque<Work>,
 }
 impl Queue {
-    fn push(&mut self, session: &Session, q: V) -> mpsc::Receiver<Notice> {
+    fn push(
+        &mut self,
+        session: &Session,
+        q: V,
+        statement: Option<&Statement>,
+    ) -> mpsc::Receiver<Notice> {
         let (reply, rx) = mpsc::channel();
         self.jobs.push_back(Work {
+            statement: statement.cloned(),
             actor: session.actor.clone(),
             db: session.selected.clone(),
             agent: session.agent,
@@ -71,6 +85,8 @@ impl Drop for Handoff<'_> {
     }
 }
 struct Inner {
+    drain: drain::Drain,
+    statements: statement::Registry,
     webhooks: Arc<crate::WebhookRegistry>,
     logins: crate::login::Logins,
     checkpoint: Mutex<()>,
@@ -118,6 +134,8 @@ pub struct Session {
     agent: bool,
 }
 pub(crate) struct Txn {
+    statement: Option<Statement>,
+    expires: Option<u64>,
     blob_writer: Option<BlobWriter>,
     pin: Option<crate::snapshots::Pin>,
     apply_ns: u64,
@@ -205,6 +223,8 @@ impl Database {
             let _ = s.pool.run_dir.set(log.dir.clone());
         }
         Self(Arc::new(Inner {
+            drain: Default::default(),
+            statements: Default::default(),
             webhooks: Default::default(),
             logins: Default::default(),
             checkpoint: Mutex::new(()),
@@ -282,6 +302,7 @@ impl Database {
             .clone()
     }
     pub fn login(&self, user: &str, password: &str) -> Result<Session> {
+        let _permit = self.enter()?;
         let user = name(user).map_err(|_| Error::Denied)?;
         let s = self.snapshot();
         let candidate = s.users.get(&user).filter(|u| u.active && !u.role);
@@ -316,7 +337,7 @@ impl Database {
         }
         let _request = self.0.maintenance.foreground();
         let originals = tx.changes.len();
-        let before_events = tx.pin.as_ref().map(|pin| pin.staged());
+        tx.check_cancel()?;
         tx.events()?;
         // The guard keeps these names protected while syncing outside
         // the WAL lock. A later conflict can leave only unreferenced files.
@@ -329,10 +350,7 @@ impl Database {
         }
         if tx.s.seq != log.seq {
             tx.changes.truncate(originals);
-            if let (Some(pin), Some(bytes)) = (&tx.pin, before_events) {
-                pin.restore(bytes);
-            }
-            tx.rebase_updates(self.snapshot())?;
+            tx.rebase(self.snapshot())?;
             tx.events()?;
         } else {
             // A checkpoint can replace the physical base without advancing seq.
@@ -340,15 +358,27 @@ impl Database {
             let mut current = self.snapshot();
             if !Arc::ptr_eq(&tx.base, &current) {
                 for change in &tx.changes {
+                    tx.check_cancel()?;
                     if let Change::Index(t, c) = change {
                         let prepared = tx.s.get(t)?.idx.get(c).and_then(pages::Rows::initial_run);
-                        Arc::make_mut(&mut current).create_index(t, c, prepared)?;
+                        Arc::make_mut(&mut current).create_index_with(
+                            t,
+                            c,
+                            prepared,
+                            tx.statement.as_ref(),
+                        )?;
                     } else {
                         Arc::make_mut(&mut current).change(change)?;
                     }
                 }
                 tx.s = current;
             }
+        }
+        if tx.expires.is_some_and(|end| now() >= end) {
+            return Err(Error::Denied);
+        }
+        if let Some(s) = &tx.statement {
+            s.seal()?;
         }
         let seq = log.commit(&tx.changes)?;
         tx.s.published_runs(&tx.changes);
@@ -360,6 +390,8 @@ impl Database {
     pub(crate) fn begin(&self, actor: String, db: String, agent: bool) -> Txn {
         let base = self.snapshot();
         Txn {
+            statement: None,
+            expires: None,
             blob_writer: None,
             pin: None,
             actor,
@@ -375,10 +407,10 @@ impl Database {
     // A caller drains the group under the same ordered lock as explicit
     // transactions and checkpoints. Never report a result based on tentative
     // predecessors until their sync and publication have succeeded.
-    fn grouped(&self, session: &Session, q: V) -> Result<V> {
+    fn grouped(&self, session: &Session, q: V, statement: Option<&Statement>) -> Result<V> {
         let _request = self.0.maintenance.foreground();
         let mut queue = self.reserve(1)?;
-        let rx = queue.push(session, q);
+        let rx = queue.push(session, q, statement);
         let lead = self.admit(queue);
         self.finish_write(rx, lead)
     }
@@ -409,9 +441,11 @@ impl Database {
         };
         if q.as_object().is_none_or(|o| o.len() != 2)
             || !(1..=32).contains(&commands.len())
-            || commands
-                .iter()
-                .any(|c| !matches!(c["op"].as_str(), Some("insert" | "update" | "patch")))
+            || commands.iter().any(|c| {
+                !matches!(c["op"].as_str(), Some("insert" | "update" | "patch"))
+                    || c.get("statement_id").is_some()
+                    || c.get("statement_timeout_ms").is_some()
+            })
             || serde_json::to_writer(crate::commit::JsonBudget(4 << 20), &commands).is_err()
         {
             fail!("expected 1..32 insert, update or patch commands within 4 MiB")
@@ -420,7 +454,7 @@ impl Database {
         let mut queue = self.reserve(commands.len())?;
         let receivers: Vec<_> = commands
             .into_iter()
-            .map(|q| queue.push(session, q))
+            .map(|q| queue.push(session, q, None))
             .collect();
         let lead = self.admit(queue);
         let mut replies = Vec::with_capacity(receivers.len());
@@ -521,6 +555,15 @@ impl Database {
                         queue.observe_depth();
                         break;
                     }
+                    // A later job can depend on this tentative state. Seal
+                    // before exposing it, only after ruling out deferral.
+                    if let Some(s) = &job.statement
+                        && let Err(e) = s.seal()
+                    {
+                        buf.truncate(offset);
+                        replies.push((job.reply, Err(e)));
+                        continue;
+                    }
                     if buf.len() > offset {
                         sync_blobs |= external;
                         timing.queue_ns += times.queue_ns;
@@ -587,11 +630,16 @@ impl Database {
         buf: &mut Vec<u8>,
         times: &mut WriteStats,
     ) -> Result<(Arc<State>, V, bool)> {
+        if let Some(s) = &w.statement {
+            s.check()?;
+        }
         let u = base.users.get(&w.actor).ok_or(Error::Denied)?;
         if u.generation != w.generation || !u.active || now() >= w.expires {
             return Err(Error::Denied);
         }
         let mut tx = Txn {
+            statement: w.statement.clone(),
+            expires: Some(w.expires),
             blob_writer: None,
             pin: None,
             actor: w.actor.clone(),
@@ -652,6 +700,10 @@ impl Database {
 impl Session {
     #[cfg(feature = "network")]
     pub(crate) fn fork_agent(&self) -> Self {
+        self.fork_session().as_agent()
+    }
+    #[cfg(feature = "network")]
+    pub(crate) fn fork_session(&self) -> Self {
         Self {
             db: self.db.clone(),
             actor: self.actor.clone(),
@@ -659,7 +711,7 @@ impl Session {
             selected: self.selected.clone(),
             tx: None,
             expires: self.expires,
-            agent: true,
+            agent: self.agent,
         }
     }
     fn authorized_admin(&self) -> Result<Arc<State>> {
@@ -677,6 +729,7 @@ impl Session {
         Ok(s)
     }
     pub fn checkpoint(&self) -> Result<u64> {
+        let _permit = self.db.enter()?;
         self.checkpoint_inner(|| Ok(()), || Ok(()))
     }
     /// Inspect or retire superseded checkpoints while reads and writes continue.
@@ -688,6 +741,10 @@ impl Session {
     }
     /// Limit cleanup work, pace verification or include external payloads.
     pub fn reclaim_with_options(&self, options: ReclaimOptions) -> Result<V> {
+        let _permit = self.db.enter()?;
+        self.reclaim_inner(options)
+    }
+    fn reclaim_inner(&self, options: ReclaimOptions) -> Result<V> {
         self.authorized_admin()?;
         let inner = &self.db.0;
         if options.apply && inner.readonly {
@@ -834,6 +891,7 @@ impl Session {
         Ok(state.seq)
     }
     pub fn integrity(&self) -> Result<V> {
+        let _permit = self.db.enter()?;
         let state = self.authorized_admin()?;
         Self::verify_state(&state, &self.db.0.dir)
     }
@@ -906,6 +964,7 @@ impl Session {
     /// Offline compaction builds a separate, verified generation. The original
     /// directory stays intact, including every previous recovery point.
     pub fn compact(&self, destination: &Path) -> Result<V> {
+        let _permit = self.db.enter()?;
         if !self.db.0.readonly {
             fail!("open the source with Database::inspect for offline compaction")
         }
@@ -920,8 +979,8 @@ impl Session {
             fail!("choose a fresh destination outside the source directory")
         }
         let start = Instant::now();
-        let before = self.integrity()?;
-        let seq = self.backup(destination)?;
+        let before = Self::verify_state(self.authorized_admin()?.as_ref(), &self.db.0.dir)?;
+        let seq = self.backup_inner(destination)?;
         let copy = Database::inspect_with_pages(destination, self.db.snapshot().pool.options)?;
         let after = Self::verify_state(&copy.snapshot(), destination)?;
         Ok(
@@ -929,6 +988,10 @@ impl Session {
         )
     }
     pub fn backup(&self, destination: &Path) -> Result<u64> {
+        let _permit = self.db.enter()?;
+        self.backup_inner(destination)
+    }
+    fn backup_inner(&self, destination: &Path) -> Result<u64> {
         let state = self.authorized_admin()?;
         let mut log = Log::open(destination, true)?;
         let mut copied = std::collections::BTreeSet::new();
@@ -959,7 +1022,7 @@ impl Session {
     pub fn sql(&mut self, sql: &str, params: V) -> Result<V> {
         self.run(json!({"op":"sql","sql":sql,"params":params}))
     }
-    pub fn run(&mut self, q: V) -> Result<V> {
+    fn run_inner(&mut self, q: V, statement: Option<&Statement>) -> Result<V> {
         let current = self.db.snapshot();
         let u = current.users.get(&self.actor).ok_or(Error::Denied)?;
         if !u.active || self.generation != u.generation || now() >= self.expires {
@@ -972,6 +1035,17 @@ impl Session {
             q
         };
         let op = text(&q, "op")?;
+        // Multi-frame pipelines and maintenance have their own publication
+        // boundaries. Don't promise atomic cancellation for these commands.
+        if let Some(s) = statement {
+            s.check()?;
+            if matches!(op, "checkpoint" | "reclaim" | "write_pipeline") {
+                fail!("statement cancellation unavailable for maintenance and pipelines")
+            }
+            if op == "use" {
+                s.seal()?;
+            }
+        }
         if op == "rollback" {
             self.tx = None;
             return Ok(json!(true));
@@ -1029,7 +1103,7 @@ impl Session {
                     | "ack_changes"
             )
         {
-            return self.db.grouped(self, q);
+            return self.db.grouped(self, q, statement);
         }
         if q.get("operation_id").is_some() {
             fail!("operation IDs require a single mutation")
@@ -1054,6 +1128,8 @@ impl Session {
             fail!("operation requires autocommit")
         }
         let make = || Txn {
+            statement: statement.cloned(),
+            expires: Some(self.expires),
             blob_writer: None,
             pin: None,
             base: current.clone(),
@@ -1076,7 +1152,8 @@ impl Session {
                 Ok(json!(true))
             }
             "commit" => {
-                let tx = self.tx.take().ok_or_else(|| invalid("no transaction"))?;
+                let mut tx = self.tx.take().ok_or_else(|| invalid("no transaction"))?;
+                tx.statement = statement.cloned();
                 Ok(json!({"seq":self.db.publish(tx)?}))
             }
             "use" => {
@@ -1104,14 +1181,14 @@ impl Session {
                 let current = self.authorized_admin()?;
                 self.db.0.snapshots.inspect(&current)
             }
-            "checkpoint" => Ok(json!({"seq": self.checkpoint()?})),
+            "checkpoint" => Ok(json!({"seq": self.checkpoint_inner(|| Ok(()), || Ok(()))?})),
             "reclaim" => {
                 let mut options = q.clone();
                 options
                     .as_object_mut()
                     .ok_or_else(|| invalid("invalid reclaim request"))?
                     .remove("op");
-                self.reclaim_with_options(
+                self.reclaim_inner(
                     serde_json::from_value(options)
                         .map_err(|_| invalid("invalid reclaim options"))?,
                 )
@@ -1134,8 +1211,10 @@ impl Session {
             _ => {
                 let open = self.tx.is_some();
                 let mut tx = self.tx.take().unwrap_or_else(make);
+                tx.statement = statement.cloned();
                 let result = tx.execute(&q)?;
                 if open {
+                    tx.statement = None;
                     self.tx = Some(tx)
                 } else {
                     self.db.publish(tx)?;
@@ -1146,46 +1225,11 @@ impl Session {
     }
 }
 impl Txn {
-    // Rebase only existing-row patches which cannot introduce a new key,
-    // uniqueness check or relationship dependency. The durable row sequence detects
-    // even an intervening delete/reinsert or write which restored old values.
-    fn rebase_updates(&mut self, current: Arc<State>) -> Result<()> {
-        if !Arc::ptr_eq(&self.base.users, &current.users) {
-            return Err(Error::Conflict);
-        }
-        let mut next = current.clone();
-        for change in &self.changes {
-            let Change::Write(table, k, Some(delta)) = change else {
-                return Err(Error::Conflict);
-            };
-            let tab = current.get(table)?;
-            let original = self
-                .base
-                .get(table)?
-                .rows
-                .version(k)?
-                .ok_or(Error::Conflict)?;
-            if tab.rows.version(k)? != Some(original)
-                || delta.contains_key(&tab.schema.pk)
-                || tab
-                    .schema
-                    .foreign
-                    .iter()
-                    .any(|fk| delta.contains_key(&fk.col))
-                || tab.schema.unique.iter().any(|col| delta.contains_key(col))
-            {
-                return Err(Error::Conflict);
-            }
-            Arc::make_mut(&mut next).change(change)?;
-        }
-        self.base = current;
-        self.s = next;
-        Ok(())
-    }
     pub fn user(&self) -> &User {
         &self.base.users[&self.actor]
     }
     pub fn put(&mut self, c: Change) -> Result<()> {
+        self.check_cancel()?;
         if let Change::Delivery(id, d) = &c {
             self.s.admit(id, d)?;
         }
@@ -1196,7 +1240,16 @@ impl Txn {
             pin.charge(&c)?;
         }
         let start = matches!(c, Change::Write(..)).then(Instant::now);
-        Arc::make_mut(&mut self.s).change(&c)?;
+        if let Change::Index(table, columns) = &c {
+            Arc::make_mut(&mut self.s).create_index_with(
+                table,
+                columns,
+                None,
+                self.statement.as_ref(),
+            )?;
+        } else {
+            Arc::make_mut(&mut self.s).change(&c)?;
+        }
         if let Some(start) = start {
             self.apply_ns += nanos(start.elapsed());
         }
@@ -1216,6 +1269,7 @@ impl Txn {
         table(&self.db, text(q, "table")?)
     }
     pub fn execute(&mut self, q: &V) -> Result<V> {
+        self.check_cancel()?;
         let op = text(q, "op")?;
         let admin = self.user().admin;
         if let Some(pk) = q["pk"].as_str() {

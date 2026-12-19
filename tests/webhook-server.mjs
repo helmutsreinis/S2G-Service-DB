@@ -4,7 +4,7 @@ import { createInterface } from "node:readline";
 import { once } from "node:events";
 import assert from "node:assert/strict";
 export async function serveWebhookStore(
-  { exe, dir, env, workers, limit, receiver, pw, key },
+  { exe, dir, env, workers, limit, receiver, pw, key, crash = false },
   fn,
 ) {
   const online = !!receiver;
@@ -54,11 +54,13 @@ export async function serveWebhookStore(
       return token ? data.ok : data.token;
     }
     token = await api({ user: "admin", password: pw });
-    await fn(api);
+    await fn(api, http);
   } finally {
     if (child.exitCode === null && child.signalCode === null) {
       const exit = once(child, "exit");
-      child.kill();
+      // SIGTERM drains in-flight attempts on Unix. A crash test needs
+      // immediate process death before the receiver sends its response.
+      child.kill(crash ? "SIGKILL" : "SIGTERM");
       await exit;
     }
   }

@@ -1,4 +1,4 @@
-use crate::{Database, Error, model::*, net::*};
+use crate::{Database, model::*, net::*};
 use axum::{
     Json, Router,
     body::Body,
@@ -120,12 +120,20 @@ pub async fn stdio(db: Database, user: &str, pw: &str) -> crate::Result<()> {
 }
 
 #[derive(Clone)]
+struct Login {
+    until: u64,
+    session: Handle,
+    // Independent lock so a long HTTP query can cancel through its own
+    // bearer. Only the cancel operation can use this fork.
+    control: Handle,
+}
+#[derive(Clone)]
 struct Web {
     db: Database,
-    tokens: Arc<Mutex<HashMap<String, (u64, Handle)>>>,
+    tokens: Arc<Mutex<HashMap<String, Login>>>,
 }
 impl Web {
-    fn auth(&self, headers: &HeaderMap) -> Option<Handle> {
+    fn auth(&self, headers: &HeaderMap) -> Option<Login> {
         let key = headers
             .get("authorization")?
             .to_str()
@@ -135,8 +143,8 @@ impl Web {
             .lock()
             .ok()?
             .get(key)
-            .filter(|(until, _)| *until > now())
-            .map(|(_, h)| h.clone())
+            .filter(|login| login.until > now())
+            .cloned()
     }
 }
 async fn signin(State(web): State<Web>, Json(v): Json<V>) -> Response {
@@ -147,11 +155,21 @@ async fn signin(State(web): State<Web>, Json(v): Json<V>) -> Response {
     let Ok(mut map) = web.tokens.lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    map.retain(|_, (end, _)| *end > now());
+    map.retain(|_, login| login.until > now());
     if map.len() >= 256 {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
-    map.insert(key.clone(), (now() + 3600, h));
+    let Ok(control) = h.lock().map(|s| Arc::new(Mutex::new(s.fork_session()))) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    map.insert(
+        key.clone(),
+        Login {
+            until: now() + 3600,
+            session: h,
+            control,
+        },
+    );
     Json(json!({"token":key})).into_response()
 }
 async fn api(State(web): State<Web>, headers: HeaderMap, Json(q): Json<V>) -> Response {
@@ -169,21 +187,19 @@ async fn api(State(web): State<Web>, headers: HeaderMap, Json(q): Json<V>) -> Re
         }
         return Json(json!({"ok":true})).into_response();
     }
-    Json(response(dispatch(h, q).await)).into_response()
+    let session = if q["op"] == "cancel" {
+        h.control
+    } else {
+        h.session
+    };
+    Json(response(dispatch(session, q).await)).into_response()
 }
 async fn mcp(State(web): State<Web>, req: Request) -> Response {
     let Some(h) = web.auth(req.headers()) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let Ok(session) = tokio::task::spawn_blocking(move || {
-        h.lock().map_err(|_| Error::Denied).map(|s| s.fork_agent())
-    })
-    .await
-    else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    let Ok(s) = session else {
-        return StatusCode::UNAUTHORIZED.into_response();
+    let Ok(s) = h.session.try_lock().map(|s| s.fork_agent()) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let session = Arc::new(Mutex::new(s));
     let service: StreamableHttpService<Tools, LocalSessionManager> = StreamableHttpService::new(

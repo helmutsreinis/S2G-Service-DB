@@ -27,7 +27,7 @@ pub use webhooks::{dispatch as dispatch_webhooks, dispatch_fixture, verify_signa
 mod query;
 mod record;
 mod sql;
-pub use engine::{Database, Session};
+pub use engine::{Database, Session, Statement};
 pub mod demo;
 #[cfg(feature = "network")]
 pub mod http;
@@ -36,6 +36,10 @@ pub mod net;
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("database is shutting down")]
+    ShuttingDown,
+    #[error("statement cancelled before commit, start a new transaction")]
+    Cancelled,
     #[error("webhook queue limit reached, drain pending work or review retention and limits")]
     OutboxFull,
     #[error("shared disk maintenance busy, retry later")]
@@ -67,6 +71,8 @@ impl Error {
     /// Stable error class shared by native replies and per-write pipeline results.
     pub fn code(&self) -> &'static str {
         match self {
+            Self::ShuttingDown => "SHUTTING_DOWN",
+            Self::Cancelled => "CANCELLED",
             Self::OutboxFull => "OUTBOX_FULL",
             Self::MaintenanceBusy => "MAINTENANCE_BUSY",
             Self::TempLimit => "TEMP_LIMIT",

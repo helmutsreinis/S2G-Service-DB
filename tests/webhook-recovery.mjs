@@ -142,7 +142,7 @@ try {
     assert.ok(child.status > 0 && child.stderr.includes(reason), reason);
     assert.ok(!child.stdout && !child.stderr.includes(key));
   }
-  await serveWebhookStore({ ...config, receiver }, async (api) => {
+  await serveWebhookStore({ ...config, receiver, crash: true }, async (api) => {
     for (const sql of [
       "create database d",
       "create table d.orders (id int primary key)",

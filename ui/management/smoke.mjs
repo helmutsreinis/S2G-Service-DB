@@ -143,6 +143,22 @@ try {
       ),
       false,
     );
+    if (width === 390) {
+      await sql.fill("create table retail.canceltest (id int primary key, tag int)");
+      await run.click();
+      await page.getByText("true", { exact: true }).waitFor();
+      await sql.fill("insert into retail.canceltest(id,tag) values " +
+        Array.from({length: 990}, (_, i) => "(" + i + ",1)").join(","));
+      await run.click();
+      await page.getByRole("columnheader", { name: "ids", exact: true }).waitFor();
+      await sql.fill("select count(*) as n from retail.canceltest a join retail.canceltest b on a.tag=b.tag");
+      await run.click();
+      await page.getByRole("button", { name: "Cancel statement" }).click();
+      await page.getByRole("alert").filter({hasText: /statement cancelled/}).waitFor();
+      await sql.fill("select count(*) as n from retail.canceltest");
+      await run.click();
+      await page.getByRole("cell", { name: "990", exact: true }).waitFor();
+    }
     assert.deepEqual(errors, []);
     await page.getByRole("button", { name: "Sign out" }).click();
     await page.getByLabel("Password").waitFor();

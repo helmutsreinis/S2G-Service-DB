@@ -55,6 +55,50 @@ The call still requires read access on the products table. It also writes an aud
 
 Run `node tests/website.mjs target/release/pulsedb` (append `.exe` on Windows) to start an isolated test server, set up the reader and check access before and after the grants. The test also checks revocation, sign-out and invalid input.
 
+## Statement cancellation
+
+In **Query**, start a statement and use **Cancel statement** while it is running. Cancellation discards the entire active transaction, including earlier private statements. Wait for the original result. A successful statement may already have crossed the commit boundary. Start a new transaction after `CANCELLED`.
+
+For CLI, native and HTTP commands, supply an optional `statement_timeout_ms` from 1 to 86,400,000, an optional fresh `statement_id`, or both. The deadline starts when the engine begins the command, including time in the writer queue. Transport, session-lock wait and response time have separate limits. Use a random ID of 16–96 ASCII letters, digits, hyphens or underscores for each attempt. The server tracks at most 512 simultaneous named statements per store and rejects a duplicate active ID in the same scope.
+
+```json
+{"op":"sql","sql":"SELECT COUNT(*) AS n FROM retail.orders","statement_timeout_ms":5000,"statement_id":"aafce482-0865-4211-84ac-2cb1b8c5f893"}
+```
+
+To interrupt the example, send the command below while it runs. A short query may finish first. HTTP clients can use the same bearer token. Native clients use another authenticated connection because a connection processes one request at a time. The Rust client also provides `control.cancel_statement(id).await?`.
+
+```json
+{"op":"cancel","statement_id":"aafce482-0865-4211-84ac-2cb1b8c5f893"}
+```
+
+A cancellation can target only the same store, account, credential generation and agent mode. The server returns `{"cancelled":false}` for missing, foreign, already cancelled or sealed statements. A true result means the cancellation request won the race. Wait for the executing connection to report the final result and release its snapshot. The registration ends with the command. Keep the durable `operation_id` and original `operation_seq` stable when retrying a mutation. Give the retry a fresh statement ID. Statement options are excluded from receipt matching.
+
+For embedded Rust, pass a single-use [Statement](../src/statement.rs) to `Session::run_cancellable`. A second thread may call `cancel()` on a clone or the caller can set a deadline.
+
+```rust
+use pulsedb::{Result, Session, Statement};
+use std::time::Duration;
+
+fn count(session: &mut Session) -> Result<serde_json::Value> {
+    let statement = Statement::with_timeout(Duration::from_secs(5))?;
+    let request = serde_json::json!({"op":"sql","sql":"select count(*) as n from retail.orders"});
+    session.run_cancellable(request, &statement)
+}
+```
+
+Cancellation is cooperative. It is checked during query scans, joins, index builds, change reads, cascades, staging and event generation. A lock wait, blocking I/O, password hash or individual sort can delay the response. A queued write retains its FIFO position until the coordinator checks it. A pipeline contains independent commits. Pipelines, checkpoints and reclamation reject statement controls. Disconnecting alone cannot establish rollback. If the reply is lost, follow [safe retries](#history-limits-and-safe-retries).
+
+## Graceful shutdown
+
+Finish or roll back open transactions, then use Ctrl+C or send SIGTERM on Unix. A process supervisor may set `PULSE_SHUTDOWN_STDIN=1` before launch and send the nine bytes `shutdown\n` on a private stdin pipe. This option is off by default. EOF alone does nothing. Wait for process exit before reopening the directory.
+
+1. The server closes command admission. New engine commands receive `SHUTTING_DOWN` or the transport closes. Idle native clients, including unfinished handshakes, release their connections.
+2. Admitted commands finish. Active webhook attempts finish under their request deadlines and persist their acknowledgments. Unclaimed work and retry schedules remain in the durable queue for restart. Uncommitted private transactions disappear with their sessions.
+3. HTTP allows up to 30 seconds for connections to drain. The server separately waits for admitted engine work even if the HTTP caller has disconnected. Existing native response writes have a 30-second deadline. There is no forced storage cutoff.
+4. The final WAL flush must succeed. A halted log or failed final flush reports an error and the process exits unsuccessfully. After an interrupted exit reconcile unknown operations on reopen.
+
+Embedded hosts can call `Database::stop_admission()` from a coordinator, then `Database::shutdown()` on a blocking thread. Shutdown is irreversible for this handle and its clones. Keep an async runtime driving any dispatcher until it finishes. Drop all sessions and handles to release the file lock.
+
 ## Query and command surface
 
 Use qualified database.table names or select a database with USE. Identifiers are case-insensitive ASCII letters, digits and underscore, up to 100 characters. Text literals use single quotes with doubled quotes inside. Bind values with @name and a JSON parameters object. Send one statement per request.

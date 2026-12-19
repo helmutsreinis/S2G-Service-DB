@@ -80,6 +80,7 @@ impl Txn {
             })
             .collect();
         for (i, (t, k)) in touched.into_iter().enumerate() {
+            self.check_cancel()?;
             let old = self
                 .base
                 .tables
@@ -109,6 +110,7 @@ impl Txn {
             let hooks = self.s.hooks.clone();
             let mut filtered = Row::new();
             for (n, h) in &hooks {
+                self.check_cancel()?;
                 if h["enabled"] != true || h["table"] != t {
                     continue;
                 }
