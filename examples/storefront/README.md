@@ -1,6 +1,6 @@
 # Forma · A PulseDB storefront
 
-Explore 18 illustrated homewares from the synthetic [market fixture](../market.mjs). Search, filter, save favorites and compare stock across Rīga, Tallinn and Vilnius. Choose a pickup location, add quantities and print a list. **Check availability** reads current prices and quantities from PulseDB. This demo makes no reservations, orders or payments.
+Explore 18 illustrated homewares from the synthetic [market fixture](../market.mjs). Search, filter, save favorites and compare stock across Rīga, Tallinn and Vilnius. Choose a pickup location, add quantities and print a list. **Check availability** reads current prices and quantities from PulseDB. **Place demo order** records a pickup and reduces synthetic stock. Payments are simulated.
 
 ## Run locally
 
@@ -11,9 +11,17 @@ cargo build --release --locked --bin pulsedb
 node examples/storefront/demo.mjs target/release/pulsedb.exe
 ```
 
-Open the loopback URL printed in the terminal. The launcher creates a temporary store, seeds the fixture, applies the [pickup migration](../../docs/migrations.md) twice to verify idempotence, creates a restricted account and starts the site. Press Ctrl+C to stop the two servers and remove the temporary store. Each launch selects an available port. Saved pieces, the location and the list stay in browser storage for that origin, so a new port starts with a fresh list. If storage is disabled, they last until you reload.
+Open the loopback URL printed in the terminal. The launcher creates a temporary store, seeds the fixture, applies the [pickup migration](../../docs/migrations.md) twice to verify idempotence, installs checkout migration 2, creates separate reader and cashier accounts and starts the site. Press Ctrl+C to stop the two servers and remove the temporary store. Each launch selects an available port. Saved pieces, the location and the list stay in browser storage for that origin, so a new port starts with a fresh list. If storage is disabled, they last until you reload.
 
 No npm dependencies are needed for the site. [studio.mjs](studio.mjs) generates the product and room illustrations from local SVG shapes.
+
+## Checkout
+
+The launcher enables a same-origin JSON `POST /checkout` route with an 8 KiB body limit. The standalone reader below leaves it disabled. Anyone who can reach the demo locally can place synthetic orders. There is no customer authentication, real payment provider or fulfilment service. Use one browser tab and enable local storage for checkout.
+
+[Checkout](checkout.mjs) uses a restricted cashier over [native TLS](../../drivers/node/README.md). The cashier can read product prices, read stock and update its available quantity, read and insert pickup headers, and insert lines and simulated charges. The server verifies prices and warehouse stock against the fixture in one transaction. Each order uses a UUID stored with its normalized cart. Repeating the same ID and cart returns its receipt. A different cart with that ID is rejected.
+
+On a lost reply, reopen the pickup list and choose **Retry same order**. This may place the order if the original attempt failed. The browser keeps the original request until a definitive response. Clearing storage or starting a new order in another tab loses this protection. The disposable launcher removes all orders at shutdown.
 
 ## Connect an existing local demo
 
@@ -39,6 +47,8 @@ Run the integration test against a disposable store. It checks the public respon
 
 ```sh
 node tests/storefront.mjs target/release/pulsedb.exe
+node tests/node-driver.mjs target/release/pulsedb.exe
+node tests/checkout.mjs target/release/pulsedb.exe
 ```
 
 To exercise an upgrade, append `--upgrade-from=path/to/previous/pulsedb.exe` to the integration test. The test seeds with the earlier binary, shuts down, reopens the same store with the new binary and verifies the migration. It checks structured errors, permissions and the pickup lead time.

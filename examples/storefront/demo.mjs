@@ -1,9 +1,14 @@
-// A disposable database and reader for local development. The website itself
-// only receives the account with scoped read grants.
+import { provision } from "./checkout.mjs";
 import { randomBytes } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import {
+  mkdirSync,
+  readFileSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -21,7 +26,12 @@ export const pickupMigration = {
   ],
 };
 
-export async function withDemo(executable, visit, bootstrapExecutable) {
+export async function withDemo(
+  executable,
+  visit,
+  bootstrapExecutable,
+  maintenance = false,
+) {
   const exe = resolve(executable || "target/release/pulsedb");
   const password = randomBytes(32).toString("hex");
   const root = realpathSync(tmpdir());
@@ -29,7 +39,8 @@ export async function withDemo(executable, visit, bootstrapExecutable) {
   const dir = join(tmp, "market");
   const env = { PATH: "" };
   if (process.platform === "win32") env.SystemRoot = process.env.SystemRoot;
-  let child;
+  let child, nativePort;
+
   const bootstrap = bootstrapExecutable ? resolve(bootstrapExecutable) : exe;
   try {
     execFileSync(bootstrap, ["init", dir], {
@@ -44,7 +55,7 @@ export async function withDemo(executable, visit, bootstrapExecutable) {
       });
       const lines = createInterface({ input: child.stdout });
       const address = await Promise.race([
-        once(lines, "line").then(([line]) => JSON.parse(line).http),
+        once(lines, "line").then(([line]) => JSON.parse(line)),
         once(child, "exit").then(() => {
           throw Error("Server stopped before startup.");
         }),
@@ -52,9 +63,10 @@ export async function withDemo(executable, visit, bootstrapExecutable) {
           setTimeout(() => reject(Error("Startup timeout")), 20000).unref(),
         ),
       ]);
-      if (!/^127\.0\.0\.1:\d+$/.test(address))
+      if (!/^127\.0\.0\.1:\d+$/.test(address.http))
         throw Error("Expected loopback listener.");
-      return Number(address.split(":")[1]);
+      nativePort = Number(address.native.split(":")[1]);
+      return Number(address.http.split(":")[1]);
     }
     let port = await start(bootstrap);
     await populate(port, password);
@@ -71,6 +83,15 @@ export async function withDemo(executable, visit, bootstrapExecutable) {
       user: "storefront",
       password: randomBytes(32).toString("hex"),
     };
+    const cashier = {
+      user: "cashier",
+      password: randomBytes(32).toString("hex"),
+    };
+    const writer = () => ({
+      ...cashier,
+      port: nativePort,
+      certificate: readFileSync(join(dir, "server.der")),
+    });
     const run = await connect(admin);
     try {
       const initial = await run(pickupMigration);
@@ -81,6 +102,7 @@ export async function withDemo(executable, visit, bootstrapExecutable) {
         initial.migration.commit_seq !== repeated.migration.commit_seq
       )
         throw Error("Unexpected migration state");
+      await provision(run, cashier);
       await run({ op: "user", user: reader.user, password: reader.password });
       for (const [table, read] of [
         [
@@ -102,9 +124,26 @@ export async function withDemo(executable, visit, bootstrapExecutable) {
     } finally {
       await run({ op: "logout" });
     }
-    const site = await startStorefront(reader);
+    if (maintenance) {
+      const ended = once(child, "exit");
+      child.stdin.end("shutdown\n");
+      if ((await ended)[0] !== 0) throw Error("Setup shutdown failed");
+      env.PULSE_AUTO_CHECKPOINT_BYTES = "4096";
+      env.PULSE_AUTO_RECLAIM = "generations";
+      env.PULSE_AUDIT_EXPORT_DIR = join(tmp, "archive");
+      mkdirSync(env.PULSE_AUDIT_EXPORT_DIR);
+      admin.port = reader.port = await start(exe);
+    }
+    async function crashAndRestart() {
+      const exited = once(child, "exit");
+      child.kill("SIGKILL");
+      await exited;
+      admin.port = reader.port = await start(exe);
+      return writer();
+    }
+    const site = await startStorefront(reader, 0, writer());
     try {
-      await visit(site, reader, admin);
+      await visit(site, reader, admin, writer(), crashAndRestart);
     } finally {
       await site.close();
     }

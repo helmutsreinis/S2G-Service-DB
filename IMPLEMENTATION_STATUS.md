@@ -49,7 +49,7 @@ The memory-resident catalog, uncheckpointed keys, pending deliveries and single 
 
 ## Latest verification
 
-[Scheduled maintenance and audit export](benchmarks/rotation.md) measurements cover the time and space costs of rotation, retirement and external publication. [Recovery tests](tests/automation.rs) and [format checks](tests/rotation.mjs) cover PC11, interrupted delivery, full queues, snapshots, backup copies and old readers. The [storefront](examples/storefront/README.md) uses a separate restricted account to query synthetic stock.
+[Scheduled maintenance and audit export](benchmarks/rotation.md) measurements cover the time and space costs of rotation, retirement and external publication. [Recovery tests](tests/automation.rs) and [format checks](tests/rotation.mjs) cover PC11, interrupted delivery, full queues, snapshots, backup copies and old readers. The [storefront](examples/storefront/README.md) uses separate accounts for catalogue reads and [transactional checkout](benchmarks/checkout.md) through the [Node.js driver](drivers/node/README.md). Payments are simulated.
 
 [Concurrent auditing](benchmarks/audit.md) compares durable reads with the previous release across 1 to 32 sessions. [Upgrade checks](tests/audit-compat.mjs) cover PC09 and PC10, backup and recovery. The [signed loopback test](tests/webhook-tenants.mjs) exercises suspension, restart and delivery with restored rights. See [tenant-bound destinations](docs/webhooks.md#tenant-bound-destinations) and [audit retention](docs/security.md#audit-storage).
 

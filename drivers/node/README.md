@@ -1,0 +1,37 @@
+# PulseDB Node.js driver
+
+This experimental ES module uses native TLS protocol v1 on loopback. Node 22 or later needs no extra packages. The driver ships as source in this repository. Use it in the server process only.
+
+```js
+import { readFileSync } from "node:fs";
+import { createPool } from "./drivers/node/index.mjs";
+
+const db = createPool({
+  port: Number(process.env.PULSE_NATIVE_PORT),
+  certificate: readFileSync(process.env.PULSE_CERT),
+  user: process.env.PULSE_USER,
+  password: process.env.PULSE_PASSWORD,
+});
+try {
+  const product = await db.transaction(async tx => {
+    const rows = await tx.sql(
+      "select id,price from market.products where id=@id",
+      { id: 2 },
+    );
+    return rows[0];
+  });
+  console.log(product);
+} finally {
+  db.close();
+}
+```
+
+Use the native port printed by `pulsedb serve` and a trusted copy of that instance’s `server.der`. Each restart generates a fresh certificate. Relaunch the client with the new trusted file and port. The driver verifies the localhost certificate and matches its exact bytes before sending credentials. Keep the certificate source protected against replacement.
+
+- `sql(text, params)` binds named parameters. `run(command)` sends a JSON command. Use qualified table names. Keep commands and identifiers under application control. Never proxy arbitrary browser input.
+- `transaction(fn)` holds one session until commit or rollback. Await each statement sequentially using the supplied handle. A failed statement aborts the transaction even if its exception is caught. Keep callbacks short. There is no deadline on user callback code. Use the transaction API for session control.
+- Default limits are four lazy connections (`size` from 1 to 4), 128 waiting requests (`maxQueue`), a 15,000 ms queue timeout (`acquireTimeout`) and 10,000 ms per handshake or exchange (`timeout`). `stats()` reports connection, transaction and queue counters. `close()` rejects queued work and retires active sessions when returned.
+- Inspect `PulseError.code`. `POOL_FULL` and `POOL_TIMEOUT` precede dispatch. `CONFLICT` allows a fresh transaction with bounded retries if the callback has no external side effects. `UNKNOWN` means a reply was lost or the database cannot confirm the outcome. The driver discards the connection and never automatically retries writes. Reconcile using a durable unique operation ID before repeating a purchase. [Forma](../../examples/storefront/checkout.mjs) demonstrates this pattern.
+- JSON frames are limited to 4 MiB. Use JavaScript safe integers for numeric IDs and money in cents. JSON numbers beyond that range can lose precision.
+
+Run `node tests/node-driver.mjs target/release/pulsedb.exe` from the repository root to exercise the protocol and crash recovery on disposable data.

@@ -1,0 +1,283 @@
+// PulseDB native protocol v1. One outstanding request per TLS session.
+import { connect } from "node:tls";
+import { X509Certificate } from "node:crypto";
+import { once } from "node:events";
+
+export class PulseError extends Error {
+  constructor(code, message = code, options) {
+    super(message, options);
+    this.name = "PulseError";
+    this.code = code;
+  }
+}
+function integer(value, max) {
+  if (!Number.isSafeInteger(value) || value < 1 || value > max)
+    throw new RangeError("Invalid driver limit or port");
+  return value;
+}
+const MAX = 4 << 20;
+function frame(value, limit) {
+  const payload = Buffer.from(JSON.stringify(value));
+  if (payload.length > limit) throw new PulseError("FRAME_LIMIT");
+  const prefix = Buffer.alloc(4);
+  prefix.writeUInt32BE(payload.length);
+  return Buffer.concat([prefix, payload]);
+}
+
+class Connection {
+  constructor(socket, timeout) {
+    this.socket = socket;
+    this.timeout = timeout;
+    this.created = Date.now();
+    this.id = 0;
+    socket.on("error", () => socket.destroy());
+    socket.on("end", () => socket.destroy());
+  }
+  async request(command, internal = false) {
+    const request = ++this.id;
+    const packet = frame({ request, command }, MAX);
+    // Check the serialized command, including any custom JSON conversion.
+    if (!internal)
+      checkCommand(JSON.parse(packet.subarray(4).toString()).command);
+    return this.exchange(packet, request);
+  }
+  async exchange(data, id) {
+    const socket = this.socket;
+    if (socket.destroyed) throw new PulseError("DISCONNECTED");
+    const timer = setTimeout(() => socket.destroy(), this.timeout);
+    try {
+      socket.write(data);
+      const read = async (n) => {
+        while (true) {
+          const buf = socket.read(n);
+          if (buf) return buf;
+          if (socket.destroyed || socket.readableEnded)
+            throw new Error("Disconnected");
+          await new Promise((resolve, reject) => {
+            const done = () => {
+              socket.off("readable", done);
+              socket.off("close", closed);
+              resolve();
+            };
+            const closed = () => {
+              socket.off("readable", done);
+              reject(new Error("Disconnected"));
+            };
+            socket.once("readable", done);
+            socket.once("close", closed);
+          });
+        }
+      };
+      const n = (await read(4)).readUInt32BE();
+      if (n === 0 || n > MAX) throw new Error("Invalid frame");
+      const reply = JSON.parse((await read(n)).toString("utf8"));
+      if (
+        reply.request !== id ||
+        (typeof reply.error !== "string" && !Object.hasOwn(reply, "ok"))
+      )
+        throw new Error("Invalid reply");
+      if (reply.error) throw new PulseError(reply.error, reply.message);
+      return reply.ok;
+    } catch (error) {
+      if (error instanceof PulseError && error.code !== "UNKNOWN") throw error;
+      socket.destroy();
+      throw new PulseError(
+        id === undefined ? "DISCONNECTED" : "UNKNOWN",
+        "No definitive reply from PulseDB",
+        { cause: error },
+      );
+    } finally {
+      clearTimeout(timer);
+      this.last = Date.now();
+    }
+  }
+}
+
+async function open(cfg) {
+  const socket = connect({
+    host: "127.0.0.1",
+    port: cfg.port,
+    servername: "localhost",
+    ca: cfg.cert.toString(),
+    rejectUnauthorized: true,
+    minVersion: "TLSv1.2",
+  });
+  const timer = setTimeout(
+    () => socket.destroy(new Error("TLS timeout")),
+    cfg.timeout,
+  );
+  try {
+    await once(socket, "secureConnect");
+    if (!socket.getPeerCertificate().raw.equals(cfg.cert.raw))
+      throw new Error("Certificate mismatch");
+    clearTimeout(timer);
+    socket.setNoDelay(true);
+    const connection = new Connection(socket, cfg.timeout);
+    const version = await connection.exchange(
+      frame({ version: 1, user: cfg.user, password: cfg.password }, 4096),
+    );
+    if (version !== 1) throw new PulseError("VERSION");
+    return connection;
+  } catch (error) {
+    socket.destroy();
+    if (error instanceof PulseError) throw error;
+    throw new PulseError(
+      "CONNECT_FAILED",
+      "Could not establish trusted PulseDB session",
+      { cause: error },
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function checkCommand(q) {
+  if (
+    !q ||
+    typeof q.op !== "string" ||
+    ["begin", "commit", "rollback", "use"].includes(q.op) ||
+    (q.op === "sql" &&
+      (typeof q.sql !== "string" ||
+        /^[\s\u0085]*(begin|commit|rollback|use)\b/i.test(q.sql)))
+  )
+    throw new PulseError("SESSION_CONTROL");
+}
+export function createPool({
+  port,
+  user,
+  password,
+  certificate,
+  size = 4,
+  maxQueue = 128,
+  timeout = 10000,
+  acquireTimeout = 15000,
+}) {
+  if (!user || !password) throw new TypeError("Credentials required");
+  const cfg = {
+    port: integer(port, 65535),
+    user,
+    password,
+    cert: new X509Certificate(certificate),
+    timeout: integer(timeout, 300000),
+  };
+  integer(maxQueue, 10000);
+  integer(acquireTimeout, 300000);
+  const slots = Array.from({ length: integer(size, 4) }, () => ({}));
+  const idle = slots.slice(),
+    waiting = [];
+  let closed = false;
+  const counters = {
+    connections: 0,
+    transactions: 0,
+    commits: 0,
+    conflicts: 0,
+    unknown: 0,
+    peakQueue: 0,
+  };
+  function acquire() {
+    if (closed) throw new PulseError("CLOSED");
+    if (idle.length) return idle.pop();
+    if (waiting.length >= maxQueue) throw new PulseError("POOL_FULL");
+    return new Promise((resolve, reject) => {
+      const w = { resolve, reject };
+      w.timer = setTimeout(() => {
+        waiting.splice(waiting.indexOf(w), 1);
+        reject(new PulseError("POOL_TIMEOUT"));
+      }, acquireTimeout);
+      waiting.push(w);
+      counters.peakQueue = Math.max(counters.peakQueue, waiting.length);
+    });
+  }
+  async function lease(fn) {
+    const slot = await acquire();
+    try {
+      if (closed) throw new PulseError("CLOSED");
+      const c = slot.connection;
+      if (
+        !c ||
+        c.socket.destroyed ||
+        Date.now() - c.last > 240000 ||
+        Date.now() - c.created > 3300000
+      ) {
+        c?.socket.destroy();
+        slot.connection = await open(cfg);
+        counters.connections++;
+      }
+      if (closed) throw new PulseError("CLOSED");
+      return await fn(slot.connection);
+    } catch (error) {
+      if (error?.code === "CONFLICT") counters.conflicts++;
+      if (error?.code === "UNKNOWN") counters.unknown++;
+      throw error;
+    } finally {
+      if (closed) slot.connection?.socket.destroy();
+      const w = waiting.shift();
+      if (w) {
+        clearTimeout(w.timer);
+        w.resolve(slot);
+      } else idle.push(slot);
+    }
+  }
+  const run = (q) => lease((c) => c.request(q));
+  return {
+    run,
+    sql: (sql, params = {}) => run({ op: "sql", sql, params }),
+    stats: () => ({
+      ...counters,
+      waiting: waiting.length,
+      active: size - idle.length,
+    }),
+    transaction: (fn) =>
+      lease(async (c) => {
+        counters.transactions++;
+        let active = true,
+          busy = false,
+          failed;
+        async function send(q) {
+          if (!active || busy || failed) {
+            failed ??= new PulseError("TRANSACTION_STATE");
+            throw failed;
+          }
+          busy = true;
+          try {
+            return await c.request(q);
+          } catch (error) {
+            failed = error;
+            throw error;
+          } finally {
+            busy = false;
+          }
+        }
+        await c.request({ op: "begin" }, true);
+        try {
+          const result = await fn({
+            run: send,
+            sql: (sql, params = {}) => send({ op: "sql", sql, params }),
+          });
+          active = false;
+          if (failed) throw failed;
+          if (busy) throw new PulseError("TRANSACTION_STATE");
+          await c.request({ op: "commit" }, true);
+          counters.commits++;
+          return result;
+        } catch (error) {
+          active = false;
+          // Never put a session with an unfinished transaction back in the pool.
+          if (busy || error?.code === "UNKNOWN") c.socket.destroy();
+          else if (!c.socket.destroyed)
+            await c
+              .request({ op: "rollback" }, true)
+              .catch(() => c.socket.destroy());
+          throw error;
+        }
+      }),
+    close() {
+      closed = true;
+      for (const w of waiting.splice(0)) {
+        clearTimeout(w.timer);
+        w.reject(new PulseError("CLOSED"));
+      }
+      for (const slot of idle) slot.connection?.socket.destroy();
+    },
+  };
+}

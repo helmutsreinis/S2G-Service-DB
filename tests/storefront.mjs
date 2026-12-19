@@ -100,6 +100,33 @@ async function browserTest(url, update) {
       await page.locator(".item").first().innerText(),
       /Nord reading light/,
     );
+    await card("Nord reading light").click();
+    await click("Add to pickup list");
+    // The server received the POST, but the browser never saw the receipt.
+    let original;
+    await page.route(
+      "**/checkout",
+      async (route) => {
+        original = route.request().postDataJSON();
+        const response = await route.fetch();
+        assert.equal(response.status(), 200);
+        await route.abort();
+      },
+      { times: 1 },
+    );
+    await click("Place demo order");
+    await button("Retry same order").waitFor();
+    await page.reload();
+    await click("Pickup list (1)");
+    const replay = page.waitForResponse(url + "/checkout");
+    await click("Retry same order");
+    const receipt = await (await replay).json();
+    assert.equal(receipt.id, original.id);
+    assert.equal(receipt.replay, true);
+    await modal.getByText("Demo order confirmed").waitFor();
+    await checkLayout("confirmed");
+    await click("Continue browsing");
+    await button("Pickup list (0)").waitFor();
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();
@@ -116,7 +143,7 @@ await withDemo(
     assert.equal(data.products.length, 18);
     assert.ok(data.products.every((p) => p.pickupDays === 2));
     assert.equal((await control(pickupMigration)).applied, false);
-    assert.equal((await control({ op: "migrations" })).length, 1);
+    assert.equal((await control({ op: "migrations" })).length, 2);
     await assert.rejects(query(pickupMigration), { code: "DENIED" });
     await assert.rejects(control({ ...pickupMigration, name: "changed" }), {
       code: "MIGRATION_MISMATCH",

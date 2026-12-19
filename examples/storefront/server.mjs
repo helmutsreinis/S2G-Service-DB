@@ -1,5 +1,5 @@
-// The browser can request the public catalogue only. No query or credential
-// crosses the boundary from the website to PulseDB on a visitor's behalf.
+import { createPool } from "../../drivers/node/index.mjs";
+import { checkout, Declined } from "./checkout.mjs";
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { once } from "node:events";
@@ -87,7 +87,7 @@ async function catalogue(run) {
   return { hubs, products: [...items.values()] };
 }
 
-export async function startStorefront(options, listenPort = 0) {
+export async function startStorefront(options, listenPort = 0, writer) {
   if (!Number.isInteger(listenPort) || listenPort < 0 || listenPort > 65535)
     throw Error("Invalid storefront port");
   const files = new Map();
@@ -103,6 +103,7 @@ export async function startStorefront(options, listenPort = 0) {
   }
   for (const [name, svg] of Object.entries(art))
     files.set("/art/" + name + ".svg", ["image/svg+xml", svg]);
+  const pool = writer ? createPool(writer) : null;
   const run = await connect(options);
   let pending;
   function refresh() {
@@ -125,13 +126,45 @@ export async function startStorefront(options, listenPort = 0) {
         req.headers["sec-fetch-mode"] !== "navigate")
     )
       return res.writeHead(403).end();
+    if (req.url === "/checkout" && pool) {
+      if (req.method !== "POST")
+        return res.writeHead(405, { Allow: "POST" }).end();
+      if (req.headers.origin !== "http://" + req.headers.host)
+        return res.writeHead(403).end();
+      if (req.headers["content-type"]?.split(";")[0] !== "application/json")
+        return res.writeHead(415).end();
+      res.setHeader("Content-Type", "application/json");
+      try {
+        const chunks = [];
+        let n = 0;
+        for await (const chunk of req) {
+          if ((n += chunk.length) > 8192) return res.writeHead(413).end();
+          chunks.push(chunk);
+        }
+        let input;
+        try {
+          input = JSON.parse(Buffer.concat(chunks).toString());
+        } catch {
+          throw new Declined("INVALID_CART");
+        }
+        const result = await checkout(pool, input);
+        return res.writeHead(200).end(JSON.stringify(result));
+      } catch (e) {
+        const known = e instanceof Declined;
+        return res
+          .writeHead(known ? (e.message === "INVALID_CART" ? 400 : 409) : 503)
+          .end(
+            JSON.stringify({ error: known ? e.message : "RETRY_SAME_ORDER" }),
+          );
+      }
+    }
     if (req.method !== "GET") return res.writeHead(405, { Allow: "GET" }).end();
     if (req.url === "/catalogue") {
       try {
         const data = await refresh();
         return res
           .writeHead(200, { "Content-Type": "application/json" })
-          .end(JSON.stringify(data));
+          .end(JSON.stringify({ ...data, checkout: !!pool }));
       } catch {
         return res
           .writeHead(503, { "Content-Type": "application/json" })
@@ -150,13 +183,18 @@ export async function startStorefront(options, listenPort = 0) {
       site.close();
       await ended;
     }
+    pool?.close();
     await run({ op: "logout" }).catch(() => {});
   }
   try {
     await refresh();
     site.listen(listenPort, "127.0.0.1");
     await once(site, "listening");
-    return { url: "http://127.0.0.1:" + site.address().port, close };
+    return {
+      url: "http://127.0.0.1:" + site.address().port,
+      stats: () => pool?.stats(),
+      close,
+    };
   } catch (e) {
     await close();
     throw e;

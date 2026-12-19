@@ -433,6 +433,12 @@ dialog .photo {
 dialog .photo img {
   width: 70%;
 }
+dialog code {
+  overflow-wrap: anywhere;
+}
+dialog [data-action="refresh"] {
+  margin-top: 16px;
+}
 dialog .primary {
   margin-top: 24px;
   width: 100%;

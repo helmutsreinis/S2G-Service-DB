@@ -16,7 +16,11 @@ if not exist target\package\benchmarks mkdir target\package\benchmarks
 if not exist target\package\examples mkdir target\package\examples
 if not exist target\package\tests mkdir target\package\tests
 if not exist target\package\examples\storefront mkdir target\package\examples\storefront
-for %%f in (README.md app.js demo.mjs index.html server.mjs studio.mjs style.css) do copy /y examples\storefront\%%f target\package\examples\storefront\ >nul || exit /b 1
+if not exist target\package\drivers\node mkdir target\package\drivers\node
+for %%f in (index.mjs README.md) do copy /y drivers\node\%%f target\package\drivers\node\ >nul || exit /b 1
+for %%f in (node-driver.mjs checkout.mjs) do copy /y tests\%%f target\package\tests\ >nul || exit /b 1
+copy /y benchmarks\checkout.mjs target\package\benchmarks\ >nul || exit /b 1
+for %%f in (README.md app.js checkout.mjs demo.mjs index.html server.mjs studio.mjs style.css) do copy /y examples\storefront\%%f target\package\examples\storefront\ >nul || exit /b 1
 copy /y tests\storefront.mjs target\package\tests\ >nul || exit /b 1
 copy /y tests\rotation.mjs target\package\tests\ >nul || exit /b 1
 copy /y benchmarks\rotation.mjs target\package\benchmarks\ >nul || exit /b 1
@@ -43,6 +47,8 @@ for %%f in (benchmarks\*.md benchmarks\compaction.json benchmarks\*.jsonl benchm
 set "PULSE_TEST_SERVER=%CD%\target\package\pulsedb.exe"
 cargo test --locked --features ui --test protocol || exit /b 1
 node target\package\tests\website.mjs target\package\pulsedb.exe || exit /b 1
+node target\package\tests\node-driver.mjs target\package\pulsedb.exe || exit /b 1
+node target\package\tests\checkout.mjs target\package\pulsedb.exe || exit /b 1
 node target\package\tests\storefront.mjs target\package\pulsedb.exe || exit /b 1
 node target\package\tests\market.mjs target\package\pulsedb.exe || exit /b 1
 node target\package\tests\webhook-recovery.mjs target\package\pulsedb.exe || exit /b 1

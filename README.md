@@ -6,9 +6,9 @@ PulseDB is a single-node Rust database prototype for relational records and JSON
 
 On Windows, PulseDB now checks directory flushes and requests write-through moves. Grant the service account write access to the store directory. If write diagnostics report `halted`, reopen the store and reconcile outstanding operations before retrying. See [publication and recovery](docs/architecture.md#publication-and-directory-durability) and [storage measurements](benchmarks/publication.md).
 
-Try [Forma, the responsive storefront](examples/storefront/README.md) with `node examples/storefront/demo.mjs target/release/pulsedb.exe` after building on Windows. Omit `.exe` on Linux. It launches its own disposable store and reads the catalog through a restricted account.
+Try [Forma, the responsive storefront](examples/storefront/README.md) with `node examples/storefront/demo.mjs target/release/pulsedb.exe` after building on Windows. Omit `.exe` on Linux. It launches a disposable store with separate catalog and cashier accounts. Place a demo pickup order to exercise [transactional checkout](benchmarks/checkout.md) with simulated payments.
 
-For a website backend, see [connecting a website](docs/operations.md#connecting-a-website) for the native Rust client and a server-side Node.js example with a read-only product account.
+For a website backend, see [connecting a website](docs/operations.md#connecting-a-website) for the native Rust client, [Node.js TLS driver](drivers/node/README.md) and a read-only HTTP example.
 
 ### Webhook editor
 

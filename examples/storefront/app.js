@@ -31,6 +31,8 @@ const scenes = [
   ["A quiet\ncorner.", 17],
 ];
 const order = [3, 2, 18, 12, 4, 7, 17, 6, 11, 8, 1, 14, 9, 10, 5, 15, 16, 13];
+let checkout = false,
+  submitting = false;
 const state = { bag: {}, saved: {}, city: 1 };
 let products = [],
   hubs = [],
@@ -50,6 +52,7 @@ const tool = (action) => $(`.tool[data-action="${action}"]`);
 function restore() {
   try {
     const previous = JSON.parse(localStorage.getItem("forma"));
+    if (checkout && previous?.pending?.id) state.pending = previous.pending;
     if (hubs.some((h) => h.id === previous?.city)) state.city = previous.city;
     for (const { id } of products) {
       if (previous?.saved?.[id] === true) state.saved[id] = true;
@@ -154,7 +157,84 @@ function detail(p) {
   );
   dlg.dataset.item = p.id;
 }
+function pendingOrder() {
+  panel(
+    "Demo order",
+    submitting
+      ? '<p role="status">Placing your order…</p>'
+      : '<p role="status">We couldn’t confirm your order. Retry with the same order number to avoid a second purchase.</p><button class="primary" data-action="buy">Retry same order</button>',
+  );
+}
+
+async function buy() {
+  if (!checkout || submitting || loading) return;
+  if (!state.pending) {
+    state.pending = {
+      id: crypto.randomUUID(),
+      hub: state.city,
+      items: inBag().map((p) => ({
+        id: p.id,
+        qty: state.bag[p.id],
+        cents: p.cents,
+      })),
+    };
+    try {
+      localStorage.setItem("forma", JSON.stringify(state));
+    } catch {
+      delete state.pending;
+      return bag(
+        "Enable browser storage so we can recover interrupted orders.",
+      );
+    }
+  }
+  submitting = true;
+  pendingOrder();
+  let result;
+  try {
+    const response = await fetch("/checkout", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(state.pending),
+      signal: AbortSignal.timeout(30000),
+    });
+    result = await response.json();
+    if (response.ok) {
+      if (result.id !== state.pending.id || !Number.isSafeInteger(result.cents))
+        throw Error();
+      state.bag = {};
+    } else if (![409, 400].includes(response.status) || !result.error)
+      throw Error();
+    delete state.pending;
+    try {
+      localStorage.setItem("forma", JSON.stringify(state));
+    } catch {
+      /* Stored pending key still replays safely. */
+    }
+  } catch {
+    submitting = false;
+    return pendingOrder();
+  }
+  dlg.close();
+  draw();
+  await load();
+  submitting = false;
+  if (result.error)
+    return bag(
+      {
+        OUT_OF_STOCK:
+          "Stock changed. Review the quantities before trying again.",
+        PRICE_CHANGED: "Prices changed. Review your updated total.",
+        KEY_MISMATCH: "This number belongs to another order. Check your list.",
+      }[result.error] || "Review your list.",
+    );
+  panel(
+    "Demo order confirmed",
+    `<p>Pickup in ${locationName()}</p><h3 class="row">Total <span>${price(result.cents)}</span></h3><p>Order <code>${escapeText(result.id)}</code></p><p>Demo stock updated. No money was taken.</p><button class="primary" data-action="browse">Continue browsing</button>`,
+  );
+}
+
 function bag(message = "") {
+  if (state.pending) return pendingOrder();
   const items = inBag();
   if (!items.length)
     return panel(
@@ -179,8 +259,13 @@ function bag(message = "") {
       .join("") +
       `<h3 class="row">Total <span>${price(total)}</span></h3>
     <h3>Pickup in ${locationName()}</h3>${places("hub")}
-    <p>Planning only. This list doesn’t reserve stock.</p>
-    <button class="primary" data-action="refresh">Check availability</button>
+    ${
+      checkout
+        ? `<p>Demo orders reduce sample stock. No money will be taken.</p>
+    <button class="primary" data-action="buy" ${items.some((p) => state.bag[p.id] > stock(p) || state.bag[p.id] > 99) ? "disabled" : ""}>Place demo order</button>`
+        : "<p>Planning only. This list doesn’t reserve stock.</p>"
+    }
+    <button data-action="refresh">Check availability</button>
     <p role="status">${escapeText(message)}</p>
     <button data-action="print">Print list</button>`,
   );
@@ -198,7 +283,7 @@ async function load(initial = false) {
   try {
     const response = await fetch("/catalogue");
     if (!response.ok) throw Error();
-    ({ products, hubs } = await response.json());
+    ({ products, hubs, checkout } = await response.json());
     products.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
     if (initial || $("#count").textContent === "") restore();
     if (!hubs.some((h) => h.id === state.city)) state.city = hubs[0].id;
@@ -247,7 +332,14 @@ document.addEventListener("click", (event) => {
   const { action, id } = b.dataset;
   const item = get(Number(id));
   let restoreFocus = null;
+  if (
+    (state.pending || submitting) &&
+    ["city", "hub", "select", "plus", "minus", "remove", "add"].includes(action)
+  )
+    return pendingOrder();
   switch (action) {
+    case "buy":
+      return buy();
     case "prev":
     case "next":
       scene = (scene + (action === "next" ? 1 : 2)) % 3;
@@ -255,7 +347,7 @@ document.addEventListener("click", (event) => {
     case "about":
       return panel(
         "Our story",
-        `<p>Forma is a fictional Baltic homeware shop. Explore our collection, save your favorite pieces and plan pickup in Rīga, Tallinn or Vilnius.</p><p>This local example reads prices and stock from PulseDB. Your list stays in this browser. No purchases or reservations are made.</p><button class="primary" data-action="browse">Explore the collection</button>`,
+        `<p>Forma is a fictional Baltic homeware shop. Explore our collection, save your favorite pieces and plan pickup in Rīga, Tallinn or Vilnius.</p><p>This local example reads prices and stock from PulseDB. Your list stays in this browser until you submit a demo order. No real payments or reservations are made.</p><button class="primary" data-action="browse">Explore the collection</button>`,
       );
     case "close":
       return dlg.close();
