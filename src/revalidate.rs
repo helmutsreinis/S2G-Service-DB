@@ -59,7 +59,7 @@ fn check_inbound(current: &State, since: u64, table: &str, k: &str) -> Result<()
     Ok(())
 }
 
-fn changed_keys(current: &State, t: &str, since: u64) -> Result<BTreeSet<String>> {
+fn changed_keys(current: &State, t: &str, since: u64, wide: bool) -> Result<BTreeSet<String>> {
     if current
         .streams
         .trimmed
@@ -78,12 +78,12 @@ fn changed_keys(current: &State, t: &str, since: u64) -> Result<BTreeSet<String>
         .take_while(|e| e.seq > since)
         .enumerate()
     {
-        if i >= 8192 {
+        if i >= if wide { 65536 } else { 8192 } {
             return Err(Error::Conflict);
         }
         if e.table == t {
             keys.insert(key(&e.key)?);
-            if keys.len() > 256 {
+            if keys.len() > if wide { 16384 } else { 256 } {
                 return Err(Error::Conflict);
             }
         }
@@ -92,27 +92,50 @@ fn changed_keys(current: &State, t: &str, since: u64) -> Result<BTreeSet<String>
 }
 
 impl Txn {
-    // Only replay metadata. Never redo a row rewrite under the writer lock.
-    fn catch_up_schema(&mut self, current: Arc<State>) -> Result<()> {
+    pub(super) fn rewrites_rows(&self) -> bool {
+        self.changes.iter().any(|change|matches!(change,Change::Ddl(crate::ddl::Edit::Column(_,schema,from,to)) if from.is_some() || to.as_ref().is_some_and(|c|schema.defaults.contains_key(c))))
+    }
+    pub(super) fn prepare_schema(&mut self, db: &Database) -> Result<()> {
+        if self.pinned() || !matches!(self.changes.first(), Some(Change::Ddl(_))) {
+            return Ok(());
+        }
+        self.check_cancel()?;
+        let current = db.snapshot();
+        if current.seq != self.base.seq {
+            self.compatible(&current)?;
+            self.catch_up_schema(current, true)?;
+        }
+        Ok(())
+    }
+    // Replay the catalog edit, but reuse the private row overlay. A checkpoint
+    // switch invalidates the old physical base, so never resurrect it.
+    fn catch_up_schema(&mut self, current: Arc<State>, wide: bool) -> Result<()> {
         use crate::ddl::Edit;
-        let (t, schema, added, audit) = match self.changes.as_mut_slice() {
+        let (t, schema, from, added, audit) = match self.changes.as_mut_slice() {
             [
                 Change::Ddl(Edit::Rules),
                 Change::Ddl(Edit::Column(t, s, None, None)),
                 Change::Audit(a),
-            ] if a["action"] == "add_check" => (t, s, None, a),
+            ] if a["action"] == "add_check" => (t, s, None, None, a),
             [
                 Change::Ddl(Edit::Column(t, s, None, None)),
                 Change::Audit(a),
-            ] if a["action"] == "alter_column" => (t, s, None, a),
+            ] if a["action"] == "alter_column" => (t, s, None, None, a),
             [
                 Change::Ddl(Edit::Column(t, s, None, Some(c))),
                 Change::Audit(a),
             ] if a["action"] == "add_column"
-                && !s.required.contains(c)
-                && !s.defaults.contains_key(c) =>
+                && (!s.required.contains(c) || s.defaults.contains_key(c)) =>
             {
-                (t, s, Some(c), a)
+                (t, s, None, Some(&*c), a)
+            }
+            [
+                Change::Ddl(Edit::Column(t, s, Some(c), to)),
+                Change::Audit(a),
+            ] if matches!(a["action"].as_str(), Some("rename_column" | "drop_column"))
+                && !current.hooks.values().any(|h| h["table"] == *t) =>
+            {
+                (t, s, Some(&*c), to.as_ref(), a)
             }
             _ => return Err(Error::Conflict),
         };
@@ -121,7 +144,25 @@ impl Txn {
         if !self.base.get(t)?.idx.keys().eq(tab.idx.keys()) {
             return Err(Error::Conflict);
         }
-        if added.is_none() {
+        let mut prepared = None;
+        if from.is_some() || added.is_some_and(|c| schema.defaults.contains_key(c)) {
+            if !Arc::ptr_eq(&current.blob_epoch, &self.base.blob_epoch) {
+                return Err(Error::Conflict);
+            }
+            let mut rows = self.s.get(t)?.rows.clone();
+            for key in changed_keys(&current, t, self.base.seq, wide)? {
+                if let Some(s) = &self.statement {
+                    s.check()?;
+                }
+                let old = rows.contains_key(&key)?;
+                let new = tab
+                    .rows
+                    .get(&key)?
+                    .map(|r| schema.rewrite_row(&r, from, added));
+                rows.put(&key, old, new, current.seq + 1, &current.pool)?;
+            }
+            prepared = Some(rows);
+        } else if added.is_none() {
             let old = &tab.schema;
             let column = schema.fields.keys().find(|c| {
                 old.fields.get(*c) != schema.fields.get(*c)
@@ -129,7 +170,7 @@ impl Txn {
                     || (!old.required.contains(*c) && schema.required.contains(*c))
             });
             if column.is_some() || audit["action"] == "add_check" {
-                for k in changed_keys(&current, t, self.base.seq)? {
+                for k in changed_keys(&current, t, self.base.seq, wide)? {
                     if let Some(s) = &self.statement {
                         s.check()?
                     }
@@ -143,7 +184,11 @@ impl Txn {
         let mut next = current.clone();
         let state = Arc::make_mut(&mut next);
         for change in &self.changes {
-            state.change(change)?;
+            if let Change::Ddl(edit @ Edit::Column(..)) = change {
+                state.edit_with(edit, prepared.take(), self.statement.as_ref())?;
+            } else {
+                state.change(change)?;
+            }
         }
         if let Some(policy) = &state.policy {
             policy
@@ -176,7 +221,7 @@ impl Txn {
         if a["action"] != "index" || tab.idx.contains_key(c) {
             return Err(Error::Conflict);
         }
-        let keys = changed_keys(&current, t, self.base.seq)?;
+        let keys = changed_keys(&current, t, self.base.seq, false)?;
         let mut idx = self.s.get(t)?.idx.get(c).ok_or(Error::Conflict)?.clone();
         let base = self.base.get(t)?;
         for k in keys {
@@ -210,7 +255,7 @@ impl Txn {
         Ok(())
     }
 
-    pub(super) fn rebase(&mut self, current: Arc<State>) -> Result<()> {
+    fn compatible(&self, current: &State) -> Result<()> {
         if self.conflict_read
             || self.base.schema_epoch() != current.schema_epoch()
             || self.base.revision() != current.revision()
@@ -218,11 +263,21 @@ impl Txn {
         {
             return Err(Error::Conflict);
         }
+        Ok(())
+    }
+    pub(super) fn rebase(&mut self, current: Arc<State>) -> Result<()> {
+        self.compatible(&current)?;
+        if let [change @ Change::Job(..)] = self.changes.as_slice() {
+            self.base = current.clone();
+            self.s = current;
+            Arc::make_mut(&mut self.s).change(change)?;
+            return Ok(());
+        }
         if !self.pinned() && matches!(self.changes.first(), Some(Change::Index(..))) {
             return self.catch_up_index(current);
         }
         if !self.pinned() && matches!(self.changes.first(), Some(Change::Ddl(_))) {
-            return self.catch_up_schema(current);
+            return self.catch_up_schema(current, false);
         }
         let mut next = current.clone();
         let mut inserted = BTreeSet::new();

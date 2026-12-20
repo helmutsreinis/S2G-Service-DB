@@ -168,6 +168,7 @@ impl Inner {
 #[derive(Clone)]
 pub struct Database(Arc<Inner>);
 pub struct Session {
+    worker: Option<u64>,
     prepared: prepared::Statements,
     pub(crate) db: Database,
     actor: String,
@@ -436,6 +437,7 @@ impl Database {
             return Err(Error::Denied);
         }
         Ok(Session {
+            worker: None,
             prepared: Default::default(),
             db: self.clone(),
             actor: user,
@@ -446,11 +448,16 @@ impl Database {
             agent: u.ai,
         })
     }
-    pub(crate) fn publish(&self, mut tx: Txn) -> Result<u64> {
+    pub(crate) fn publish(&self, tx: Txn) -> Result<u64> {
+        self.publish_worker(tx, None)
+    }
+    fn publish_worker(&self, mut tx: Txn, worker: Option<u64>) -> Result<u64> {
         if tx.changes.is_empty() {
             return Ok(tx.s.seq);
         }
         let _request = self.0.maintenance.foreground();
+        // Drain large schema deltas on immutable snapshots before taking the writer gate.
+        tx.prepare_schema(self)?;
         let originals = tx.changes.len();
         tx.check_cancel()?;
         tx.events(&self.0.webhooks)?;
@@ -459,10 +466,30 @@ impl Database {
         if tx.blob_writer.is_some() {
             tx.s.pool.blobs.sync(&self.0.dir)?;
         }
-        let mut log = self.0.log.lock().map_err(|_| Error::Unknown)?;
-        if log.poisoned {
-            return Err(Error::Unknown);
-        }
+        let mut rounds = 0;
+        let mut log = loop {
+            let log = self.0.log.lock().map_err(|_| Error::Unknown)?;
+            if log.poisoned {
+                return Err(Error::Unknown);
+            }
+            // A whole group can land between the last pass and acquiring
+            // the gate. Never turn that race into a large locked scan.
+            if tx.s.seq != log.seq
+                && rounds < 64
+                && !tx.pinned()
+                && matches!(tx.changes.first(), Some(Change::Ddl(_)))
+            {
+                let live = self.snapshot();
+                if live.events.len() > 256 && live.events[live.events.len() - 257].seq > tx.base.seq
+                {
+                    drop(log);
+                    tx.prepare_schema(self)?;
+                    rounds += 1;
+                    continue;
+                }
+            }
+            break log;
+        };
         if tx.s.seq != log.seq {
             tx.changes.truncate(originals);
             tx.rebase(self.snapshot())?;
@@ -472,6 +499,9 @@ impl Database {
             // Keep the new layout even for an already open explicit transaction.
             let mut current = self.snapshot();
             if !Arc::ptr_eq(&tx.base, &current) {
+                if tx.rewrites_rows() {
+                    return Err(Error::Conflict);
+                }
                 for change in &tx.changes {
                     tx.check_cancel()?;
                     if let Change::Index(t, c) = change {
@@ -489,6 +519,11 @@ impl Database {
                 tx.s = current;
             }
         }
+        if let Some(id) = worker {
+            let mut job = tx.s.jobs.get(&id).ok_or(Error::Conflict)?.finished(None);
+            job.catch_up_rounds = rounds;
+            tx.put(Change::Job(id, job))?;
+        }
         if tx.s.expired(&tx.actor) || tx.expires.is_some_and(|end| now() >= end) {
             return Err(Error::Denied);
         }
@@ -501,7 +536,6 @@ impl Database {
         self.0.publish_view(&mut log, tx.s)?;
         Ok(seq)
     }
-    #[cfg(feature = "network")]
     pub(crate) fn begin(&self, actor: String, db: String, agent: bool) -> Txn {
         let base = self.snapshot();
         Txn {
@@ -867,6 +901,7 @@ impl Session {
     }
     pub(crate) fn fork_session(&self) -> Self {
         Self {
+            worker: None,
             prepared: Default::default(),
             db: self.db.clone(),
             actor: self.actor.clone(),
@@ -1220,6 +1255,9 @@ impl Session {
         prepared: Option<String>,
     ) -> Result<V> {
         let u = current.users.get(&self.actor).ok_or(Error::Denied)?;
+        if let Some(id) = self.worker {
+            self.check_job(&current, id)?;
+        }
         let op = text(&q, "op")?;
         // Multi-frame pipelines and maintenance have their own publication
         // boundaries. Don't promise atomic cancellation for these commands.
@@ -1412,7 +1450,7 @@ impl Session {
                 Ok(json!(true))
             }
             "start_index" | "cancel_index" | "index_job" | "start_validation" | "start_alter"
-            | "schema_job" | "cancel_schema" => {
+            | "schema_job" | "cancel_schema" | "list_jobs" | "resume_job" => {
                 if let Some(s) = statement {
                     s.seal()?;
                 }
@@ -1471,7 +1509,7 @@ impl Session {
                     tx.statement = None;
                     self.tx = Some(tx)
                 } else {
-                    self.db.publish(tx)?;
+                    self.db.publish_worker(tx, self.worker)?;
                 }
                 Ok(result)
             }
@@ -1507,6 +1545,8 @@ impl Txn {
                 None,
                 self.statement.as_ref(),
             )?;
+        } else if let Change::Ddl(edit) = &c {
+            Arc::make_mut(&mut self.s).edit_with(edit, None, self.statement.as_ref())?;
         } else {
             Arc::make_mut(&mut self.s).change(&c)?;
         }

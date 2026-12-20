@@ -106,6 +106,6 @@ Human administrators can also submit a background build outside a transaction th
 {"op":"start_index","table":"demo.events","column":"category,id","index":"category_id"}
 ```
 
-Pass the returned numeric job ID to `{"op":"index_job","job":1}` or `{"op":"cancel_index","job":1}`. Poll for running, completed or failed. Failures include an error code. Cancellation is cooperative and can lose the race with commit. The store permits two active background jobs and keeps up to 16 recent handles. These IDs are process-local. Inspect the catalog after a restart. A successful build has the same durable publication and audit as synchronous CREATE INDEX. The same registry also supports [schema validation and publication](migrations.md#background-validation).
+Pass the returned numeric job ID to `{"op":"index_job","job":1}` or `{"op":"cancel_index","job":1}`. Poll for running, completed or failed. Failures include an error code. Cancellation is cooperative and can lose the race with commit. The store permits two active background jobs and keeps up to 16 recent handles. IDs survive restart. Use [list_jobs and resume_job](migrations.md#resuming-a-job-after-restart) to inspect interrupted work and restart the build. A successful build has the same durable publication and audit as synchronous CREATE INDEX. The same registry also supports [schema validation and publication](migrations.md#background-validation).
 
 See [snapshot streaming and independent reads](streaming.md) and [synthetic measurements](../benchmarks/optimizer.md).

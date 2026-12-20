@@ -12,6 +12,8 @@ fn action(op: &str) -> &str {
         | "migrations"
         | "start_index"
         | "start_validation"
+        | "resume_job"
+        | "list_jobs"
         | "start_alter"
         | "schema_job"
         | "cancel_schema"

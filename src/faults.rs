@@ -2,6 +2,139 @@ use super::*;
 use std::thread;
 
 const PW: &str = "isolated fixture only";
+#[test]
+fn rewrite_drains_large_suffix_and_preserves_rows() -> Result<()> {
+    let (dir, db, mut s) = store(Default::default())?;
+    s.sql(
+        "insert into test.items(id,label,body) values(1,'one','old'),(2,'two','delete')",
+        V::Null,
+    )?;
+    s.checkpoint()?;
+    let stage = |sql: &str| -> Result<Txn> {
+        let mut tx = db.begin("admin".into(), String::new(), false);
+        tx.execute(&crate::sql::parse(sql, &V::Null)?)?;
+        Ok(tx)
+    };
+    let mut tx = stage("alter table test.items add column tax int default 7")?;
+    s.sql(
+        "bulk insert into test.items(id,label,body) values @rows",
+        json!({"rows":(3..1027).map(|id|json!([id,id.to_string(),"new"])).collect::<Vec<_>>()}),
+    )?;
+    tx.prepare_schema(&db)?;
+    s.sql("update test.items set body='fresh' where id=1", V::Null)?;
+    s.sql("delete from test.items where id=2", V::Null)?;
+    db.publish(tx)?;
+    let tx = stage("alter table test.items rename column body to memo")?;
+    s.sql(
+        "update test.items set body='final',tax=9 where id=1",
+        V::Null,
+    )?;
+    db.publish(tx)?;
+    let tx = stage("alter table test.items drop column memo")?;
+    s.checkpoint()?;
+    assert!(matches!(db.publish(tx), Err(Error::Conflict)));
+    let check = |s: &mut Session| -> Result<()> {
+        assert_eq!(
+            s.sql("select memo,tax from test.items where id=1", V::Null)?,
+            json!([{"memo":"final","tax":9}])
+        );
+        assert_eq!(
+            s.sql("select count(*) as n from test.items where tax=7", V::Null)?[0]["n"],
+            1024
+        );
+        Ok(())
+    };
+    check(&mut s)?;
+    let tx = stage("alter table test.items drop column memo")?;
+    s.sql(
+        "insert into test.items(id,label,memo,tax) values(2000,'last','gone',12)",
+        V::Null,
+    )?;
+    db.publish(tx)?;
+    drop((s, db));
+    let db = Database::open(dir.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    assert!(s.sql("select memo from test.items", V::Null).is_err());
+    assert_eq!(
+        s.sql("select tax from test.items where id=2000", V::Null)?,
+        json!([{"tax":12}])
+    );
+    assert_eq!(
+        s.sql("select count(*) as n from test.items", V::Null)?[0]["n"],
+        1026
+    );
+    Ok(())
+}
+
+#[test]
+fn interrupted_jobs_resume_once_and_reject_stale_schema() -> Result<()> {
+    let (dir, db, mut s) = store(Default::default())?;
+    s.sql("insert into test.items(id,label) values(1,'a')", V::Null)?;
+    // Simulate process loss after durable admission, before the worker publishes.
+    for id in 1..=2 {
+        let mut tx = db.begin("admin".into(), String::new(), false);
+        let job = StoredJob {
+            catch_up_rounds: 0,
+            kind: "start_alter".into(),
+            owner: "admin".into(),
+            generation: tx.user().generation,
+            revision: tx.base.revision(),
+            epoch: tx.base.schema_epoch(),
+            command: Some(crate::sql::parse(
+                "alter table test.items add column tax int default 7",
+                &V::Null,
+            )?),
+            error: None,
+        };
+        tx.put(Change::Job(id, job))?;
+        db.publish(tx)?;
+        if id == 1 {
+            s.checkpoint()?;
+        }
+    }
+    drop((s, db));
+    let db = Database::open(dir.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    let list = s.run(json!({"op":"list_jobs"}))?;
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!(list[0]["state"], "interrupted");
+    assert!(!list.to_string().contains("tax"));
+    let resume = json!({"op":"resume_job","job":1});
+    s.run(resume.clone())?;
+    for _ in 0..500 {
+        if s.run(json!({"op":"schema_job","job":1}))?["state"] != "running" {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        s.run(json!({"op":"schema_job","job":1}))?["state"],
+        "completed"
+    );
+    assert!(matches!(
+        s.run(json!({"op":"resume_job","job":2})),
+        Err(Error::Conflict)
+    ));
+    s.run(json!({"op":"cancel_schema","job":2}))?;
+    db.shutdown()?;
+    drop((s, db));
+    let db = Database::open(dir.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    assert_eq!(
+        s.sql("select tax from test.items", V::Null)?,
+        json!([{"tax":7}])
+    );
+    assert!(s.run(resume).is_err());
+    assert_eq!(
+        s.run(json!({"op":"schema_job","job":2}))?["error"],
+        "CANCELLED"
+    );
+    assert_eq!(
+        s.run(json!({"op":"schema_job","job":1}))?["state"],
+        "completed"
+    );
+    Ok(())
+}
 
 #[cfg(feature = "network")]
 #[test]

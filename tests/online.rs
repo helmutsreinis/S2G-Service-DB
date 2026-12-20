@@ -56,7 +56,7 @@ fn validate_without_publication_and_apply() -> Result<()> {
     assert!(s.sql("update d.x set n=null where id=1", V::Null).is_err());
     for stmt in [
         "drop table d.x",
-        "alter table d.x add column bad int default 3",
+        "alter table d.x rename to forbidden",
         "delete from d.x where id=1",
     ] {
         assert!(s.run(json!({"op":"start_alter","sql":stmt})).is_err());
@@ -69,6 +69,52 @@ fn validate_without_publication_and_apply() -> Result<()> {
     assert!(other.sql("select stale from d.x", V::Null).is_err());
     s.sql("begin", V::Null)?;
     assert!(s.run(q).is_err());
+    Ok(())
+}
+
+#[test]
+fn background_rewrites_and_bounded_history_survive_reopen() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("store");
+    let db = Database::create(&path, PW)?;
+    let mut s = db.login("admin", PW)?;
+    s.sql("create database d", V::Null)?;
+    s.sql("use d", V::Null)?;
+    s.sql("create table x(id int primary key,n int)", V::Null)?;
+    s.sql("insert into x(id,n) values(1,4)", V::Null)?;
+    for (op, sql) in [
+        ("start_validation", "alter table x drop column n"),
+        (
+            "start_alter",
+            "alter table x add column priority int not null default 11",
+        ),
+        ("start_alter", "alter table x rename column n to previous"),
+        ("start_alter", "alter table x drop column previous"),
+    ] {
+        let id = s.run(json!({"op":op,"sql":sql}))?["job"].clone();
+        let result = finish(&mut s, id)?;
+        assert_eq!(result["state"], "completed", "{result}");
+    }
+    for _ in 0..14 {
+        let id=s.run(json!({"op":"start_validation","sql":"alter table x add check(priority>=0)"}))?["job"].clone();
+        assert_eq!(finish(&mut s, id)?["state"], "completed");
+    }
+    let list = s.run(json!({"op":"list_jobs"}))?;
+    assert_eq!(list.as_array().unwrap().len(), 16);
+    s.checkpoint()?;
+    db.shutdown()?;
+    drop((s, db));
+    let db = Database::open(&path)?;
+    let mut s = db.login("admin", PW)?;
+    assert_eq!(s.run(json!({"op":"list_jobs"}))?, list);
+    assert_eq!(
+        s.sql("select * from d.x", V::Null)?,
+        json!([{"id":1,"priority":11}])
+    );
+    assert!(
+        s.run(json!({"op":"resume_job","job":list[0]["job"]}))
+            .is_err()
+    );
     Ok(())
 }
 

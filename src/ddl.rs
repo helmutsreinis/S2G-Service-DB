@@ -37,6 +37,22 @@ pub(crate) enum Edit {
     Column(String, Box<Schema>, Option<String>, Option<String>),
 }
 impl Schema {
+    pub(crate) fn rewrite_row(
+        &self,
+        row: &Record,
+        from: Option<&String>,
+        to: Option<&String>,
+    ) -> Arc<Record> {
+        let mut fields: Row = row.iter().map(|(c, v)| (c.to_owned(), v.clone())).collect();
+        let value = match from {
+            Some(c) => fields.remove(c),
+            None => to.and_then(|c| self.defaults.get(c)).cloned(),
+        };
+        if let (Some(c), Some(v)) = (to, value) {
+            fields.insert(c.clone(), v);
+        }
+        Arc::new(fields.into())
+    }
     pub(crate) fn validate_edit_row(
         &self,
         dir: &std::path::Path,
@@ -130,6 +146,14 @@ impl State {
         ))
     }
     pub(crate) fn edit_schema(&mut self, e: &Edit) -> Result<()> {
+        self.edit_with(e, None, None)
+    }
+    pub(crate) fn edit_with(
+        &mut self,
+        e: &Edit,
+        ready: Option<crate::pages::Rows>,
+        statement: Option<&crate::Statement>,
+    ) -> Result<()> {
         let cat = Arc::make_mut(self.ddl.get_or_insert_with(Default::default));
         let bad = || invalid("invalid schema edit");
         match e {
@@ -222,23 +246,19 @@ impl State {
             Edit::Column(t, schema, from, to) => {
                 let tab = Arc::make_mut(self.tables.get_mut(t).ok_or_else(bad)?);
                 let default = to.as_ref().and_then(|c| schema.defaults.get(c));
-                if from.is_some() || default.is_some() {
+                if let Some(rows) = ready {
+                    tab.rows = rows;
+                } else if from.is_some() || default.is_some() {
                     let original = tab.rows.clone();
                     for entry in original.iter() {
                         let (key, _, row) = entry?;
-                        let mut fields: Row =
-                            row.iter().map(|(c, v)| (c.to_owned(), v.clone())).collect();
-                        let value = match from {
-                            Some(c) => fields.remove(c),
-                            None => default.cloned(),
-                        };
-                        if let (Some(c), Some(v)) = (to, value) {
-                            fields.insert(c.clone(), v);
+                        if let Some(s) = statement {
+                            s.check()?;
                         }
                         tab.rows.put(
                             &key,
                             true,
-                            Some(Arc::new(fields.into())),
+                            Some(schema.rewrite_row(&row, from.as_ref(), to.as_ref())),
                             self.seq + 1,
                             &self.pool,
                         )?;

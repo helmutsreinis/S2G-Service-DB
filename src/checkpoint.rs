@@ -106,6 +106,7 @@ pub(super) fn read_segment(
             | "PC12"
             | "PC13"
             | "PC14"
+            | "PC15"
     ) {
         file.rewind()?;
         let mut state: State = decode(&mut file, len)?;
@@ -149,31 +150,36 @@ pub(super) fn read_segment(
     } else {
         pages::decode_directory(&pool, || decode(&mut file, size))?
     };
-    if (version == "PC14") != state.rules_enabled()
-        || matches!(version, "PC13" | "PC14") != state.extended()
-        || matches!(version, "PC12" | "PC13" | "PC14") != state.ddl.is_some()
-        || !matches!(version, "PC12" | "PC13" | "PC14")
+    if (version == "PC15") == state.jobs.is_empty()
+        || state.jobs.len() > 16
+        || version != "PC15" && (version == "PC14") != state.rules_enabled()
+        || version != "PC15" && matches!(version, "PC13" | "PC14" | "PC15") != state.extended()
+        || version != "PC15"
+            && matches!(version, "PC12" | "PC13" | "PC14" | "PC15") != state.ddl.is_some()
+        || !matches!(version, "PC12" | "PC13" | "PC14" | "PC15")
             && (version == "PC11") != state.export.is_some()
-        || !matches!(version, "PC11" | "PC12" | "PC13" | "PC14")
+        || !matches!(version, "PC11" | "PC12" | "PC13" | "PC14" | "PC15")
             && (version == "PC10") != (state.audit_limits.is_some() || state.scoped_hooks)
         || state.scoped_hooks && state.policy.is_none()
-        || !matches!(version, "PC10" | "PC11" | "PC12" | "PC13" | "PC14")
+        || !matches!(version, "PC10" | "PC11" | "PC12" | "PC13" | "PC14" | "PC15")
             && (version == "PC09") != state.policy.is_some()
     {
         fail!("policy catalog version mismatch")
     }
-    if !matches!(version, "PC09" | "PC10" | "PC11" | "PC12" | "PC13" | "PC14")
-        && ((version == "PC08") != state.delivery_policy.is_some()
-            || version != "PC08"
-                && ((version == "PC07") != state.worker_hooks
-                    || matches!(version, "PC06" | "PC07")
-                        != state.hooks.values().any(|h| h.get("revision").is_some())))
+    if !matches!(
+        version,
+        "PC09" | "PC10" | "PC11" | "PC12" | "PC13" | "PC14" | "PC15"
+    ) && ((version == "PC08") != state.delivery_policy.is_some()
+        || version != "PC08"
+            && ((version == "PC07") != state.worker_hooks
+                || matches!(version, "PC06" | "PC07")
+                    != state.hooks.values().any(|h| h.get("revision").is_some())))
     {
         fail!("webhook catalog version mismatch")
     }
     if !matches!(
         version,
-        "PC06" | "PC07" | "PC08" | "PC09" | "PC10" | "PC11" | "PC12" | "PC13" | "PC14"
+        "PC06" | "PC07" | "PC08" | "PC09" | "PC10" | "PC11" | "PC12" | "PC13" | "PC14" | "PC15"
     ) && (version == "PC05") == state.procedures.is_empty()
     {
         fail!("procedure catalog version mismatch")
@@ -265,7 +271,9 @@ impl Checkpoint {
         }
         segment.write_all(&size.to_le_bytes())?;
         // Old readers must not reinterpret a managed hook as a legacy insert.
-        let version = if s.rules_enabled() {
+        let version = if !s.jobs.is_empty() {
+            "PC15"
+        } else if s.rules_enabled() {
             "PC14"
         } else if s.extended() {
             "PC13"

@@ -100,7 +100,7 @@ These changes see earlier repairs in the transaction. An execution failure disca
 - SET DEFAULT and DROP DEFAULT affect future inserts. Existing scalar defaults must fit the new type. Generated and special literal defaults cannot be replaced this way.
 - SET NOT NULL checks existing rows. DROP NOT NULL keeps existing values. Identity columns remain required.
 - TYPE supports INT and BIGINT interchange, TEXT and VARCHAR interchange, VARCHAR length and DECIMAL precision and scale changes. These share their stored representation. PulseDB validates each existing value without rounding or truncating. Indexed columns, generated columns and partial-index predicates block type changes. Primary keys and tenant columns are protected from ALTER COLUMN.
-- ADD CHECK validates all existing rows and uses PC14. Direct SQL waits for validation, which checks cancellation and can read external values. No background rewrite or arbitrary USING expression is available.
+- ADD CHECK validates all existing rows and uses PC14. Direct SQL waits for validation, which checks cancellation and can read external values. Arbitrary USING expressions remain unsupported.
 
 **Destructive operations** include `TRUNCATE TABLE shop.inventory` and `DROP TABLE IF EXISTS shop.inventory`. These clear retained change events for the table without generating individual delete events. Outstanding consumer cursors and several other dependencies block the operation. Remove dependencies intentionally. Use regular deletes when row events are required.
 
@@ -115,11 +115,31 @@ A human administrator outside a transaction can submit one SQL statement through
 {"op":"cancel_schema","job":2}
 ```
 
-Validation runs the proposed change on a private snapshot and discards it. A completed validation leaves no constraint in effect. Apply reruns the checks and publishes through normal audited DDL. Supported statements are ALTER COLUMN as above, ADD CHECK and ADD COLUMN for nullable fields without defaults. Use optional `args` for bound values. Destructive edits and row rewrites are excluded.
+Validation runs on a private snapshot and discards the result. A successful dry run leaves no constraint in effect. Apply reruns the checks and publishes through normal audited DDL. Supported statements include ALTER COLUMN, ADD CHECK, ADD COLUMN with or without a default, RENAME COLUMN and DROP COLUMN. The same dependency and type restrictions apply as in direct SQL. Use optional `args` for bound values. A successful DROP COLUMN discards the field on every row.
 
-Poll for `running`, `completed` or `failed`. Failures return a stable error code. Cancellation is cooperative and can lose the race with commit. Schema and index jobs share two active slots and 16 recent handles per store. Handles disappear on restart. Inspect the catalog before resubmitting an uncertain change, especially ADD CHECK.
+## Resuming a job after restart
 
-Standalone eligible ALTER statements scan without holding the writer lock. At publication, the engine rechecks affected live rows against the candidate definition using up to 8,192 recent events across the store and 256 changed keys on the target. Missing change history, excessive churn or incompatible metadata can yield CONFLICT. A newly invalid value can fail validation. A metadata-only edit with no row checks needs no event scan. Final checks can still delay writers, particularly with external values. Explicit transactions and migration batches retain their existing conflict rules.
+```json
+{"op":"list_jobs"}
+{"op":"resume_job","job":17}
+{"op":"schema_job","job":17}
+```
+
+Use the returned ID. The list shows the job kind, status and any stable error code. It omits SQL, field values and commands. Poll for `running`, `completed`, `failed` or `interrupted`. An interrupted job has a durable request and no active worker. The original administrator can resume it after signing in again if the account generation, policy revision and schema epoch still match. Resume uses the original fully qualified table and restarts the scan on current rows. Opening a store or restoring a backup does not run pending changes automatically. If the definition is stale, review the new schema, cancel the pending request and submit a fresh one.
+
+Index builds use the same registry. Use `cancel_index` or `cancel_schema` with the ID to cancel an active or interrupted job. Cancellation is cooperative and can lose the race with commit. A recorded cancellation reports `failed` with `CANCELLED`. Two active workers and 16 durable records share each store. New requests evict the oldest terminal entry when full. Pending requests stay until completed or cancelled. The parsed command is limited to 64 KiB, including bound values. Store files and backups can contain those values.
+
+The first durable request adds a job entry to the WAL. Subsequent checkpoints use PC15. Take a backup before upgrade. Older binaries cannot read the new job frames or checkpoints. A successful mutation and its completion record share a commit, so recovery cannot rerun an already committed ADD CHECK. Dry runs, no-ops and failures write a separate terminal record. Loss of that record can leave the request interrupted.
+
+## Online row rewrites
+
+```json
+{"op":"start_alter","sql":"ALTER TABLE shop.products ADD COLUMN priority INT NOT NULL DEFAULT 0"}
+```
+
+A default backfill, column rename or column removal builds private versions using the store's page pool and metadata budget. Writers continue on the previous schema. A change to a row during the scan causes the worker to transform its latest version. Deleted keys remain absent. A checkpoint switch during a rewrite can cause CONFLICT to avoid reinstalling retired pages. Recovery replays a committed transformation from its catalog edit until the next checkpoint. Plan for extra space and recovery time on large tables.
+
+Standalone eligible ALTER statements perform an initial catch-up pass and up to 64 further passes when a large group arrives before publication, all outside the writer lock. Each pass considers at most 65,536 recent events across the store and 16,384 distinct target keys. A completed mutation reports the number of additional passes in `catch_up_rounds`. The final locked check retains the tighter 8,192-event and 256-key limits. Missing history, excessive churn or incompatible metadata can yield CONFLICT. A newly invalid value can fail validation. Metadata edits with no row checks need no event scan. Final checks can still delay writers, particularly with external values. Explicit transactions and migration batches retain their existing conflict rules. See the [concurrent rewrite measurements](../benchmarks/rewrite.md).
 
 ## Stable errors
 

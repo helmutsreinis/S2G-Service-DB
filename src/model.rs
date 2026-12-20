@@ -562,8 +562,31 @@ impl PendingKey {
         }
     }
 }
+#[derive(Clone, Serialize, Deserialize)]
+pub struct StoredJob {
+    #[serde(default)]
+    pub catch_up_rounds: u32,
+    pub kind: String,
+    pub owner: String,
+    pub generation: u64,
+    pub epoch: u64,
+    pub revision: u64,
+    pub command: Option<V>,
+    pub error: Option<String>,
+}
+impl StoredJob {
+    pub fn finished(&self, error: Option<&str>) -> Self {
+        Self {
+            command: None,
+            error: error.map(String::from),
+            ..self.clone()
+        }
+    }
+}
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct State {
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub jobs: Map<u64, Arc<StoredJob>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ddl: Option<Arc<crate::ddl::Catalog>>,
     #[serde(skip)]
@@ -612,6 +635,7 @@ pub struct State {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Change {
+    Job(u64, StoredJob),
     Statistics(String, Arc<crate::statistics::Statistics>),
     Ddl(crate::ddl::Edit),
     Receipt(String, V),
@@ -699,6 +723,25 @@ impl State {
     pub fn change(&mut self, c: &Change) -> Result<()> {
         use Change::*;
         match c {
+            Job(id, job) => {
+                if job.command.is_some() {
+                    if self.jobs.contains_key(id) {
+                        return Err(Error::Conflict);
+                    }
+                    if self.jobs.len() >= 16 {
+                        let oldest = self
+                            .jobs
+                            .iter()
+                            .find(|(_, j)| j.command.is_none())
+                            .map(|(id, _)| *id)
+                            .ok_or_else(|| invalid("job history full"))?;
+                        self.jobs.remove(&oldest);
+                    }
+                } else if self.jobs.get(id).is_none_or(|j| j.command.is_none()) {
+                    return Err(Error::Conflict);
+                }
+                self.jobs.insert(*id, Arc::new(job.clone()));
+            }
             Receipt(k, v) => {
                 self.receipts.insert(k.clone(), Arc::new(v.clone()));
                 self.record_receipt(k)?;
