@@ -35,7 +35,7 @@ For an inner equality join over compatible indexed or scalar columns, the planne
 
 ### Multi-table plans
 
-A SELECT can join up to eight relational tables with distinct aliases. Each ON clause connects the new table to one earlier alias using a single compatible scalar equality. Qualify columns and give repeated names distinct output aliases. Unqualified columns and SELECT * refer to the first logical table.
+A SELECT can join up to eight relational tables with distinct aliases. Each ON clause connects the new table to one earlier alias using a compatible scalar equality followed by up to 31 AND terms. Qualify columns and give repeated names distinct output aliases. Unqualified columns and SELECT * refer to the first logical table.
 
 ```sql
 EXPLAIN ANALYZE SELECT s.name AS site, d.id AS device, e.id AS event
@@ -45,7 +45,7 @@ JOIN demo.events e ON d.id = e.device_id
 WHERE e.id = @event
 ```
 
-For connected inner joins the planner tries each table as the starting point. It costs primary and secondary equality lookups, integer ranges and scans for that input. It then greedily adds an adjacent table using the estimated cost and fanout of the edge. A selective predicate on the last table can make it the first input. Original WHERE predicates remain in force. LEFT JOIN or restricted access keeps the written order throughout the chain. Cyclic conditions, cross joins, compound ON expressions and exhaustive plan search are outside this grammar.
+For connected inner joins the planner tries each table as the starting point. It costs primary and secondary equality lookups, integer ranges and scans for that input. It then greedily adds an adjacent table using the estimated cost and fanout of the edge. A selective predicate on the last table can make it the first input. Original WHERE predicates remain in force. LEFT JOIN or restricted access keeps the written order throughout the chain. Cyclic conditions, cross joins, OR within ON and exhaustive plan search are outside this grammar.
 
 A structured SELECT can supply an array of up to seven objects in `join`. The two joins above are represented as follows.
 
@@ -58,9 +58,24 @@ A structured SELECT can supply an array of up to seven objects in `join`. The tw
 
 The existing single-object join remains supported. EXPLAIN shows `join_outer` and an ordered `join_steps` array for the multi-table executor. Administrators can inspect the estimated total cost and actual join candidate and partition counts with EXPLAIN ANALYZE. The candidate limit is one million across the chain. Keep result ordering explicit when changing data or indexes.
 
+### Compound joins and predicate pushdown
+
+```sql
+SELECT l.id AS line_id, p.amount AS amount
+FROM sales.lines l LEFT JOIN sales.prices p
+ON l.region=p.region AND l.sku=p.sku AND p.valid_from<=l.sold_at
+WHERE l.region IN (1,2) AND (l.status='open' OR p.amount>0)
+```
+
+All ON terms must compare compatible integer, text or boolean columns across the same two aliases. Equality terms form one key in written order. A matching composite primary or secondary index can serve that key. Otherwise the graph executor hashes tuples. Any NULL component prevents a match. Additional inequalities are checked before deciding whether a left row needs NULL extension. In structured commands append `"terms":[["l.sku","=","p.sku"],["p.valid_from","<=","l.sold_at"]]` to the join object with `a` and `b` naming the first equality.
+
+The graph executor evaluates mandatory comparisons, IN lists and null tests on visible input rows before combining them. A condition inside an OR stays in the final filter, even when another conjunct can move. IS NULL on the nullable side of a LEFT JOIN stays there too. Removing a matching row early could manufacture a NULL result. All WHERE conditions run again on the joined row. LIKE and subqueries remain final filters.
+
+EXPLAIN lists `pushed_filters` by alias and `residual_terms` per edge. The administrator's EXPLAIN ANALYZE adds `filtered_inputs`, a count of failed early checks. Repeated probes can count a row more than once. Index skips are excluded. See [measurements](../benchmarks/online.md).
+
 ### Partitioned hash joins
 
-A large unindexed inner side can use `partitioned_hash` when a smaller in-memory build or reverse indexed lookup is unavailable. The multi-table executor can also choose partitions when an in-memory hash cannot fit or access is restricted. Each side is split into 4–32 temporary partitions by join value. Files contain join keys and row identifiers. Matching compares the full serialized scalar key within a bucket. Null keys never match. Each hash chunk targets 2 MiB or 8,192 tuples. With skew, later chunks reread the opposite partition. Unmatched left rows are emitted only after scanning that entire partition.
+A large unindexed inner side can use `partitioned_hash` when a smaller in-memory build or reverse indexed lookup is unavailable. The multi-table executor can also choose partitions when an in-memory hash cannot fit or access is restricted. Each side is split into 4–32 temporary partitions by join value. Files contain join keys and row identifiers. Matching compares the full serialized scalar or tuple key within a bucket. Null keys never match. Each hash chunk targets 2 MiB or 8,192 tuples. With skew, later chunks reread the opposite partition. Unmatched left rows are emitted only after scanning that entire partition.
 
 Partition files and intermediate matches use the same checked temporary storage and disk quota as external sorting. A quota failure aborts the query. The operation can write all intermediate matches before the first result, even with LIMIT. Wide keys, many matches per key or severe skew can increase I/O. See [measurements](../benchmarks/join-planning.md).
 
@@ -91,6 +106,6 @@ Human administrators can also submit a background build outside a transaction th
 {"op":"start_index","table":"demo.events","column":"category,id","index":"category_id"}
 ```
 
-Pass the returned numeric job ID to `{"op":"index_job","job":1}` or `{"op":"cancel_index","job":1}`. Poll for running, completed or failed. Failures include an error code. Cancellation is cooperative and can lose the race with commit. The store permits two active background jobs and keeps up to 16 recent handles. These IDs are process-local. Inspect the catalog after a restart. A successful build has the same durable publication and audit as synchronous CREATE INDEX. Other schema changes remain synchronous.
+Pass the returned numeric job ID to `{"op":"index_job","job":1}` or `{"op":"cancel_index","job":1}`. Poll for running, completed or failed. Failures include an error code. Cancellation is cooperative and can lose the race with commit. The store permits two active background jobs and keeps up to 16 recent handles. These IDs are process-local. Inspect the catalog after a restart. A successful build has the same durable publication and audit as synchronous CREATE INDEX. The same registry also supports [schema validation and publication](migrations.md#background-validation).
 
 See [snapshot streaming and independent reads](streaming.md) and [synthetic measurements](../benchmarks/optimizer.md).

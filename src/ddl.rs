@@ -37,6 +37,23 @@ pub(crate) enum Edit {
     Column(String, Box<Schema>, Option<String>, Option<String>),
 }
 impl Schema {
+    pub(crate) fn validate_edit_row(
+        &self,
+        dir: &std::path::Path,
+        row: &Record,
+        scan: Option<&str>,
+    ) -> Result<()> {
+        if let Some(c) = scan {
+            match row.get(c).filter(|v| !v.is_null()) {
+                Some(v) => self.validate_cell(c, &mut expand(dir, v)?)?,
+                None if self.required.contains(c) => return Err(Error::NotNull),
+                None => {}
+            }
+        } else {
+            self.rules.check(dir, |c| row.get(c))?;
+        }
+        Ok(())
+    }
     pub(crate) fn valid_cols(&self, cols: &str) -> bool {
         let mut seen = std::collections::BTreeSet::new();
         cols.split(',')
@@ -523,15 +540,7 @@ impl Txn {
                     for row in tab.rows.values() {
                         self.check_cancel()?;
                         let row = row?;
-                        if let Some(c) = &scan {
-                            match row.get(c).filter(|v| !v.is_null()) {
-                                Some(v) => schema.validate_cell(c, &mut expand(&self.dir, v)?)?,
-                                None if schema.required.contains(c) => return Err(Error::NotNull),
-                                None => {}
-                            }
-                        } else {
-                            schema.rules.check(&self.dir, |c| row.get(c))?;
-                        }
+                        schema.validate_edit_row(&self.dir, &row, scan.as_deref())?;
                     }
                 }
                 if check {

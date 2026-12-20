@@ -100,9 +100,26 @@ These changes see earlier repairs in the transaction. An execution failure disca
 - SET DEFAULT and DROP DEFAULT affect future inserts. Existing scalar defaults must fit the new type. Generated and special literal defaults cannot be replaced this way.
 - SET NOT NULL checks existing rows. DROP NOT NULL keeps existing values. Identity columns remain required.
 - TYPE supports INT and BIGINT interchange, TEXT and VARCHAR interchange, VARCHAR length and DECIMAL precision and scale changes. These share their stored representation. PulseDB validates each existing value without rounding or truncating. Indexed columns, generated columns and partial-index predicates block type changes. Primary keys and tenant columns are protected from ALTER COLUMN.
-- ADD CHECK validates all existing rows and uses PC14. Validation is synchronous, cancellation-aware and can read external values. No background rewrite or arbitrary USING expression is available.
+- ADD CHECK validates all existing rows and uses PC14. Direct SQL waits for validation, which checks cancellation and can read external values. No background rewrite or arbitrary USING expression is available.
 
 **Destructive operations** include `TRUNCATE TABLE shop.inventory` and `DROP TABLE IF EXISTS shop.inventory`. These clear retained change events for the table without generating individual delete events. Outstanding consumer cursors and several other dependencies block the operation. Remove dependencies intentionally. Use regular deletes when row events are required.
+
+## Background validation
+
+A human administrator outside a transaction can submit one SQL statement through the native command API. Each submission returns a numeric job ID. Use the actual IDs when polling or cancelling.
+
+```json
+{"op":"start_validation","sql":"ALTER TABLE shop.products ADD CHECK (pickup_days >= 0)"}
+{"op":"schema_job","job":1}
+{"op":"start_alter","sql":"ALTER TABLE shop.products ADD CHECK (pickup_days >= 0)"}
+{"op":"cancel_schema","job":2}
+```
+
+Validation runs the proposed change on a private snapshot and discards it. A completed validation leaves no constraint in effect. Apply reruns the checks and publishes through normal audited DDL. Supported statements are ALTER COLUMN as above, ADD CHECK and ADD COLUMN for nullable fields without defaults. Use optional `args` for bound values. Destructive edits and row rewrites are excluded.
+
+Poll for `running`, `completed` or `failed`. Failures return a stable error code. Cancellation is cooperative and can lose the race with commit. Schema and index jobs share two active slots and 16 recent handles per store. Handles disappear on restart. Inspect the catalog before resubmitting an uncertain change, especially ADD CHECK.
+
+Standalone eligible ALTER statements scan without holding the writer lock. At publication, the engine rechecks affected live rows against the candidate definition using up to 8,192 recent events across the store and 256 changed keys on the target. Missing change history, excessive churn or incompatible metadata can yield CONFLICT. A newly invalid value can fail validation. A metadata-only edit with no row checks needs no event scan. Final checks can still delay writers, particularly with external values. Explicit transactions and migration batches retain their existing conflict rules.
 
 ## Stable errors
 

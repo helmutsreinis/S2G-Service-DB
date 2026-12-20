@@ -42,10 +42,10 @@ impl Graph<'_> {
         for item in target.table.rows.iter() {
             self.tx.check_cancel()?;
             let (_, _, r) = item?;
-            if !target.access.visible(&r) {
+            if !self.accepts(s.to, &r)? {
                 continue;
             }
-            let k = self.tx.field(&r, &s.target)?;
+            let k = self.join_key(&r, &s.target)?;
             if !k.is_null() {
                 put(self.tx, &mut right, k, pk(target.table, &r)?)?;
             }
@@ -105,6 +105,11 @@ impl Graph<'_> {
                         for &i in matches {
                             self.charge()?;
                             let (tuple, matched) = &mut chunk[i];
+                            if !s.residual.is_empty()
+                                && !self.matches_on(s, tuple, self.rel[s.to].get(&id)?.as_ref())?
+                            {
+                                continue;
+                            }
                             *matched = true;
                             tuple[s.to] = id.clone();
                             output.put(&(vec![], V::Array(tuple.clone())))?;

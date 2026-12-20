@@ -986,7 +986,18 @@ impl Parser<'_> {
             let a = self.next()?;
             self.need("=")?;
             let b = self.next()?;
-            joins.push(json!({"table":join,"alias":alias,"a":a,"b":b,"left":left}));
+            let mut link = json!({"table":join,"alias":alias,"a":a,"b":b,"left":left});
+            let mut terms = Vec::new();
+            while self.eat("and") {
+                if terms.len() >= 31 {
+                    fail!("too many join conditions")
+                }
+                terms.push(json!([self.next()?, self.next()?, self.next()?]));
+            }
+            if !terms.is_empty() {
+                link["terms"] = V::Array(terms);
+            }
+            joins.push(link);
         }
         if joins.len() == 1 {
             q["join"] = joins.remove(0);

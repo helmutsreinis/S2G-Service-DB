@@ -59,7 +59,105 @@ fn check_inbound(current: &State, since: u64, table: &str, k: &str) -> Result<()
     Ok(())
 }
 
+fn changed_keys(current: &State, t: &str, since: u64) -> Result<BTreeSet<String>> {
+    if current
+        .streams
+        .trimmed
+        .get(t)
+        .map(|id| crate::streams::position(id))
+        .transpose()?
+        .is_some_and(|p| p.0 > since)
+    {
+        return Err(Error::Conflict);
+    }
+    let mut keys = BTreeSet::new();
+    for (i, e) in current
+        .events
+        .iter()
+        .rev()
+        .take_while(|e| e.seq > since)
+        .enumerate()
+    {
+        if i >= 8192 {
+            return Err(Error::Conflict);
+        }
+        if e.table == t {
+            keys.insert(key(&e.key)?);
+            if keys.len() > 256 {
+                return Err(Error::Conflict);
+            }
+        }
+    }
+    Ok(keys)
+}
+
 impl Txn {
+    // Only replay metadata. Never redo a row rewrite under the writer lock.
+    fn catch_up_schema(&mut self, current: Arc<State>) -> Result<()> {
+        use crate::ddl::Edit;
+        let (t, schema, added, audit) = match self.changes.as_mut_slice() {
+            [
+                Change::Ddl(Edit::Rules),
+                Change::Ddl(Edit::Column(t, s, None, None)),
+                Change::Audit(a),
+            ] if a["action"] == "add_check" => (t, s, None, a),
+            [
+                Change::Ddl(Edit::Column(t, s, None, None)),
+                Change::Audit(a),
+            ] if a["action"] == "alter_column" => (t, s, None, a),
+            [
+                Change::Ddl(Edit::Column(t, s, None, Some(c))),
+                Change::Audit(a),
+            ] if a["action"] == "add_column"
+                && !s.required.contains(c)
+                && !s.defaults.contains_key(c) =>
+            {
+                (t, s, Some(c), a)
+            }
+            _ => return Err(Error::Conflict),
+        };
+        let tab = current.get(t)?;
+        // Unnamed indexes can change without a catalog epoch bump.
+        if !self.base.get(t)?.idx.keys().eq(tab.idx.keys()) {
+            return Err(Error::Conflict);
+        }
+        if added.is_none() {
+            let old = &tab.schema;
+            let column = schema.fields.keys().find(|c| {
+                old.fields.get(*c) != schema.fields.get(*c)
+                    || old.sizes.get(*c) != schema.sizes.get(*c)
+                    || (!old.required.contains(*c) && schema.required.contains(*c))
+            });
+            if column.is_some() || audit["action"] == "add_check" {
+                for k in changed_keys(&current, t, self.base.seq)? {
+                    if let Some(s) = &self.statement {
+                        s.check()?
+                    }
+                    if let Some(row) = tab.rows.get(&k)? {
+                        schema.validate_edit_row(&self.dir, &row, column.map(String::as_str))?;
+                    }
+                }
+            }
+        }
+        audit["seq"] = json!(current.seq + 1);
+        let mut next = current.clone();
+        let state = Arc::make_mut(&mut next);
+        for change in &self.changes {
+            state.change(change)?;
+        }
+        if let Some(policy) = &state.policy {
+            policy
+                .validate(state)
+                .map_err(|_| Error::DependencyExists)?;
+        }
+        state
+            .validate_procedures()
+            .map_err(|_| Error::DependencyExists)?;
+        self.base = current;
+        self.s = next;
+        Ok(())
+    }
+
     // Only standalone, autocommit builds can advance to a new snapshot.
     // Membership changes use the two endpoints, even for repeated updates.
     fn catch_up_index(&mut self, current: Arc<State>) -> Result<()> {
@@ -75,36 +173,10 @@ impl Txn {
             _ => return Err(Error::Conflict),
         }
         let tab = current.get(t)?;
-        if a["action"] != "index"
-            || tab.idx.contains_key(c)
-            || current
-                .streams
-                .trimmed
-                .get(t)
-                .map(|id| crate::streams::position(id))
-                .transpose()?
-                .is_some_and(|p| p.0 > self.base.seq)
-        {
+        if a["action"] != "index" || tab.idx.contains_key(c) {
             return Err(Error::Conflict);
         }
-        let mut keys = BTreeSet::new();
-        for (i, e) in current
-            .events
-            .iter()
-            .rev()
-            .take_while(|e| e.seq > self.base.seq)
-            .enumerate()
-        {
-            if i >= 8192 {
-                return Err(Error::Conflict);
-            }
-            if e.table == *t {
-                keys.insert(key(&e.key)?);
-                if keys.len() > 256 {
-                    return Err(Error::Conflict);
-                }
-            }
-        }
+        let keys = changed_keys(&current, t, self.base.seq)?;
         let mut idx = self.s.get(t)?.idx.get(c).ok_or(Error::Conflict)?.clone();
         let base = self.base.get(t)?;
         for k in keys {
@@ -148,6 +220,9 @@ impl Txn {
         }
         if !self.pinned() && matches!(self.changes.first(), Some(Change::Index(..))) {
             return self.catch_up_index(current);
+        }
+        if !self.pinned() && matches!(self.changes.first(), Some(Change::Ddl(_))) {
+            return self.catch_up_schema(current);
         }
         let mut next = current.clone();
         let mut inserted = BTreeSet::new();

@@ -38,6 +38,8 @@ fn fill(s: &mut Session) -> Result<()> {
 fn compact_order_and_partitioned_join() -> Result<()> {
     let (_dir, db, mut s) = store(None)?;
     fill(&mut s)?;
+    let compound = "select count(*) as n,count(b.id) as hits from d.a a left join d.b b on a.k=b.k and a.id=b.id and a.id<b.id";
+    assert_eq!(s.sql(compound, V::Null)?, json!([{"n":9000,"hits":0}]));
     s.checkpoint()?;
     let sql = "select count(*) as c,count(b.id) as hits from d.a a left join d.b b on b.k=a.k";
     s.sql("delete from d.b where id=0", V::Null)?;

@@ -13,6 +13,7 @@ struct Relation<'a> {
     alias: String,
     table: &'a Table,
     access: Access<'a>,
+    filters: Vec<(String, String, V)>,
 }
 impl Relation<'_> {
     fn restricted(&self) -> bool {
@@ -35,6 +36,7 @@ struct Step {
     to: usize,
     target: String,
     left: bool,
+    residual: Vec<(String, String, String)>,
 }
 impl Step {
     fn reverse(&self) -> Self {
@@ -44,9 +46,47 @@ impl Step {
             source: self.target.clone(),
             target: self.source.clone(),
             left: false,
+            residual: self
+                .residual
+                .iter()
+                .map(|(a, op, b)| (b.clone(), flip(op).into(), a.clone()))
+                .collect(),
         }
     }
 }
+fn flip(op: &str) -> &str {
+    match op {
+        "<" => ">",
+        ">" => "<",
+        "<=" => ">=",
+        ">=" => "<=",
+        other => other,
+    }
+}
+
+// A leaf under OR cannot restrict an input independently.
+fn mandatory(q: &V, n: usize) -> Result<Vec<usize>> {
+    let program = logic_program(q, n)?;
+    if program.is_empty() {
+        return Ok((0..n).collect());
+    }
+    let mut stack = vec![true];
+    let mut i = n;
+    let mut out = vec![];
+    for op in program.into_iter().rev() {
+        let required = stack.pop().ok_or_else(|| invalid("logic"))?;
+        if op == 0 {
+            i -= 1;
+            if required {
+                out.push(i)
+            }
+        } else {
+            stack.extend([required && op == 2; 2]);
+        }
+    }
+    Ok(out)
+}
+
 pub(super) struct Graph<'a> {
     tx: &'a Txn,
     rel: Vec<Relation<'a>>,
@@ -55,6 +95,7 @@ pub(super) struct Graph<'a> {
     seed: Option<(planner::Plan, planner::Bindings)>,
     cost: usize,
     work: Cell<usize>,
+    removed: Cell<usize>,
     partitions: Cell<usize>,
     restricted: bool,
 }
@@ -73,7 +114,10 @@ impl<'a> Graph<'a> {
         if j.is_null() {
             return Ok(None);
         }
-        let many = j.is_array();
+        let many = j.is_array() || j.get("terms").is_some();
+        let predicates = q["where"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let required = mandatory(q, predicates.len())?;
+        let filtered = !required.is_empty() && !base.schema.collection;
         let joins = j
             .as_array()
             .map_or_else(|| std::slice::from_ref(j), Vec::as_slice);
@@ -86,12 +130,14 @@ impl<'a> Graph<'a> {
                 alias: alias.into(),
                 table: base,
                 access,
+                filters: vec![],
             }],
             steps: vec![],
             root: 0,
             seed: None,
             cost: 0,
             work: Cell::new(0),
+            removed: Cell::new(0),
             partitions: Cell::new(0),
             restricted: access.scope.is_some() || access.full().is_err(),
         };
@@ -99,7 +145,7 @@ impl<'a> Graph<'a> {
             let t = tx.target(link)?;
             let permission = tx.access(&t, READ)?;
             let tab = tx.s.get(&t)?;
-            if !many && tab.rows.len() <= 8192 {
+            if !many && (!filtered || tab.schema.collection) && tab.rows.len() <= 8192 {
                 return Ok(None);
             }
             let alias = link["alias"]
@@ -116,6 +162,7 @@ impl<'a> Graph<'a> {
                 alias: alias.into(),
                 table: tab,
                 access: permission,
+                filters: vec![],
             };
             g.restricted |= relation.restricted();
             g.rel.push(relation);
@@ -133,13 +180,55 @@ impl<'a> Graph<'a> {
                 fail!("join must connect the new alias to a compatible earlier column")
             }
             if !many
+                && (!filtered || tab.schema.collection)
                 && (g.rel[to].indexed(&b.1)
                     || !left && (g.rel[0].indexed(&a.1) || base.rows.len() <= 8192)
                     || base.rows.len() < 8)
             {
                 return Ok(None);
             }
+            let mut residual = vec![];
+            if let Some(raw) = link.get("terms") {
+                let terms = raw
+                    .as_array()
+                    .filter(|v| (1..=31).contains(&v.len()))
+                    .ok_or_else(|| invalid("join terms"))?;
+                for term in terms {
+                    if term.as_array().map(Vec::len) != Some(3) {
+                        fail!("join term")
+                    }
+                    let col =
+                        |i: usize| g.column(term[i].as_str().ok_or_else(|| invalid("join field"))?);
+                    let (mut x, mut y) = (col(0)?, col(2)?);
+                    let mut op = term[1].as_str().unwrap_or("");
+                    if x.0 == to {
+                        std::mem::swap(&mut x, &mut y);
+                        op = flip(op)
+                    }
+                    let d = domain(g.rel[x.0].table.schema.fields.get(&x.1));
+                    if x.0 != a.0
+                        || y.0 != to
+                        || d.is_none()
+                        || d != domain(tab.schema.fields.get(&y.1))
+                    {
+                        fail!("incompatible join term")
+                    }
+                    match op {
+                        "=" => {
+                            a.1.push(',');
+                            a.1.push_str(&x.1);
+                            b.1.push(',');
+                            b.1.push_str(&y.1);
+                        }
+                        "<" | ">" | "<=" | ">=" | "!=" | "<>" => {
+                            residual.push((x.1, op.into(), y.1))
+                        }
+                        _ => fail!("join operator"),
+                    }
+                }
+            }
             g.steps.push(Step {
+                residual,
                 from: a.0,
                 source: a.1,
                 to,
@@ -147,7 +236,30 @@ impl<'a> Graph<'a> {
                 left,
             });
         }
-        g.choose(q)?;
+        for pos in required {
+            let f = &predicates[pos];
+            let (i, c) = g.column(f[0].as_str().ok_or_else(|| invalid("filter"))?)?;
+            let op = f[1].as_str().unwrap_or("");
+            if !matches!(
+                op,
+                "=" | "!=" | "<>" | "<" | ">" | "<=" | ">=" | "is" | "in"
+            ) {
+                continue;
+            }
+            // Removing the only match can manufacture a NULL extension.
+            if i > 0 && g.steps[i - 1].left && op == "is" && f[2] != true {
+                continue;
+            }
+            let mut value = f[2].clone();
+            if op == "in"
+                && let Some(v) = value.as_array_mut()
+            {
+                v.retain(|v| !v.is_null());
+                v.sort_unstable_by(cmp);
+            }
+            g.rel[i].filters.push((c, op.into(), value));
+        }
+        g.choose()?;
         Ok(Some(g))
     }
     fn column(&self, f: &str) -> Result<(usize, String)> {
@@ -216,29 +328,22 @@ impl<'a> Graph<'a> {
         };
         (cost, out)
     }
-    fn choose(&mut self, q: &V) -> Result<()> {
+    fn choose(&mut self) -> Result<()> {
         // Outer joins are barriers. Restricted access avoids data-derived reordering.
         let fixed = self.restricted || self.steps.iter().any(|s| s.left);
         let mut best = None;
         for start in 0..if fixed { 1 } else { self.rel.len() } {
             let root = &self.rel[start];
             let mut bindings = planner::Bindings::default();
-            if q.get("logic").is_none() {
-                for f in q["where"].as_array().into_iter().flatten() {
-                    let (i, c) = self.column(f[0].as_str().ok_or_else(|| invalid("filter"))?)?;
-                    if i != start {
-                        continue;
-                    }
-                    let ty = root.table.schema.fields.get(&c);
-                    let op = f[1].as_str().unwrap_or("");
-                    if op == "=" && exact(ty, &f[2]) {
-                        bindings.equal.insert(c, f[2].clone());
-                    } else if matches!(op, ">" | ">=" | "<" | "<=")
-                        && domain(ty) == Some(Domain::Integer)
-                        && let Some(n) = f[2].as_i64()
-                    {
-                        bindings.bound(c, op, n);
-                    }
+            for (c, op, value) in &root.filters {
+                let ty = root.table.schema.fields.get(c);
+                if op == "=" && exact(ty, value) {
+                    bindings.equal.insert(c.clone(), value.clone());
+                } else if matches!(op.as_str(), ">" | ">=" | "<" | "<=")
+                    && domain(ty) == Some(Domain::Integer)
+                    && let Some(n) = value.as_i64()
+                {
+                    bindings.bound(c.clone(), op, n);
                 }
             }
             let seed = planner::Plan::choose(root.table, &bindings, &[], None, self.restricted);
@@ -276,6 +381,12 @@ impl<'a> Graph<'a> {
     }
     pub fn describe(&self, v: &mut V, admin: bool) {
         v["join"] = json!(true);
+        v["pushed_filters"] = V::Array(
+            self.rel
+                .iter()
+                .map(|r| json!({"alias":r.alias,"count":r.filters.len()}))
+                .collect(),
+        );
         v["join_outer"] = json!(self.rel[self.root].alias);
         if let Some((plan, _)) = &self.seed {
             let info = plan.describe(admin);
@@ -288,7 +399,7 @@ impl<'a> Graph<'a> {
                 v["statistics_available"] = json!(self.rel[self.root].table.stats().is_some());
             }
         }
-        v["join_steps"]=V::Array(self.steps.iter().map(|s|json!({"from":self.rel[s.from].alias,"to":self.rel[s.to].alias,"method":self.method(s),"left":s.left,"column":s.target})).collect());
+        v["join_steps"]=V::Array(self.steps.iter().map(|s|json!({"from":self.rel[s.from].alias,"to":self.rel[s.to].alias,"method":self.method(s),"left":s.left,"column":s.target,"residual_terms":s.residual.len()})).collect());
         if let Some(s) = self.steps.first() {
             v["join_method"] = json!(self.method(s));
             v["join_access"] = json!(s.target);
@@ -299,6 +410,7 @@ impl<'a> Graph<'a> {
         }
     }
     pub fn actual(&self, v: &mut V) {
+        v["filtered_inputs"] = json!(self.removed.get());
         v["join_candidates"] = json!(self.work.get());
         v["hash_partitions"] = json!(self.partitions.get());
     }
@@ -310,12 +422,73 @@ impl<'a> Graph<'a> {
         self.work.set(self.work.get() + 1);
         Ok(())
     }
+    fn accepts(&self, i: usize, row: &Record) -> Result<bool> {
+        let r = &self.rel[i];
+        if !r.access.visible(row) {
+            return Ok(false);
+        }
+        for (c, op, v) in &r.filters {
+            if !test(&self.tx.field(row, c)?, op, v)? {
+                self.removed.set(self.removed.get() + 1);
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    fn join_key(&self, row: &Record, cols: &str) -> Result<V> {
+        if !cols.contains(',') {
+            return self.tx.field(row, cols);
+        }
+        let mut parts = vec![];
+        for c in cols.split(',') {
+            let v = self.tx.field(row, c)?;
+            if v.is_null() {
+                return Ok(V::Null);
+            }
+            parts.push(v)
+        }
+        Ok(V::Array(parts))
+    }
+    fn matches_on(&self, s: &Step, ids: &[V], row: &Record) -> Result<bool> {
+        if s.residual.is_empty() {
+            return Ok(true);
+        }
+        let src = self.rel[s.from].get(&ids[s.from])?;
+        for (a, op, b) in &s.residual {
+            if !test(&self.tx.field(&src, a)?, op, &self.tx.field(row, b)?)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    fn build(&self, s: &Step) -> Result<Option<HashJoin>> {
+        let mut map = HashJoin::new();
+        let mut bytes = 0;
+        for entry in self.rel[s.to].table.rows.iter() {
+            self.tx.check_cancel()?;
+            let (id, _, row) = entry?;
+            if !self.accepts(s.to, &row)? {
+                continue;
+            }
+            let v = self.join_key(&row, &s.target)?;
+            if v.is_null() {
+                continue;
+            }
+            let k = v.to_string();
+            bytes += k.len() + id.len() + 128;
+            if bytes > 2 << 20 {
+                return Ok(None);
+            }
+            map.entry(k).or_default().push(id);
+        }
+        Ok(Some(map))
+    }
     fn value(&self, s: &Step, ids: &[V]) -> Result<V> {
         if ids[s.from].is_null() {
             return Ok(V::Null);
         }
         let r = self.rel[s.from].get(&ids[s.from])?;
-        self.tx.field(&r, &s.source)
+        self.join_key(&r, &s.source)
     }
 
     fn extend<'b>(
@@ -332,7 +505,18 @@ impl<'a> Graph<'a> {
                 let value = self.value(s, &ids)?;
                 let mut hits: Records<'b> = if value.is_null() {
                     Box::new(std::iter::empty())
-                } else if !exact(tab.schema.fields.get(&s.target), &value) {
+                } else if hash.is_none()
+                    && !s
+                        .target
+                        .split(',')
+                        .zip(
+                            value
+                                .as_array()
+                                .map(Vec::as_slice)
+                                .unwrap_or_else(|| std::slice::from_ref(&value)),
+                        )
+                        .all(|(c, v)| exact(tab.schema.fields.get(c), v))
+                {
                     Box::new(tab.rows.values())
                 } else if let Some(keys) = hash.clone() {
                     let k = value.to_string();
@@ -351,8 +535,9 @@ impl<'a> Graph<'a> {
                         let check = || -> Result<Option<V>> {
                             self.charge()?;
                             let row = row?;
-                            if !target.access.visible(&row)
-                                || !test(&value, "=", &self.tx.field(&row, &s.target)?)?
+                            if !self.accepts(s.to, &row)?
+                                || value != self.join_key(&row, &s.target)?
+                                || !self.matches_on(s, &ids, &row)?
                             {
                                 return Ok(None);
                             }
@@ -391,7 +576,7 @@ impl<'a> Graph<'a> {
             let start = || -> Result<Option<Vec<V>>> {
                 self.tx.check_cancel()?;
                 let row = row?;
-                if !r.access.visible(&row) {
+                if !self.accepts(self.root, &row)? {
                     return Ok(None);
                 }
                 let mut ids = vec![V::Null; self.rel.len()];
@@ -401,12 +586,11 @@ impl<'a> Graph<'a> {
             start().transpose()
         }));
         for s in &self.steps {
-            let tab = self.rel[s.to].table;
             tuples = if self.method(s) == "indexed" {
                 self.extend(tuples, s, None)
             } else if self.method(s) == "hash"
                 && !self.restricted
-                && let Some(map) = hash_join(self.tx, tab, &s.target)?
+                && let Some(map) = self.build(s)?
             {
                 self.extend(tuples, s, Some(Arc::new(map)))
             } else {

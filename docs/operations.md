@@ -131,7 +131,7 @@ Use qualified database.table names or select a database with USE. Identifiers ar
 | Catalog | CREATE DATABASE, USE, CREATE TABLE, CREATE COLLECTION, CREATE INDEX, SHOW TABLES |
 | Columns | INT, BIGINT, BOOL, BOOLEAN, DECIMAL up to 28 declared digits, DOUBLE, VARCHAR, TEXT, JSON, base64 BINARY and BLOB. DATE, DATETIME, TIMESTAMP and UUID are strings without semantic validation. |
 | Constraints | Single and composite primary, unique and foreign keys, NOT NULL, CHECK, enums, generators and [cascading key updates](migrations.md). |
-| Reads | SELECT, dotted JSON fields, AS aliases, one inner or left equality join, WHERE comparisons joined by AND, IN lists, IS NULL, IS NOT NULL, GROUP BY, COUNT, SUM, AVG, MIN, MAX, ORDER BY projected fields, LIMIT and EXPLAIN SELECT. Qualify both sides of a join and project explicit fields. |
+| Reads | SELECT, dotted JSON fields, AS aliases, up to seven INNER or LEFT joins with [compound conditions](optimizer.md#compound-joins-and-predicate-pushdown), WHERE comparisons with AND and OR, IN lists, IS NULL, IS NOT NULL, GROUP BY, COUNT, SUM, AVG, MIN, MAX, ORDER BY projected fields, LIMIT and EXPLAIN SELECT. Qualify both sides of a join and project explicit fields. |
 | Writes | Single-row and multirow INSERT, [UPSERT, ON CONFLICT and BULK INSERT](ingest.md), UPDATE and DELETE using primary-key or complete composite index equality, EXPLAIN DELETE, BEGIN, COMMIT and ROLLBACK. |
 | Access | CREATE USER, ALTER USER, CREATE ROLE, GRANT, REVOKE, DENY, REVOKE DENY, SHOW USERS, SHOW GRANTS and SHOW EFFECTIVE PERMISSIONS. |
 | Delivery | CREATE WEBHOOK for the local destination, SHOW WEBHOOKS and structured pause and resume. |
@@ -529,7 +529,7 @@ The UTF-8 JSON body contains eventId, deliveryId, webhookId, seq, operation, tab
 
 The worker expects 2xx. Transport errors, 408, 429 and 5xx retry after 5, 30, 120, 600, 1,800, 7,200 and 43,200 seconds, up to eight attempts. Other responses enter dead_letter. A crash after remote acceptance can cause a repeat. The editor can replay dead letters using their original target. A valid Retry-After can extend a delay to 12 hours. Legacy subscriptions use one in-flight request per hook. The worker pool can send different hooks concurrently. Receivers must tolerate duplicates.
 
-For safe schema changes and machine-readable errors, see [schema migrations](migrations.md).
+See [schema migrations](migrations.md) for machine-readable errors and [background validation](migrations.md#background-validation) for online changes, polling, cancellation and retry limits.
 
 ## Automatic maintenance
 

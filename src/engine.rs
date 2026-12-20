@@ -1411,11 +1411,12 @@ impl Session {
                 }
                 Ok(json!(true))
             }
-            "start_index" | "cancel_index" | "index_job" => {
+            "start_index" | "cancel_index" | "index_job" | "start_validation" | "start_alter"
+            | "schema_job" | "cancel_schema" => {
                 if let Some(s) = statement {
                     s.seal()?;
                 }
-                self.index_job(&q)
+                self.background_job(&q)
             }
             "stats" if u.admin => self.db.stats(),
             "operation_window" if !self.agent => Ok(current.window()),

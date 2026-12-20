@@ -5,6 +5,57 @@ const PW: &str = "isolated fixture only";
 
 #[cfg(feature = "network")]
 #[test]
+fn online_schema_rechecks_suffix_before_publication() -> Result<()> {
+    let (dir, db, mut s) = store(Default::default())?;
+    let stage = |sql: &str| -> Result<Txn> {
+        let mut tx = db.begin("admin".into(), String::new(), false);
+        tx.execute(&crate::sql::parse(sql, &V::Null)?)?;
+        Ok(tx)
+    };
+    let required = "alter table test.items alter column body set not null";
+    let tx = stage(required)?;
+    s.sql("insert into test.items(id,label) values(1,'one')", V::Null)?;
+    assert!(matches!(db.publish(tx), Err(Error::NotNull)));
+    s.sql("update test.items set body='ok' where id=1", V::Null)?;
+    let tx = stage("alter table test.items alter column body type varchar(2)")?;
+    s.sql("update test.items set body='long' where id=1", V::Null)?;
+    assert!(db.publish(tx).is_err());
+    let tx = stage("alter table test.items add check(id<5)")?;
+    s.sql(
+        "insert into test.items(id,label,body) values(5,'five','ok')",
+        V::Null,
+    )?;
+    assert!(db.publish(tx).is_err());
+    let tx = stage(required)?;
+    s.sql("update test.items set body=null where id=1", V::Null)?;
+    s.sql("delete from test.items where id=1", V::Null)?;
+    db.publish(tx)?;
+    let tx = stage("alter table test.items add column note text")?;
+    s.sql("update test.items set body='changed' where id=5", V::Null)?;
+    db.publish(tx)?;
+    s.run(json!({"op":"retain_changes","max_events":1,"expire_slow":true}))?;
+    let tx = stage("alter table test.items add check(id>0)")?;
+    s.sql(
+        "insert into test.items(id,label,body) values(2,'two','ok'),(3,'three','ok')",
+        V::Null,
+    )?;
+    assert!(matches!(db.publish(tx), Err(Error::Conflict)));
+    drop((s, db));
+    let db = Database::open(dir.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    assert!(matches!(
+        s.sql("insert into test.items(id,label) values(6,'six')", V::Null),
+        Err(Error::NotNull)
+    ));
+    assert_eq!(
+        s.sql("select note,body from test.items where id=5", V::Null)?,
+        json!([{"note":null,"body":"changed"}])
+    );
+    Ok(())
+}
+
+#[cfg(feature = "network")]
+#[test]
 fn index_catch_up_rejects_gaps_and_name_collisions() -> Result<()> {
     let (_dir, db, mut s) = store(Default::default())?;
     s.run(json!({"op":"retain_changes","max_events":1,"expire_slow":true}))?;
