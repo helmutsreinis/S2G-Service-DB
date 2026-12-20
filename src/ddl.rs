@@ -10,6 +10,10 @@ pub(crate) struct Catalog {
     epoch: u64,
     #[serde(default)]
     extended: bool,
+    #[serde(default)]
+    rules: bool,
+    #[serde(default)]
+    sequences: BTreeMap<String, i64>,
     ledger: imbl::Vector<Arc<V>>,
     names: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -17,6 +21,11 @@ pub(crate) struct Catalog {
 pub(crate) enum Edit {
     Defaults,
     Extended,
+    Rules,
+    Sequence(String, i64),
+    Advance(String, i64),
+    KeyMove,
+    Install(String, Box<Schema>, i64),
     Bind(String, Vec<Foreign>),
     Migration(V),
     Name(String, String, String),
@@ -68,6 +77,12 @@ impl Schema {
     }
 }
 impl State {
+    pub(crate) fn rules_enabled(&self) -> bool {
+        self.ddl.as_ref().is_some_and(|c| c.rules)
+    }
+    pub(crate) fn sequence(&self, id: &str) -> Option<i64> {
+        self.ddl.as_ref()?.sequences.get(id).copied()
+    }
     pub(crate) fn extended(&self) -> bool {
         self.ddl.as_ref().is_some_and(|c| c.extended)
     }
@@ -101,8 +116,30 @@ impl State {
         let cat = Arc::make_mut(self.ddl.get_or_insert_with(Default::default));
         let bad = || invalid("invalid schema edit");
         match e {
+            Edit::Sequence(id, start) => {
+                cat.rules = true;
+                cat.extended = true;
+                cat.sequences.insert(id.clone(), *start);
+            }
+            Edit::Advance(id, next) => {
+                *cat.sequences.get_mut(id).ok_or_else(bad)? = *next;
+                return Ok(());
+            }
+            Edit::KeyMove => return Ok(()),
+            Edit::Rules => {
+                cat.rules = true;
+                cat.extended = true;
+            }
+            Edit::Install(t, s, watermark) => {
+                cat.rules = true;
+                cat.extended = true;
+                let tab = Arc::make_mut(self.tables.get_mut(t).ok_or_else(bad)?);
+                tab.schema = (**s).clone();
+                tab.identity = *watermark;
+            }
             Edit::Extended => cat.extended = true,
             Edit::Bind(t, keys) => {
+                cat.rules |= keys.iter().any(|k| k.update_cascade);
                 cat.extended = true;
                 Arc::make_mut(self.tables.get_mut(t).ok_or_else(bad)?)
                     .schema
@@ -238,6 +275,10 @@ impl Txn {
                 self.put(Change::Index(t.clone(), f.col.clone()))?;
             }
         }
+        // Older readers understand Bind but would ignore the update action.
+        if keys.iter().any(|k| k.update_cascade) {
+            self.put(Change::Ddl(Edit::Rules))?;
+        }
         self.put(Change::Ddl(Edit::Bind(t, keys)))
     }
     pub(crate) fn migrate(&mut self, q: &V) -> Result<V> {
@@ -281,6 +322,7 @@ impl Txn {
             if !matches!(
                 text(&stmt, "op")?,
                 "database"
+                    | "create_sequence"
                     | "create"
                     | "collection"
                     | "index"
@@ -429,6 +471,7 @@ impl Txn {
                     || !add.foreign.is_empty()
                     || !add.unique.is_empty()
                     || !add.partial.is_empty()
+                    || !add.rules.empty()
                 {
                     fail!("expected one non-key column")
                 }
@@ -455,7 +498,7 @@ impl Txn {
                     )
                     || add.required.iter().any(|k| k != &c)
                     || add.sizes.iter().any(|(k, (w, s))| {
-                        k != &c || *w == 0 || s > w || ty == "decimal" && *w > 28
+                        k != &c || *w == 0 || s > w || ty == "decimal" && *w > 1000
                     })
                 {
                     fail!("invalid column definition")
@@ -492,7 +535,8 @@ impl Txn {
                     }
                     return Err(Error::ColumnNotFound);
                 };
-                if includes(&schema.pk, &c)
+                if schema.rules.references(&c)
+                    || includes(&schema.pk, &c)
                     || schema.partial.iter().any(|p| p.field == c)
                     || tab.idx.keys().any(|idx| idx.split(',').any(|k| k == c))
                 {

@@ -109,7 +109,7 @@ fn cmp(a: &V, b: &V) -> std::cmp::Ordering {
     }
     a.to_string().cmp(&b.to_string())
 }
-fn test(a: &V, op: &str, b: &V) -> Result<bool> {
+pub(crate) fn test(a: &V, op: &str, b: &V) -> Result<bool> {
     if op == "is" {
         return Ok(a.is_null() != b.as_bool().unwrap_or(false));
     }

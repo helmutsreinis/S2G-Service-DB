@@ -268,6 +268,8 @@ pub struct Schema {
     pub sizes: Map<String, (u32, u32)>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub defaults: Row,
+    #[serde(default, skip_serializing_if = "crate::rules::Rules::empty")]
+    pub rules: crate::rules::Rules,
     pub pk: String,
     pub fields: Map<String, String>,
     pub required: Set<String>,
@@ -288,12 +290,16 @@ pub struct Foreign {
     pub col: String,
     pub parent: String,
     pub target: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_cascade: bool,
     pub action: String,
 }
 type LegacyIndex = OrdMap<String, OrdSet<String>>;
 type Index = crate::pages::Rows;
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Table {
+    #[serde(default)]
+    pub identity: i64,
     pub schema: Schema,
     // Only the two legacy JSON formats carried rows inside the catalog.
     #[serde(rename = "rows", skip_serializing)]
@@ -438,6 +444,15 @@ impl Table {
         pool: &Arc<crate::pool::Pool>,
     ) -> Result<()> {
         let old = self.rows.get(k)?;
+        if let Some(delta) = patch {
+            for (col, kind) in &self.schema.rules.generate {
+                if kind == "identity"
+                    && let Some(n) = delta.get(col).and_then(V::as_i64)
+                {
+                    self.identity = self.identity.max(n);
+                }
+            }
+        }
         let new = patch
             .as_ref()
             .map(|p| Arc::new(Record::patch(old.as_deref(), p)));

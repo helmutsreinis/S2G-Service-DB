@@ -72,9 +72,10 @@ try {
       losslessNumbers: true,
     });
     await source.exec(`
-      CREATE TABLE parent(tenant text,code int,slug text,primary key(code,tenant),unique(tenant,slug));
+      CREATE TYPE job_state AS ENUM ('ready','done');
+      CREATE TABLE parent(tenant text,code int CHECK(code > 0),slug text CHECK(slug ~ '^[a-z]+$'),state job_state DEFAULT 'ready',created timestamp DEFAULT CURRENT_TIMESTAMP,primary key(code,tenant),unique(tenant,slug));
       CREATE TABLE child(id int primary key,tenant text,slug text,active boolean default true,
-      foreign key(tenant,slug) references parent(tenant,slug) on delete cascade);
+      foreign key(tenant,slug) references parent(tenant,slug) on update cascade on delete cascade);
       CREATE UNIQUE INDEX current_item ON child(tenant) WHERE active;
       CREATE INDEX owner ON child(tenant,slug);
       INSERT INTO parent VALUES('a',1,'x');
@@ -85,6 +86,27 @@ try {
     const result = await copy(source, pool, "imported");
     assert.equal(result.rows, 277);
     assert.equal((await verify(pool, "imported")).rows, result.rows);
+    const missingCheck = {
+      getMany: pool.getMany.bind(pool),
+      sql: pool.sql.bind(pool),
+      async run(q) {
+        const result = await pool.run(q);
+        if (q.op === "describe" && q.table === "imported.public_parent")
+          result.rules.checks.pop();
+        return result;
+      },
+    };
+    await assert.rejects(verify(missingCheck, "imported"), /mismatch/);
+    assert.equal(result.activeChecks, 2);
+    await assert.rejects(
+      pool.sql(
+        "update imported.public_parent set slug='00' where tenant='a' and code=1",
+      ),
+      { code: "CHECK_VIOLATION" },
+    );
+    assert.equal(result.enumColumns, 1);
+    assert.equal(result.generated, 1);
+    assert.equal(result.cascadeUpdates, 1);
     assert.equal(result.foreign, 1);
     assert.equal(result.partial, 1);
     assert.equal(result.unique, 1);
@@ -106,6 +128,25 @@ try {
         "insert into imported.public_child(id,tenant,slug) values(3,'b','x')",
       ),
       { code: "FOREIGN_KEY" },
+    );
+    await assert.rejects(
+      pool.sql(
+        "insert into imported.public_parent(tenant,code,slug) values('b',-1,'a')",
+      ),
+      { code: "CHECK_VIOLATION" },
+    );
+    await assert.rejects(
+      pool.sql(
+        "update imported.public_parent set state='bad' where tenant='a' and code=1",
+      ),
+      { code: "CHECK_VIOLATION" },
+    );
+    await pool.sql(
+      "update imported.public_parent set slug='y' where tenant='a' and code=1",
+    );
+    assert.equal(
+      (await pool.getMany("imported.public_child", [1]))[0].slug,
+      "y",
     );
     await pool.run({
       op: "delete",

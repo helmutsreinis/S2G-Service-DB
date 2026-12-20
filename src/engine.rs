@@ -1082,6 +1082,7 @@ impl Session {
                 if tab.duplicate(&k, |c| r.get(c), |_| true)? {
                     return Err(Error::DuplicateKey);
                 }
+                tab.schema.rules.check(dir, |c| r.get(c))?;
                 for f in &tab.schema.foreign {
                     if let Some(v) = tuple(&f.col, |c| r.get(c))
                         && state
@@ -1303,6 +1304,7 @@ impl Session {
             && matches!(
                 op,
                 "approve"
+                    | "install_rules"
                     | "bind_foreign_keys"
                     | "migrate"
                     | "preview_access"
@@ -1532,6 +1534,9 @@ impl Txn {
                 let t = self.target(q)?;
                 let access = self.access(&t, READ)?;
                 let mut schema = self.s.get(&t)?.schema.clone();
+                if access.full().is_err() {
+                    schema.rules = Default::default();
+                }
                 schema.fields.retain(|c, _| access.readable(c));
                 schema.defaults.retain(|c, _| access.readable(c));
                 schema.sizes.retain(|c, _| access.readable(c));
@@ -1693,6 +1698,24 @@ impl Txn {
             "databases" => return Ok(json!(self.s.dbs)),
             "migrations" => return Ok(self.s.migrations()),
             "indexes" => return self.s.index_list(&self.target(q)?),
+            "create_sequence" => {
+                let id = self.target(q)?;
+                if !self
+                    .s
+                    .dbs
+                    .contains(id.split('.').next().unwrap_or_default())
+                {
+                    return Err(Error::DatabaseNotFound);
+                }
+                if self.s.sequence(&id).is_some() {
+                    fail!("sequence exists")
+                }
+                let start = q["start"]
+                    .as_i64()
+                    .ok_or_else(|| invalid("sequence start"))?;
+                self.put(Change::Ddl(crate::ddl::Edit::Sequence(id, start)))?;
+            }
+            "install_rules" => self.install_rules(q)?,
             "bind_foreign_keys" => self.bind_keys(q)?,
             "migrate" => return self.migrate(q),
             "drop_table" | "truncate" | "drop_index" | "rename_column" | "drop_column"
@@ -1798,14 +1821,25 @@ impl Txn {
                     schema.check_reference(f, parent)?;
                     extended |= f.target != parent.pk || f.col.contains(',');
                 }
+                for gen_kind in schema.rules.generate.values_mut() {
+                    if let Some(id) = gen_kind.strip_prefix("sequence:") {
+                        *gen_kind = format!(
+                            "sequence:{}",
+                            table(t.split('.').next().unwrap_or_default(), id)?
+                        )
+                    }
+                }
                 schema.validate_defaults()?;
+                schema.rules.validate(&schema, &self.s)?;
                 if let Some(existing) = self.s.tables.get(&t) {
                     if serde_json::to_value(&existing.schema)? != serde_json::to_value(&schema)? {
                         return Err(Error::SchemaMismatch);
                     }
                     return Ok(json!(false));
                 }
-                if extended {
+                if !schema.rules.empty() || schema.foreign.iter().any(|f| f.update_cascade) {
+                    self.put(Change::Ddl(crate::ddl::Edit::Rules))?;
+                } else if extended {
                     self.put(Change::Ddl(crate::ddl::Edit::Extended))?;
                 } else if !schema.defaults.is_empty() {
                     self.put(Change::Ddl(crate::ddl::Edit::Defaults))?;
@@ -2044,15 +2078,17 @@ impl Txn {
     fn write(&mut self, q: &V) -> Result<V> {
         let insert = q["op"] == "insert";
         let t = self.target(q)?;
-        let access = self
-            .base
-            .access(&self.actor, &t, if insert { INSERT } else { UPDATE })?;
-        let tab = self.s.get(&t)?;
-        let schema = &tab.schema;
         let mut patch = normalize(&q["row"])?;
+        let base = self.base.clone();
+        let access = base.access(&self.actor, &t, if insert { INSERT } else { UPDATE })?;
         for col in patch.keys() {
             access.write(col)?;
         }
+        if insert {
+            self.generate(&t, &mut patch)?;
+        }
+        let tab = self.s.get(&t)?;
+        let schema = &tab.schema;
         if let Some((col, label)) = access.scope
             && insert
         {
@@ -2098,9 +2134,6 @@ impl Txn {
         } else {
             None
         };
-        if !insert && schema.pk.split(',').any(|c| patch.contains_key(c)) {
-            fail!("key updates unsupported")
-        }
         if insert {
             for (k, v) in &schema.defaults {
                 patch.entry(k.clone()).or_insert_with(|| v.clone());
@@ -2126,7 +2159,43 @@ impl Txn {
             *v = external(&self.dir, v, &self.s.pool, &mut self.blob_writer)?;
         }
         let get = |c: &str| patch.get(c).or_else(|| old.as_ref()?.get(c));
+        schema.rules.check(&self.dir, get)?;
         let touched = |cols: &str| cols.split(',').any(|c| patch.contains_key(c));
+        if !insert {
+            let pk = touched(&schema.pk);
+            if pk
+                || (!schema.unique.is_empty()
+                    && self.s.extended()
+                    && schema.unique.iter().any(|cols| touched(cols)))
+            {
+                let mut moves = false;
+                let mut cascade = false;
+                for child in self.s.tables.values() {
+                    for f in child
+                        .schema
+                        .foreign
+                        .iter()
+                        .filter(|f| f.parent == t && touched(&f.target))
+                    {
+                        cascade |= f.update_cascade;
+                        moves |=
+                            tuple(&f.target, get) != tuple(&f.target, |c| old.as_ref()?.get(c));
+                    }
+                }
+                if pk && !cascade {
+                    fail!("primary key updates require ON UPDATE CASCADE")
+                }
+                if moves {
+                    if !cascade {
+                        return Err(Error::ForeignKey);
+                    }
+                    return self.rekey(t, k, patch);
+                }
+                if pk && tuple(&schema.pk, get) != Some(id.clone()) {
+                    fail!("key updates unsupported")
+                }
+            }
+        }
         for fk in schema.foreign.iter().filter(|f| touched(&f.col)) {
             let Some(v) = tuple(&fk.col, get) else {
                 continue;
@@ -2153,17 +2222,6 @@ impl Txn {
                 }
             } else if found.is_none() {
                 return Err(Error::ForeignKey);
-            }
-        }
-        if !insert && !schema.unique.is_empty() && self.s.extended() {
-            for child in self.s.tables.values() {
-                if child.schema.foreign.iter().any(|f| {
-                    f.parent == t
-                        && touched(&f.target)
-                        && tuple(&f.target, get) != tuple(&f.target, |c| old.as_ref()?.get(c))
-                }) {
-                    fail!("referenced key updates unsupported")
-                }
             }
         }
         if tab.duplicate(&k, get, touched)? {

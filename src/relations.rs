@@ -133,6 +133,12 @@ impl Txn {
             }
         }
         for ((tab, k), p) in &updates {
+            let table = self.s.get(tab)?;
+            let row = table.rows.get(k)?.ok_or(Error::Conflict)?;
+            table
+                .schema
+                .rules
+                .check(&self.dir, |c| p.get(c).or_else(|| row.get(c)))?;
             // SET NULL must not orphan descendants through an alternate key.
             if self.s.extended()
                 && self.s.tables.values().any(|child| {

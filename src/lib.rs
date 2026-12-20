@@ -6,6 +6,8 @@ pub use commit::CommitOptions;
 mod ddl;
 mod engine;
 mod events;
+mod rekey;
+mod rules;
 mod webhooks;
 pub use webhooks::Registry as WebhookRegistry;
 mod history;
@@ -49,6 +51,8 @@ pub enum Error {
     LoginBusy,
     #[error("duplicate key")]
     DuplicateKey,
+    #[error("row violates check constraint")]
+    CheckViolation,
     #[error("foreign key constraint")]
     ForeignKey,
     #[error("required field missing or null")]
@@ -118,6 +122,7 @@ impl Error {
             Self::AmbiguousKey => "AMBIGUOUS_KEY",
             Self::LoginBusy => "LOGIN_BUSY",
             Self::DuplicateKey => "DUPLICATE_KEY",
+            Self::CheckViolation => "CHECK_VIOLATION",
             Self::ForeignKey => "FOREIGN_KEY",
             Self::NotNull => "NOT_NULL",
             Self::DatabaseExists => "DATABASE_EXISTS",

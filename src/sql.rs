@@ -1,3 +1,4 @@
+use crate::rules::Expr;
 use crate::{Result, fail, model::*};
 use serde_json::{Value as V, json};
 
@@ -405,9 +406,108 @@ impl Parser<'_> {
         self.need("exists")?;
         Ok(true)
     }
+    fn check_expr(&mut self, min: u8, depth: usize) -> Result<Expr> {
+        if depth > 32 {
+            fail!("check depth")
+        }
+        let mut left = if self.eat("(") {
+            let v = self.check_expr(0, depth + 1)?;
+            self.need(")")?;
+            v
+        } else if self.eat("not") {
+            Expr::Op("not".into(), vec![self.check_expr(3, depth + 1)?])
+        } else if matches!(
+            self.peek(),
+            "length" | "char_length" | "jsonb_typeof" | "jsonb_array_length"
+        ) {
+            let f = self.next()?;
+            self.need("(")?;
+            let arg = self.check_expr(0, depth + 1)?;
+            self.need(")")?;
+            Expr::Op(f, vec![arg])
+        } else if !matches!(self.peek(), "true" | "false" | "null")
+            && self
+                .peek()
+                .starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        {
+            Expr::Col(name(&self.next()?)?)
+        } else {
+            Expr::Val(self.val()?)
+        };
+        let mut steps = 0;
+        loop {
+            let rank = match self.peek() {
+                "or" => 1,
+                "and" => 2,
+                "is" | "in" | "=" | "!=" | "<>" | "<" | ">" | "<=" | ">=" => 3,
+                _ => break,
+            };
+            if rank < min {
+                break;
+            }
+            steps += 1;
+            if steps > 32 {
+                fail!("check expression too long")
+            }
+            let op = self.next()?;
+            left = match op.as_str() {
+                "is" => {
+                    let neg = self.eat("not");
+                    self.need("null")?;
+                    Expr::Op(
+                        if neg { "is_not_null" } else { "is_null" }.into(),
+                        vec![left],
+                    )
+                }
+                "in" => {
+                    self.need("(")?;
+                    let mut values = vec![left];
+                    loop {
+                        values.push(Expr::Val(self.val()?));
+                        if !self.eat(",") {
+                            break;
+                        }
+                    }
+                    self.need(")")?;
+                    Expr::Op(op, values)
+                }
+                _ => Expr::Op(op, vec![left, self.check_expr(rank + 1, depth + 1)?]),
+            }
+        }
+        Ok(left)
+    }
+    fn check_clause(&mut self, s: &mut Schema) -> Result<()> {
+        self.need("(")?;
+        s.rules.checks.push(self.check_expr(0, 0)?);
+        self.need(")")
+    }
     fn column(&mut self, s: &mut Schema) -> Result<()> {
         let c = name(&self.next()?)?;
-        let ty = self.next()?;
+        let mut ty = self.next()?;
+        if ty == "enum" {
+            self.need("(")?;
+            let labels = s.rules.enums.entry(c.clone()).or_default();
+            loop {
+                let value = self.val()?;
+                if !labels.insert(
+                    value
+                        .as_str()
+                        .ok_or_else(|| invalid("enum label"))?
+                        .to_owned(),
+                ) {
+                    fail!("duplicate enum label")
+                }
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.need(")")?;
+            ty = "text".into()
+        } else if matches!(ty.as_str(), "serial" | "bigserial") {
+            s.rules.generate.insert(c.clone(), "identity".into());
+            s.required.insert(c.clone());
+            ty = if ty == "serial" { "int" } else { "bigint" }.into()
+        }
         if !matches!(
             ty.as_str(),
             "int"
@@ -454,8 +554,55 @@ impl Parser<'_> {
             } else if self.eat("not") {
                 self.need("null")?;
                 s.required.insert(c.clone());
+            } else if self.eat("check") {
+                self.check_clause(s)?;
+            } else if self.eat("generated") {
+                self.need("by")?;
+                self.need("default")?;
+                self.need("as")?;
+                self.need("identity")?;
+                if s.rules
+                    .generate
+                    .insert(c.clone(), "identity".into())
+                    .is_some()
+                {
+                    fail!("duplicate generator")
+                }
+                s.required.insert(c.clone());
             } else if self.eat("default") {
-                if s.defaults.insert(c.clone(), self.val()?).is_some() {
+                if s.rules.generate.contains_key(&c) || s.defaults.contains_key(&c) {
+                    fail!("duplicate default")
+                }
+                if matches!(
+                    self.peek(),
+                    "now"
+                        | "current_timestamp"
+                        | "current_date"
+                        | "gen_random_uuid"
+                        | "uuid"
+                        | "nextval"
+                ) {
+                    let kind = self.next()?;
+                    let generator = match kind.as_str() {
+                        "current_timestamp" => "now".into(),
+                        "current_date" => "date".into(),
+                        "nextval" => {
+                            self.need("(")?;
+                            let id = self.val()?;
+                            self.need(")")?;
+                            format!(
+                                "sequence:{}",
+                                id.as_str().ok_or_else(|| invalid("sequence name"))?
+                            )
+                        }
+                        _ => {
+                            self.need("(")?;
+                            self.need(")")?;
+                            if kind == "now" { "now" } else { "uuid" }.into()
+                        }
+                    };
+                    s.rules.generate.insert(c.clone(), generator);
+                } else if s.defaults.insert(c.clone(), self.val()?).is_some() {
                     fail!("duplicate default")
                 }
             } else if self.eat("unique") {
@@ -473,6 +620,15 @@ impl Parser<'_> {
             && self.guard(true)?;
         let t = self.next()?;
         let mut result = match kind.as_str() {
+            "sequence" => {
+                let start = if self.eat("start") {
+                    self.eat("with");
+                    self.val()?
+                } else {
+                    json!(1)
+                };
+                json!({"op":"create_sequence","table":t,"start":start})
+            }
             "procedure" => return self.procedure(t),
             "role" => json!({"op":"role","user":t}),
             "database" => json!({"op":"database","name":t}),
@@ -497,7 +653,9 @@ impl Parser<'_> {
                 let mut s = Schema::default();
                 self.need("(")?;
                 loop {
-                    if self.eat("foreign") {
+                    if self.eat("check") {
+                        self.check_clause(&mut s)?;
+                    } else if self.eat("foreign") {
                         self.need("key")?;
                         self.need("(")?;
                         let col = self.list()?.join(",");
@@ -508,15 +666,32 @@ impl Parser<'_> {
                         let target = self.list()?.join(",");
                         self.need(")")?;
                         let mut action = "restrict".to_string();
-                        if self.eat("on") {
-                            self.need("delete")?;
-                            action = self.next()?;
-                            if action == "set" {
-                                self.need("null")?;
-                                action = "set null".into()
+                        let (mut update, mut delete) = (None, None);
+                        while self.eat("on") {
+                            if self.eat("update") {
+                                if update.is_some() {
+                                    fail!("duplicate on update")
+                                }
+                                update = Some(if self.eat("cascade") {
+                                    true
+                                } else {
+                                    self.need("restrict")?;
+                                    false
+                                });
+                            } else {
+                                self.need("delete")?;
+                                if delete.replace(true).is_some() {
+                                    fail!("duplicate on delete")
+                                }
+                                action = self.next()?;
+                                if action == "set" {
+                                    self.need("null")?;
+                                    action = "set null".into()
+                                }
                             }
                         }
                         s.foreign.push(Foreign {
+                            update_cascade: update.unwrap_or(false),
                             col,
                             parent,
                             target,

@@ -12,6 +12,8 @@ rust-version = "1.100"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 thiserror = "2"
+time = "0.3"
+regex = "1"
 crc32fast = "1"
 argon2 = "0.5"
 rand = "0.8"

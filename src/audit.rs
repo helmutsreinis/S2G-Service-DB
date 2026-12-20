@@ -5,7 +5,9 @@ use super::*;
 
 fn action(op: &str) -> &str {
     match op {
-        "bind_foreign_keys"
+        "create_sequence"
+        | "install_rules"
+        | "bind_foreign_keys"
         | "migrate"
         | "migrations"
         | "indexes"

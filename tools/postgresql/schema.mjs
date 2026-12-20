@@ -183,7 +183,13 @@ export function schemaPlan(plan, database) {
         c: "cascade",
         n: "set null",
       }[k.deletion];
-      if (!p || !action || k.matching !== "s" || k.deferred)
+      if (
+        !p ||
+        !action ||
+        !["a", "r", "c"].includes(k.modification) ||
+        k.matching !== "s" ||
+        k.deferred
+      )
         throw new Error("unsupported foreign key");
       t.references.push({
         col: k.fields.map((c) => field(t, c)).join(","),

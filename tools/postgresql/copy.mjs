@@ -1,3 +1,4 @@
+import { translate } from "./rules.mjs";
 import { catalog, schemaPlan } from "./schema.mjs";
 import { snapshot } from "./source.mjs";
 import { isDeepStrictEqual } from "node:util";
@@ -138,6 +139,29 @@ export async function copy(source, target, database, progress = () => {}) {
     const metadata = await catalog(source, tables);
     const plan = mapping(tables);
     const stats = schemaPlan(plan, database);
+    Object.assign(stats, {
+      activeChecks: 0,
+      enumColumns: 0,
+      generated: 0,
+      cascadeUpdates: 0,
+    });
+    for (const t of plan) {
+      const { rules, defaults, foreign } = translate(t, metadata);
+      t.references = foreign;
+      t.schema.rules = rules;
+      Object.assign(t.schema.defaults, defaults);
+      stats.activeChecks += rules.checks.length;
+      stats.enumColumns += Object.keys(rules.enums).length;
+      stats.generated += Object.keys(rules.generate).length;
+      stats.cascadeUpdates += foreign.filter((f) => f.update_cascade).length;
+      const added =
+        Object.keys(defaults).length +
+        Object.keys(rules.literals).length +
+        t.columns.filter((c) => c.expression && rules.generate[c.target])
+          .length;
+      stats.defaults += added;
+      stats.otherDefaults -= added;
+    }
     progress({ stage: "catalog", ...stats });
     const manifest = database + ".pulse_manifest";
     // Deliberately refuse to append to, resume or replace an existing database.

@@ -85,6 +85,9 @@ impl Txn {
                 Change::Write(table, k, patch) => {
                     let before = unchanged(&self.base, &current, table, k)?;
                     let tab = next.get(table)?;
+                    if !tab.schema.rules.empty() {
+                        return Err(Error::Conflict);
+                    }
                     if current.extended()
                         && (!tab.schema.partial.is_empty()
                             || tab.schema.unique.iter().any(|c| c.contains(','))

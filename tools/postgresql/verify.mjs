@@ -1,5 +1,34 @@
 import { isDeepStrictEqual } from "node:util";
 
+// Keep numeric tokens exact, including JSON literals larger than a JS integer.
+function exact(_, v, ctx) {
+  return typeof v === "number" &&
+    (!Number.isSafeInteger(v) || !/^-?\d+$/.test(ctx.source))
+    ? JSON.rawJSON(ctx.source)
+    : v;
+}
+
+function rulesOf(schema) {
+  const { checks = [], generate = {}, enums = {}, literals = {} } =
+    schema.rules ?? {};
+  const defaults = { ...schema.defaults };
+  for (const [k, v] of Object.entries(defaults)) {
+    if (schema.fields[k] === "decimal" && typeof v === "string") {
+      const n = v.includes(".") ? v.replace(/0+$/, "").replace(/\.$/, "") : v;
+      defaults[k] = JSON.rawJSON(n === "-0" ? "0" : n);
+    }
+  }
+  const data = { checks, generate, enums, literals, defaults };
+  const normalized = JSON.parse(
+    JSON.stringify(data, (_, v) =>
+      typeof v === "bigint" ? JSON.rawJSON(String(v)) : v,
+    ),
+    exact,
+  );
+  for (const labels of Object.values(normalized.enums)) labels.sort();
+  return normalized;
+}
+
 // For a quiescent target after copying or restoring a checkpoint. Only read
 // the target and never execute any source expressions stored in the manifest.
 export async function verify(target, database) {
@@ -9,7 +38,7 @@ export async function verify(target, database) {
   const read = async (id) => {
     const [row] = await target.getMany(manifest, [id]);
     if (!row) throw new Error("incomplete manifest");
-    return JSON.parse(row.metadata);
+    return JSON.parse(row.metadata, exact);
   };
   const summary = await read("complete");
   const start = await read("started");
@@ -44,6 +73,7 @@ export async function verify(target, database) {
       n.n !== t.rows ||
       schema.pk !== t.pk ||
       !isDeepStrictEqual(schema.fields, t.schema.fields) ||
+      !isDeepStrictEqual(rulesOf(schema), rulesOf(t.schema)) ||
       !isDeepStrictEqual(schema.sizes, t.schema.sizes) ||
       !isDeepStrictEqual(new Set(schema.required), required) ||
       !isDeepStrictEqual(new Set(schema.unique), new Set(t.schema.unique)) ||

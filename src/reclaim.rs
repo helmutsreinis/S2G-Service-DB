@@ -258,6 +258,7 @@ fn marker(dir: &Path, seq: u64, retired: bool, expected: Option<&str>) -> Result
             | "PC11"
             | "PC12"
             | "PC13"
+            | "PC14"
     ) || generation(stem)? != seq
         || hash.len() != 64
         || !hash.bytes().all(|b| b.is_ascii_hexdigit())
@@ -302,7 +303,17 @@ fn protect(
     let mut f = io.retained(&path, &m.stem, &m.digest, keep, sweep)?;
     if !matches!(
         m.format.as_str(),
-        "PC04" | "PC05" | "PC06" | "PC07" | "PC08" | "PC09" | "PC10" | "PC11" | "PC12" | "PC13"
+        "PC04"
+            | "PC05"
+            | "PC06"
+            | "PC07"
+            | "PC08"
+            | "PC09"
+            | "PC10"
+            | "PC11"
+            | "PC12"
+            | "PC13"
+            | "PC14"
     ) {
         fail!("reclamation requires two PC04 or newer checkpoints")
     }
