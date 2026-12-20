@@ -7,7 +7,7 @@ using System.Data.Common;
 
 namespace PulseDB.EntityFrameworkCore;
 
-internal sealed class PulseDatabase(DatabaseDependencies dependencies, IRelationalConnection connection) : Database(dependencies)
+internal sealed class PulseDatabase(DatabaseDependencies dependencies, IRelationalConnection connection, IUpdateAdapterFactory adapters) : Database(dependencies)
 {
     public override int SaveChanges(IList<IUpdateEntry> entries) =>
         SaveChangesAsync(entries).GetAwaiter().GetResult();
@@ -17,7 +17,7 @@ internal sealed class PulseDatabase(DatabaseDependencies dependencies, IRelation
         var commands = new List<DbCommand>();
         try
         {
-            foreach (var entry in entries)
+            foreach (var entry in Ordered(entries))
             {
                 var command = connection.DbConnection.CreateCommand();
                 commands.Add(command);
@@ -44,6 +44,48 @@ internal sealed class PulseDatabase(DatabaseDependencies dependencies, IRelation
             finally { await connection.CloseAsync().ConfigureAwait(false); }
         }
         finally { foreach (var command in commands) command.Dispose(); }
+    }
+
+    // Constraints are immediate. Parents precede inserts and follow deletes.
+    private IEnumerable<IUpdateEntry> Ordered(IList<IUpdateEntry> entries)
+    {
+        if (entries.Count < 2) return entries;
+        var adapter = adapters.Create();
+        var pending = entries.ToDictionary(e => e, _ => 0);
+        var successors = new Dictionary<IUpdateEntry, List<IUpdateEntry>>();
+        void Before(IUpdateEntry? first, IUpdateEntry? second)
+        {
+            if (first == null || second == null || first == second ||
+                !pending.ContainsKey(first) || !pending.ContainsKey(second)) return;
+            if (!successors.TryGetValue(first, out var edges)) successors[first] = edges = [];
+            edges.Add(second);
+            pending[second]++;
+        }
+        foreach (var entry in entries)
+        {
+            foreach (var fk in entry.EntityType.GetForeignKeys())
+            {
+                if (entry.EntityState != EntityState.Deleted &&
+                    adapter.FindPrincipal(entry, fk) is { EntityState: EntityState.Added } parent)
+                    Before(parent, entry);
+                if (entry.EntityState != EntityState.Added)
+                {
+                    var values = fk.Properties.Select(p => entry.GetOriginalValue(p)).ToArray();
+                    if (!values.Contains(null) && adapter.TryGetEntry(fk.PrincipalKey, values) is { EntityState: EntityState.Deleted } old)
+                        Before(entry, old);
+                }
+            }
+        }
+        var ready = new Queue<IUpdateEntry>(entries.Where(e => pending[e] == 0));
+        var result = new List<IUpdateEntry>();
+        while (ready.TryDequeue(out var next))
+        {
+            result.Add(next);
+            if (successors.TryGetValue(next, out var edges))
+                foreach (var edge in edges) if (--pending[edge] == 0) ready.Enqueue(edge);
+        }
+        if (result.Count != entries.Count) throw new NotSupportedException("Cyclic foreign key changes");
+        return result;
     }
 
     private static void Bind(DbCommand command, IUpdateEntry entry)

@@ -15,6 +15,8 @@ public sealed class PulseCommand : DbCommand
     [AllowNull] public override string CommandText { get; set; } = "";
     public override int CommandTimeout { get => timeout; set => timeout = value >= 0 ? value : throw new ArgumentOutOfRangeException(nameof(value)); }
     public override CommandType CommandType { get => CommandType.Text; set { if (value != CommandType.Text) throw new NotSupportedException("Text commands only"); } }
+    /// <summary>Reject buffered results above this size before returning a reader.</summary>
+    public int? MaximumRows { get; set; }
     public override bool DesignTimeVisible { get; set; }
     public override UpdateRowSource UpdatedRowSource { get; set; }
     protected override DbConnection? DbConnection { get => connection; set => connection = (PulseConnection?)value; }
@@ -75,6 +77,8 @@ public sealed class PulseCommand : DbCommand
     {
         if ((behavior & (CommandBehavior.SchemaOnly | CommandBehavior.KeyInfo)) != 0) throw new NotSupportedException("Schema-only requests unavailable");
         var result = await Execute(false, cancellationToken).ConfigureAwait(false);
+        if (MaximumRows is int max && result.ValueKind == JsonValueKind.Array && result.GetArrayLength() > max)
+            throw new InvalidOperationException("Result may be truncated. Reduce the query size or use snapshot streaming.");
         return new PulseReader(result, behavior, connection!);
     }
 }

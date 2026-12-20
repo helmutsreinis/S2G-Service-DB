@@ -22,14 +22,14 @@ On Linux, `bash test-linux.sh ../../target/release/pulsedb` runs the whole seque
 From a consuming .NET 10 project, replace the path with the absolute artifacts directory containing the packages.
 
 ```sh
-dotnet add package PulseDB.Data --version 0.1.0-preview.1 --source /path/to/drivers/dotnet/artifacts
+dotnet add package PulseDB.Data --version 0.1.0-preview.2 --source /path/to/drivers/dotnet/artifacts
 ```
 
 For the typed API alone, substitute `PulseDB.Client`. Configure the local feed for subsequent restores. This preview is built locally.
 
 ## EF Core 10
 
-For EF, enable the local artifacts feed alongside a source for Microsoft packages in the consuming project. Run `dotnet add package PulseDB.EntityFrameworkCore --version 0.1.0-preview.1`. Reuse an application-owned pool per identity. Each context gets its own connection and borrows a session as needed.
+For EF, enable the local artifacts feed alongside a source for Microsoft packages in the consuming project. Run `dotnet add package PulseDB.EntityFrameworkCore --version 0.1.0-preview.2`. Reuse an application-owned pool per identity. Each context gets its own connection and borrows a session as needed.
 
 ```csharp
 using Microsoft.EntityFrameworkCore;
@@ -40,6 +40,12 @@ using PulseDB.EntityFrameworkCore;
 using var pool = new PulsePool(options, 4);
 var settings = new DbContextOptionsBuilder<Catalog>().UsePulseDB(pool).Options;
 await using var db = new Catalog(settings);
+await db.Database.EnsureCreatedAsync();
+if (await db.Set<Item>().SingleOrDefaultAsync(p => p.Id == 42) == null)
+{
+    db.Add(new Item { Id = 42, Label = "Initial" });
+    await db.SaveChangesAsync();
+}
 var row = await db.Set<Item>().SingleAsync(p => p.Id == 42);
 row.Label = "Updated";
 await db.SaveChangesAsync();
@@ -62,9 +68,26 @@ sealed class Item
 }
 ```
 
-Create the database and table first using PulseDB SQL, for example `CREATE TABLE demo.items(id bigint primary key,label text)`, and seed ID 42. The schema argument is the PulseDB database. Use simple ASCII identifiers and explicit keys. Supported scalar mappings include int, long, bool, string and decimal within CLR precision.
+The schema argument is the PulseDB database. Use simple ASCII identifiers and explicit keys. Supported scalar mappings include int, long, bool, string and decimal within CLR precision.
 
-This preview supports single-table column projections, simple comparisons, ordering by projected columns, Count, First, Single and Take(1–10000). Use a key comparison and Take for subsequent pages. Ordinary row queries require a bound and remain subject to the server byte budget. Use the typed client's snapshot stream for large reads. EF migrations, schema creation, generated values, concurrency tokens, relationship graphs, joins, Skip, grouping and set-based updates/deletes are outside this preview.
+### Schema management
+
+Use `EnsureCreatedAsync()` for an application with a stable model. It creates missing databases, tables, primary keys, foreign keys and ordinary indexes in a transaction. It returns false for an identical schema. Inspect the DDL with `GenerateCreateScript()`. This path requires explicit keys and does not upgrade existing tables.
+
+For evolving schemas, start a separate store with EF Migration classes and call `await db.Database.MigrateAsync()`. Use `EnsureSchema("demo")` and schema-qualified tables in the initial migration. The [example](EfTests/Program.cs) shows a targeted migration, pending and applied history, and replay. Each migration runs atomically through the native store-wide ledger, which verifies the ordered ID and DDL checksum on replay. Use one migration series per store and run it with a schema administrator and closed context connection. Keep migrations separate from EnsureCreated on the same tables.
+
+Supported operations include creating databases and tables with inline constraints, adding, renaming and dropping columns, ordinary index creation and removal, and dropping tables. Use supported CLR scalar types and specify precision and scale for decimal columns (default 18,2). Downgrades, arbitrary SQL steps, separate foreign key additions, generated columns, script export and snapshot comparisons are unsupported. Unsupported operation types fail during planning.
+
+### Querying relationships
+
+Configure relationships using `HasOne(c => c.Parent).WithMany(p => p.Children).HasForeignKey(c => c.ParentId)`. SaveChanges orders parent inserts before child inserts and reverses the order for deletes. Cyclic writes that require deferred constraints are unsupported.
+
+```csharp
+var parents = await db.Set<Parent>().AsNoTracking()
+    .Include(p => p.Children).OrderBy(p => p.Id).Take(20).ToListAsync();
+```
+
+The provider translates inner and left equality joins, reference and collection Include, column projections, simple comparisons, ordering by projected columns, Count, First, Single and Take(1–10000). For a limited collection Include, use a single-column primary key and order by that key. PulseDB selects up to 128 parent keys in a subquery before joining their children. Larger matching key sets fail. Unbounded reads and expanded graphs reject 10,000 or more result rows before materialization. The byte budget still applies. Use the typed client's snapshot stream for large reads. Skip, grouping, generated values, concurrency tokens and set-based updates/deletes are outside this preview.
 
 Tracked inserts, modified columns and deletes use parameterized commands in one snapshot transaction per SaveChanges, or join the context's explicit transaction. On failure roll back any explicit transaction and discard the context. Inspect the inner PulseException on DbUpdateException and reconcile uncertain commits before retrying. The [EF integration harness](EfTests/Program.cs) includes a complete disposable server example.
 

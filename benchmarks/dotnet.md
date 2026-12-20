@@ -38,3 +38,14 @@ The first four rows use the methodology above. EF runs a different workload in a
 Both suites passed on all three runs. EF checks include tracked inserts, updates and deletes, identity resolution, ordered projections, nulls, decimals, quoted strings, Count, explicit rollback, duplicate-key atomicity, read-only authorization, cancellation and rejection of unbounded reads, excessive Take, Skip and set deletion. Run `bash test-linux.sh ../../target/release/pulsedb` in `drivers/dotnet` after building the release server.
 
 Other Linux distributions, ARM, arbitrary decimal precision, production key management and filesystem power-loss behavior of the sample inbox remain unqualified.
+
+## Schema and relationship preview
+
+Both package suites passed on Windows and Ubuntu 24.04 x64 under WSL using 0.1.0-preview.2, the same SDK/runtime setup as above and disposable local Rust stores. The suites ran during overlapping build and test windows. Each cell reports microseconds p50 / p95 for one run.
+
+| Operation | Windows | Ubuntu |
+| --- | ---: | ---: |
+| EF SingleAsync | 417.0 / 809.4 | 541.9 / 816.4 |
+| EF collection Include | 398.3 / 634.9 | 616.9 / 986.5 |
+
+The no-tracking Include reads two ordered parents with two and zero children respectively through a limited key subquery and a left join. Both EF cases use 20 warmups and 200 measured calls. Tests also cover schema replay, DDL generation, migration targeting and drift rejection, graph insert and delete order, missing parents, joins, reference loading, a one-parent limit preserving both children and rejection of a 10,000-child graph before tracking. These timings use tiny warm datasets. The overflow case is a correctness check.

@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
 using PulseDB.EntityFrameworkCore;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -69,6 +71,41 @@ static void Check(bool ok, string detail)
 
 static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
 {
+    var relations = new DbContextOptionsBuilder<Relations>().UsePulseDB(pool).Options;
+    await using (var graph = new Relations(relations))
+    {
+        Check(await graph.Database.EnsureCreatedAsync() && !graph.Database.EnsureCreated(), "idempotent schema");
+        Check(graph.Database.GenerateCreateScript().Contains("FOREIGN KEY"), "relationship DDL");
+        Check((await graph.Database.GetPendingMigrationsAsync()).Count() == 2, "pending migrations");
+        await graph.Database.MigrateAsync("Initial");
+        Check(graph.Database.GetAppliedMigrations().Count() == 1, "migration target");
+        graph.Database.Migrate();
+        await graph.Database.MigrateAsync();
+        Check(!(await graph.Database.GetPendingMigrationsAsync()).Any(), "migration replay");
+        try { await graph.Database.MigrateAsync("Initial"); throw new Exception("downgrade allowed"); }
+        catch (NotSupportedException) { }
+        await TestRelations(graph);
+        using var seed = await pool.RentAsync();
+        try
+        {
+            await seed.CommandAsync(new { op = "migrate", version = 2, name = "ef_20261218000002_addnote",
+                statements = new[] { "alter table history.events add column wrong text" } });
+            throw new Exception("migration drift allowed");
+        }
+        catch (PulseException e) when (e.Code == "MIGRATION_MISMATCH") { }
+        await seed.ExecuteAsync("insert into history.events(id,note) values(1,'migrated')");
+        for (int i = 0; i < 10000; i += 500)
+            await seed.BulkInsertAsync("graph.children", ["id", "parentid"],
+                Enumerable.Range(i + 100, 500).Select(id => new object?[] { id, 2 }).ToArray());
+        graph.ChangeTracker.Clear();
+        try
+        {
+            await graph.Set<Parent>().Include(p => p.Children).SingleAsync(p => p.Id == 2);
+            throw new Exception("incomplete collection");
+        }
+        catch (InvalidOperationException e) when (e.Message.Contains("truncated")) { }
+        Check(!graph.ChangeTracker.Entries().Any(), "partial tracking");
+    }
     using (var client = await pool.RentAsync())
     {
         await client.ExecuteAsync("create database demo");
@@ -109,8 +146,7 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
     Check(await products.CountAsync() == 2, "atomic failure");
     db.Remove(await products.SingleAsync(p => p.Id == 2));
     Check(await db.SaveChangesAsync() == 1 && products.Count() == 1, "delete");
-    try { await products.ToListAsync(); throw new Exception("unbounded query"); }
-    catch (NotSupportedException) { }
+    Check((await products.ToListAsync()).Count == 1, "guarded read");
     async Task<List<Product>> Page(int n) => await products.OrderBy(p => p.Id).Take(n).ToListAsync();
     Check((await Page(10)).Count == 1, "bounded read");
     try { await Page(10001); throw new Exception("silent truncation"); }
@@ -145,6 +181,87 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
     }
     samples.Sort();
     Console.WriteLine($"EF SingleAsync: p50={samples[99]:F1} us p95={samples[189]:F1} us");
+}
+
+static async Task TestRelations(Relations db)
+{
+    var parent = new Parent { Id = 1, Title = "one" };
+    db.Add(new Child { Id = 5, Parent = parent });
+    db.Add(new Child { Id = 6, Parent = parent });
+    db.Add(new Parent { Id = 2, Title = "empty" });
+    Check(await db.SaveChangesAsync() == 4, "graph insert");
+    db.ChangeTracker.Clear();
+    Check(await db.Set<Child>().CountAsync() == 2, "children");
+    var joined = await (from c in db.Set<Child>() join p in db.Set<Parent>() on c.ParentId equals p.Id
+                        orderby c.Id select new { c.Id, p.Title }).Take(2).ToListAsync();
+    Check(joined.Count == 2 && joined[1].Title == "one", "join");
+    var first = await db.Set<Child>().Include(c => c.Parent).SingleAsync(c => c.Id == 5);
+    Check(first.Parent.Title == "one", "reference include");
+    db.ChangeTracker.Clear();
+    var roots = await db.Set<Parent>().Include(p => p.Children).OrderBy(p => p.Id).Take(2).ToListAsync();
+    Check(roots.Count == 2 && roots[0].Children.Count == 2 && roots[1].Children.Count == 0, "collection include");
+    var parents = db.Set<Parent>().AsNoTracking().Include(p => p.Children).OrderBy(p => p.Id);
+    Check((await parents.Take(1).ToListAsync()).Single().Children.Count == 2, "parent bound");
+    Check((await parents.ToListAsync()).Count == 2, "guarded include");
+    var samples = new List<double>();
+    for (int i = -20; i < 200; i++)
+    {
+        var start = Stopwatch.GetTimestamp();
+        var group = await parents.Take(2).ToListAsync();
+        if (i >= 0) samples.Add(Stopwatch.GetElapsedTime(start).TotalMicroseconds);
+        Check(group.Count == 2 && group[0].Children.Count == 2 && group[1].Children.Count == 0, "benchmark graph");
+    }
+    samples.Sort();
+    Console.WriteLine($"EF collection Include: p50={samples[99]:F1} us p95={samples[189]:F1} us");
+    db.Remove(roots[0]);
+    Check(await db.SaveChangesAsync() == 3 && !db.Set<Child>().ToList().Any(), "dependent deletes");
+    db.Add(new Child { Id = 7, ParentId = 42, Parent = null! });
+    try { await db.SaveChangesAsync(); throw new Exception("missing parent allowed"); }
+    catch (DbUpdateException e) when (e.InnerException is PulseException) { }
+    db.ChangeTracker.Clear();
+}
+
+sealed class Parent
+{
+    public long Id { get; set; }
+    public required string Title { get; set; }
+    public List<Child> Children { get; } = [];
+}
+
+sealed class Child
+{
+    public long Id { get; set; }
+    public long ParentId { get; set; }
+    public required Parent Parent { get; set; }
+}
+
+sealed class Relations(DbContextOptions<Relations> options) : DbContext(options)
+{
+    protected override void OnModelCreating(ModelBuilder model)
+    {
+        model.Entity<Parent>().ToTable("parents", "graph").Property(p => p.Id).ValueGeneratedNever();
+        model.Entity<Child>().ToTable("children", "graph").Property(p => p.Id).ValueGeneratedNever();
+        model.Entity<Child>().HasOne(c => c.Parent).WithMany(p => p.Children)
+            .HasForeignKey(c => c.ParentId).OnDelete(DeleteBehavior.Cascade);
+    }
+}
+
+[DbContext(typeof(Relations)), Migration("20261218000001_Initial")]
+public sealed class Initial : Migration
+{
+    protected override void Up(MigrationBuilder migration)
+    {
+        migration.EnsureSchema("history");
+        migration.CreateTable("events", t => new { id = t.Column<long>(nullable: false) },
+            schema: "history", constraints: t => t.PrimaryKey("pk_events", e => e.id));
+    }
+}
+
+[DbContext(typeof(Relations)), Migration("20261218000002_AddNote")]
+public sealed class AddNote : Migration
+{
+    protected override void Up(MigrationBuilder migration)
+        => migration.AddColumn<string>("note", "events", schema: "history", nullable: true);
 }
 
 sealed class Store(DbContextOptions<Store> options) : DbContext(options)

@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Metadata.Conventions.Infrastructure;
 using Microsoft.EntityFrameworkCore.Infrastructure;
@@ -45,6 +46,8 @@ internal sealed class PulseExtension : RelationalOptionsExtension
         => new EntityFrameworkRelationalServicesBuilder(services)
             .TryAdd<LoggingDefinitions, Logging>()
             .TryAdd<IProviderConventionSetBuilder, Conventions>()
+            .TryAdd<IMigrator, Ledger>()
+            .TryAdd<IHistoryRepository, History>()
             .TryAdd<IRelationalDatabaseCreator, Creator>()
             .TryAdd<IDatabaseProvider, DatabaseProvider<PulseExtension>>()
             .TryAdd<IRelationalConnection, Connection>()
@@ -67,14 +70,6 @@ internal sealed class Connection(RelationalConnectionDependencies dependencies) 
 internal sealed class Logging : RelationalLoggingDefinitions;
 internal sealed class Conventions(ProviderConventionSetBuilderDependencies dependencies,
     RelationalConventionSetBuilderDependencies relational) : RelationalConventionSetBuilder(dependencies, relational);
-
-internal sealed class Creator(RelationalDatabaseCreatorDependencies dependencies) : RelationalDatabaseCreator(dependencies)
-{
-    public override bool Exists() => throw new NotSupportedException("Use PulseDB DDL");
-    public override bool HasTables() => throw new NotSupportedException("Use PulseDB DDL");
-    public override void Create() => throw new NotSupportedException("Use PulseDB DDL");
-    public override void Delete() => throw new NotSupportedException("Use PulseDB DDL");
-}
 
 internal sealed class Updates(UpdateSqlGeneratorDependencies dependencies) : UpdateSqlGenerator(dependencies);
 internal sealed class Batches : IModificationCommandBatchFactory

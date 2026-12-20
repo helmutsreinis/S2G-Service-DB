@@ -3,6 +3,9 @@ using Microsoft.EntityFrameworkCore.Query.SqlExpressions;
 using Microsoft.EntityFrameworkCore.Storage;
 using System.Linq.Expressions;
 using System.Text;
+using System.Data.Common;
+using Microsoft.EntityFrameworkCore.Metadata;
+using PulseDB.Data;
 
 namespace PulseDB.EntityFrameworkCore;
 
@@ -54,6 +57,15 @@ internal sealed class GeneratorFactory(QuerySqlGeneratorDependencies dependencie
     public QuerySqlGenerator Create() => new Generator(dependencies);
 }
 
+// This parameter configures each command, including cached templates. One extra
+// row detects overflow before EF can materialize a partially loaded collection.
+internal sealed class ResultGuard : IRelationalParameter
+{
+    public string InvariantName => "$pulse_limit";
+    public void AddDbParameter(DbCommand command, object? value) => ((PulseCommand)command).MaximumRows = 9999;
+    public void AddDbParameter(DbCommand command, IReadOnlyDictionary<string, object?>? values) => ((PulseCommand)command).MaximumRows = 9999;
+}
+
 internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : QuerySqlGenerator(dependencies)
 {
     protected override void GenerateRootCommand(Expression expression)
@@ -65,12 +77,20 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
 
     protected override Expression VisitSelect(SelectExpression select)
     {
-        if (select.Tables is not [TableExpression table] || select.IsDistinct || select.Offset != null ||
+        if (select.Tables.Count == 0 || select.IsDistinct || select.Offset != null ||
             select.GroupBy.Count != 0 || select.Having != null || select.Tags.Count != 0)
-            throw new NotSupportedException("Expected a single, untagged table without grouping, Distinct or Skip");
+            throw new NotSupportedException("Unsupported projection, grouping, Distinct, tags or Skip");
+        var root = select.Tables[0] as SelectExpression;
+        var source = root == null ? select.Tables[0] : root.Tables.Count == 1 ? root.Tables[0] : null;
+        if (source is not TableExpression table)
+            throw new NotSupportedException("Expected a table source");
+        if (root != null && (select.Tables.Count < 2 || root.Limit == null || root.Offset != null ||
+            root.IsDistinct || root.GroupBy.Count != 0 || root.Having != null || root.Tags.Count != 0 ||
+            root.Projection.Any(p => p.Expression is not ColumnExpression c || c.Name != p.Alias)))
+            throw new NotSupportedException("Unsupported derived table");
         bool count = select.Projection is [{ Expression: SqlFunctionExpression { Name: "COUNT", Arguments: [SqlFragmentExpression { Sql: "*" }] } }];
-        if (!count && (select.Limit == null || select.Projection.Count == 0))
-            throw new NotSupportedException("Use Take(1..10000), First or Single for bounded PulseDB queries");
+        if (!count && select.Projection.Count == 0)
+            throw new NotSupportedException("Expected a column projection");
 
         Sql.Append("SELECT ");
         for (int i = 0; i < select.Projection.Count; i++)
@@ -82,11 +102,44 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
             // PulseDB serializes row objects in key order. EF reads by ordinal.
             Sql.Append($" AS p{i:D5}");
         }
-        Sql.Append(" FROM ").Append(Identifiers.Table(table.Name, table.Schema));
+        Sql.Append(" FROM ");
+        Source(table, root?.Alias);
+        foreach (var join in select.Tables.Skip(1))
+        {
+            if (join is not PredicateJoinExpressionBase { Table: TableExpression other } link ||
+                join is not (InnerJoinExpression or LeftJoinExpression))
+                throw new NotSupportedException("Expected an inner or left join on a table");
+            Sql.Append(join is InnerJoinExpression ? " INNER JOIN " : " LEFT JOIN ");
+            Source(other);
+            Sql.Append(" ON ");
+            Join(link.JoinPredicate);
+        }
+        if (root != null)
+        {
+            // EF pushes Take/Single below a collection join. Restrict the root
+            // key set in the same snapshot, then return every matching child.
+            if (table.Table is not ITable { PrimaryKey.Columns: [var pk] } ||
+                root.Orderings.Any(o => o.Expression is not ColumnExpression col || col.Name != pk.Name))
+                throw new NotSupportedException("Order a limited collection Include by its single primary key");
+            var key = Identifiers.Name(pk.Name);
+            Sql.Append(" WHERE ").Append(Identifiers.Name(root.Alias!)).Append(".").Append(key)
+                .Append(" IN (SELECT ").Append(key).Append(" AS rootkey FROM ");
+            Source(table);
+            if (root.Predicate != null)
+            {
+                Sql.Append(" WHERE ");
+                Visit(root.Predicate);
+            }
+            if (root.Orderings.Count > 0) Sql.Append(root.Orderings[0].IsAscending ? " ORDER BY rootkey ASC" : " ORDER BY rootkey DESC");
+            Sql.Append(" LIMIT ");
+            Visit(root.Limit);
+            Sql.Append(")");
+        }
         if (select.Predicate != null)
         {
-            Sql.Append(" WHERE ");
+            Sql.Append(root == null ? " WHERE (" : " AND (");
             Visit(select.Predicate);
+            Sql.Append(")");
         }
         for (int i = 0; i < select.Orderings.Count; i++)
         {
@@ -100,12 +153,38 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
             Sql.Append(" LIMIT ");
             Visit(select.Limit);
         }
+        else if (!count)
+        {
+            Sql.Append(" LIMIT 10000");
+            Sql.AddParameter(new ResultGuard());
+        }
         return select;
+    }
+
+    private void Source(TableExpression table, string? alias = null) => Sql.Append(Identifiers.Table(table.Name, table.Schema))
+        .Append(" AS ").Append(Identifiers.Name(alias ?? table.Alias!));
+
+    private void Join(SqlExpression predicate)
+    {
+        if (predicate is SqlBinaryExpression { OperatorType: ExpressionType.AndAlso } andAlso)
+        {
+            Join(andAlso.Left);
+            Sql.Append(" AND ");
+            Join(andAlso.Right);
+        }
+        else if (predicate is SqlBinaryExpression { OperatorType: ExpressionType.Equal,
+            Left: ColumnExpression left, Right: ColumnExpression right })
+        {
+            Visit(left);
+            Sql.Append(" = ");
+            Visit(right);
+        }
+        else throw new NotSupportedException("Expected equality between join columns");
     }
 
     protected override Expression VisitColumn(ColumnExpression column)
     {
-        Sql.Append(Identifiers.Name(column.Name));
+        Sql.Append(Identifiers.Name(column.TableAlias)).Append(".").Append(Identifiers.Name(column.Name));
         return column;
     }
 
