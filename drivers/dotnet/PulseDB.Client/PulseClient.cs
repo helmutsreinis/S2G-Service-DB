@@ -34,6 +34,11 @@ public sealed class PulseClient : IDisposable, IAsyncDisposable
             if (transaction.HasValue) InTransaction = transaction.Value;
             return result;
         }
+        catch (PulseException e) when (transaction == null && e.RejectedBeforeSend && e.Code == "FRAME_LIMIT")
+        {
+            // No bytes left the process. The transaction can still accept smaller commands.
+            throw;
+        }
         catch
         {
             // A failed command can discard the transaction on the server.

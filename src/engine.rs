@@ -1365,7 +1365,7 @@ impl Session {
         if op == "grant" && q.get("expires").is_some() && self.tx.is_some() {
             fail!("timed grants require autocommit")
         }
-        if op == "atomic" && (self.agent || self.tx.is_some()) {
+        if op == "atomic" && (self.agent || (self.tx.is_some() && q["versions"] != true)) {
             return Err(Error::Denied);
         }
         if op == "write_pipeline" {

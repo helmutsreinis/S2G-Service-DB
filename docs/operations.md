@@ -347,7 +347,7 @@ For tracked saves, `{"op":"atomic","versions":true,"commands":[...]}` selects a 
 }
 ```
 
-To insert related rows, set `identity` to an omitted integer identity primary key. The optional `identity_type` asserts its database type. A subsequent insert or update can bind an omitted foreign key using `references`. Each number is the zero-based position of an earlier insert that requested an identity. The engine verifies the declared relationship and applies normal column, tenant and constraint checks. A literal row value never acts as a reference. If at least one key is requested, the response includes `identities` in command order, with null for each step without a requested key.
+To insert related rows, set `identity` to an omitted integer identity primary key. The optional `identity_type` asserts its database type. A subsequent insert or update can bind an omitted foreign key using `references`. Each number is the zero-based position of an earlier insert in this command. A single-column reference requires a requested identity. For a composite foreign key, map every dependent column to the same earlier insert, for example `"references":{"owner":1,"sectionno":1}`. The server matches the declared relationship in column order. The earlier insert must have supplied every referenced primary key field, directly or through another reference. Incomplete and ambiguous references fail. The engine verifies the declared relationship and applies normal column, tenant and constraint checks. A literal row value never acts as a reference. If at least one key is requested, the response includes `identities` in command order, with null for each step without a requested key.
 
 ```json
 {
@@ -361,6 +361,8 @@ To insert related rows, set `identity` to an omitted integer identity primary ke
 ```
 
 A guarded delete uses `op` set to `delete`, `table`, `key_columns`, `id` and `equals`. Put dependent deletes before their parents. Deletes follow the usual cascade and authorization rules. A failed step rolls back all earlier mutations.
+
+Inside BEGIN, only the restricted `versions:true` form is allowed. Omit operation IDs and sequences. Multiple commands may share one transaction within its normal resource limits. Reference positions restart at zero per command. Use returned values for dependencies across commands. Results are provisional until COMMIT. A failed mutation discards the transaction, including earlier groups.
 
 The standard form also supports guards and other operations.
 

@@ -1034,3 +1034,43 @@ fn generated_batch_dependencies_and_guarded_deletes() -> Result<()> {
     assert_eq!(s.sql("select id from d.c", V::Null)?, json!([]));
     Ok(())
 }
+
+#[test]
+fn transaction_frames_and_composite_dependencies() -> Result<()> {
+    let (tmp, db, mut s) = fixture()?;
+    let mut observer = db.login("admin", PW)?;
+    s.sql("create table d.p(id bigserial primary key,n int)", V::Null)?;
+    s.sql("create table d.m(pid bigint,code int,primary key(pid,code),foreign key(pid) references d.p(id))",V::Null)?;
+    s.sql("create table d.c(id int primary key,a bigint,b int,foreign key(a,b) references d.m(pid,code))",V::Null)?;
+    let q = json!({"op":"atomic","versions":true,"commands":[
+        {"op":"insert","table":"d.p","identity":"id","row":{"n":3}},
+        {"op":"insert","table":"d.m","references":{"pid":0},"row":{"code":9}},
+        {"op":"insert","table":"d.c","references":{"a":1,"b":1},"row":{"id":1}}
+    ]});
+    for refs in [json!({"a":1}), json!({"a":0,"b":1}), json!({"a":2,"b":2})] {
+        let mut bad = q.clone();
+        bad["commands"][2]["references"] = refs;
+        assert!(s.run(bad).is_err());
+    }
+    let read = "select a,b from d.c";
+    s.sql("begin", V::Null)?;
+    s.run(q.clone())?;
+    assert_eq!(s.sql(read, V::Null)?, json!([{"a":1,"b":9}]));
+    assert_eq!(observer.sql(read, V::Null)?, json!([]));
+    assert!(s.run(q.clone()).is_err());
+    assert!(s.sql("commit", V::Null).is_err());
+    assert_eq!(observer.sql(read, V::Null)?, json!([]));
+    s.sql("begin", V::Null)?;
+    s.run(q)?;
+    s.run(json!({"op":"atomic","versions":true,"commands":[{"op":"insert","table":"d.orders","row":{"id":7,"qty":2}}]}))?;
+    s.sql("commit", V::Null)?;
+    drop((s, observer, db));
+    let db = Database::open(tmp.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    assert_eq!(s.sql(read, V::Null)?, json!([{"a":1,"b":9}]));
+    assert_eq!(
+        s.sql("select id from d.orders", V::Null)?,
+        json!([{"id":7}])
+    );
+    Ok(())
+}

@@ -56,7 +56,9 @@ impl Txn {
     }
 
     pub(super) fn atomic(&mut self, q: &V) -> Result<V> {
-        if self.agent || self.pin.is_some() {
+        if self.agent
+            || (self.pin.is_some() && (q["versions"] != true || q.get("operation_id").is_some()))
+        {
             return Err(Error::Denied);
         }
         fields(
@@ -75,6 +77,8 @@ impl Txn {
             _ => fail!("versions must be boolean"),
         };
         let mut results = Vec::new();
+        // Only caller-bound composite key fields can flow to a later command.
+        let mut composite: Vec<Option<(String, String, Row)>> = Vec::new();
         let mut identities: Vec<Option<(String, String, i64)>> = Vec::new();
         let commands = q["commands"]
             .as_array()
@@ -170,8 +174,7 @@ impl Txn {
                     } else {
                         None
                     };
-                // Bind only declared foreign keys to earlier generated integer
-                // identities. Literal row values never act as placeholders.
+                // References are local to this frame, including inside BEGIN.
                 let mut bound;
                 let command = if let Some(refs) = cmd.get("references") {
                     let refs = normalize(refs)?;
@@ -181,21 +184,46 @@ impl Txn {
                     let a = self.access(&t, if op == "insert" { INSERT } else { UPDATE })?;
                     let schema = &self.s.get(&t)?.schema;
                     let mut row = normalize(&cmd["row"])?;
-                    for (col, source) in refs {
-                        a.write(&col)?;
-                        let (parent, pk, id) = source
+                    for (col, source) in &refs {
+                        a.write(col)?;
+                        let index = source
                             .as_u64()
                             .and_then(|n| usize::try_from(n).ok())
-                            .and_then(|i| identities.get(i))
-                            .and_then(Option::as_ref)
-                            .ok_or_else(|| invalid("expected earlier generated identity"))?;
-                        if (op == "update" && includes(&schema.pk, &col))
-                            || identity.as_ref() == Some(&col)
-                            || !schema
-                                .foreign
-                                .iter()
-                                .any(|fk| fk.col == col && &fk.parent == parent && &fk.target == pk)
-                            || row.insert(col, json!(id)).is_some()
+                            .filter(|&i| i < step)
+                            .ok_or_else(|| invalid("expected earlier insert"))?;
+                        let (parent, pk, value) = if let Some((parent, pk, id)) = &identities[index]
+                        {
+                            (parent, pk, json!(id))
+                        } else if let Some((parent, pk, values)) = &composite[index] {
+                            let mut matches = schema.foreign.iter().filter(|fk| {
+                                &fk.parent == parent
+                                    && &fk.target == pk
+                                    && includes(&fk.col, col)
+                                    && fk.col.split(',').all(|c| refs.get(c) == Some(source))
+                            });
+                            let fk = matches
+                                .next()
+                                .ok_or_else(|| invalid("expected complete composite reference"))?;
+                            if matches.next().is_some() {
+                                fail!("ambiguous composite reference")
+                            }
+                            let value = fk
+                                .col
+                                .split(',')
+                                .zip(pk.split(','))
+                                .find_map(|(c, k)| (c == col).then(|| values.get(k)).flatten())
+                                .ok_or_else(|| invalid("expected explicit composite key"))?;
+                            (parent, pk, value.clone())
+                        } else {
+                            fail!("expected earlier generated identity or composite key")
+                        };
+                        if (op == "update" && includes(&schema.pk, col))
+                            || identity.as_ref() == Some(col)
+                            || (!pk.contains(',')
+                                && !schema.foreign.iter().any(|fk| {
+                                    &fk.col == col && &fk.parent == parent && &fk.target == pk
+                                }))
+                            || row.insert(col.clone(), value).is_some()
                         {
                             fail!("expected omitted foreign key")
                         }
@@ -207,6 +235,16 @@ impl Txn {
                     cmd
                 };
                 let result = self.execute(command)?;
+                composite.push(
+                    if op == "insert" && self.s.get(&t)?.schema.pk.contains(',') {
+                        let pk = &self.s.get(&t)?.schema.pk;
+                        let mut values = normalize(&command["row"])?;
+                        values.retain(|c, _| includes(pk, c));
+                        Some((t.clone(), pk.clone(), values))
+                    } else {
+                        None
+                    },
+                );
                 identities.push(if let Some(col) = identity {
                     Some((
                         t,

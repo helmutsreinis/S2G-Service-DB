@@ -549,3 +549,20 @@ Ubuntu used the same preview.17 harness for both servers. Each cell gives load /
 | 3 | 1247.6 / 261.2 / 45.3 | 1220.9 / 264.2 / 44.5 | 1165.0 / 262.2 / 44.6 | 1151.8 / 269.0 / 45.6 |
 
 Median load fell from 1230.55 to 1187.60 ms. Median application fell from 45.5 to 44.9 ms, while overall update time increased from 265.10 to 267.25 ms. The measured changes are small relative to run-to-run variation.
+
+## Preview.18 transactional bulk writes
+
+Windows x64 and Ubuntu 24.04 x64 under WSL on the same host, .NET 10.0.16, release builds, local TLS and disposable stores. Run EfTests with the server path and `--migration-bench` to reproduce the focused comparison. Each cell reports the median of seven calls in milliseconds. Each call processes 192 detached rows with generated integer IDs and binary versions. Timing includes EF tracking and cleanup. The updates increment each row's quantity. Both paths use one transaction. Always sends individual SQL statements. WhenNeeded sends three groups of 64 mutations. Each run measured Always first.
+
+| Platform and run | Insert Always | Insert WhenNeeded | Update Always | Update WhenNeeded |
+|---|---:|---:|---:|---:|
+| Windows full suite | 58.46 | 15.03 | 68.90 | 16.24 |
+| Ubuntu full suite | 107.81 | 11.56 | 106.33 | 12.63 |
+| Windows focused repeat | 55.46 | 14.22 | 59.76 | 14.08 |
+| Ubuntu focused repeat | 85.45 | 11.52 | 86.79 | 11.59 |
+
+The full suites overlapped Windows compilation. Focused repeats ran sequentially after compilation. The fixed order and short samples limit extrapolation to production workloads. The baseline uses the same package and server with a different transaction setting.
+
+The separate 30-second mixed test used four native upsert writers and two EF readers. Windows recorded 1,246,208 written rows, 204,462 reads and 8.87 ms write batch p99. Ubuntu recorded 846,976 written rows, 122,042 reads and 13.95 ms write batch p99. Both reported zero conflicts. These counts measure the existing mixed workload, independent of the EF bulk API.
+
+On each OS the 93 Rust unit tests and 121 integration tests in the selected 20 suites passed. The separate WAL smoke benchmark recorded small/full p95 of 885/1084 µs on Windows and 2649/4436 µs on Ubuntu. Client, ADO.NET, webhook and EF suites passed, including 100k-row restart recovery. New cases cover a generated identity flowing through a two-column parent key, a duplicate insert and a stale update in the third group, caller rollback and oversized groups.

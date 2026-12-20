@@ -496,6 +496,15 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert, bool
     Check(await db.SaveChangesAsync() == 3 && await products.CountAsync(p => p.Id >= 3000) == 3, "wide save");
     Check((await Writes()).GetProperty("direct_commits").GetInt64() == wideBefore.GetProperty("direct_commits").GetInt64() + 1,
         "oversize save must use one explicit transaction");
+    db.ChangeTracker.Clear();
+    await using (var tx = await db.Database.BeginTransactionAsync())
+    {
+        db.AddRange(Enumerable.Range(3010, 3).Select(k => new Product { Id = k, Label = wide }));
+        Check(await db.SaveChangesAsync() == 3, "wide group fallback in transaction");
+        await tx.RollbackAsync();
+    }
+    db.ChangeTracker.Clear();
+    Check(await products.CountAsync(p => p.Id >= 3010) == 0, "wide group escaped rollback");
 }
 
 static async Task TestWrites(DbContextOptions<Inventory> settings)
@@ -1148,7 +1157,82 @@ static async Task TestBatches(DbContextOptions<Inventory> settings, PulseClient 
     Check(await db.SaveChangesAsync() == 64 && await lines.CountAsync(r => r.Site >= 100) == 0, "guarded batch delete");
     Check((await Counters()).GetProperty("frames").GetInt64() == beforeDelete.GetProperty("frames").GetInt64()+1, "delete frame");
     db.AddRange(Enumerable.Range(200, 65).Select(k => new StockLine { Site = k, Code = "fallback" }));
-    Check(await db.SaveChangesAsync() == 65, "oversize fallback");
+    Check(await db.SaveChangesAsync() == 65, "two-frame save");
+    db.ChangeTracker.Clear();
+    foreach (var count in new[] { 1, 130 })
+    {
+        var section = new Section { Bin = new Bin(), Number = count };
+        var parts = Enumerable.Range(0, count).Select(i => new Part { Section = section }).ToArray();
+        db.AddRange(parts);
+        Check(await db.SaveChangesAsync() == count + 2 && section.BinId == section.Bin.Id && section.BinId > 0 &&
+            parts.All(p => p.Owner == section.BinId && p.SectionNo == count), "generated composite graph");
+        db.ChangeTracker.Clear();
+        Check(await db.Set<Part>().CountAsync(p => p.Owner == section.BinId && p.SectionNo == count) == count,
+            "stored composite references");
+    }
+    await TestBulk(settings);
+}
+
+static async Task TestBulk(DbContextOptions<Inventory> settings)
+{
+    await using var db = new Inventory(settings);
+    await using var observer = new Inventory(settings);
+    var duplicates = Enumerable.Range(1000, 129).Select(i => new StockLine { Site = i, Code = "dup" })
+        .Append(new StockLine { Site = 200, Code = "fallback" }).ToArray();
+    try { await db.BulkInsertAsync(duplicates); throw new Exception("accepted duplicate in third group"); }
+    catch (DbUpdateException) { }
+    Check(duplicates.All(d => d.Version == 0) && !db.ChangeTracker.Entries().Any() &&
+        await observer.Set<StockLine>().CountAsync(d => d.Site >= 1000) == 0, "insert rollback");
+    try { await db.BulkUpdateAsync(new[] { new Stamp() }); throw new Exception("missing update key"); }
+    catch (InvalidOperationException) { }
+    try { await db.BulkInsertAsync(new[] { new Stamp() }, new CancellationToken(true)); throw new Exception("ignored cancellation"); }
+    catch (OperationCanceledException) { }
+    var rows = Enumerable.Range(0, 192).Select(i => new Stamp { Qty = i }).ToArray();
+    Check(await db.BulkInsertAsync(rows) == rows.Length && rows.All(r => r.Id > 0 && r.Time.Length == 8) &&
+        !db.ChangeTracker.Entries().Any(), "bulk insert results");
+    var id = rows[0].Id;
+    var last = rows[^1].Id;
+    var old = rows[0].Time.ToArray();
+    var victim = await observer.Set<Stamp>().SingleAsync(p => p.Id == last);
+    victim.Qty++;
+    await observer.SaveChangesAsync();
+    foreach (var r in rows) r.Qty++;
+    try { await db.BulkUpdateAsync(rows); throw new Exception("stale bulk update"); }
+    catch (DbUpdateConcurrencyException e) { Check(e.Entries.Single().Entity == rows[^1], "third frame stale entry"); }
+    Check(rows[0].Time.SequenceEqual(old) && !db.ChangeTracker.Entries().Any() &&
+        (await observer.Set<Stamp>().AsNoTracking().SingleAsync(p => p.Id == id)).Qty == 0, "bulk rollback");
+    rows[^1].Time = victim.Time;
+    Check(db.BulkUpdate(rows) == 192 && !rows[0].Time.SequenceEqual(old), "bulk update retry");
+    await using (var tx = await db.Database.BeginTransactionAsync())
+    {
+        foreach (var r in rows) r.Qty++;
+        Check(await db.BulkUpdateAsync(rows) == rows.Length, "explicit bulk");
+        await tx.RollbackAsync();
+    }
+    Check((await observer.Set<Stamp>().AsNoTracking().SingleAsync(p => p.Id == id)).Qty == 1, "caller rollback");
+    db.Add(new Bin());
+    try { db.BulkInsert(new[] { new Bin() }); throw new Exception("flushed unrelated entries"); }
+    catch (InvalidOperationException) { Check(db.ChangeTracker.HasChanges(), "pending change lost"); }
+    db.ChangeTracker.Clear();
+    Check(db.BulkInsert(Array.Empty<Stamp>()) == 0, "empty bulk");
+    foreach (var mode in new[] { AutoTransactionBehavior.Always, AutoTransactionBehavior.WhenNeeded })
+    {
+        db.Database.AutoTransactionBehavior = mode;
+        var insert = new double[7];
+        var update = new double[7];
+        for (int n = 0; n < insert.Length; n++)
+        {
+            var batch = Enumerable.Range(0, 192).Select(i => new Stamp { Qty = i }).ToArray();
+            var start = Stopwatch.GetTimestamp();
+            Check(await db.BulkInsertAsync(batch) == batch.Length, "benchmark insert");
+            insert[n] = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            foreach (var r in batch) r.Qty++;
+            start = Stopwatch.GetTimestamp();
+            Check(await db.BulkUpdateAsync(batch) == batch.Length, "benchmark update");
+            update[n] = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        }
+        Console.WriteLine($"EF bulk 192 {mode} median insert={insert.Order().ElementAt(3):F2} update={update.Order().ElementAt(3):F2} ms");
+    }
 }
 
 static async Task TestVersions(DbContextOptions<Inventory> settings)
@@ -1248,6 +1332,20 @@ sealed class StockLine
     public long Version { get; set; }
 }
 
+sealed class Section
+{
+    public required Bin Bin { get; set; }
+    public long BinId { get; set; }
+    public int Number { get; set; }
+}
+sealed class Part
+{
+    public int Id { get; set; }
+    public long Owner { get; set; }
+    public int SectionNo { get; set; }
+    public required Section Section { get; set; }
+}
+
 sealed class Bin { public long Id { get; set; } }
 sealed class Stock
 {
@@ -1277,6 +1375,9 @@ sealed class Inventory(DbContextOptions<Inventory> options) : DbContext(options)
         model.Entity<StockLine>().ToTable("lines", "inv").HasKey(p => new { p.Site, p.Code });
         model.Entity<StockLine>().Property(p => p.Version).IsRowVersion();
         model.Entity<StockLine>().Property(p => p.Manual).IsConcurrencyToken();
+        model.Entity<Section>().ToTable("sections", "inv").HasKey(s => new { s.BinId, s.Number });
+        model.Entity<Part>().ToTable("parts", "inv").HasOne(p => p.Section).WithMany()
+            .HasForeignKey(p => new { p.Owner, p.SectionNo });
         model.Entity<Bin>().ToTable("bins", "inv");
         model.Entity<Stock>().ToTable("stock", "inv");
         model.Entity<Stock>().Property(p => p.Version).IsConcurrencyToken();

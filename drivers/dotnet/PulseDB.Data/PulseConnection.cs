@@ -74,8 +74,11 @@ public sealed class PulseConnection : DbConnection
 
     /// <summary>Execute a single atomic set of bound inserts, guarded updates and guarded deletes.</summary>
     public Task<System.Text.Json.JsonElement> ExecuteVersionedBatchAsync(object[] commands, CancellationToken token = default)
+        => ExecuteVersionedBatchAsync(commands, null, token);
+
+    public Task<System.Text.Json.JsonElement> ExecuteVersionedBatchAsync(object[] commands, DbTransaction? transaction, CancellationToken token)
     {
-        if (Transaction != null) throw new InvalidOperationException("Atomic batches require autocommit");
+        if (transaction != Transaction) throw new InvalidOperationException("Expected the current transaction");
         if (commands.Length is < 1 or > 64) throw new ArgumentOutOfRangeException(nameof(commands));
         return Client.CommandAsync(new { op = "atomic", versions = true, commands }, token);
     }

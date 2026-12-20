@@ -19,43 +19,63 @@ internal sealed class PulseDatabase(DatabaseDependencies dependencies, IRelation
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            bool native = ordered.Length is >= 1 and <= 64 && connection.CurrentTransaction == null &&
-                connection.Context.Database.AutoTransactionBehavior == AutoTransactionBehavior.WhenNeeded &&
-                ordered.All(CanGroup);
-            if (native && (ordered.Length > 1 || ordered[0].EntityState == EntityState.Deleted || GeneratedKey(ordered[0]) != null))
+            bool batch = connection.Context.Database.AutoTransactionBehavior == AutoTransactionBehavior.WhenNeeded &&
+                ordered.Length > 0 && ordered.All(CanGroup);
+            if (batch && connection.CurrentTransaction == null && ordered.Length <= 64)
             {
-                var keys = ordered.Select(GeneratedKey).ToArray();
-                var commands = BuildBatch(ordered, keys);
-                if (commands == null) native = false;
-                else
+                if (ordered.Length == 1 && ordered[0].EntityState != EntityState.Deleted && GeneratedKey(ordered[0]) == null)
                 {
-                    try
+                    await WriteOne(ordered[0]).ConfigureAwait(false);
+                    return 1;
+                }
+                if (await TryBatch(ordered).ConfigureAwait(false)) return ordered.Length;
+                batch = false;
+            }
+            await using var owned = connection.CurrentTransaction == null
+                ? await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false) : null;
+            foreach (var group in ordered.Chunk(64))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (batch && await TryBatch(group).ConfigureAwait(false)) continue;
+                foreach (var entry in group) await WriteOne(entry).ConfigureAwait(false);
+            }
+            if (owned != null) await owned.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return entries.Count;
+
+            async Task<bool> TryBatch(IUpdateEntry[] group)
+            {
+                var keys = group.Select(GeneratedKey).ToArray();
+                var commands = BuildBatch(group, keys);
+                if (commands == null) return false;
+                try
+                {
+                    var result = await ((PulseConnection)connection.DbConnection)
+                        .ExecuteVersionedBatchAsync(commands, connection.CurrentTransaction?.GetDbTransaction(), cancellationToken).ConfigureAwait(false);
+                    var versions = result.GetProperty("versions");
+                    if (versions.GetArrayLength() != group.Length || result.GetProperty("applied").GetInt32() != group.Length)
+                        throw new DbUpdateException("Unexpected batch reply");
+                    for (int i = 0; i < group.Length; i++)
                     {
-                        var result = await ((PulseConnection)connection.DbConnection)
-                            .ExecuteVersionedBatchAsync(commands, cancellationToken).ConfigureAwait(false);
-                        var versions = result.GetProperty("versions");
-                        if (versions.GetArrayLength() != ordered.Length || result.GetProperty("applied").GetInt32() != ordered.Length)
-                            throw new DbUpdateException("Unexpected committed batch reply");
-                        for (int i = 0; i < ordered.Length; i++)
-                        {
-                            if (keys[i] is { } key)
-                                SetIdentity(ordered[i], key, result.GetProperty("identities")[i]);
-                            if (ordered[i].EntityState != EntityState.Deleted &&
-                                ordered[i].EntityType.GetProperties().SingleOrDefault(Schema.RowVersion) is { } property)
-                                SetVersion(ordered[i], property, versions[i].GetInt64());
-                        }
-                        return ordered.Length;
+                        if (keys[i] is { } key)
+                            SetIdentity(group[i], key, result.GetProperty("identities")[i]);
+                        if (group[i].EntityState != EntityState.Deleted &&
+                            group[i].EntityType.GetProperties().SingleOrDefault(Schema.RowVersion) is { } property)
+                            SetVersion(group[i], property, versions[i].GetInt64());
                     }
-                    catch (PulseDB.Client.PulseException e) when (e.RejectedBeforeSend && e.Code == "FRAME_LIMIT")
-                    {
-                        // Nothing reached the server. Keep one transaction for the entire save.
-                        native = false;
-                    }
+                    return true;
+                }
+                catch (PulseDB.Client.PulseException e) when (e.RejectedBeforeSend && e.Code == "FRAME_LIMIT")
+                {
+                    return false;
+                }
+                catch (PulseDB.Client.PulseException error) when (error.Code == "GUARD_FAILED" &&
+                    error.Step is int step && (uint)step < group.Length)
+                {
+                    throw new DbUpdateConcurrencyException("A batch row was removed or its original token changed", error, new[] { group[step] });
                 }
             }
-            await using var owned = !native && connection.CurrentTransaction == null
-                ? await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false) : null;
-            foreach (var entry in ordered)
+
+            async Task WriteOne(IUpdateEntry entry)
             {
                 // Earlier identity values must propagate before binding dependents.
                 using var command = (PulseCommand)connection.DbConnection.CreateCommand();
@@ -82,13 +102,6 @@ internal sealed class PulseDatabase(DatabaseDependencies dependencies, IRelation
                 else if (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) < 1)
                     throw new DbUpdateConcurrencyException("The row was removed or its original concurrency token changed", new[] { entry });
             }
-            if (owned != null) await owned.CommitAsync(cancellationToken).ConfigureAwait(false);
-            return entries.Count;
-        }
-        catch (PulseDB.Client.PulseException error) when (error.Code == "GUARD_FAILED" &&
-            error.Step is int step && (uint)step < ordered.Length)
-        {
-            throw new DbUpdateConcurrencyException("A batch row was removed or its original token changed", error, new[] { ordered[step] });
         }
         catch (PulseDB.Client.PulseException error) when (guarded && error.Code == "CONFLICT")
         {
@@ -137,7 +150,7 @@ internal sealed class PulseDatabase(DatabaseDependencies dependencies, IRelation
     {
         var adapter = adapters.Create();
         var commands = new object[entries.Length];
-        var generated = new Dictionary<IUpdateEntry, int>();
+        var inserted = new Dictionary<IUpdateEntry, int>();
         for (int i = 0; i < entries.Length; i++)
         {
             var entry = entries[i];
@@ -147,17 +160,21 @@ internal sealed class PulseDatabase(DatabaseDependencies dependencies, IRelation
                 foreach (var fk in entry.EntityType.GetForeignKeys())
                 {
                     if (adapter.FindPrincipal(entry, fk) is not { } parent ||
-                        !generated.TryGetValue(parent, out int source) ||
-                        !fk.PrincipalKey.Properties.Contains(keys[source]!)) continue;
-                    if (fk.Properties.Count != 1 || fk.Properties[0].GetTypeMapping().Converter != null ||
-                        !references.TryAdd(Identifiers.Name(fk.Properties[0].GetColumnName()), source)) return null;
+                        !inserted.TryGetValue(parent, out int source) || !fk.PrincipalKey.IsPrimaryKey()) continue;
+                    if (fk.Properties.Count == 1 && keys[source] == null) continue;
+                    if (entry.EntityState == EntityState.Modified && !fk.Properties.Any(entry.IsModified)) continue;
+                    foreach (var property in fk.Properties)
+                    {
+                        if (property.GetTypeMapping().Converter != null ||
+                            !references.TryAdd(Identifiers.Name(property.GetColumnName()), source)) return null;
+                    }
                 }
                 if (references.Count > 32 || entry.EntityType.GetProperties().Any(p =>
                     p != keys[i] && entry.HasTemporaryValue(p) &&
                     !references.ContainsKey(Identifiers.Name(p.GetColumnName())))) return null;
             }
             commands[i] = BatchCommand(entry, keys[i], references);
-            if (keys[i] != null) generated.Add(entry, i);
+            if (entry.EntityState == EntityState.Added) inserted.Add(entry, i);
         }
         return commands;
     }
