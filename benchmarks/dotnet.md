@@ -21,4 +21,20 @@ The two SQL cases project price only. The typed read and ADO.NET reader fetch a 
 - The Rust dispatcher delivers a real signed insert to the ASP.NET Core example. Additional checks cover tampering, malformed signatures, timestamps outside the window, rotation, duplicate retries after reopening the inbox, conflicting bodies and eight concurrent retries.
 - The separate Rust protocol, streams, transactions and webhooks integration suites passed 28 tests. Run `cargo test --locked --features ui --test protocol --test streams --test transactions --test webhooks` after preparing UI assets.
 
-The preview was tested on Windows. Linux, an SDK 10-only installation, arbitrary decimal precision, production key management and filesystem power-loss behavior of the sample inbox remain unqualified.
+## EF Core 10 and Linux portability
+
+Each column is one fresh run against a native local Rust release server. Windows used SDK 11.0.101 targeting net10.0. Ubuntu 24.04 x64 under WSL used SDK 10.0.405 and a Linux server built from 67b07e5. Both used runtime 10.0.16 and EF Core Relational 10.0.15. The last column reused the three Windows-built nupkg files on Linux. All package consumers restored into fresh caches with Microsoft dependencies available offline.
+
+| Microseconds p50 / p95 | Windows | Ubuntu, Linux packages | Ubuntu, Windows packages |
+| --- | ---: | ---: | ---: |
+| Typed primary key read | 170.5 / 296.9 | 458.2 / 627.2 | 430.5 / 565.2 |
+| Parameterized SQL | 183.0 / 307.4 | 486.3 / 668.4 | 435.3 / 591.1 |
+| Prepared SQL | 195.0 / 299.2 | 465.9 / 643.7 | 416.8 / 556.5 |
+| Prepared ADO.NET reader | 267.1 / 365.3 | 482.2 / 672.1 | 426.7 / 551.8 |
+| EF Core SingleAsync | 324.0 / 411.9 | 676.7 / 917.8 | 558.9 / 865.3 |
+
+The first four rows use the methodology above. EF runs a different workload in a separate store. It reads one four-column entity by parameterized primary key with AsNoTracking, reuses a context and borrows a pooled connection per query. It warms up 20 times and measures 200 sequential queries through materialization, validating each label after timing. These measurements include host and virtualization effects. They cannot isolate provider overhead or predict performance on a dedicated Linux host.
+
+Both suites passed on all three runs. EF checks include tracked inserts, updates and deletes, identity resolution, ordered projections, nulls, decimals, quoted strings, Count, explicit rollback, duplicate-key atomicity, read-only authorization, cancellation and rejection of unbounded reads, excessive Take, Skip and set deletion. Run `bash test-linux.sh ../../target/release/pulsedb` in `drivers/dotnet` after building the release server.
+
+Other Linux distributions, ARM, arbitrary decimal precision, production key management and filesystem power-loss behavior of the sample inbox remain unqualified.

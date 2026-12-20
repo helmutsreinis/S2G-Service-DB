@@ -1,6 +1,6 @@
 # PulseDB for .NET 10
 
-Two optional preview packages connect to the loopback Rust server. **PulseDB.Client** exposes async network operations and typed records. **PulseDB.Data** adds ADO.NET and brings in the client as a NuGet dependency. Neither package embeds the engine. Both target `net10.0`.
+Three optional preview packages connect to the loopback Rust server. **PulseDB.Client** exposes async network operations and typed records. **PulseDB.Data** adds ADO.NET and brings in the client as a NuGet dependency. **PulseDB.EntityFrameworkCore** adds an EF Core 10 relational provider on top of Data. All three use the native Rust server and target `net10.0`.
 
 ## Build and install
 
@@ -10,17 +10,63 @@ From the repository root, build a release server with `cargo build --locked --re
 dotnet pack PulseDB.Client -c Release -o artifacts
 dotnet pack PulseDB.Data -c Release -o artifacts
 dotnet run -c Release --project Tests -- ../../target/release/pulsedb
+# Optional EF Core provider and its separate package consumer
+dotnet pack PulseDB.EntityFrameworkCore -c Release -o artifacts
+dotnet run -c Release --project EfTests -- ../../target/release/pulsedb
 ```
 
 Append `.exe` on Windows. The test project references the Data package from the local feed in NuGet.Config and resolves Client transitively. Use a fresh NUGET_PACKAGES directory when rebuilding the same preview version to avoid a cached copy. The harness launches a disposable store, a local TLS test peer and a signed webhook receiver. It also measures sequential reads after warm-up.
 
-From a consuming .NET 10 project, replace the path with the absolute artifacts directory containing both packages.
+On Linux, `bash test-linux.sh ../../target/release/pulsedb` runs the whole sequence with a temporary NuGet cache. Only the EF projects add nuget.org for EF Core Relational 10.0.15 and its dependencies. To use an offline mirror, set `PulseDependencyFeed` to an absolute directory of dependency packages.
+
+From a consuming .NET 10 project, replace the path with the absolute artifacts directory containing the packages.
 
 ```sh
 dotnet add package PulseDB.Data --version 0.1.0-preview.1 --source /path/to/drivers/dotnet/artifacts
 ```
 
 For the typed API alone, substitute `PulseDB.Client`. Configure the local feed for subsequent restores. This preview is built locally.
+
+## EF Core 10
+
+For EF, enable the local artifacts feed alongside a source for Microsoft packages in the consuming project. Run `dotnet add package PulseDB.EntityFrameworkCore --version 0.1.0-preview.1`. Reuse an application-owned pool per identity. Each context gets its own connection and borrows a session as needed.
+
+```csharp
+using Microsoft.EntityFrameworkCore;
+using PulseDB.Client;
+using PulseDB.EntityFrameworkCore;
+
+// options is a PulseOptions with the trusted server certificate.
+using var pool = new PulsePool(options, 4);
+var settings = new DbContextOptionsBuilder<Catalog>().UsePulseDB(pool).Options;
+await using var db = new Catalog(settings);
+var row = await db.Set<Item>().SingleAsync(p => p.Id == 42);
+row.Label = "Updated";
+await db.SaveChangesAsync();
+var recent = await db.Set<Item>().AsNoTracking()
+    .OrderByDescending(p => p.Id).Take(20).ToListAsync();
+
+sealed class Catalog(DbContextOptions<Catalog> options) : DbContext(options)
+{
+    protected override void OnModelCreating(ModelBuilder model)
+    {
+        model.Entity<Item>().ToTable("items", "demo");
+        model.Entity<Item>().Property(p => p.Id).ValueGeneratedNever();
+    }
+}
+
+sealed class Item
+{
+    public long Id { get; set; }
+    public required string Label { get; set; }
+}
+```
+
+Create the database and table first using PulseDB SQL, for example `CREATE TABLE demo.items(id bigint primary key,label text)`, and seed ID 42. The schema argument is the PulseDB database. Use simple ASCII identifiers and explicit keys. Supported scalar mappings include int, long, bool, string and decimal within CLR precision.
+
+This preview supports single-table column projections, simple comparisons, ordering by projected columns, Count, First, Single and Take(1–10000). Use a key comparison and Take for subsequent pages. Ordinary row queries require a bound and remain subject to the server byte budget. Use the typed client's snapshot stream for large reads. EF migrations, schema creation, generated values, concurrency tokens, relationship graphs, joins, Skip, grouping and set-based updates/deletes are outside this preview.
+
+Tracked inserts, modified columns and deletes use parameterized commands in one snapshot transaction per SaveChanges, or join the context's explicit transaction. On failure roll back any explicit transaction and discard the context. Inspect the inner PulseException on DbUpdateException and reconcile uncertain commits before retrying. The [EF integration harness](EfTests/Program.cs) includes a complete disposable server example.
 
 ## Typed client
 
@@ -84,7 +130,7 @@ await using (var reader = await cmd.ExecuteReaderAsync())
 await tx.CommitAsync();
 ```
 
-The provider supports text commands with named input parameters, snapshot transactions, synchronous and asynchronous calls, scalar and affected-row results, and one buffered forward-only result set. A parameter's CLR value determines its JSON representation. The wire format carries JSON rows without a separate column schema. Use names for ordinals, since response field order can differ from projection order. Use one output column for ExecuteScalar. Empty results expose no columns. Field types are inferred from values. Use decimal for values within CLR decimal precision and raw JsonElement.GetRawText() through the typed client for arbitrary precision. No output parameters, ambient transactions, EF Core integration or schema-only commands are provided.
+The provider supports text commands with named input parameters, snapshot transactions, synchronous and asynchronous calls, scalar and affected-row results, and one buffered forward-only result set. A parameter's CLR value determines its JSON representation. The wire format carries JSON rows without a separate column schema. Use names for ordinals, since response field order can differ from projection order. Use one output column for ExecuteScalar. Empty results expose no columns. Field types are inferred from values. Use decimal for values within CLR decimal precision and raw JsonElement.GetRawText() through the typed client for arbitrary precision. No output parameters, ambient transactions, or schema-only commands are provided.
 
 ## Failure handling
 

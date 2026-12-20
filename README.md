@@ -16,7 +16,7 @@ On Windows, PulseDB now checks directory flushes and requests write-through move
 
 Try [Forma, the responsive storefront](examples/storefront/README.md) with `node examples/storefront/demo.mjs target/release/pulsedb.exe` after building on Windows. Omit `.exe` on Linux. It launches a disposable store with separate catalog and cashier accounts. Place a demo pickup order to exercise [transactional checkout](benchmarks/checkout.md) with simulated payments.
 
-For a website backend, see [connecting a website](docs/operations.md#connecting-a-website) for the native Rust client, [Node.js TLS driver](drivers/node/README.md), [optional .NET 10 NuGet packages and C# webhook receiver](drivers/dotnet/README.md) and a read-only HTTP example.
+For a website backend, see [connecting a website](docs/operations.md#connecting-a-website) for the native Rust client, [Node.js TLS driver](drivers/node/README.md), [optional .NET 10 client, ADO.NET, EF Core provider and C# webhook receiver](drivers/dotnet/README.md) and a read-only HTTP example.
 
 ### Webhook editor
 

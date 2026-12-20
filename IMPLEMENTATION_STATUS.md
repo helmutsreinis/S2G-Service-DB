@@ -103,4 +103,4 @@ See [verification](docs/verification.md) and [write measurements](benchmarks/wri
 
 ## Optional C# client
 
-Section 10.2 has a separately packaged [typed .NET 10 SDK and ADO.NET provider](drivers/dotnet/README.md). The optional test harness installs both preview packages from a local NuGet feed, exercises the native Rust server, handles uncertain replies and verifies HMAC deliveries in C#. See [compatibility measurements](benchmarks/dotnet.md). Cross-platform client testing, production packaging and wider provider compatibility remain open. No .NET component participates in the Rust build, default tests, demos or release.
+Section 10.2 includes the optional [.NET 10 client, ADO.NET and EF Core packages](drivers/dotnet/README.md). Windows and Ubuntu 24.04 under WSL passed the local NuGet integration suites against native Rust servers, including uncertain replies, HMAC deliveries, bounded LINQ and transactional SaveChanges. See [compatibility measurements](benchmarks/dotnet.md). EF migrations, relationship queries, broader Linux coverage and production packaging remain open. No .NET component participates in the Rust build, default tests, demos or release.
