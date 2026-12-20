@@ -303,6 +303,7 @@ impl PartialEq for Version {
 }
 #[derive(Default, Clone)]
 pub(crate) struct Rows {
+    pub(crate) pending_version: Option<String>,
     base: Option<Arc<Base>>,
     delta: OrdMap<String, Version>,
     len: usize,
@@ -351,6 +352,19 @@ impl RowRef<'_> {
     }
 }
 impl Rows {
+    // Older row frames are immutable. Expose a reserved initial version until
+    // the background job or an ordinary writer materializes a positive token.
+    fn visible(&self, row: Arc<Record>) -> Arc<Record> {
+        if let Some(c) = &self.pending_version
+            && row.get(c).is_none()
+        {
+            return Arc::new(Record::patch(
+                Some(&row),
+                &BTreeMap::from([(c.clone(), serde_json::json!(0))]),
+            ));
+        }
+        row
+    }
     pub(crate) fn after(&self, key: &str) -> impl Iterator<Item = Result<Arc<Record>>> + '_ {
         let start = self
             .base
@@ -362,7 +376,7 @@ impl Rows {
             start..self.pages(),
             true,
         )
-        .map(|item| item?.2.read())
+        .map(|item| Ok(self.visible(item?.2.read()?)))
     }
     pub fn len(&self) -> usize {
         self.len
@@ -376,7 +390,7 @@ impl Rows {
     pub fn get(&self, key: &str) -> Result<Option<Arc<Record>>> {
         if let Some(v) = self.delta.get(key) {
             return match &v.body {
-                Some(Payload::Record(b)) => Ok(Some(b.read()?)),
+                Some(Payload::Record(b)) => Ok(Some(self.visible(b.read()?))),
                 Some(Payload::Member) => fail!("expected row"),
                 None => Ok(None),
             };
@@ -387,7 +401,9 @@ impl Rows {
         let Some((block, j)) = base.find(key)? else {
             return Ok(None);
         };
-        Ok(Some(Arc::new(serde_json::from_slice(block.frame(j).2)?)))
+        Ok(Some(self.visible(Arc::new(serde_json::from_slice(
+            block.frame(j).2,
+        )?))))
     }
     pub fn version(&self, key: &str) -> Result<Option<u64>> {
         if let Some(v) = self.delta.get(key) {
@@ -423,7 +439,7 @@ impl Rows {
     pub fn iter(&self) -> impl Iterator<Item = Result<Item>> + '_ {
         self.entries().map(|entry| {
             let (key, seq, body) = entry?;
-            Ok((key, seq, body.read()?))
+            Ok((key, seq, self.visible(body.read()?)))
         })
     }
     // Serialized JSON cannot contain an unescaped NUL. Each pair sorts by
@@ -538,7 +554,8 @@ impl Rows {
         low: String,
         high: String,
     ) -> impl Iterator<Item = Result<Arc<Record>>> + '_ {
-        self.window(low, high).map(|entry| entry?.2.read())
+        self.window(low, high)
+            .map(|entry| Ok(self.visible(entry?.2.read()?)))
     }
     pub(crate) fn member_window(
         &self,
@@ -684,6 +701,7 @@ impl Rows {
             };
             self.delta.insert(k.clone(), v.clone());
         }
+        self.pending_version = new.pending_version.clone();
         self.len = new.len;
         Ok(())
     }

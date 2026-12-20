@@ -301,7 +301,7 @@ impl Txn {
     }
     pub(super) fn rebase(&mut self, current: Arc<State>) -> Result<()> {
         self.compatible(&current)?;
-        if let [change @ Change::Job(..)] = self.changes.as_slice() {
+        if let [change @ (Change::Job(..) | Change::VersionBatch(..))] = self.changes.as_slice() {
             self.base = current.clone();
             self.s = current;
             Arc::make_mut(&mut self.s).change(change)?;
@@ -341,6 +341,31 @@ impl Txn {
                 Change::Write(table, k, patch) => {
                     let before = unchanged(&self.base, &current, table, k)?;
                     let tab = next.get(table)?;
+                    // A guarded update can retain its reserved token when a
+                    // different row commits. Keep dependency-sensitive changes
+                    // (including inserts, rekeys and unique edits) conservative.
+                    let independent = before.is_some()
+                        && tab.schema.rules.row_version.is_some()
+                        && patch.as_ref().is_some_and(|p| {
+                            p.keys().all(|c| {
+                                !includes(&tab.schema.pk, c)
+                                    && !tab.schema.unique.iter().any(|cols| includes(cols, c))
+                                    && !tab
+                                        .schema
+                                        .partial
+                                        .iter()
+                                        .any(|u| u.field == *c || includes(&u.columns, c))
+                                    && !tab.schema.foreign.iter().any(|fk| includes(&fk.col, c))
+                                    && !tab.schema.rules.generate.contains_key(c)
+                            })
+                        });
+                    if independent {
+                        if let Some(pin) = &self.pin {
+                            pin.charge(change)?;
+                        }
+                        Arc::make_mut(&mut next).change(change)?;
+                        continue;
+                    }
                     if !tab.schema.rules.empty() {
                         if verified.insert(table.as_str())
                             && (!same(table)

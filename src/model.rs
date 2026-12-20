@@ -308,6 +308,10 @@ pub struct Table {
     pub version_clock: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) rank: Option<crate::rank::Rank>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub(crate) secondary_ranks: Map<String, crate::rank::Rank>,
+    #[serde(skip)]
+    pub(crate) reservations: Arc<std::sync::atomic::AtomicI64>,
     pub schema: Schema,
     // Only the two legacy JSON formats carried rows inside the catalog.
     #[serde(rename = "rows", skip_serializing)]
@@ -320,6 +324,17 @@ pub struct Table {
     pub idx: Map<String, Index>,
 }
 impl Table {
+    // Shared by concurrent snapshots. Reserved tokens are stable even if
+    // transactions commit out of order or a competing writer rolls back.
+    pub(crate) fn reserve_version(&self) -> Result<i64> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.reservations
+            .try_update(Relaxed, Relaxed, |n| {
+                n.max(self.version_clock).checked_add(1)
+            })
+            .map(|n| n.max(self.version_clock) + 1)
+            .map_err(|_| invalid("rowversion exhausted"))
+    }
     pub fn new(schema: Schema) -> Self {
         let mut t = Self {
             schema,
@@ -425,6 +440,16 @@ impl Table {
         prepared: Option<Index>,
         statement: Option<&crate::Statement>,
     ) -> Result<()> {
+        if self.schema.rules.backfilling
+            && self
+                .schema
+                .rules
+                .row_version
+                .as_ref()
+                .is_some_and(|v| includes(c, v))
+        {
+            fail!("wait for version backfill before indexing this column")
+        }
         if self.idx.contains_key(c) {
             fail!("index exists")
         }
@@ -441,6 +466,10 @@ impl Table {
             Some(idx) => idx,
             None => self.rows.build_index(seq, pool, c, statement)?,
         };
+        if crate::rank::Rank::eligible(&self.schema, c, &idx) {
+            self.secondary_ranks
+                .insert(c.into(), crate::rank::Rank::build(&idx, &pool.metadata)?);
+        }
         self.idx.insert(c.into(), idx);
         self.statistics = None;
         Ok(())
@@ -462,10 +491,16 @@ impl Table {
                     .get(c)
                     .and_then(V::as_i64)
                     .ok_or_else(|| invalid("missing row version"))?;
-                if self.version_clock.checked_add(1) != Some(version) {
+                if version <= 0
+                    || old
+                        .as_ref()
+                        .and_then(|r| r.get(c))
+                        .and_then(V::as_i64)
+                        .is_some_and(|v| v >= version)
+                {
                     fail!("invalid row version")
                 }
-                self.version_clock = version;
+                self.version_clock = self.version_clock.max(version);
             }
             for (col, kind) in &self.schema.rules.generate {
                 if kind == "identity"
@@ -490,9 +525,24 @@ impl Table {
             if previous != next {
                 if let Some(v) = previous {
                     i.member(&v, k, false, seq, pool)?;
+                    if let Some(rank) = self.secondary_ranks.get_mut(c)
+                        && !rank.update(i, &format!("{v}\0{k}"), false, &pool.metadata)?
+                    {
+                        self.secondary_ranks.remove(c);
+                    }
                 }
                 if let Some(v) = next {
                     i.member(&v, k, true, seq, pool)?;
+                    if let Some(rank) = self.secondary_ranks.get_mut(c) {
+                        if !rank.update(i, &format!("{v}\0{k}"), true, &pool.metadata)? {
+                            self.secondary_ranks.remove(c);
+                        }
+                    } else if i.len() == crate::rank::START
+                        && crate::rank::Rank::eligible(&self.schema, c, i)
+                    {
+                        self.secondary_ranks
+                            .insert(c.clone(), crate::rank::Rank::build(i, &pool.metadata)?);
+                    }
                 }
             }
         }
@@ -508,6 +558,13 @@ impl Table {
     pub fn verify_indexes(&self) -> Result<()> {
         if let Some(rank) = &self.rank {
             rank.verify(&self.rows)?;
+        }
+        for (c, rank) in &self.secondary_ranks {
+            rank.verify(
+                self.idx
+                    .get(c)
+                    .ok_or_else(|| invalid("missing ranked index"))?,
+            )?;
         }
         for col in self
             .schema
@@ -658,6 +715,7 @@ pub struct State {
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Change {
     Job(u64, StoredJob),
+    VersionBatch(u64, u32, Vec<(String, i64)>, bool),
     Statistics(String, Arc<crate::statistics::Statistics>),
     Ddl(crate::ddl::Edit),
     Receipt(String, V),
@@ -745,6 +803,9 @@ impl State {
     pub fn change(&mut self, c: &Change) -> Result<()> {
         use Change::*;
         match c {
+            VersionBatch(id, round, keys, last) => {
+                self.apply_version_batch(*id, *round, keys, *last)?
+            }
             Job(id, job) => {
                 if job.command.is_some() {
                     if self.jobs.contains_key(id) {

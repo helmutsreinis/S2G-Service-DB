@@ -44,6 +44,22 @@ impl Session {
             cmd
         };
         cmd["table"] = json!(table(&self.selected, text(&cmd, "table")?)?);
+        if q["online"] == true {
+            if q["op"] != "start_alter"
+                || cmd["op"] != "add_column"
+                || !cmd["schema"]["rules"]["row_version"].is_string()
+            {
+                fail!("online batches require ADD COLUMN GENERATED ALWAYS AS ROWVERSION")
+            }
+            let size = match q.get("batch_size") {
+                None => 128,
+                Some(n) => n
+                    .as_u64()
+                    .filter(|n| (1..=512).contains(n))
+                    .ok_or_else(|| invalid("batch size must be 1..512"))?,
+            };
+            cmd["batch_size"] = json!(size);
+        }
         if serde_json::to_vec(&cmd)?.len() > 65536 {
             fail!("job definition too large")
         }
@@ -71,7 +87,7 @@ impl Session {
         Ok(())
     }
 
-    fn save_job(&self, id: u64, job: StoredJob) -> Result<()> {
+    fn save_job(&self, id: u64, mut job: StoredJob) -> Result<()> {
         let mut tx = self.db.begin(self.actor.clone(), String::new(), false);
         if job.command.is_some() {
             self.authorized_admin()?;
@@ -79,9 +95,65 @@ impl Session {
                 return Err(Error::Conflict);
             }
         }
+        if let Some(cmd) = &job.command
+            && cmd.get("batch_size").is_some()
+        {
+            let t = text(cmd, "table")?;
+            if tx.base.jobs.values().any(|j| {
+                j.command
+                    .as_ref()
+                    .is_some_and(|c| c["table"] == t && c.get("batch_size").is_some())
+            }) {
+                fail!("version backfill already exists")
+            }
+            tx.alter_mode(cmd, true)?;
+            if !tx.s.get(t)?.schema.rules.backfilling {
+                fail!("version column already complete")
+            }
+            job.epoch = tx.s.schema_epoch();
+        }
         tx.put(Change::Job(id, job))?;
         self.db.publish(tx)?;
         Ok(())
+    }
+
+    fn backfill(&self, id: u64, control: &Statement, max_batches: u64) -> Result<V> {
+        for _ in 0..max_batches {
+            control.check()?;
+            self.authorized_admin()?;
+            let mut tx = self.db.begin(self.actor.clone(), String::new(), false);
+            self.check_job(&tx.base, id)?;
+            let job = tx.base.jobs.get(&id).ok_or(Error::Conflict)?;
+            let cmd = job.command.as_ref().ok_or(Error::Conflict)?;
+            let size = cmd["batch_size"]
+                .as_u64()
+                .filter(|n| (1..=512).contains(n))
+                .ok_or(Error::Conflict)? as usize;
+            let tab = tx.base.get(text(cmd, "table")?)?;
+            let cursor = cmd["cursor"].as_str().unwrap_or("");
+            let mut keys = Vec::with_capacity(size);
+            for k in tab.rows.rank_keys(cursor) {
+                control.check()?;
+                let k = k?;
+                if k == cursor {
+                    continue;
+                }
+                keys.push((k, tab.reserve_version()?));
+                if keys.len() == size {
+                    break;
+                }
+            }
+            let last = keys.len() < size;
+            tx.put(Change::VersionBatch(id, job.catch_up_rounds, keys, last))?;
+            control.check()?;
+            tx.expires = Some(self.expires);
+            self.db.publish(tx)?;
+            if last {
+                return Ok(json!(true));
+            }
+            std::thread::yield_now();
+        }
+        Ok(json!(false))
     }
 
     pub(super) fn background_job(&self, q: &V) -> Result<V> {
@@ -97,6 +169,13 @@ impl Session {
                     .collect(),
             ));
         }
+        let max_batches = match q.get("max_batches") {
+            None => u64::MAX,
+            Some(n) => n
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| invalid("positive batch limit required"))?,
+        };
         let (id, job) = if matches!(op, "start_index" | "start_validation" | "start_alter") {
             if registry.0.len() >= 2 {
                 fail!("background job limit")
@@ -135,6 +214,7 @@ impl Session {
             (id, (**job).clone())
         };
         let command = job.command.clone().ok_or(Error::Conflict)?;
+        let backfill = command.get("batch_size").is_some();
         let statement = Statement::new();
         let control = statement.clone();
         let mut session = self.fork_session();
@@ -145,6 +225,9 @@ impl Session {
             .spawn(move || {
                 let _permit = permit;
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if backfill {
+                        return session.backfill(id, &control, max_batches);
+                    }
                     if job.kind == "start_validation" {
                         session.run(json!({"op":"begin"}))?;
                     }
@@ -156,11 +239,14 @@ impl Session {
                 // and errors, a missing terminal record safely leaves a resumable request.
                 let db = session.db.clone();
                 let mut active = db.0.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                if db
-                    .snapshot()
-                    .jobs
-                    .get(&id)
-                    .is_some_and(|j| j.command.is_some())
+                // Batches persist their own cursor and completion. A failed
+                // worker leaves the last committed cursor available for resume.
+                if !backfill
+                    && db
+                        .snapshot()
+                        .jobs
+                        .get(&id)
+                        .is_some_and(|j| j.command.is_some())
                 {
                     let _ = session.save_job(id, job.finished(outcome.err().map(|e| e.code())));
                 }
@@ -168,5 +254,56 @@ impl Session {
             })?;
         registry.0.insert(id, statement);
         Ok(json!({"job":id}))
+    }
+}
+
+impl State {
+    // The cursor and row changes share one WAL frame. Foreground updates,
+    // deletions and reinserts always win over the worker's snapshot.
+    pub(crate) fn apply_version_batch(
+        &mut self,
+        id: u64,
+        round: u32,
+        keys: &[(String, i64)],
+        last: bool,
+    ) -> Result<()> {
+        let job = Arc::make_mut(self.jobs.get_mut(&id).ok_or(Error::Conflict)?);
+        if job.catch_up_rounds != round || keys.len() > 512 {
+            return Err(Error::Conflict);
+        }
+        let cmd = job.command.as_mut().ok_or(Error::Conflict)?;
+        let tab = Arc::make_mut(
+            self.tables
+                .get_mut(text(cmd, "table")?)
+                .ok_or(Error::Conflict)?,
+        );
+        let col = tab.rows.pending_version.clone().ok_or(Error::Conflict)?;
+        if !tab.schema.rules.backfilling || cmd["schema"]["rules"]["row_version"] != col {
+            return Err(Error::Conflict);
+        }
+        let mut cursor = cmd["cursor"].as_str().unwrap_or("");
+        for (k, v) in keys {
+            if k.as_str() <= cursor {
+                return Err(Error::Conflict);
+            }
+            cursor = k;
+            if tab
+                .rows
+                .get(k)?
+                .is_some_and(|r| r.get(&col).and_then(V::as_i64) == Some(0))
+            {
+                let patch = Row::from([(col.clone(), json!(v))]);
+                tab.apply(k, &Some(patch), self.seq + 1, &self.pool)?;
+            }
+        }
+        job.catch_up_rounds = round.checked_add(1).ok_or(Error::Conflict)?;
+        if last {
+            tab.rows.pending_version = None;
+            tab.schema.rules.backfilling = false;
+            *job = job.finished(None);
+        } else {
+            cmd["cursor"] = json!(cursor);
+        }
+        Ok(())
     }
 }

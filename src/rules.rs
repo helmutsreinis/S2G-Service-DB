@@ -12,6 +12,8 @@ use std::{
 pub struct Rules {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub row_version: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) backfilling: bool,
     pub generate: Map<String, String>,
     pub enums: Map<String, Set<String>>,
     pub checks: Vec<Expr>,
@@ -247,7 +249,8 @@ impl Expr {
 }
 impl Rules {
     pub fn empty(&self) -> bool {
-        self.row_version.is_none()
+        !self.backfilling
+            && self.row_version.is_none()
             && self.generate.is_empty()
             && self.checks.is_empty()
             && self.enums.is_empty()
@@ -261,6 +264,9 @@ impl Rules {
             || self.checks.iter().any(|e| e.references(c))
     }
     pub fn validate(&self, s: &Schema, state: &State) -> Result<()> {
+        if self.backfilling {
+            fail!("reserved online version state")
+        }
         if let Some(c) = &self.row_version
             && (s.fields.get(c).is_none_or(|ty| ty != "bigint")
                 || !s.required.contains(c)

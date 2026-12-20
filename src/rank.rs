@@ -17,6 +17,7 @@ const MAX_BLOCKS: usize = 32768;
 pub(crate) const START: usize = 4096;
 
 pub(crate) fn bucket(key: &str) -> Result<usize> {
+    let key = key.split_once('\0').map_or(key, |p| p.0);
     let neg = key.starts_with('-');
     let width = key.len() - usize::from(neg);
     if !(1..=19).contains(&width) {
@@ -80,10 +81,48 @@ impl Table {
         {
             return Ok(());
         }
+        self.rank = Some(Rank::build(&self.rows, budget)?);
+        Ok(())
+    }
+    pub(crate) fn update_rank(&mut self, k: &str, add: bool, budget: &Arc<Budget>) -> Result<()> {
+        if let Some(rank) = &mut self.rank {
+            if !rank.update(&self.rows, k, add, budget)? {
+                self.rank = None;
+            }
+        } else if add && self.rows.len() == START {
+            self.build_rank(budget)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn build_secondary_ranks(&mut self, budget: &Arc<Budget>) -> Result<()> {
+        for (c, i) in &self.idx {
+            if !self.secondary_ranks.contains_key(c) && Rank::eligible(&self.schema, c, i) {
+                self.secondary_ranks
+                    .insert(c.clone(), Rank::build(i, budget)?);
+            }
+        }
+        Ok(())
+    }
+}
+impl Rank {
+    pub(crate) fn eligible(schema: &crate::model::Schema, c: &str, rows: &Rows) -> bool {
+        let integer = |col: &str| {
+            matches!(
+                schema.fields.get(col).map(String::as_str),
+                Some("int" | "bigint")
+            )
+        };
+        !schema.collection
+            && integer(c)
+            && integer(&schema.pk)
+            && schema.required.contains(c)
+            && (START..=HALF * MAX_BLOCKS).contains(&rows.len())
+    }
+    pub(crate) fn build(rows: &Rows, budget: &Arc<Budget>) -> Result<Self> {
         let mut rank = Rank::default();
         let mut low = String::new();
         let mut block = Block::default();
-        for entry in self.rows.primary_keys() {
+        for entry in rows.primary_keys() {
             let k = entry?;
             if block.len() == HALF {
                 block.reserve(budget)?;
@@ -95,20 +134,19 @@ impl Table {
         }
         block.reserve(budget)?;
         rank.0.insert(low, block);
-        self.rank = Some(rank);
-        Ok(())
+        Ok(rank)
     }
-    pub(crate) fn update_rank(&mut self, k: &str, add: bool, budget: &Arc<Budget>) -> Result<()> {
-        if self.rows.len() < START / 2 {
-            self.rank = None;
-            return Ok(());
+    pub(crate) fn update(
+        &mut self,
+        rows: &Rows,
+        k: &str,
+        add: bool,
+        budget: &Arc<Budget>,
+    ) -> Result<bool> {
+        if rows.len() < START / 2 {
+            return Ok(false);
         }
-        let Some(rank) = &mut self.rank else {
-            if add && self.rows.len() == START {
-                self.build_rank(budget)?;
-            }
-            return Ok(());
-        };
+        let rank = self;
         let (low, block) = rank
             .0
             .get_prev_mut(k)
@@ -120,7 +158,7 @@ impl Table {
             rank.0.remove(&low);
         } else if len > 2 * HALF {
             // Only a split needs a bounded read of the primary directory.
-            let mut keys = self.rows.rank_keys(low);
+            let mut keys = rows.rank_keys(low);
             let mut right = Block::default();
             let mut split = None;
             for i in 0..len {
@@ -132,14 +170,13 @@ impl Table {
                 }
             }
             if rank.0.len() >= MAX_BLOCKS {
-                self.rank = None;
-                return Ok(());
+                return Ok(false);
             }
             right.reserve(budget)?;
             rank.0
                 .insert(split.ok_or_else(|| invalid("rank split"))?, right);
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -178,14 +215,64 @@ impl Rank {
         }
         Ok(())
     }
+    // Find the rank of the first value >= target. Only one lexical
+    // fence can straddle the boundary, even for repeated index values.
+    fn before(&self, rows: &Rows, target: i128, check: &impl Fn() -> Result<()>) -> Result<usize> {
+        if target <= i64::MIN as i128 {
+            return Ok(0);
+        }
+        if target > i64::MAX as i128 {
+            return Ok(rows.len());
+        }
+        let mut edge = target.to_string();
+        let width = bucket(&edge)?;
+        // Negative widths run backwards. Skip all equal postings too.
+        if target < 0 {
+            edge.push('\x01');
+        }
+        let boundary = self
+            .0
+            .get_prev(&edge)
+            .ok_or_else(|| invalid("missing rank fence"))?
+            .0;
+        let mut total = 0;
+        for (low, block) in &self.0 {
+            check()?;
+            for &(b, n) in &block.counts {
+                if (b as usize) < width {
+                    total += n as usize;
+                } else if b as usize == width {
+                    if low == boundary {
+                        for key in rows.rank_keys(low).take(block.len()) {
+                            let key = key?;
+                            if bucket(&key)? == width && ((key < edge) == (target >= 0)) {
+                                total += 1
+                            }
+                        }
+                    } else if (low < boundary) == (target >= 0) {
+                        total += n as usize;
+                    }
+                }
+            }
+        }
+        Ok(total)
+    }
     pub(crate) fn page(
         &self,
         rows: &Rows,
         offset: usize,
         limit: usize,
         desc: bool,
+        bounds: (i128, i128),
         check: impl Fn() -> Result<()>,
-    ) -> Result<Vec<i64>> {
+    ) -> Result<Vec<String>> {
+        let lo = self.before(rows, bounds.0, &check)?;
+        let hi = self.before(rows, bounds.1, &check)?;
+        if offset >= hi.saturating_sub(lo) {
+            return Ok(vec![]);
+        }
+        let limit = limit.min(hi - lo - offset);
+        let offset = offset + if desc { rows.len() - hi } else { lo };
         let mut counts = [0usize; 38];
         for block in self.0.values() {
             check()?;
@@ -200,7 +287,7 @@ impl Rank {
             offset
         };
         let end = start + count;
-        let mut page = vec![0; count];
+        let mut page = vec![String::new(); count];
         let mut filled = 0;
         let mut base = 0;
         for (b, n) in counts.into_iter().enumerate() {
@@ -243,7 +330,7 @@ impl Rank {
                             seen
                         };
                     if (start..end).contains(&rank) {
-                        page[rank - start] = k.parse().map_err(|_| invalid("integer key"))?;
+                        page[rank - start] = k;
                         filled += 1;
                     }
                     seen += 1;

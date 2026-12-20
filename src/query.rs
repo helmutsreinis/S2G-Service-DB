@@ -601,26 +601,74 @@ impl Txn {
         let ordered = q["order"].as_array().filter(|v| !v.is_empty());
         let mut order_index = None;
         let mut integer_page = None;
+        let mut ranked = None;
         if let Some(terms) = ordered
             && terms.len() == 1
             && !grouped
             && !has_join
-            && plan.scan()
             && access.scope.is_none()
             && access.full().is_ok()
             && self.changes.is_empty()
             && (!wildcard || cols.len() == 1 && q.get("select").is_none())
         {
             let mut candidates = cols.iter().filter(|c| c["as"] == terms[0][0]);
-            if wildcard {
+            if wildcard && plan.scan() {
                 let column = terms[0][0].as_str().ok_or_else(|| invalid("order"))?;
                 order_index = self.ordered_index(&t, column.into(), terms[0][1] == true, None)?;
-            } else if let Some(c) = candidates.next()
+            } else if !wildcard
+                && let Some(c) = candidates.next()
                 && candidates.next().is_none()
                 && c["fn"] == ""
             {
                 let column = resolve(text(c, "col")?)?.1;
+                // Compute half-open bounds in a wider type so both signed
+                // endpoints and inclusive comparisons are representable.
+                let primary = column == tab.schema.pk;
+                let directory = if primary {
+                    tab.rank.as_ref()
+                } else {
+                    tab.secondary_ranks.get(&column)
+                };
+                let mut bounds = (i64::MIN as i128, i64::MAX as i128 + 1);
                 if offset > 0
+                    && let Some(rank) = directory
+                    && !logic.contains(&1)
+                    && filters.iter().all(|p| {
+                        let Some(n) = p[2].as_i64().map(i128::from) else {
+                            return false;
+                        };
+                        if !p[0]
+                            .as_str()
+                            .and_then(|f| resolve(f).ok())
+                            .is_some_and(|(_, c)| c == column)
+                        {
+                            return false;
+                        }
+                        match p[1].as_str() {
+                            Some(">") => bounds.0 = bounds.0.max(n + 1),
+                            Some(">=") => bounds.0 = bounds.0.max(n),
+                            Some("<") => bounds.1 = bounds.1.min(n),
+                            Some("<=") => bounds.1 = bounds.1.min(n + 1),
+                            Some("=") => {
+                                bounds.0 = bounds.0.max(n);
+                                bounds.1 = bounds.1.min(n + 1);
+                            }
+                            _ => return false,
+                        }
+                        true
+                    })
+                {
+                    let source = if primary {
+                        &tab.rows
+                    } else {
+                        tab.idx
+                            .get(&column)
+                            .ok_or_else(|| invalid("missing ranked index"))?
+                    };
+                    ranked = Some((rank, source, column, bounds));
+                    integer_page = Some(terms[0][1] == true);
+                } else if plan.scan()
+                    && offset > 0
                     && filters.is_empty()
                     && column == tab.schema.pk
                     && !tab.schema.collection
@@ -630,7 +678,7 @@ impl Txn {
                     )
                 {
                     integer_page = Some(terms[0][1] == true);
-                } else {
+                } else if plan.scan() {
                     order_index =
                         self.ordered_index(&t, column, terms[0][1] == true, Some(&needed))?;
                 }
@@ -681,14 +729,21 @@ impl Txn {
                 description["method"] = json!("ordered_index");
                 description["access"] = json!(index.column);
             } else if integer_page.is_some() {
-                description["sort"] = json!(if tab.rank.is_some() {
+                description["sort"] = json!(if ranked
+                    .as_ref()
+                    .is_some_and(|(_, _, c, _)| c != &tab.schema.pk)
+                {
+                    "secondary_rank"
+                } else if tab.rank.is_some() {
                     "persistent_rank"
                 } else if tab.rows.len() > 65536 {
                     "integer_rank_page"
                 } else {
                     "integer_page"
                 });
-                description["access"] = json!(tab.schema.pk);
+                description["access"] =
+                    json!(ranked.as_ref().map_or(&tab.schema.pk, |(_, _, c, _)| c));
+                description["rank_filtered"] = json!(ranked.is_some() && !filters.is_empty());
             } else if ordered.is_some() {
                 description["sort"] = json!("merge");
             }
@@ -786,7 +841,18 @@ impl Txn {
             }
         } else if let Some(desc) = integer_page {
             let limit = q["limit"].as_u64().unwrap_or(1000).min(10000) as usize;
-            self.integer_page(tab, offset, limit, desc)?
+            if let Some((rank, source, _, bounds)) = ranked {
+                let page =
+                    rank.page(source, offset, limit, desc, bounds, || self.check_cancel())?;
+                Box::new(page.into_iter().map(move |entry| {
+                    let pk = entry.split_once('\0').map_or(entry.as_str(), |v| v.1);
+                    tab.rows
+                        .get(pk)?
+                        .ok_or_else(|| invalid("missing ranked row"))
+                }))
+            } else {
+                self.integer_page(tab, offset, limit, desc)?
+            }
         } else if let Some(index) = order_index {
             index.open(tab, None)?
         } else {

@@ -401,19 +401,20 @@ fn composite_versions_recover_and_guard_exact_rows() -> Result<()> {
     assert_eq!(s.sql(update, json!({"v":1}))?["version"], 3);
     s.sql("rollback", V::Null)?;
     s.checkpoint()?;
-    assert_eq!(s.sql(update, json!({"v":1}))?["version"], 3);
+    // The rollback consumed a reservation but did not change the stored token.
+    assert_eq!(s.sql(update, json!({"v":1}))?["version"], 4);
     assert_eq!(s.sql(update, json!({"v":1}))?, json!({"affected":0}));
     drop((s, db));
     let db = Database::open(tmp.path().join("store"))?;
     let mut s = db.login("admin", PW)?;
     assert_eq!(
         s.sql("select n,v from d.items order by v", V::Null)?,
-        json!([{"n":4,"v":2},{"n":8,"v":3}])
+        json!([{"n":4,"v":2},{"n":8,"v":4}])
     );
-    assert_eq!(s.sql(update, json!({"v":3}))?["version"], 4);
+    assert_eq!(s.sql(update, json!({"v":4}))?["version"], 5);
     s.sql("delete from d.items as x where x.site=1", V::Null)?;
-    assert_eq!(s.sql(insert, json!({"site":1}))?["version"], 5);
-    assert_eq!(s.sql(update, json!({"v":4}))?, json!({"affected":0}));
+    assert_eq!(s.sql(insert, json!({"site":1}))?["version"], 6);
+    assert_eq!(s.sql(update, json!({"v":5}))?, json!({"affected":0}));
     assert!(
         s.sql(
             "alter table d.items add column v2 bigint generated always as rowversion",
@@ -433,7 +434,7 @@ fn composite_versions_recover_and_guard_exact_rows() -> Result<()> {
         Err(Error::Denied)
     ));
     s.sql("begin", V::Null)?;
-    assert_eq!(s.sql(update, json!({"v":5}))?["version"], 6);
+    assert_eq!(s.sql(update, json!({"v":6}))?["version"], 7);
     s.sql("commit", V::Null)?;
     s.integrity()?;
     Ok(())
@@ -495,7 +496,7 @@ fn version_backfill_is_atomic_replayable_and_idempotent() -> Result<()> {
 }
 
 #[test]
-fn guarded_commit_ignores_unrelated_writes_but_checks_clock_and_foreign_keys() -> Result<()> {
+fn guarded_commit_merges_disjoint_updates_but_checks_rows_and_foreign_keys() -> Result<()> {
     let (_tmp, db, mut a) = fixture()?;
     let mut b = db.login("admin", PW)?;
     a.sql(
@@ -522,11 +523,189 @@ fn guarded_commit_ignores_unrelated_writes_but_checks_clock_and_foreign_keys() -
         V::Null,
     )?;
     b.sql("update d.p set n=4 where id=2", V::Null)?;
+    a.sql("commit", V::Null)?;
+    assert_eq!(
+        a.sql("select id,n,v from d.p order by id", V::Null)?,
+        json!([{"id":1,"n":2,"v":4},{"id":2,"n":4,"v":5}])
+    );
+    a.sql("begin", V::Null)?;
+    a.sql("update d.p as x set n=3 where id=1 and v=4", V::Null)?;
+    b.sql("update d.p set n=5 where id=1", V::Null)?;
     assert!(matches!(a.sql("commit", V::Null), Err(Error::Conflict)));
     a.sql("begin", V::Null)?;
-    a.sql("delete from d.p as x where id=1 and v=3", V::Null)?;
+    a.sql("delete from d.p as x where id=1 and v=7", V::Null)?;
     b.sql("insert into d.c(id,pid) values(5,1)", V::Null)?;
     assert!(matches!(a.sql("commit", V::Null), Err(Error::Conflict)));
     b.integrity()?;
+    Ok(())
+}
+
+#[test]
+fn signed_secondary_ranges_survive_writes_and_reopen() -> Result<()> {
+    let (tmp, db, mut s) = fixture()?;
+    s.sql(
+        "create table d.scores(id bigint primary key,n bigint not null)",
+        V::Null,
+    )?;
+    let mut scores = (-4000i64..4000).map(|id| (id, id / 4)).collect::<Vec<_>>();
+    for chunk in scores.chunks(1000) {
+        s.sql(
+            "bulk insert into d.scores(id,n) values @rows",
+            json!({"rows":chunk}),
+        )?;
+    }
+    s.sql("create index ranked on d.scores(n)", V::Null)?;
+    s.checkpoint()?;
+    s.sql("update d.scores set n=55 where id=-123", V::Null)?;
+    s.sql("delete from d.scores where id=40", V::Null)?;
+    scores.retain(|(id, _)| *id != 40 && *id != -123);
+    scores.push((-123, 55));
+    drop((s, db));
+    let db = Database::open(tmp.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    s.integrity()?;
+    for (col, pos) in [("id", 0), ("n", 1)] {
+        for (lo, hi) in [
+            (-991, 901),
+            (-100, -9),
+            (-2, 2),
+            (0, 100),
+            (9, 1000),
+            (10, 9),
+            (i64::MIN, i64::MAX),
+        ] {
+            let mut values = scores
+                .iter()
+                .map(|(id, n)| if pos == 0 { *id } else { *n })
+                .filter(|v| *v >= lo && *v <= hi)
+                .collect::<Vec<_>>();
+            values.sort_unstable();
+            for dir in ["asc", "desc"] {
+                let sql = format!(
+                    "select {col} from d.scores where {col}>=@lo and {col}<=@hi order by {col} {dir} limit 31 offset @skip"
+                );
+                for skip in [1, 256, 987, 4001] {
+                    let args = json!({"lo":lo,"hi":hi,"skip":skip});
+                    let plan = s.sql(&format!("explain {sql}"), args.clone())?;
+                    assert_eq!(plan["rank_filtered"], true, "{plan}");
+                    let expected = values
+                        .iter()
+                        .skip(skip)
+                        .take(31)
+                        .map(|v| json!({(col):v}))
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        s.sql(&sql, args)?,
+                        V::Array(expected),
+                        "{col} {dir} {lo} {hi} {skip}"
+                    );
+                }
+                values.reverse();
+            }
+        }
+    }
+    let plan = s.sql(
+        "explain select n from d.scores where n<0 or n>20 order by n limit 3 offset 20",
+        V::Null,
+    )?;
+    assert_ne!(plan["rank_filtered"], true);
+    Ok(())
+}
+
+fn wait_job(s: &mut Session, id: &V) -> Result<V> {
+    for _ in 0..500 {
+        let result = s.run(json!({"op":"schema_job","job":id}))?;
+        if result["state"] != "running" {
+            return Ok(result);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("job timeout")
+}
+
+#[test]
+fn version_batches_resume_after_checkpoint_with_foreground_writes() -> Result<()> {
+    let (tmp, db, mut s) = fixture()?;
+    s.sql(
+        "insert into d.stock(id,org) values(3,'a'),(4,'b'),(5,'c')",
+        V::Null,
+    )?;
+    let cmd = json!({"op":"start_alter","sql":"alter table d.stock add column v bigint generated always as rowversion","online":true,"batch_size":2,"max_batches":1});
+    let id = s.run(cmd.clone())?["job"].clone();
+    let state = wait_job(&mut s, &id)?;
+    assert_eq!(state["state"], "interrupted", "{state}");
+    assert_eq!(state["catch_up_rounds"], 1);
+    assert_eq!(
+        s.sql("select id,v from d.stock order by id", V::Null)?,
+        json!([{"id":1,"v":1},{"id":2,"v":2},{"id":3,"v":0},{"id":4,"v":0},{"id":5,"v":0}])
+    );
+    s.checkpoint()?;
+    drop((s, db));
+    let db = Database::open(tmp.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    assert!(s.run(cmd).is_err());
+    let saved = s.sql(
+        "update d.stock as x set n=888 where id=4 and v=0 returning v",
+        V::Null,
+    )?;
+    assert_eq!(saved["version"], 3);
+    s.sql("delete from d.stock where id=2", V::Null)?;
+    s.sql("insert into d.stock(id,org) values(-1,'d')", V::Null)?;
+    s.run(json!({"op":"resume_job","job":id}))?;
+    let end = wait_job(&mut s, &id)?;
+    assert_eq!(end["state"], "completed", "{end}");
+    assert_eq!(end["catch_up_rounds"], 3);
+    assert_eq!(
+        s.sql("select id,v from d.stock order by id", V::Null)?,
+        json!([{"id":-1,"v":4},{"id":1,"v":1},{"id":3,"v":5},{"id":4,"v":3},{"id":5,"v":7}])
+    );
+    assert!(s.run(json!({"op":"resume_job","job":id})).is_err());
+    drop((s, db));
+    let db = Database::open(tmp.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    assert_eq!(
+        s.sql("select n,v from d.stock where id=4", V::Null)?,
+        json!([{"n":888,"v":3}])
+    );
+    s.integrity()?;
+    Ok(())
+}
+
+#[test]
+fn cancelled_backfill_can_be_readmitted_without_replacing_tokens() -> Result<()> {
+    let (_tmp, db, mut s) = fixture()?;
+    let cmd = json!({"op":"start_alter","sql":"alter table d.stock add column if not exists v bigint generated always as rowversion","online":true,"batch_size":1,"max_batches":1});
+    let mut invalid = cmd.clone();
+    invalid["batch_size"] = json!(513);
+    assert!(s.run(invalid).is_err());
+    s.run(json!({"op":"user","user":"observer","password":PW}))?;
+    let mut observer = db.login("observer", PW)?;
+    assert!(matches!(observer.run(cmd.clone()), Err(Error::Denied)));
+    let id = s.run(cmd.clone())?["job"].clone();
+    assert_eq!(wait_job(&mut s, &id)?["state"], "interrupted");
+    assert!(
+        s.sql("create index premature on d.stock(v)", V::Null)
+            .is_err()
+    );
+    assert_eq!(
+        s.run(json!({"op":"cancel_schema","job":id}))?["cancelled"],
+        true
+    );
+    let mut fresh = cmd;
+    fresh["max_batches"] = json!(10);
+    let next = s.run(fresh)?["job"].clone();
+    assert_eq!(wait_job(&mut s, &next)?["state"], "completed");
+    assert_eq!(
+        s.sql("select v from d.stock where id=1", V::Null)?,
+        json!([{"v":1}])
+    );
+    assert!(
+        s.sql("select id from d.stock where v=0", V::Null)?
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    s.sql("create index ready on d.stock(v)", V::Null)?;
+    s.integrity()?;
     Ok(())
 }

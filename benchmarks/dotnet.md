@@ -111,3 +111,23 @@ Compared with the preview 4 measurements above, median latency for the same pre-
 One forward EF migration per platform added a generated version to 10,000 existing rows in 18.6 ms on Windows and 16.1 ms on Ubuntu. The test checks existing data, migration replay and version 10,001 on the next insert. A separate test held each of 20 guarded transactions open across an independent commit on another table. All 20 completed on both platforms in 122.7 ms total on Windows and 219.5 ms on Ubuntu. The test controls the interleaving and measures elapsed time for both commits in each pair.
 
 The client, ADO.NET, webhook and EF checks passed on both platforms. All 63 selected Rust release tests passed per platform across the previous nine suites plus checkpoints, online, pages and storage_limits. Coverage includes reopen with signed keys and WAL changes, rollback and replay of the backfill, and rejection of competing clock advances and new foreign-key dependencies.
+
+## Preview 6 • filtered secondary ranks, disjoint updates and online backfill
+
+The [EF harness](../drivers/dotnet/EfTests/Program.cs) ran against local release servers on Windows and Ubuntu 24.04 under WSL on one host. Both used .NET 10.0.16. Timings are end-to-end milliseconds per operation with five warmups and 30 measured calls after native compilation finished.
+
+| EF operation | Windows p50 | Windows p95 | Ubuntu p50 | Ubuntu p95 |
+|---|---:|---:|---:|---:|
+| Filtered secondary order, skip 70,000 and take 20 | 0.579 | 0.790 | 0.635 | 0.866 |
+| Primary key, skip 90,000 and take 20 | 0.571 | 0.768 | 0.638 | 0.972 |
+| Same primary page after checkpoint | 0.593 | 0.765 | 0.615 | 0.891 |
+| Guarded composite save | 2.103 | 2.517 | 3.652 | 4.323 |
+| Update 100 rows | 2.582 | 3.203 | 4.198 | 4.645 |
+
+The secondary test loads 100,000 distinct integer scores in reverse primary-key order. The range includes 80,000 scores from −40,000 inclusive to 40,000 exclusive. The harness asserts the ranked plan and verifies every returned score and ID. During Windows compilation the Ubuntu median for this page was 0.988 ms. Windows primary pagination and guarded saves were slower in this sample than in preview 5. The runs do not isolate the cause. Maintaining extra directories costs metadata and write work on indexed changes.
+
+In 20 controlled pairs, each transaction held an uncommitted guarded update while another session updated a different row in the same versioned table. All pairs committed on both platforms. Total elapsed time was 72.4 ms on Windows and 134.4 ms on Ubuntu. The same-row conflict and foreign-key tests still rejected stale writes.
+
+One online migration per platform processed 100,000 rows in 196 batches of up to 512 keys. Elapsed time including a deliberate pause, a foreground update, resume and polling was 681.5 ms on Windows and 844.7 ms on Ubuntu. The worker preserved the foreground token. The atomic 10,000-row migration took 28.7 and 17.4 ms respectively. The workloads and durability boundaries differ.
+
+Both platforms passed the .NET package suites and 66 selected Rust tests across the same 13 suites as preview 5. [Recovery and permission tests](../tests/atomic.rs) exercise cursor persistence across checkpoints, replay, cancellation and readmission, signed bounds, repeated secondary values and index maintenance.

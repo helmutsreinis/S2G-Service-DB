@@ -161,6 +161,7 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
         await BenchmarkPage("overlay");
         await seed.CommandAsync(new { op = "checkpoint" });
         await BenchmarkPage("checkpoint");
+        await TestRankAndBackfill(graph, seed);
     }
     using (var client = await pool.RentAsync())
     {
@@ -349,6 +350,49 @@ static async Task TestRelations(Relations db)
     db.ChangeTracker.Clear();
 }
 
+static async Task TestRankAndBackfill(Relations graph, PulseClient seed)
+{
+    for (int i = 0; i < 100000; i += 1000)
+        await seed.BulkInsertAsync("graph.ratings", ["id", "score"],
+            Enumerable.Range(i, 1000).Select(id => new object?[] { id, 49999 - id }).ToArray());
+    var plan = await seed.ExecuteAsync("explain select id,score from graph.ratings where score>=-40000 and score<40000 order by score limit 20 offset 70000");
+    Check(plan.GetProperty("sort").GetString() == "secondary_rank" && plan.GetProperty("rank_filtered").GetBoolean(), "filtered rank plan");
+    var ratings = graph.Set<Rating>().AsNoTracking();
+    var times = new List<double>();
+    for (int i = -5; i < 30; i++)
+    {
+        var start = Stopwatch.GetTimestamp();
+        var page = await ratings.Where(x => x.Score >= -40000 && x.Score < 40000)
+            .OrderBy(x => x.Score).Skip(70000).Take(20).ToListAsync();
+        if (i >= 0) times.Add(Stopwatch.GetElapsedTime(start).TotalMicroseconds);
+        Check(page.Count == 20 && page.Select((x, j) => x.Score == 30000 + j && x.Id == 49999 - x.Score).All(x => x), "secondary page");
+    }
+    times.Sort();
+    Console.WriteLine($"EF filtered secondary 100k p50={times[14]:F1} us p95={times[28]:F1} us");
+    var db = graph.Database;
+    var startJob = Stopwatch.GetTimestamp();
+    var id = await db.StartVersionBackfillAsync("graph", "ratings", "version", 512, maxBatches: 1);
+    async Task<PulseSchemaJob> Wait()
+    {
+        for (int i = 0; i < 3000; i++)
+        {
+            var job = await db.GetSchemaJobAsync(id);
+            if (job.State != "running") return job;
+            await Task.Delay(10);
+        }
+        throw new TimeoutException("Backfill did not finish");
+    }
+    Check(await Wait() is { State: "interrupted", Rounds: 1 }, "paused version migration");
+    var saved = await seed.ExecuteAsync("update graph.ratings as r set score=888 where id=99999 and version=0 returning version");
+    var token = saved.GetProperty("version").GetInt64();
+    await db.ResumeSchemaJobAsync(id);
+    var completed = await Wait();
+    Check(completed is { State: "completed", Rounds: 196 }, $"backfill status {completed}");
+    Console.WriteLine($"EF online 100k backfill with pause and resume {Stopwatch.GetElapsedTime(startJob).TotalMilliseconds:F1} ms");
+    var row = (await seed.ExecuteAsync("select score,version from graph.ratings where id=99999"))[0];
+    Check(row.GetProperty("version").GetInt64() == token && row.GetProperty("score").GetInt32() == 888, "foreground version preserved");
+}
+
 static async Task TestVersions(DbContextOptions<Inventory> settings)
 {
     await using var db = new Inventory(settings);
@@ -395,6 +439,18 @@ static async Task TestVersions(DbContextOptions<Inventory> settings)
     }
     Console.WriteLine($"EF unrelated commits 20/20 in {Stopwatch.GetElapsedTime(overlap).TotalMilliseconds:F1} ms");
     Check((await db.Set<Stamp>().AsNoTracking().SingleAsync()).Qty == 21, "unrelated writes persisted");
+    overlap = Stopwatch.GetTimestamp();
+    for (int i = 0; i < 20; i++)
+    {
+        await using var tx = await db.Database.BeginTransactionAsync();
+        a.Qty++;
+        await db.SaveChangesAsync();
+        Check(await other.Set<StockLine>().Where(p => p.Site == 2).ExecuteUpdateAsync(s => s.SetProperty(p => p.Qty, p => p.Qty + 1)) == 1, "same table write");
+        await tx.CommitAsync();
+    }
+    Console.WriteLine($"EF disjoint rows 20/20 in {Stopwatch.GetElapsedTime(overlap).TotalMilliseconds:F1} ms");
+    var second = await db.Set<StockLine>().AsNoTracking().SingleAsync(p => p.Site == 2);
+    Check(second.Qty == 20 && second.Version > a.Version, "independent versions committed out of order");
     async Task ExpectConflict(Inventory context)
     {
         try { await context.SaveChangesAsync(); throw new Exception("accepted stale version"); }
@@ -410,7 +466,7 @@ static async Task TestVersions(DbContextOptions<Inventory> settings)
     Check(await lines.Where(p => p.Site == 1).ExecuteUpdateAsync(s => s.SetProperty(p => p.Qty, p => p.Qty + 1)) == 1, "set version");
     var current = await lines.SingleAsync(p => p.Site == 1);
     Check(current.Version > a.Version && current.Qty == a.Qty + 1 &&
-          (await lines.SingleAsync(p => p.Site == 2)).Version == b.Version, "composite isolation");
+          (await lines.SingleAsync(p => p.Site == 2)).Version == second.Version, "composite isolation");
     db.Remove(a);
     await ExpectConflict(db);
     db.ChangeTracker.Clear();
@@ -474,10 +530,18 @@ sealed class Child
     public required Parent Parent { get; set; }
 }
 
+sealed class Rating
+{
+    public long Id { get; set; }
+    public long Score { get; set; }
+}
+
 sealed class Relations(DbContextOptions<Relations> options) : DbContext(options)
 {
     protected override void OnModelCreating(ModelBuilder model)
     {
+        model.Entity<Rating>().ToTable("ratings", "graph").Property(p => p.Id).ValueGeneratedNever();
+        model.Entity<Rating>().HasIndex(p => p.Score);
         model.Entity<Parent>().ToTable("parents", "graph").Property(p => p.Id).ValueGeneratedNever();
         model.Entity<Child>().ToTable("children", "graph").Property(p => p.Id).ValueGeneratedNever();
         model.Entity<Child>().HasOne(c => c.Parent).WithMany(p => p.Children)

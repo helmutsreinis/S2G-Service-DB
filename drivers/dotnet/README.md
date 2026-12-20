@@ -22,14 +22,14 @@ On Linux, `bash test-linux.sh ../../target/release/pulsedb` runs the whole seque
 From a consuming .NET 10 project, replace the path with the absolute artifacts directory containing the packages.
 
 ```sh
-dotnet add package PulseDB.Data --version 0.1.0-preview.5 --source /path/to/drivers/dotnet/artifacts
+dotnet add package PulseDB.Data --version 0.1.0-preview.6 --source /path/to/drivers/dotnet/artifacts
 ```
 
 For the typed API alone, substitute `PulseDB.Client`. Configure the local feed for subsequent restores. This preview is built locally.
 
 ## EF Core 10
 
-For EF, enable the local artifacts feed alongside a source for Microsoft packages in the consuming project. Run `dotnet add package PulseDB.EntityFrameworkCore --version 0.1.0-preview.5`. Reuse an application-owned pool per identity. Each context gets its own connection and borrows a session as needed.
+For EF, enable the local artifacts feed alongside a source for Microsoft packages in the consuming project. Run `dotnet add package PulseDB.EntityFrameworkCore --version 0.1.0-preview.6`. Reuse an application-owned pool per identity. Each context gets its own connection and borrows a session as needed.
 
 ```csharp
 using Microsoft.EntityFrameworkCore;
@@ -89,13 +89,13 @@ var parents = await db.Set<Parent>().AsNoTracking()
 
 The provider translates inner and left equality joins, reference and collection Include, column projections, simple comparisons, ordering by projected columns, Count, First, Single and Take(1–10000). For a limited collection Include, use a single-column primary key and order by that key. PulseDB selects up to 128 parent keys in a subquery before joining their children. Larger matching key sets fail. Unbounded reads and expanded graphs reject 10,000 or more result rows before materialization. The byte budget still applies. Use the typed client's snapshot stream for large reads.
 
-Use the matching Rust server for ordered Skip and Any. For example, `db.Set<Item>().OrderBy(x => x.Id).Skip(100).Take(20)` runs OFFSET on the server. Always supply a stable, unique ordering. Limited collection queries apply Skip before joining. For eligible unfiltered queries ordered by a projected integer primary key, the server uses a sparse rank index starting at 4,096 rows. EXPLAIN reports `persistent_rank`. It counts signed key widths in groups of up to 512 lexical keys and visits the groups overlapping the page. The directory is saved in checkpoints. Existing large stores gain it at the next checkpoint. Without a directory the engine uses a bounded key scan. Other shapes retain the existing scan, index or spill paths. Use a snapshot stream for sequential traversal. `await db.Set<Item>().AnyAsync(x => x.Id == 42)` uses HAS_ROWS(*) and stops scanning at the first qualifying row. Apply Any directly to a table or filtered set.
+Use the matching Rust server for ordered Skip and Any. For example, `db.Set<Item>().OrderBy(x => x.Id).Skip(100).Take(20)` runs OFFSET on the server. Always supply a stable, unique ordering. Limited collection queries apply Skip before joining. For eligible Skip queries ordered by a projected integer primary key or a non-null indexed integer on a table with an integer primary key, the server uses a sparse rank index starting at 4,096 rows. EXPLAIN reports `persistent_rank` or `secondary_rank`. Equality and range predicates on the ordering column can use the same directory. Check for `rank_filtered` in EXPLAIN. For example, `ratings.Where(x => x.Score >= -40000 && x.Score < 40000).OrderBy(x => x.Score).Skip(70000).Take(20)` can skip the first 70,000 matches. A single non-unique sort column leaves the order of ties unspecified. It counts signed key widths in groups of up to 512 lexical keys and visits the groups overlapping the page. The directory is saved in checkpoints. Existing large stores gain it at the next checkpoint. Without a directory the engine uses a bounded key scan. Other shapes retain the existing scan, index or spill paths. Use a snapshot stream for sequential traversal. `await db.Set<Item>().AnyAsync(x => x.Id == 42)` uses HAS_ROWS(*) and stops scanning at the first qualifying row. Apply Any directly to a table or filtered set.
 
 Tracked inserts, modified columns and deletes use parameterized commands in one snapshot transaction per SaveChanges, or join the context's explicit transaction. On failure roll back any explicit transaction and discard the context. Inspect the inner PulseException on DbUpdateException and reconcile uncertain commits before retrying. The [EF integration harness](EfTests/Program.cs) includes a complete disposable server example.
 
 ### Identities and concurrency
 
-Use the matching server for preview.5. Single int and long primary keys generated on add become native identity columns with EnsureCreated. Leave the key at its CLR default to obtain a generated value. SaveChanges propagates the returned key before inserting dependent rows. Use `ValueGeneratedNever()` for application-assigned keys. In a hand-written migration use `t.Column<long>(nullable: false).Annotation("PulseDB:Identity", true)`. Existing tables need matching DDL.
+Use the matching server for preview.6. Single int and long primary keys generated on add become native identity columns with EnsureCreated. Leave the key at its CLR default to obtain a generated value. SaveChanges propagates the returned key before inserting dependent rows. Use `ValueGeneratedNever()` for application-assigned keys. In a hand-written migration use `t.Column<long>(nullable: false).Annotation("PulseDB:Identity", true)`. Existing tables need matching DDL.
 
 Configure an application-managed version with `model.Entity<Stock>().Property(p => p.Version).IsConcurrencyToken()`. On tracked updates and deletes the provider matches the original values and the primary key. Increment the token in every writer that changes the row. A stale match raises DbUpdateConcurrencyException. Use a fresh context to reload and resolve conflicts. Both single and composite keys support original-value checks, including nullable tokens.
 
@@ -113,7 +113,24 @@ migration.AddColumn<long>("version", "lines", schema: "inv",
     rowVersion: true, nullable: false);
 ```
 
-The server assigns a distinct version to every existing row in the same schema transaction. Allow room for the rewritten rows and checkpoint after large migrations. Reload existing tracked entities after changing the schema. The server advances a table-local counter on inserts and updates, including set writes. SaveChanges refreshes the generated value from the write response. Binary versions use big-endian encoding. Keep versions opaque and discard uncommitted values on rollback. A versioned save can commit across writes to unrelated tables. Writes to the same table can still compete for its counter. A changed foreign-key dependency, schema, permission or physical snapshot may also require a retry.
+The server assigns a distinct version to every existing row in the same schema transaction. Allow room for the rewritten rows and checkpoint after large migrations. Reload existing tracked entities after changing the schema. The server advances a table-local counter on inserts and updates, including set writes. SaveChanges refreshes the generated value from the write response. Binary versions use big-endian encoding. Keep versions opaque and discard uncommitted values on rollback. A versioned save can commit across writes to unrelated tables. Independent updates to different rows of the same versioned table can also commit when key, unique, generation and relationship dependencies are unchanged. Reservations can leave gaps and commit out of order. Always compare tokens for equality. A changed foreign-key dependency, schema, permission or physical snapshot may also require a retry.
+
+For a large table, use the separate online schema job API with an administrator and a closed context connection. This runs outside the EF migration ledger.
+
+```csharp
+var id = await db.Database.StartVersionBackfillAsync("inv", "lines", "version",
+    batchSize: 256, maxBatches: 1);
+var job = await db.Database.GetSchemaJobAsync(id);
+while (job.State == "running")
+{
+    await Task.Delay(100);
+    job = await db.Database.GetSchemaJobAsync(id);
+}
+if (job.State == "interrupted")
+    await db.Database.ResumeSchemaJobAsync(id);
+```
+
+Omit `maxBatches` to run continuously. Save the job ID and poll after resuming until the state is `completed`. The column is visible immediately. Pending rows have token zero and foreground updates assign positive tokens. Backfill can invalidate a previously read zero, so reload stale entities. See [job recovery and cancellation](../../docs/operations.md#online-version-backfills).
 
 Only increment a version in application code when using an application-managed token.
 

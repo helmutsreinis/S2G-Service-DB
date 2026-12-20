@@ -35,6 +35,7 @@ pub(crate) enum Edit {
     Truncate(String),
     // A distinct WAL edit prevents older readers from skipping the backfill.
     AddVersion(String, Box<Schema>),
+    BeginVersion(String, Box<Schema>),
     // Only non-key, unindexed scalar columns may be rewritten.
     Column(String, Box<Schema>, Option<String>, Option<String>),
 }
@@ -210,6 +211,9 @@ impl State {
                 return Ok(());
             }
             Edit::Unindex(t, c) => {
+                Arc::make_mut(self.tables.get_mut(t).ok_or_else(bad)?)
+                    .secondary_ranks
+                    .remove(c);
                 Arc::make_mut(self.tables.get_mut(t).ok_or_else(bad)?).statistics = None;
                 if let Some(names) = cat.names.get_mut(t) {
                     names.retain(|_, v| v != c);
@@ -245,11 +249,23 @@ impl State {
                 tab.statistics = None;
                 tab.rows = Default::default();
                 tab.rank = None;
+                tab.secondary_ranks.clear();
                 for index in tab.idx.values_mut() {
                     *index = Default::default();
                 }
                 self.events.retain(|v| v.table != *t);
                 self.streams.trimmed.remove(t);
+            }
+            Edit::BeginVersion(t, schema) => {
+                cat.rules = true;
+                cat.extended = true;
+                let tab = Arc::make_mut(self.tables.get_mut(t).ok_or_else(bad)?);
+                if tab.schema.rules.row_version.is_some() {
+                    return Err(bad());
+                }
+                tab.schema = (**schema).clone();
+                tab.schema.rules.backfilling = true;
+                tab.rows.pending_version = tab.schema.rules.row_version.clone();
             }
             Edit::AddVersion(t, schema) => {
                 cat.rules = true;
@@ -282,6 +298,8 @@ impl State {
             }
             Edit::Column(t, schema, from, to) => {
                 let tab = Arc::make_mut(self.tables.get_mut(t).ok_or_else(bad)?);
+                tab.secondary_ranks
+                    .retain(|c, _| schema.required.contains(c));
                 let default = to.as_ref().and_then(|c| schema.defaults.get(c));
                 if let Some(rows) = ready {
                     tab.rows = rows;
@@ -459,6 +477,9 @@ impl Txn {
     }
 
     pub(crate) fn alter(&mut self, q: &V) -> Result<V> {
+        self.alter_mode(q, false)
+    }
+    pub(crate) fn alter_mode(&mut self, q: &V, online: bool) -> Result<V> {
         let op = text(q, "op")?;
         let t = self.target(q)?;
         let guard = match q.get("if_exists") {
@@ -472,6 +493,9 @@ impl Txn {
             return Err(Error::TableNotFound);
         };
         let mut schema = tab.schema.clone();
+        if schema.rules.backfilling && !online {
+            fail!("version backfill pending")
+        }
         let scoped = matches!(op, "drop_table" | "rename_table" | "truncate");
         if scoped
             && (self
@@ -714,7 +738,11 @@ impl Txn {
                         fail!("duplicate rowversion")
                     }
                     schema.rules.validate(&schema, &self.s)?;
-                    Edit::AddVersion(t.clone(), Box::new(schema))
+                    if online {
+                        Edit::BeginVersion(t.clone(), Box::new(schema))
+                    } else {
+                        Edit::AddVersion(t.clone(), Box::new(schema))
+                    }
                 } else {
                     Edit::Column(t.clone(), Box::new(schema), None, Some(c))
                 }

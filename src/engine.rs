@@ -1531,10 +1531,7 @@ impl Txn {
         if let Change::Write(t, _, Some(patch)) = &mut c {
             let tab = self.s.get(t)?;
             if let Some(col) = &tab.schema.rules.row_version {
-                let next = tab
-                    .version_clock
-                    .checked_add(1)
-                    .ok_or_else(|| invalid("rowversion exhausted"))?;
+                let next = tab.reserve_version()?;
                 patch.insert(col.clone(), json!(next));
             }
         }

@@ -105,6 +105,7 @@ impl Binder<'_> {
             );
         }
         Ok(Rows {
+            pending_version: None,
             base: Some(Arc::new(Base {
                 files: self.files.clone(),
                 scratch: None,
@@ -146,6 +147,9 @@ pub(crate) fn attach(
                 .ok_or_else(|| invalid("missing table directory"))?,
             false,
         )?;
+        if table.schema.rules.backfilling {
+            table.rows.pending_version = table.schema.rules.row_version.clone();
+        }
         if let Some(rank) = &mut table.rank {
             rank.attach(&table.rows, &s.pool.metadata)?;
         }
@@ -162,6 +166,15 @@ pub(crate) fn attach(
                 .ok_or_else(|| invalid("missing index directory"))?;
             for (columns, pages) in indexes {
                 table.idx.insert(columns, binder.bind(pages, true)?);
+            }
+            for (c, rank) in &mut table.secondary_ranks {
+                rank.attach(
+                    table
+                        .idx
+                        .get(c)
+                        .ok_or_else(|| invalid("missing ranked index"))?,
+                    &s.pool.metadata,
+                )?;
             }
             for c in table
                 .schema

@@ -265,6 +265,11 @@ impl Checkpoint {
         let mut view = s.clone();
         // Upgrade existing stores off the writer path at their next checkpoint.
         for table in view.tables.values_mut() {
+            if table.rows.len() >= crate::rank::START
+                && table.secondary_ranks.len() < table.idx.len()
+            {
+                Arc::make_mut(table).build_secondary_ranks(&s.pool.metadata)?;
+            }
             if table.rank.is_none() && table.rows.len() >= crate::rank::START {
                 Arc::make_mut(table).build_rank(&s.pool.metadata)?;
             }

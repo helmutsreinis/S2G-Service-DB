@@ -30,14 +30,6 @@ impl Txn {
         if offset >= tab.rows.len() || limit == 0 {
             return Ok(Box::new(std::iter::empty()));
         }
-        if let Some(rank) = &tab.rank {
-            let page = rank.page(&tab.rows, offset, limit, desc, || self.check_cancel())?;
-            return Ok(Box::new(page.into_iter().map(move |id| {
-                tab.rows
-                    .get(&id.to_string())?
-                    .ok_or_else(|| invalid("missing primary row"))
-            })));
-        }
         if tab.rows.len() > 65536 {
             // Within one sign and digit width lexical order is numeric
             // (reversed for negatives). Count ranks without retaining keys.
