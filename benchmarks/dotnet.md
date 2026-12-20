@@ -442,3 +442,65 @@ Four 45-second runs in order, new stores, the same preview.15 harness with two r
 | c32d15c | 32,820 | 1.0 | 11.54 | 16.24 | 8.10 | 2.83 |
 
 The combined update rate was 3.5% higher on the current engine. Preparation per row was essentially flat and application time per row decreased about 0.5%. Mean sync latency declined across all four runs and the fastest trial used the previous engine. These samples do not demonstrate a repeatable Linux speedup.
+
+## Preview.16 versioned SaveChanges and response timing
+
+Release builds on Windows and Ubuntu 24.04 under WSL, .NET 10.0.16. Both passed 93 library tests and 119 tests across 20 selected integration suites, plus the WAL smoke benchmark, client, ADO.NET, signed webhook and EF Core suites including recovery. The small / 100 KiB direct WAL p99 samples were 2.297 / 2.351 ms on Windows and 5.245 / 4.408 ms on Ubuntu during concurrent build activity.
+
+### Tracked versioned writes
+
+The [test harness](../drivers/dotnet/EfTests/Program.cs) saves the same 64 composite-key rows 25 times per mode, checking that every version advances after every save. Always goes first and performs each UPDATE separately in one explicit transaction. WhenNeeded sends one atomic request with 64 guarded updates. Both paths use one committed WAL frame per save. Timing includes EF change detection and generated value propagation. No warmup samples were discarded.
+
+| 64-row SaveChangesAsync | Windows p50 / p95 ms | Ubuntu p50 / p95 ms |
+|---|---:|---:|
+| Always | 23.51 / 30.48 | 39.25 / 44.65 |
+| WhenNeeded | 5.91 / 6.86 | 7.05 / 9.07 |
+
+In a separate four-context test, 200 individual generated-version updates shared 122 syncs on Windows and 115 on Ubuntu. Each client checked its final version against a fresh untracked query. The harness rejected a stale token on the last row of a batch, identified the conflicting entry and verified the first row had not changed. It also checked identity propagation, 65-entry saves and local fallback for an oversized frame. See [eligibility and transaction behavior](../drivers/dotnet/README.md).
+
+### Response processing
+
+The driver now parses an owned JSON element and returns its result subtree. The decode timer separates parsing, envelope validation and completion, including cleanup and async scheduling. The measurements are elapsed times. A pause in one interval cannot be attributed solely to CPU work in that interval.
+
+| 500 measured native FK and CHECK drops | Windows | Ubuntu |
+|---|---:|---:|
+| Command p99 / maximum ms | 1.706 / 1.802 | 4.117 / 5.950 |
+| Decode p99 / maximum ms | 0.043 / 0.056 | 0.045 / 0.079 |
+| Parse / validation / completion at decode maximum ms | 0.045 / 0.004 / 0.007 | 0.017 / 0.003 / 0.059 |
+
+Four additional Windows `--migration-bench` runs of 500 drops each used `DOTNET_TieredCompilation` values 1, 0, 0, 1. Maximum decode intervals were 0.045, 0.646, 0.050 and 0.051 ms. The largest included 0.641 ms in parsing. The previous 13.47 ms outlier did not recur. These samples do not isolate its cause. No runtime configuration change is required.
+
+### Sustained mixed load
+
+Same default 240-second [workload](../drivers/dotnet/README.md) with two EF readers and four native 64-row upsert writers. Windows compilation overlapped part of the Ubuntu run. The two full integration suites ran sequentially.
+
+| Metric | Windows | Ubuntu |
+|---|---:|---:|
+| Row updates / EF reads | 10,089,408 / 1,797,880 | 6,922,752 / 1,014,490 |
+| Updated rows/s | 42,037 | 28,844 |
+| Read p99 ms | 0.5 | 1.2 |
+| Write batch p50 / p95 / p99 ms | 5.98 / 7.40 / 9.38 | 8.51 / 11.85 / 14.36 |
+| Group syncs over 8 ms / total | 224 / 39,420 | 39 / 27,189 |
+| Write conflict retries | 0 | 0 |
+
+Windows write p99 rose from 7.93 ms in preview.15, with more syncs above 8 ms. Ubuntu write p99 fell from 20.63 ms. These workloads use native bulk writes and do not measure SaveChanges throughput.
+
+### Matched Linux engine tests
+
+The engine now calculates compact JSON size directly for simple records, falls back to the serializer for escaped or nested content, and reserves the secondary membership key length before concatenation. The same preview.16 harness ran against both servers on fresh stores. Each of the first four trials ran `--rank-bench` followed by `--load-bench` with `PULSE_EF_LOAD_SECONDS=45`. Application is included in preparation. These two modes use existing operations supported by both servers.
+
+| Engine | Load 100k indexed rows ms | Update 20k ms | Mixed updates/s | Preparation µs/row | Application µs/row | Batch p99 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 65f1948 | 1367.4 | 321.2 | 32,215 | 16.09 | 7.89 | 11.54 |
+| Current | 1257.1 | 298.9 | 32,609 | 16.04 | 7.87 | 11.31 |
+| Current | 2051.5 | 287.8 | 31,640 | 16.40 | 8.05 | 12.88 |
+| 65f1948 | 1247.9 | 295.2 | 32,987 | 16.02 | 7.94 | 11.46 |
+
+Two further rounds repeated the same engine order for the index benchmark alone because the 2051.5 ms load was unusual. Each pair below gives load and update times in ms.
+
+| Round | Previous | Current | Current | Previous |
+|---|---:|---:|---:|---:|
+| 2 | 1230.2 / 269.4 | 1092.2 / 274.5 | 1146.1 / 338.9 | 1129.3 / 284.3 |
+| 3 | 1148.1 / 268.9 | 1093.5 / 270.5 | 1098.0 / 271.7 | 1113.0 / 273.1 |
+
+Across six trials per engine, median indexed load fell from 1189.15 to 1122.05 ms and median indexed update rose from 278.70 to 281.15 ms. All segment sizes were 18,418,236 bytes. Combined mixed throughput fell 1.5% and row application time rose 0.5%. These samples show no consistent row application or index update speedup.

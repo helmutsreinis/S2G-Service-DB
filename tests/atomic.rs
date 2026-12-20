@@ -949,3 +949,48 @@ fn unique_migration_checks_existing_values_and_replays_atomically() -> Result<()
     s.integrity()?;
     Ok(())
 }
+
+#[test]
+fn versioned_atomic_rolls_back_stale_steps_and_recovers_receipts() -> Result<()> {
+    let (tmp, db, mut s) = fixture()?;
+    s.sql("create table d.items(site int,code text,n int,v bigint generated always as rowversion,primary key(site,code))",V::Null)?;
+    let q = json!({"op":"atomic","versions":true,"operation_id":"version-test","commands":[
+        {"op":"insert","table":"d.items","row":{"site":1,"code":"x","n":1},"returning":"v"},
+        {"op":"insert","table":"d.orders","row":{"id":2,"qty":2}},
+        {"op":"insert","table":"d.items","row":{"site":2,"code":"x","n":2},"returning":"v"}
+    ]});
+    let result = s.run(q.clone())?;
+    assert_eq!(result, json!({"applied":3,"versions":[1,null,2]}));
+    let step = |site, version| json!({"op":"update","table":"d.items","key_columns":"site,code","id":[site,"x"],"equals":{"v":version},"row":{"n":9},"returning":"v"});
+    let mut batch = json!({"op":"atomic","versions":true,"commands":[step(1,1),step(2,1)]});
+    assert!(matches!(
+        s.run(batch.clone()),
+        Err(Error::GuardFailed { step: Some(1), .. })
+    ));
+    assert_eq!(
+        s.sql("select n,v from d.items order by v", V::Null)?,
+        json!([{"n":1,"v":1},{"n":2,"v":2}])
+    );
+    batch["commands"][1] = step(2, 2);
+    for (field, val) in [
+        ("key_columns", json!("code,site")),
+        ("returning", json!("n")),
+        ("row", json!({"site":3})),
+        ("op", json!("delete")),
+    ] {
+        let mut bad = batch.clone();
+        bad["commands"][0][field] = val;
+        assert!(s.run(bad).is_err());
+    }
+    let saved = s.run(batch)?;
+    assert!(saved["versions"][0].as_i64().unwrap() > 2);
+    drop((s, db));
+    let db = Database::open(tmp.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    assert_eq!(s.run(q)?, result);
+    assert_eq!(
+        s.sql("select site,v from d.items order by site", V::Null)?,
+        json!([{"site":1,"v":saved["versions"][0]},{"site":2,"v":saved["versions"][1]}])
+    );
+    Ok(())
+}

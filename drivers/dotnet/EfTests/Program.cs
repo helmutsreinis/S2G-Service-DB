@@ -172,6 +172,9 @@ static void Check(bool ok, string detail)
 static async Task Run(PulsePool pool, int port, string secret, byte[] cert, bool migrationBench)
 {
     await TestWrites(new DbContextOptionsBuilder<Inventory>().UsePulseDB(pool).Options);
+    using (var batchPool = new PulsePool(new PulseOptions(port, "admin", secret, cert), 4))
+    using (var batchObserver = await pool.RentAsync())
+        await TestBatches(new DbContextOptionsBuilder<Inventory>().UsePulseDB(batchPool).Options, batchObserver);
     var relations = new DbContextOptionsBuilder<Relations>().UsePulseDB(pool).Options;
     await using (var graph = new Relations(relations))
     {
@@ -452,6 +455,14 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert, bool
     }
     db.ChangeTracker.Clear();
     Check((await products.SingleAsync(p => p.Id == 2000)).Note == "committed", "update escaped transaction");
+    // Three escaped UTF-8 strings exceed one request together. No individual
+    // command exceeds the frame budget and all must commit together.
+    var wide = new string('ā', 250000);
+    db.AddRange(Enumerable.Range(3000, 3).Select(k => new Product { Id = k, Label = wide }));
+    var wideBefore = await Writes();
+    Check(await db.SaveChangesAsync() == 3 && await products.CountAsync(p => p.Id >= 3000) == 3, "wide save");
+    Check((await Writes()).GetProperty("direct_commits").GetInt64() == wideBefore.GetProperty("direct_commits").GetInt64() + 1,
+        "oversize save must use one explicit transaction");
 }
 
 static async Task TestWrites(DbContextOptions<Inventory> settings)
@@ -618,6 +629,9 @@ static async Task MeasureRemovals(PulseClient seed)
     var syncs = results.Select(x => x.Sync).Order().ToArray();
     const int p95 = count * 95 / 100 - 1;
     Console.WriteLine($"Native FK+CHECK drop n={count} ms p50={results[count / 2 - 1].Ms:F3} p95={results[p95].Ms:F3} p99={results[count * 99 / 100 - 1].Ms:F3} max={worst.Ms:F3} sync p95={syncs[p95]:F3} over10ms={results.Count(x => x.Ms > 10)}");
+    var decode = results.OrderBy(x => x.Client.Decode).ToArray();
+    var slow = decode[^1].Client;
+    Console.WriteLine($"Decode ms p99={decode[count * 99 / 100 - 1].Client.Decode.TotalMilliseconds:F3} max={slow.Decode.TotalMilliseconds:F3} parse={slow.Parse.TotalMilliseconds:F3} validate={slow.Validate.TotalMilliseconds:F3} completion={slow.Completion.TotalMilliseconds:F3}");
     foreach (var sample in results.TakeLast(3))
     {
         var c = sample.Client;
@@ -991,6 +1005,68 @@ static async Task TestUnique(DbContextOptions<Inventory> settings)
     var rows = await other.Set<Badge>().AsNoTracking().ToListAsync();
     Check(rows.Count == 2 && rows.Single(x => x.Id == a.Id).Code == "a19" &&
         rows.Single(x => x.Id == b.Id).Code == "race", "unique race winner");
+}
+
+static async Task TestBatches(DbContextOptions<Inventory> settings, PulseClient observer)
+{
+    async Task<JsonElement> Counters() => (await observer.CommandAsync(new { op = "write_stats" })).GetProperty("writes");
+    await using var db = new Inventory(settings);
+    var rows = Enumerable.Range(100, 64).Select(k => new StockLine { Site = k, Code = "batch" }).ToArray();
+    db.AddRange(rows);
+    Check(await db.SaveChangesAsync() == rows.Length && rows.All(r => r.Version > 0) &&
+        rows.Select(r => r.Version).Distinct().Count() == rows.Length, "batch insert versions");
+    foreach (var mode in new[] { AutoTransactionBehavior.Always, AutoTransactionBehavior.WhenNeeded })
+    {
+        db.Database.AutoTransactionBehavior = mode;
+        var before = await Counters();
+        var times = new double[25];
+        for (int n = 0; n < times.Length; n++)
+        {
+            var previous = rows.Select(r => r.Version).ToArray();
+            foreach (var r in rows) r.Qty++;
+            var start = Stopwatch.GetTimestamp();
+            Check(await db.SaveChangesAsync() == 64, "batch count");
+            times[n] = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            Check(rows.Select((r, i) => r.Version > previous[i]).All(v => v), "version propagation");
+        }
+        var after = await Counters();
+        var counter = mode == AutoTransactionBehavior.Always ? "direct_commits" : "frames";
+        Check(after.GetProperty(counter).GetInt64() - before.GetProperty(counter).GetInt64() == times.Length, "one frame per save");
+        Array.Sort(times);
+        Console.WriteLine($"EF 64 versioned updates {mode} p50={times[12]:F2} p95={times[23]:F2} ms");
+    }
+    await using var other = new Inventory(settings);
+    var lines = other.Set<StockLine>();
+    var victim = await lines.SingleAsync(p => p.Site == 163);
+    victim.Qty++;
+    await other.SaveChangesAsync();
+    var baseline = rows[0].Version;
+    foreach (var r in rows) r.Qty++;
+    try { await db.SaveChangesAsync(); throw new Exception("accepted stale batch"); }
+    catch (DbUpdateConcurrencyException ex) { Check(ex.Entries.Single().Entity == rows[^1], "wrong stale entry"); }
+    Check(rows[0].Version == baseline && (await lines.AsNoTracking().SingleAsync(p => p.Site == 100)).Qty == 50,
+        "stale batch committed partial state");
+    db.ChangeTracker.Clear();
+    var beforeGroup = await Counters();
+    await Task.WhenAll(Enumerable.Range(100, 4).Select(async site =>
+    {
+        await using var writer = new Inventory(settings);
+        var item = await writer.Set<StockLine>().SingleAsync(p => p.Site == site);
+        for (int n = 0; n < 50; n++)
+        {
+            var token = item.Version;
+            item.Qty++;
+            await writer.SaveChangesAsync();
+            Check(item.Version > token, "group token");
+        }
+        Check((await writer.Set<StockLine>().AsNoTracking().SingleAsync(p => p.Site == site)).Version == item.Version, "stored version");
+    }));
+    var afterGroup = await Counters();
+    long Delta(string key) => afterGroup.GetProperty(key).GetInt64() - beforeGroup.GetProperty(key).GetInt64();
+    Check(Delta("frames") == 200 && Delta("direct_commits") == 0, "generated updates bypassed groups");
+    Console.WriteLine($"EF single versioned updates frames={Delta("frames")} flushes={Delta("flushes")}");
+    db.AddRange(Enumerable.Range(200, 65).Select(k => new StockLine { Site = k, Code = "fallback" }));
+    Check(await db.SaveChangesAsync() == 65, "oversize fallback");
 }
 
 static async Task TestVersions(DbContextOptions<Inventory> settings)

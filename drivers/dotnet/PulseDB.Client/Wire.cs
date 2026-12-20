@@ -14,6 +14,7 @@ public sealed class PulseException(string code, string message, Exception? inner
 {
     public string Code { get; } = code;
     public int? Step { get; init; }
+    public bool RejectedBeforeSend { get; internal init; }
     public bool? Missing { get; init; }
     public bool OutcomeUnknown => Code == "UNKNOWN";
 }
@@ -43,17 +44,31 @@ public sealed class PulseOptions
 
 /// <summary>Local elapsed times for one successful native command. Header wait includes server work.</summary>
 public readonly record struct PulseExchangeTiming(TimeSpan Encode, TimeSpan Write, TimeSpan HeaderWait,
-    TimeSpan BodyRead, TimeSpan Decode);
+    TimeSpan BodyRead, TimeSpan Decode)
+{
+    public TimeSpan Parse { get; init; }
+    public TimeSpan Validate { get; init; }
+    public TimeSpan Completion { get; init; }
+}
 
 internal sealed class ExchangeProbe
 {
     internal long Started = Stopwatch.GetTimestamp();
-    internal long Encoded, Written, Header, Body;
+    internal long Encoded, Written, Header, Body, Parsed, Validated;
 
-    internal PulseExchangeTiming Finish() => new(
-        Stopwatch.GetElapsedTime(Started, Encoded), Stopwatch.GetElapsedTime(Encoded, Written),
-        Stopwatch.GetElapsedTime(Written, Header), Stopwatch.GetElapsedTime(Header, Body),
-        Stopwatch.GetElapsedTime(Body));
+    internal PulseExchangeTiming Finish()
+    {
+        var end = Stopwatch.GetTimestamp();
+        return new(
+            Stopwatch.GetElapsedTime(Started, Encoded), Stopwatch.GetElapsedTime(Encoded, Written),
+            Stopwatch.GetElapsedTime(Written, Header), Stopwatch.GetElapsedTime(Header, Body),
+            Stopwatch.GetElapsedTime(Body, end))
+        {
+            Parse = Stopwatch.GetElapsedTime(Body, Parsed),
+            Validate = Stopwatch.GetElapsedTime(Parsed, Validated),
+            Completion = Stopwatch.GetElapsedTime(Validated, end)
+        };
+    }
 }
 
 internal sealed class Wire : IDisposable
@@ -168,7 +183,7 @@ internal sealed class Wire : IDisposable
             writer.Flush();
             var packet = frame.Packet;
             if (packet.Length - 4 > (request == null ? 4096 : 4 << 20))
-                throw new PulseException("FRAME_LIMIT", "Request exceeds frame budget");
+                throw new PulseException("FRAME_LIMIT", "Request exceeds frame budget") { RejectedBeforeSend = true };
             if (validate != null)
             {
                 // Check the exact bytes that will be sent, even for custom converters.
@@ -193,14 +208,19 @@ internal sealed class Wire : IDisposable
             frame.Advance(length);
             await tls.ReadExactlyAsync(data, limit.Token).ConfigureAwait(false);
             if (probe != null) probe.Body = Stopwatch.GetTimestamp();
-            using var doc = JsonDocument.Parse(data, new JsonDocumentOptions { AllowDuplicateProperties = false });
-            var root = doc.RootElement;
+            // Parse into an owned element once. The result outlives the reusable TLS buffer.
+            var root = JsonElement.Parse(data.Span, new JsonDocumentOptions { AllowDuplicateProperties = false });
+            if (probe != null) probe.Parsed = Stopwatch.GetTimestamp();
             if (request.HasValue ? root.GetProperty("request").GetInt64() != request : root.TryGetProperty("request", out _))
                 throw new InvalidDataException("Unexpected request ID");
             var success = root.TryGetProperty("ok", out var ok);
             if (success == root.TryGetProperty("error", out var error)) throw new InvalidDataException("Invalid reply");
             LastUsed = Environment.TickCount64;
-            if (success) return ok.Clone();
+            if (success)
+            {
+                if (probe != null) probe.Validated = Stopwatch.GetTimestamp();
+                return ok;
+            }
             var code = error.GetString();
             if (string.IsNullOrEmpty(code)) throw new InvalidDataException("Missing error code");
             throw new PulseException(code, root.GetProperty("message").GetString() ?? code)

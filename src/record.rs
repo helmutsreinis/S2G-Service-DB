@@ -37,6 +37,26 @@ impl Serialize for Record {
     }
 }
 impl Record {
+    // Compact JSON has one colon and two quotes per key, plus commas
+    // and braces. Defer escaping and nested values to serde_json.
+    pub fn simple_size(&self) -> Option<usize> {
+        let plain =
+            |s: &str| (!s.bytes().any(|b| b < 32 || b == b'"' || b == b'\\')).then_some(s.len());
+        let mut bytes = 2 + self.0.len().saturating_sub(1);
+        for (k, v) in self.iter() {
+            bytes += plain(k)?
+                + 3
+                + match v {
+                    Value::Number(n) => n.as_str().len(),
+                    Value::Null | Value::Bool(true) => 4,
+                    Value::Bool(false) => 5,
+                    Value::String(s) => plain(s)? + 2,
+                    _ => return None,
+                };
+        }
+        Some(bytes)
+    }
+
     pub fn patch(old: Option<&Self>, delta: &Row) -> Self {
         let Some(old) = old else {
             return delta.clone().into();
@@ -79,6 +99,27 @@ impl Record {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn exact_simple_size_or_fallback() {
+        for obj in [
+            json!({}),
+            json!({"n":-12,"a":null,"b":true,"c":false,"文字":"Ā😀"}),
+            json!({"v":u64::MAX,"x":1.25}),
+        ] {
+            let r: Record = serde_json::from_value(obj).unwrap();
+            assert_eq!(r.simple_size(), Some(serde_json::to_vec(&r).unwrap().len()));
+        }
+        for obj in [
+            json!({"n":[]}),
+            json!({"k":"a\nb"}),
+            json!({"a\"":1}),
+            json!({"a":"\\"}),
+        ] {
+            let r: Record = serde_json::from_value(obj).unwrap();
+            assert!(r.simple_size().is_none());
+        }
+    }
 
     #[test]
     fn old_objects_roundtrip_and_patches_share_cells() {

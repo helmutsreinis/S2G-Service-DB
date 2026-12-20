@@ -4,7 +4,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <Version>0.1.0-preview.15</Version>
+    <Version>0.1.0-preview.16</Version>
     <Authors>PulseDB contributors</Authors>
     <RepositoryUrl>https://github.com/helmutsreinis/S2G-Service-DB</RepositoryUrl>
     <PackageProjectUrl>$(RepositoryUrl)/tree/main/drivers/dotnet</PackageProjectUrl>

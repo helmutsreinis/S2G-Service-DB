@@ -335,6 +335,20 @@ Under saturation a waiting mandatory audit decision reserves the next free queue
 
 ### Atomic batches
 
+For tracked saves, `{"op":"atomic","versions":true,"commands":[...]}` selects a restricted form of the same single-frame operation. Provide 1–64 single-row inserts or updates. Updates specify the primary key columns in schema order, the scalar or composite ID, and original values to match in `equals`. An empty object checks existence only. A stale or missing row fails the entire batch with `GUARD_FAILED` and a zero-based step. The optional `returning` field names a readable generated version column. The response includes `applied` and an ordered `versions` array with nulls for steps without a requested version. For example, given a table with a composite key and generated version column, a guarded update can use the following command.
+
+```json
+{
+  "op": "atomic",
+  "versions": true,
+  "commands": [
+    {"op":"update","table":"inv.lines","key_columns":"site,code","id":[1,"x"],"equals":{"version":7},"row":{"qty":3},"returning":"version"}
+  ]
+}
+```
+
+The standard form also supports guards and other operations.
+
 Submit a single command outside BEGIN. The writer evaluates steps in order, including earlier changes in this batch. A successful response here is `{"applied":3}`. The count includes guards.
 
 ```json

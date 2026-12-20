@@ -342,7 +342,11 @@ impl Pool {
     }
     pub fn store(self: &Arc<Self>, row: Arc<Record>) -> Result<Arc<Body>> {
         let mut size = crate::snapshots::Count::default();
-        serde_json::to_writer(&mut size, &row)?;
+        if let Some(len) = row.simple_size() {
+            size.0 = len as u64;
+        } else {
+            serde_json::to_writer(&mut size, &row)?;
+        }
         let len = size.0 as usize;
         if len > crate::pages::MAX_ROW {
             fail!("row exceeds page format limit")

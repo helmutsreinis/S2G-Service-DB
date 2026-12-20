@@ -22,14 +22,14 @@ On Linux, `bash test-linux.sh ../../target/release/pulsedb` runs the whole seque
 From a consuming .NET 10 project, replace the path with the absolute artifacts directory containing the packages.
 
 ```sh
-dotnet add package PulseDB.Data --version 0.1.0-preview.15 --source /path/to/drivers/dotnet/artifacts
+dotnet add package PulseDB.Data --version 0.1.0-preview.16 --source /path/to/drivers/dotnet/artifacts
 ```
 
 For the typed API alone, substitute `PulseDB.Client`. Configure the local feed for subsequent restores. This preview is built locally.
 
 ## EF Core 10
 
-For EF, enable the local artifacts feed alongside a source for Microsoft packages in the consuming project. Run `dotnet add package PulseDB.EntityFrameworkCore --version 0.1.0-preview.15`. Reuse an application-owned pool per identity. Each context gets its own connection and borrows a session as needed.
+For EF, enable the local artifacts feed alongside a source for Microsoft packages in the consuming project. Run `dotnet add package PulseDB.EntityFrameworkCore --version 0.1.0-preview.16`. Reuse an application-owned pool per identity. Each context gets its own connection and borrows a session as needed.
 
 ```csharp
 using Microsoft.EntityFrameworkCore;
@@ -131,7 +131,9 @@ The example checks one snapshot. Omit `validateOnly` to validate again and insta
 
 ### Querying relationships
 
-With the default `AutoTransactionBehavior.WhenNeeded`, a single tracked INSERT or UPDATE can share a durable WAL sync with concurrent writers. Updates keep the original concurrency tokens in the SQL predicate. A stale token still raises `DbUpdateConcurrencyException`. An existing identity key can be used for updates. Inserts that need generated keys, generated row versions, deletes, multi-entry saves, `Always` and explicit transactions retain the transaction path. Reconcile an UNKNOWN outcome before retrying.
+With the default `AutoTransactionBehavior.WhenNeeded`, eligible tracked inserts and updates can share a durable WAL sync with concurrent writers, including generated long and binary row versions. A single write uses SQL. Saves of 2–64 eligible entries use one [atomic batch](../../docs/operations.md#atomic-batches) in dependency order. Each update checks its original key and concurrency tokens. A failed guard rolls back the entire batch and identifies the stale entry in `DbUpdateConcurrencyException`. Successful saves map returned versions in command order.
+
+Use the matching server for versioned batches. Explicit transactions, `Always`, deletes, inserts with generated identity keys, custom row-version converters, more than 32 concurrency tokens or more than 64 entries retain the transaction path. An oversized batch rejected locally before sending also falls back to one transaction. Each individual command must fit a frame. Reconcile UNKNOWN before retrying. The provider never retries a batch after sending it.
 
 The full EF test suite now includes a four-minute mixed workload with four native upsert writers and two EF readers. Set `PULSE_EF_LOAD_SECONDS` (15–1800), `PULSE_EF_BATCH_ROWS` (2–64) and `PULSE_EF_READERS` (0–8) to vary the load. Zero readers gives a write-only comparison. After packing, use `dotnet run -c Release --project EfTests -- /path/to/pulsedb --load-bench` from this directory for just the load test.
 
@@ -161,7 +163,7 @@ Tracked inserts, modified columns and deletes use parameterized commands in one 
 
 ### Identities and concurrency
 
-Use the matching server for preview.15. Single int and long primary keys generated on add become native identity columns with EnsureCreated. Leave the key at its CLR default to obtain a generated value. SaveChanges propagates the returned key before inserting dependent rows. Use `ValueGeneratedNever()` for application-assigned keys. In a hand-written migration use `t.Column<long>(nullable: false).Annotation("PulseDB:Identity", true)`. Existing tables need matching DDL.
+Use the matching server for preview.16. Single int and long primary keys generated on add become native identity columns with EnsureCreated. Leave the key at its CLR default to obtain a generated value. SaveChanges propagates the returned key before inserting dependent rows. Use `ValueGeneratedNever()` for application-assigned keys. In a hand-written migration use `t.Column<long>(nullable: false).Annotation("PulseDB:Identity", true)`. Existing tables need matching DDL.
 
 Configure an application-managed version with `model.Entity<Stock>().Property(p => p.Version).IsConcurrencyToken()`. On tracked updates and deletes the provider matches the original values and the primary key. Increment the token in every writer that changes the row. A stale match raises DbUpdateConcurrencyException. Use a fresh context to reload and resolve conflicts. Both single and composite keys support original-value checks, including nullable tokens.
 
@@ -257,6 +259,8 @@ record Product(long Id, string Label, decimal Price);
 ```
 
 Use one pool per identity. Each lease allows one operation at a time. The pool supports 1–128 sessions, up to 128 waiting callers and a configurable acquisition and I/O timeout (15 seconds by default). StreamAsync leases its own snapshot and requests each page on demand. Page sizes are 1–1,000. Disposing the enumerator releases the snapshot. Avoid holding the last available lease while requesting another.
+
+For a timed command, `PulseExchangeTiming.Decode` covers the interval from receipt of the body through completion. Its `Parse`, `Validate` and `Completion` fields measure owned JSON parsing, envelope checks, and subsequent cleanup and asynchronous completion. These wall-clock durations include thread scheduling. Returned elements retain the owned response envelope.
 
 The client encodes each request directly into a session buffer, checks reserved commands before sending and clears the frame after use. Buffers above 64 KiB are discarded. Returned JSON values remain valid after the next exchange.
 

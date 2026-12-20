@@ -463,7 +463,11 @@ impl Rows {
         seq: u64,
         pool: &Pool,
     ) -> Result<()> {
-        self.member_key(format!("{value}\0{pk}"), add, seq, pool)
+        let mut key = String::with_capacity(value.len() + 1 + pk.len());
+        key.push_str(value);
+        key.push('\0');
+        key.push_str(pk);
+        self.member_key(key, add, seq, pool)
     }
     pub(crate) fn member_key(
         &mut self,

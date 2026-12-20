@@ -59,7 +59,22 @@ impl Txn {
         if self.agent || self.pin.is_some() {
             return Err(Error::Denied);
         }
-        fields(q, &["op", "commands", "operation_id", "operation_seq"])?;
+        fields(
+            q,
+            &[
+                "op",
+                "commands",
+                "operation_id",
+                "operation_seq",
+                "versions",
+            ],
+        )?;
+        let versions = match q.get("versions") {
+            None => false,
+            Some(V::Bool(v)) => *v,
+            _ => fail!("versions must be boolean"),
+        };
+        let mut results = Vec::new();
         let commands = q["commands"]
             .as_array()
             .filter(|v| (1..=64).contains(&v.len()))
@@ -78,6 +93,48 @@ impl Txn {
             };
             self.check_cancel()?;
             let op = text(cmd, "op")?;
+            // Versioned saves accept only bound single-row mutations. Check
+            // the declared key order before using a positional composite ID.
+            if versions {
+                match op {
+                    "insert" => fields(cmd, &["op", "table", "row", "returning"])?,
+                    "update" => {
+                        fields(
+                            cmd,
+                            &[
+                                "op",
+                                "table",
+                                "row",
+                                "id",
+                                "key_columns",
+                                "equals",
+                                "returning",
+                            ],
+                        )?;
+                        let t = self.target(cmd)?;
+                        let a = self.access(&t, READ | UPDATE)?;
+                        let pk = &self.s.get(&t)?.schema.pk;
+                        if cmd["key_columns"].as_str() != Some(pk.as_str()) {
+                            fail!("expected primary key columns")
+                        }
+                        for col in pk.split(',') {
+                            a.read(col)?;
+                        }
+                        for col in normalize(&cmd["row"])?.keys() {
+                            a.write(col)?;
+                            if includes(pk, col) {
+                                fail!("cannot change batch key")
+                            }
+                        }
+                        self.guard_row(cmd, step)?;
+                    }
+                    _ => fail!("versioned batch requires inserts or updates"),
+                }
+                let result = self.execute(cmd)?;
+                results.push(result.get("version").cloned().unwrap_or(V::Null));
+                writes += 1;
+                continue;
+            }
             let allowed: &[&str] = match op {
                 "guard" => &["op", "table", "id", "by", "equals"],
                 "insert" => &["op", "table", "row"],
@@ -112,6 +169,9 @@ impl Txn {
         }
         if writes == 0 {
             fail!("atomic batch needs a mutation")
+        }
+        if versions {
+            return Ok(json!({"applied":commands.len(),"versions":results}));
         }
         Ok(json!({"applied":commands.len()}))
     }
@@ -265,7 +325,7 @@ impl Txn {
         let access = self.access(&t, READ)?;
         let tab = self.s.get(&t)?;
         let mut equals = normalize(&q["equals"])?;
-        if equals.is_empty() || equals.len() > 32 {
+        if (equals.is_empty() && q["op"] != "update") || equals.len() > 32 {
             fail!("guard requires 1..32 fields")
         }
         for (c, v) in &mut equals {
@@ -279,7 +339,9 @@ impl Txn {
         let id = if q.get("by").is_some() {
             self.resolve_index(q, READ)?.ok_or_else(|| failed(true))?
         } else {
-            access.read(&tab.schema.pk)?;
+            if q["op"] != "update" {
+                access.read(&tab.schema.pk)?;
+            }
             q["id"].clone()
         };
         let row = tab
