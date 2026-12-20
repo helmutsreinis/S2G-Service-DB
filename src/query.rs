@@ -614,7 +614,6 @@ impl Txn {
             && access.scope.is_none()
             && access.full().is_ok()
             && self.changes.is_empty()
-            && terms.iter().all(|term| term[1] == terms[0][1])
         {
             let order = terms
                 .iter()
@@ -638,8 +637,12 @@ impl Txn {
                 })
                 .collect::<Option<Vec<_>>>();
             if let (Some(order), Some(predicates)) = (order, predicates) {
-                composite =
-                    crate::rank::Selection::choose(tab, &order, terms[0][1] == true, &predicates);
+                composite = crate::rank::Selection::choose(
+                    tab,
+                    &order,
+                    &terms.iter().map(|t| t[1] == true).collect::<Vec<_>>(),
+                    &predicates,
+                );
                 if composite.is_some() {
                     integer_page = Some(terms[0][1] == true);
                 }

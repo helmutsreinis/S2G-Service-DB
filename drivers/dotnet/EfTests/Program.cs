@@ -7,7 +7,8 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using PulseDB.Client;
 
-if (args.Length != 1) throw new ArgumentException("Pass the release pulsedb executable");
+bool rankBench = args.Length is 2 or 3 && args[1] == "--rank-bench";
+if (args.Length != 1 && !rankBench) throw new ArgumentException("Pass the release pulsedb executable [--rank-bench [upgrade-server]]");
 var exe = Path.GetFullPath(args[0]);
 var secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
 var temp = Directory.CreateTempSubdirectory("pulsedb-client-");
@@ -54,7 +55,46 @@ try
             Console.WriteLine($"Runtime {Environment.Version}");
             using var pool = new PulsePool(options, 2);
             await using var graph = new Relations(new DbContextOptionsBuilder<Relations>().UsePulseDB(pool).Options);
-            if (pass == 0)
+            if (rankBench)
+            {
+                using var client = await pool.RentAsync();
+                if (pass == 0)
+                {
+                    await client.ExecuteAsync("create database graph");
+                    await client.ExecuteAsync("create table graph.ratings(id bigint primary key,segment int not null,score bigint not null)");
+                    await client.ExecuteAsync("create index ix on graph.ratings(segment,score)");
+                    var batches = Enumerable.Range(0, 100).Select(batch => Enumerable.Range(batch * 1000, 1000)
+                        .Select(id => new object?[] { id, id % 4, 49999 - id }).ToArray()).ToArray();
+                    var start = Stopwatch.GetTimestamp();
+                    foreach (var rows in batches)
+                        await client.BulkInsertAsync("graph.ratings", ["id", "segment", "score"], rows);
+                    var load = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                    await client.CommandAsync(new { op = "checkpoint" });
+                    var bytes = Directory.EnumerateFiles(path, "*.seg").Sum(p => new FileInfo(p).Length);
+                    Check(bytes > 0, "missing segment");
+                    var updates = batches.Skip(80).ToArray();
+                    foreach (var row in updates.SelectMany(batch => batch))
+                        row[2] = (int)row[2]! - 100000;
+                    start = Stopwatch.GetTimestamp();
+                    foreach (var rows in updates)
+                        await client.BulkInsertAsync("graph.ratings", ["id", "segment", "score"], rows, upsert: true);
+                    var change = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                    var changed = await client.ExecuteAsync("select score from graph.ratings where id=99999");
+                    Check(changed[0].GetProperty("score").GetInt32() == -150000, "indexed update");
+                    Console.WriteLine($"rank bench 100k load_ms={load:F1} segment_bytes={bytes} update20k_ms={change:F1}");
+                    if (args.Length == 2) break;
+                    exe = Path.GetFullPath(args[2]);
+                }
+                else
+                {
+                    await client.ExecuteAsync("update graph.ratings set score=99999 where id=0");
+                    var rows = await graph.Set<Rating>().AsNoTracking().OrderBy(x => x.Segment)
+                        .ThenByDescending(x => x.Score).Skip(1).Take(5).ToListAsync();
+                    Check(rows.Select(x => x.Id).SequenceEqual(new long[] { 4, 8, 12, 16, 20 }), "legacy checkpoint order");
+                    Console.WriteLine("previous rank checkpoint upgrade passed");
+                }
+            }
+            else if (pass == 0)
             {
                 await Run(pool, port, secret, cert);
                 recoveryId = await graph.Database.StartVersionBackfillAsync("graph", "children", "version", 256);
@@ -111,7 +151,7 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
     {
         Check(await graph.Database.EnsureCreatedAsync() && !graph.Database.EnsureCreated(), "idempotent schema");
         Check(graph.Database.GenerateCreateScript().Contains("FOREIGN KEY"), "relationship DDL");
-        Check((await graph.Database.GetPendingMigrationsAsync()).Count() == 3, "pending migrations");
+        Check((await graph.Database.GetPendingMigrationsAsync()).Count() == 4, "pending migrations");
         await graph.Database.MigrateAsync("Initial");
         Check(graph.Database.GetAppliedMigrations().Count() == 1, "migration target");
         await graph.Database.MigrateAsync("AddNote");
@@ -119,11 +159,19 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
         {
             for (int i = 0; i < 10000; i += 1000)
                 await history.BulkInsertAsync("history.events", ["id", "note"],
-                    Enumerable.Range(i + 10, 1000).Select(id => new object?[] { id, "existing" }).ToArray());
+                    Enumerable.Range(i + 10, 1000).Select(id => new object?[] { id, id < 12 ? "existing" : $"note{id}" }).ToArray());
         }
         var migrationStart = Stopwatch.GetTimestamp();
-        graph.Database.Migrate();
+        graph.Database.Migrate("AddVersion");
         Console.WriteLine($"EF backfill 10k rows {Stopwatch.GetElapsedTime(migrationStart).TotalMilliseconds:F1} ms");
+        try { await graph.Database.MigrateAsync(); throw new Exception("duplicate migration allowed"); }
+        catch (PulseException e) when (e.Code == "DUPLICATE_KEY") { }
+        Check(graph.Database.GetAppliedMigrations().Count() == 3, "failed migration history");
+        using (var history = await pool.RentAsync())
+            await history.ExecuteAsync("update history.events set note='fixed' where id=11");
+        var uniqueStart = Stopwatch.GetTimestamp();
+        await graph.Database.MigrateAsync();
+        Console.WriteLine($"EF unique migration 10k rows {Stopwatch.GetElapsedTime(uniqueStart).TotalMilliseconds:F1} ms");
         await graph.Database.MigrateAsync();
         Check(!(await graph.Database.GetPendingMigrationsAsync()).Any(), "migration replay");
         try { await graph.Database.MigrateAsync("Initial"); throw new Exception("downgrade allowed"); }
@@ -140,7 +188,9 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
         var first = await seed.ExecuteAsync("select id,version,note from history.events where id=10");
         Check(first[0].GetProperty("version").GetInt64() == 1 && first[0].GetProperty("note").GetString() == "existing", "version backfill");
         var inserted = await seed.ExecuteAsync("insert into history.events(id,note) values(1,'migrated') returning version");
-        Check(inserted.GetProperty("version").GetInt64() == 10001, "migrated clock");
+        Check(inserted.GetProperty("version").GetInt64() == 10002, "migrated clock");
+        try { await seed.ExecuteAsync("insert into history.events(id,note) values(2,'fixed')"); throw new Exception("duplicate note"); }
+        catch (PulseException e) when (e.Code == "DUPLICATE_KEY") { }
         for (int i = 0; i < 10000; i += 500)
             await seed.BulkInsertAsync("graph.children", ["id", "parentid"],
                 Enumerable.Range(i + 100, 500).Select(id => new object?[] { id, 2 }).ToArray());
@@ -417,6 +467,21 @@ static async Task TestRankAndBackfill(Relations graph, PulseClient seed)
     }
     times.Sort();
     Console.WriteLine($"EF filtered tuple 100k p50={times[14]:F1} us p95={times[28]:F1} us");
+    plan = await seed.ExecuteAsync("explain select id,score,segment from graph.ratings where segment>=1 and score<40000 order by segment,score desc,id limit 20 offset 42000");
+    Check(plan.GetProperty("sort").GetString() == "composite_rank", "mixed plan");
+    var expected = Enumerable.Range(0, 100000).Where(id => id % 4 >= 1 && 49999 - id < 40000)
+        .OrderBy(id => id % 4).ThenBy(id => id).Skip(42000).Take(20).Select(id => (long)id).ToArray();
+    times.Clear();
+    for (int i = -5; i < 30; i++)
+    {
+        var start = Stopwatch.GetTimestamp();
+        var page = await ratings.Where(x => x.Segment >= 1 && x.Score < 40000)
+            .OrderBy(x => x.Segment).ThenByDescending(x => x.Score).ThenBy(x => x.Id).Skip(42000).Take(20).ToListAsync();
+        if (i >= 0) times.Add(Stopwatch.GetElapsedTime(start).TotalMicroseconds);
+        Check(page.Select(r => r.Id).SequenceEqual(expected), "mixed ranked page");
+    }
+    times.Sort();
+    Console.WriteLine($"EF mixed tuple 100k p50={times[14]:F1} us p95={times[28]:F1} us");
     var reverse = await ratings.OrderByDescending(x => x.Segment).ThenByDescending(x => x.Score)
         .Skip(25400).Take(20).ToListAsync();
     Check(reverse.Count == 20 && reverse.Select((x, j) => x.Segment == 2 && x.Id == 1602 + 4 * j).All(x => x), "reverse tuple");
@@ -639,7 +704,7 @@ sealed class Relations(DbContextOptions<Relations> options) : DbContext(options)
     {
         model.Entity<Rating>().ToTable("ratings", "graph").Property(p => p.Id).ValueGeneratedNever();
         model.Entity<Rating>().HasIndex(p => p.Score);
-        model.Entity<Rating>().HasIndex(p => new { p.Segment, p.Score });
+        model.Entity<Rating>().HasIndex(p => new { p.Segment, p.Score }).IsDescending(false, true);
         model.Entity<Parent>().ToTable("parents", "graph").Property(p => p.Id).ValueGeneratedNever();
         model.Entity<Child>().ToTable("children", "graph").Property(p => p.Id).ValueGeneratedNever();
         model.Entity<Child>().HasOne(c => c.Parent).WithMany(p => p.Children)
@@ -670,6 +735,16 @@ public sealed class AddVersion : Migration
 {
     protected override void Up(MigrationBuilder migration)
         => migration.AddColumn<long>("version", "events", schema: "history", rowVersion: true, nullable: false);
+}
+
+[DbContext(typeof(Relations)), Migration("20261220000004_UniqueNotes")]
+public sealed class UniqueNotes : Migration
+{
+    protected override void Up(MigrationBuilder migration)
+    {
+        migration.CreateIndex("ix_event_pair", "events", new[] { "note", "id" }, schema: "history", unique: true);
+        migration.AddUniqueConstraint("uq_event_note", "events", "note", schema: "history");
+    }
 }
 
 sealed class Store(DbContextOptions<Store> options) : DbContext(options)

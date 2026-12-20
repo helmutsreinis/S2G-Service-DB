@@ -216,6 +216,22 @@ impl Parser<'_> {
                     json!({"op":"drop_column","table":table,"if_exists":self.guard(false)?,"column":self.next()?})
                 } else {
                     self.need("add")?;
+                    if self.eat("constraint") {
+                        let label = self.next()?;
+                        self.need("unique")?;
+                        self.need("(")?;
+                        let cols = self.list()?.join(",");
+                        self.need(")")?;
+                        return Ok(
+                            json!({"op":"add_unique","table":table,"column":cols,"index":label}),
+                        );
+                    }
+                    if self.eat("unique") {
+                        self.need("(")?;
+                        let cols = self.list()?.join(",");
+                        self.need(")")?;
+                        return Ok(json!({"op":"add_unique","table":table,"column":cols}));
+                    }
                     if self.eat("check") {
                         self.need("(")?;
                         let expr = self.check_expr(0, 0)?;

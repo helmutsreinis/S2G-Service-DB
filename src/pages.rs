@@ -456,7 +456,15 @@ impl Rows {
         seq: u64,
         pool: &Pool,
     ) -> Result<()> {
-        let key = format!("{value}\0{pk}");
+        self.member_key(format!("{value}\0{pk}"), add, seq, pool)
+    }
+    pub(crate) fn member_key(
+        &mut self,
+        key: String,
+        add: bool,
+        seq: u64,
+        pool: &Pool,
+    ) -> Result<()> {
         if key.len() > MAX_INDEX {
             fail!("index key too large")
         }

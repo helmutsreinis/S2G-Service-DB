@@ -811,7 +811,42 @@ fn tuple_order_matches_numeric_sort_across_writes_and_checkpoints() -> Result<()
         s.sql(sql, V::Null)?,
         json!([{"site":1,"score":301},{"site":1,"score":304}])
     );
-    for order in ["score,site", "site desc,score asc"] {
+    for mask in 1..7 {
+        let mut expected = records.clone();
+        let dir = |bit| if mask & bit != 0 { "desc" } else { "asc" };
+        expected.sort_by(|a, b| {
+            let cmp = |x: i64, y: i64, bit| {
+                if mask & bit != 0 {
+                    y.cmp(&x)
+                } else {
+                    x.cmp(&y)
+                }
+            };
+            cmp(a.0, b.0, 1)
+                .then(cmp(a.1, b.1, 2))
+                .then(cmp(a.2, b.2, 4))
+        });
+        for skip in [1, 255, 1705, 3999, 7256, 8000] {
+            let sql = format!(
+                "select site,score,id from d.multi order by site {},score {},id {} limit 31 offset {skip}",
+                dir(1),
+                dir(2),
+                dir(4)
+            );
+            assert_eq!(
+                s.sql(&format!("explain {sql}"), V::Null)?["sort"],
+                "composite_rank"
+            );
+            let page = expected
+                .iter()
+                .skip(skip)
+                .take(31)
+                .map(|(a, b, c)| json!({"site":a,"score":b,"id":c}))
+                .collect::<Vec<_>>();
+            assert_eq!(s.sql(&sql, V::Null)?, V::Array(page), "{sql}");
+        }
+    }
+    for order in ["score,site", "score desc,id asc"] {
         assert_ne!(
             s.sql(
                 &format!(
@@ -858,5 +893,59 @@ fn concurrent_unique_targets_are_rechecked_as_complete_tuples() -> Result<()> {
         json!([{"id":1,"code":"moved"},{"id":2,"code":"new"},{"id":3,"code":"another"}])
     );
     a.integrity()?;
+    Ok(())
+}
+
+#[test]
+fn unique_migration_checks_existing_values_and_replays_atomically() -> Result<()> {
+    let (tmp, db, mut s) = fixture()?;
+    s.sql(
+        "create table d.labels(id int primary key,site int,code text)",
+        V::Null,
+    )?;
+    s.sql(
+        "insert into d.labels(id,site,code) values(1,1,'x'),(2,1,'x'),(3,2,null),(4,2,null)",
+        V::Null,
+    )?;
+    let q = json!({"op":"migrate","version":1,"name":"unique_labels","statements":["alter table d.labels add constraint uq_labels unique(site,code)"]});
+    assert!(matches!(s.run(q.clone()), Err(Error::DuplicateKey)));
+    assert_eq!(s.sql("show migrations", V::Null)?, json!([]));
+    s.sql("create index ix on d.labels(site,code)", V::Null)?;
+    s.sql("update d.labels set site=2 where id=2", V::Null)?;
+    s.sql("begin", V::Null)?;
+    s.sql("alter table d.labels add unique(site,code)", V::Null)?;
+    let mut other = db.login("admin", PW)?;
+    other.sql("update d.labels set site=1 where id=2", V::Null)?;
+    assert!(matches!(s.sql("commit", V::Null), Err(Error::Conflict)));
+    other.sql("update d.labels set site=2 where id=2", V::Null)?;
+    assert_eq!(s.run(q.clone())?["applied"], true);
+    assert_eq!(s.run(q.clone())?["applied"], false);
+    assert!(matches!(
+        s.sql("drop index ix on d.labels", V::Null),
+        Err(Error::DependencyExists)
+    ));
+    s.checkpoint()?;
+    assert!(matches!(
+        s.sql("alter table d.stock add unique(sku)", V::Null),
+        Err(Error::DuplicateKey)
+    ));
+    s.sql("update d.stock set sku='desk' where id=2", V::Null)?;
+    s.sql("alter table d.stock add unique(sku)", V::Null)?;
+    drop((s, other, db));
+    let db = Database::open(tmp.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    assert_eq!(s.run(q)?["applied"], false);
+    assert!(matches!(
+        s.sql("update d.labels set site=1 where id=2", V::Null),
+        Err(Error::DuplicateKey)
+    ));
+    assert!(matches!(
+        s.sql(
+            "insert into d.stock(id,sku,org) values(3,'chair','east')",
+            V::Null
+        ),
+        Err(Error::DuplicateKey)
+    ));
+    s.integrity()?;
     Ok(())
 }

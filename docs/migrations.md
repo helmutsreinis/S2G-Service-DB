@@ -37,6 +37,18 @@ CREATE TABLE demo.child (id int PRIMARY KEY, tenant text, slug text, FOREIGN KEY
 
 Pass a composite ID as an array in primary key order for native reads and mutations. SQL mutations bind all components with equality and AND. Unique constraints allow multiple nulls. References skip validation if any component is null. Changing a primary or referenced key requires a matching cascading relationship. Transactions touching extended constraints may conservatively return CONFLICT after concurrent writes. Retry the whole transaction.
 
+## Adding unique constraints
+
+```sql
+ALTER TABLE demo.parent ADD CONSTRAINT uq_slug UNIQUE (slug)
+```
+
+The optional `CONSTRAINT name` labels the supporting index. Use `ALTER TABLE demo.parent ADD UNIQUE (slug)` for the unnamed form. Composite column lists follow the same rules as inline UNIQUE. Run as a schema administrator. An existing index on the exact ordered columns can supply the postings. Otherwise the engine builds one in the schema transaction. Allow temporary space for the build and schedule large changes during low write traffic.
+
+Validation compares adjacent values in the sorted index. Multiple rows can have NULL in any component. A repeated non-null tuple returns `DUPLICATE_KEY`. The new index, enforcement and ledger entry commit together. A concurrent change can cause `CONFLICT` and require retrying the migration. Replaying a committed ledger version with identical SQL is safe. A standalone repeat returns `INDEX_EXISTS`. Dropping an index that backs a constraint is blocked. Upgrade all readers before using this WAL edit.
+
+## Cyclic imports
+
 For cyclic imports, load tables with their primary and unique keys first. In a separate administrator command, bind all outgoing keys for each previously unbound child. The operation validates existing rows, builds supporting indexes and publishes that table's bindings together. Use a private, unscoped staging database until every table succeeds.
 
 ```json

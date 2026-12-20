@@ -149,3 +149,37 @@ Windows and Ubuntu 24.04 under WSL on the same host used native release servers 
 All 20 overlapping transaction pairs changing separate unique tuples committed in 81.7 ms on Windows and 166.5 ms on Ubuntu in total. The harness stages one update, commits the other session and then commits the first. A separate same-tuple race rejected the late commit on both systems. The 100,000-row online backfill with a deliberate pause and resume took 606.8 ms and 853.2 ms respectively. Another test killed the disposable server during a continuous backfill. After restart the job finished in 391 total batches with no unstamped rows.
 
 Each platform passed 84 Rust unit tests, 68 integration tests in 13 selected suites and the client, ADO.NET and EF package suites. The separately invoked durable log smoke benchmark passed on each platform. For 200 small commits and 200 commits with 100 KiB bodies, respectively, Windows measured 1,227 and 978 commits/s and Ubuntu measured 431 and 365 commits/s. The Ubuntu log test overlapped Windows compilation.
+
+## Preview 8 • mixed ordering, compact ranks and unique migrations
+
+These loopback measurements use release servers on Windows and Ubuntu 24.04 under WSL on one host. Both use the same locally packed preview 8 .NET 10 driver and synthetic stores. Timings include client and protocol work.
+
+### Indexed writes and storage
+
+Run `dotnet EfTests/bin/Release/net10.0/EfTests.dll <server> --rank-bench` from the driver directory after building EfTests. Each run precomputes 100 batches of 1,000 rows, inserts them into an empty table with one (segment, score) index, checkpoints, then upserts the last 20,000 rows with changed scores. The measured insert and update times exclude checkpointing. Segment bytes include all table data, equality postings, ranks and metadata. They exclude WAL and temporary files.
+
+The baseline server is b54138c. Each platform ran baseline, current, current, baseline, baseline, current. The table shows median elapsed milliseconds across three runs per binary.
+
+| Platform | Workload | Baseline ms | Preview 8 ms | Time saved |
+|---|---|---:|---:|---:|
+| Windows | Insert 100k | 1393.0 | 1329.3 | 4.6% |
+| Windows | Change 20k scores | 521.6 | 471.8 | 9.5% |
+| Ubuntu | Insert 100k | 1602.0 | 1512.6 | 5.6% |
+| Ubuntu | Change 20k scores | 411.6 | 394.4 | 4.2% |
+
+Total checkpoint segment size fell from 22,306,605 to 18,418,236 bytes on both platforms, a 17.4% reduction for this dataset. New ranks use variable-width integer keys. The regular equality index remains. Existing directories retain the previous representation until rebuilt.
+
+Ubuntu preview 8 update times were 390.3, 394.4 and 930.8 ms. The last trial was an unexplained spike that made the arithmetic mean slower than the baseline (399.1, 411.6 and 413.9 ms). These short runs establish the size change more reliably than the timing change.
+
+### EF queries and schema changes
+
+Each page query reads 20 rows from 100,000 after five warmups. The table reports 30 timed samples per query in milliseconds. The mixed query filters segment and score, orders by segment ascending, score descending and ID ascending, and skips 42,000 matches. The test compares IDs against an independent in-memory ordering. The equality-prefix query skips 18,000 matches. The different query shapes do not provide a direct speedup comparison.
+
+| Query | Windows p50 | Windows p95 | Ubuntu p50 | Ubuntu p95 |
+|---|---:|---:|---:|---:|
+| Mixed directions | 0.795 | 1.322 | 1.008 | 1.673 |
+| Equality prefix and score range | 0.623 | 1.033 | 0.794 | 1.093 |
+
+The migration adds a two-column unique index and a single-column unique constraint to 10,000 rows. The harness first checks rollback on duplicate data and repairs one row. The subsequent successful migration took 26.9 ms on Windows and 20.1 ms on Ubuntu, including ledger replay. Unique validation is synchronous.
+
+Both platforms passed 84 library tests, 103 tests across 19 selected Rust integration suites, the separately invoked durable log benchmark and the client, ADO.NET and EF Core suites. To test upgrades, append the new executable path after `--rank-bench` when running the previous server. The harness opens the older checkpoint with the new binary, replays the indexed updates, writes a new score and checks mixed ordering.

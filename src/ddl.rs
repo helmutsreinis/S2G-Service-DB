@@ -30,6 +30,7 @@ pub(crate) enum Edit {
     Migration(V),
     Name(String, String, String),
     Unindex(String, String),
+    Unique(String, String),
     Drop(String),
     Rename(String, String),
     Truncate(String),
@@ -209,6 +210,16 @@ impl State {
                     .or_default()
                     .insert(n.clone(), c.clone());
                 return Ok(());
+            }
+            Edit::Unique(t, c) => {
+                let tab = Arc::make_mut(self.tables.get_mut(t).ok_or_else(bad)?);
+                if !tab.idx.contains_key(c)
+                    || !tab.schema.valid_cols(c)
+                    || !tab.schema.unique.insert(c.clone())
+                {
+                    return Err(bad());
+                }
+                cat.extended |= c.contains(',');
             }
             Edit::Unindex(t, c) => {
                 Arc::make_mut(self.tables.get_mut(t).ok_or_else(bad)?)
@@ -431,6 +442,7 @@ impl Txn {
                     | "add_column"
                     | "alter_column"
                     | "add_check"
+                    | "add_unique"
                     | "drop_column"
                     | "rename_column"
                     | "rename_table"
@@ -527,7 +539,7 @@ impl Txn {
         }
         let metadata = matches!(op, "alter_column" | "add_check");
         if !metadata
-            && !matches!(op, "add_column" | "drop_index")
+            && !matches!(op, "add_column" | "drop_index" | "add_unique")
             && self.s.hooks.values().any(|h| h["table"] == t)
         {
             return Err(Error::DependencyExists);
@@ -644,6 +656,46 @@ impl Txn {
                     return Err(Error::TableExists);
                 }
                 Edit::Rename(t.clone(), to)
+            }
+            "add_unique" => {
+                let cols = text(q, "column")?.to_ascii_lowercase();
+                if schema.collection || !schema.valid_cols(&cols) {
+                    fail!("invalid unique columns")
+                }
+                let label = q
+                    .get("index")
+                    .map(|_| name(text(q, "index")?))
+                    .transpose()?;
+                if schema.unique.contains(&cols)
+                    || cols == schema.pk
+                    || label
+                        .as_ref()
+                        .is_some_and(|n| self.s.named(&t).is_some_and(|m| m.contains_key(n)))
+                {
+                    return Err(Error::IndexExists);
+                }
+                if !tab.idx.contains_key(&cols) {
+                    self.put(Change::Index(t.clone(), cols.clone()))?;
+                }
+                // Posting lists are value-ordered. Only equal adjacent keys
+                // need decoding, and SQL NULL does not participate in UNIQUE.
+                let mut previous = None;
+                for entry in self.s.get(&t)?.idx[&cols].index_values() {
+                    self.check_cancel()?;
+                    let key = entry?;
+                    if previous.as_ref() == Some(&key) && key != "null" {
+                        let null_tuple = cols.contains(',')
+                            && serde_json::from_str::<Vec<V>>(&key)?.iter().any(V::is_null);
+                        if !null_tuple {
+                            return Err(Error::DuplicateKey);
+                        }
+                    }
+                    previous = Some(key);
+                }
+                if let Some(label) = label {
+                    self.put(Change::Ddl(Edit::Name(t.clone(), label, cols.clone())))?;
+                }
+                Edit::Unique(t.clone(), cols)
             }
             "drop_index" => {
                 let label = text(q, "index")?;

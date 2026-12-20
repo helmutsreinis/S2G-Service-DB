@@ -87,7 +87,7 @@ internal static class Schema
     {
         var sql = new List<string>();
         var guard = ensure ? "IF NOT EXISTS " : "";
-        // PulseDB enforces uniqueness as an inline constraint. Only fold
+        // Preserve the original migration checksum for inline constraints. Only fold
         // indexes declared alongside a newly created table in this plan.
         var inline = new HashSet<CreateIndexOperation>();
         foreach (var op in operations)
@@ -109,7 +109,12 @@ internal static class Schema
                         .Concat(inline.Where(i => i.Table == t.Name && i.Schema == t.Schema)
                             .OrderBy(i => i.Name, StringComparer.Ordinal).Select(i => "UNIQUE" + Fields(i.Columns)))
                         .Concat(t.ForeignKeys.Select(ForeignKey))) + ")",
-                CreateIndexOperation i when !i.IsUnique && i.Filter == null && i.IsDescending == null =>
+                AddUniqueConstraintOperation u =>
+                    $"ALTER TABLE {Table(u.Table, u.Schema)} ADD CONSTRAINT {Name(u.Name)} UNIQUE{Fields(u.Columns)}",
+                CreateIndexOperation i when i.IsUnique && i.Filter == null && i.IsDescending == null =>
+                    $"ALTER TABLE {Table(i.Table, i.Schema)} ADD CONSTRAINT {Name(i.Name)} UNIQUE{Fields(i.Columns)}",
+                // The engine derives each direction from ORDER BY at read time.
+                CreateIndexOperation i when !i.IsUnique && i.Filter == null =>
                     $"CREATE INDEX {guard}{Name(i.Name)} ON {Table(i.Table, i.Schema)}{Fields(i.Columns)}",
                 AddColumnOperation c => $"ALTER TABLE {Table(c.Table, c.Schema)} ADD COLUMN {Column(c)}",
                 RenameColumnOperation c => $"ALTER TABLE {Table(c.Table, c.Schema)} RENAME COLUMN {Name(c.Name)} TO {Name(c.NewName)}",

@@ -1802,7 +1802,9 @@ impl Txn {
             "bind_foreign_keys" => self.bind_keys(q)?,
             "migrate" => return self.migrate(q),
             "drop_table" | "truncate" | "drop_index" | "rename_column" | "drop_column"
-            | "add_column" | "alter_column" | "add_check" | "rename_table" => return self.alter(q),
+            | "add_column" | "alter_column" | "add_check" | "add_unique" | "rename_table" => {
+                return self.alter(q);
+            }
             "retain_audit" => {
                 let limits = crate::history::AuditLimits::parse(q, &self.s)?;
                 self.put(Change::AuditLimits(limits))?;
