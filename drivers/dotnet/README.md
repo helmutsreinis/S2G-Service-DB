@@ -22,14 +22,14 @@ On Linux, `bash test-linux.sh ../../target/release/pulsedb` runs the whole seque
 From a consuming .NET 10 project, replace the path with the absolute artifacts directory containing the packages.
 
 ```sh
-dotnet add package PulseDB.Data --version 0.1.0-preview.10 --source /path/to/drivers/dotnet/artifacts
+dotnet add package PulseDB.Data --version 0.1.0-preview.11 --source /path/to/drivers/dotnet/artifacts
 ```
 
 For the typed API alone, substitute `PulseDB.Client`. Configure the local feed for subsequent restores. This preview is built locally.
 
 ## EF Core 10
 
-For EF, enable the local artifacts feed alongside a source for Microsoft packages in the consuming project. Run `dotnet add package PulseDB.EntityFrameworkCore --version 0.1.0-preview.10`. Reuse an application-owned pool per identity. Each context gets its own connection and borrows a session as needed.
+For EF, enable the local artifacts feed alongside a source for Microsoft packages in the consuming project. Run `dotnet add package PulseDB.EntityFrameworkCore --version 0.1.0-preview.11`. Reuse an application-owned pool per identity. Each context gets its own connection and borrows a session as needed.
 
 ```csharp
 using Microsoft.EntityFrameworkCore;
@@ -109,9 +109,25 @@ if (job.State != "completed")
     throw new InvalidOperationException(job.Error ?? job.State);
 ```
 
-Use `StartCheckConstraintAsync("sales", "lines", "ck_units", "units > 0", validateOnly: true)` for a CHECK job. Use the engine's supported expression grammar and trusted schema definitions. For ordinary forward migrations use `AddCheckConstraint`, `DropCheckConstraint`, `AddForeignKey` and `DropForeignKey`. Specify the principal column names. Foreign key additions scan existing rows synchronously. Removing a foreign key retains the child index. Inline foreign keys keep their historical SQL checksums. The provider resolves their names from earlier Up operations and removes the exact ordered child and parent columns. Ambiguous matches fail.
+Use `StartCheckConstraintAsync("sales", "lines", "ck_units", "units > 0", validateOnly: true)` for a CHECK job. Use the engine's supported expression grammar and trusted schema definitions. For ordinary forward migrations use `AddCheckConstraint`, `DropCheckConstraint`, `AddForeignKey` and `DropForeignKey`. Specify the principal column names. Ordinary migrations wait for foreign key validation. Removing a foreign key retains the child index. Inline foreign keys keep their historical SQL checksums. The provider resolves their names from earlier Up operations and removes the exact ordered child and parent columns. Ambiguous matches fail.
 
-The example checks one snapshot. Omit `validateOnly` to validate again and install the constraint as a single operation. Choose either a migration or a background installation for the same constraint. Use `CancelSchemaJobAsync(id)` for a cancellation request and poll again for the actual outcome. The engine can restart an eligible interrupted unique job from a fresh scan. See [online validation and removal](../../docs/migrations.md#online-uniqueness-and-removal).
+Use `StartForeignKeyAsync` for a background relationship check or installation. Supply the child and principal columns in matching order. Both schemas are required. The default delete and update actions are RESTRICT. The same actions as ordinary foreign key migrations are available through `onDelete` and `onUpdate`.
+
+```csharp
+var id = await db.Database.StartForeignKeyAsync(
+    "sales", "lines", "fk_order", ["region", "order_id"],
+    "sales", "orders", ["region", "id"], validateOnly: true);
+var status = await db.Database.GetSchemaJobAsync(id);
+while (status.State == "running")
+{
+    await Task.Delay(100);
+    status = await db.Database.GetSchemaJobAsync(id);
+}
+if (status.State != "completed")
+    throw new InvalidOperationException(status.Error ?? status.State);
+```
+
+The example checks one snapshot. Omit `validateOnly` to validate again and install the constraint as a single operation. Choose either a migration or a background installation for the same constraint. Use `CancelSchemaJobAsync(id)` for a cancellation request and poll again for the actual outcome. The engine can restart an eligible interrupted constraint job from a fresh scan. See [online validation and removal](../../docs/migrations.md#online-uniqueness-and-removal).
 
 ### Querying relationships
 
@@ -141,7 +157,7 @@ Tracked inserts, modified columns and deletes use parameterized commands in one 
 
 ### Identities and concurrency
 
-Use the matching server for preview.10. Single int and long primary keys generated on add become native identity columns with EnsureCreated. Leave the key at its CLR default to obtain a generated value. SaveChanges propagates the returned key before inserting dependent rows. Use `ValueGeneratedNever()` for application-assigned keys. In a hand-written migration use `t.Column<long>(nullable: false).Annotation("PulseDB:Identity", true)`. Existing tables need matching DDL.
+Use the matching server for preview.11. Single int and long primary keys generated on add become native identity columns with EnsureCreated. Leave the key at its CLR default to obtain a generated value. SaveChanges propagates the returned key before inserting dependent rows. Use `ValueGeneratedNever()` for application-assigned keys. In a hand-written migration use `t.Column<long>(nullable: false).Annotation("PulseDB:Identity", true)`. Existing tables need matching DDL.
 
 Configure an application-managed version with `model.Entity<Stock>().Property(p => p.Version).IsConcurrencyToken()`. On tracked updates and deletes the provider matches the original values and the primary key. Increment the token in every writer that changes the row. A stale match raises DbUpdateConcurrencyException. Use a fresh context to reload and resolve conflicts. Both single and composite keys support original-value checks, including nullable tokens.
 

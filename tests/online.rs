@@ -323,3 +323,42 @@ fn remove_foreign_and_check_constraints() -> Result<()> {
     s.integrity()?;
     Ok(())
 }
+
+#[test]
+fn background_foreign_jobs_reuse_index_and_enforce_after_reopen() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = Database::create(root.path().join("store"), PW)?;
+    let mut s = db.login("admin", PW)?;
+    for sql in [
+        "create database d",
+        "create table d.p(id int primary key)",
+        "create table d.c(id int primary key,pid int)",
+        "create index ix on d.c(pid)",
+        "insert into d.p(id) values(1)",
+        "insert into d.c(id,pid) values(1,1),(2,null)",
+    ] {
+        s.sql(sql, V::Null)?;
+    }
+    let sql =
+        "alter table d.c add constraint fk foreign key(pid) references d.p(id) on delete cascade";
+    let validate = json!({"op":"start_validation","sql":sql});
+    let install = json!({"op":"start_alter","sql":sql});
+    let id = s.run(validate)?["job"].clone();
+    assert_eq!(finish(&mut s, id)?["state"], "completed");
+    s.sql("update d.c set pid=4 where id=2", V::Null)?;
+    let id = s.run(install.clone())?["job"].clone();
+    assert_eq!(finish(&mut s, id)?["error"], "FOREIGN_KEY");
+    s.sql("insert into d.p(id) values(4)", V::Null)?;
+    let id = s.run(install)?["job"].clone();
+    assert_eq!(finish(&mut s, id.clone())?["state"], "completed");
+    s.checkpoint()?;
+    drop((db, s));
+    let db = Database::open(root.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    assert_eq!(finish(&mut s, id)?["state"], "completed");
+    s.sql("delete from d.p where id=4", V::Null)?;
+    assert_eq!(s.sql("select id from d.c", V::Null)?, json!([{"id":1}]));
+    assert!(s.sql("drop index ix on d.c", V::Null).is_err());
+    s.integrity()?;
+    Ok(())
+}

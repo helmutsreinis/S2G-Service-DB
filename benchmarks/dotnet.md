@@ -222,3 +222,25 @@ Preview 10 ran against native release servers on Windows and Ubuntu 24.04 under 
 The [EF harness](../drivers/dotnet/EfTests/Program.cs) limits change retention to 64 events. Each writer sends eight 256-row upserts to its own range, revisiting 1,024 distinct rows across four sessions. All 8,192 updates had completed by the first poll reporting success on each platform. Neither run needed a foreground conflict retry. The harness verifies a final score per writer, rejection of a duplicate involving an updated key and enforcement of a subsequent online CHECK. Polling cannot establish the exact overlap with the scan. These short bursts do not establish sustained throughput or a speedup over preview 9.
 
 Both platforms passed 87 Rust library tests and 105 tests in 19 selected integration suites, plus the separate durable log smoke benchmark and the .NET client, ADO.NET, webhook and EF Core suites. The deterministic Rust test interleaves 17,000 distinct writes between validation and publication, including an invalid row outside the retained suffix. Another test checks that a changed disk root and expired history together still force a conflict.
+
+## Online foreign key validation under sustained writes
+
+The [preview 11 EF harness](../drivers/dotnet/EfTests/Program.cs) ran sequentially against local release servers on Windows and Ubuntu 24.04 under WSL with .NET 10.0.16. Each store has 1,000 parents, 100,000 children and a 64-event retention limit. Four clients repeatedly upsert batches of 64 rows for 20 seconds. One changes parent payloads and three change child references. The first ten seconds use separate row ranges. During the second ten seconds each child batch also writes the same contested row.
+
+| One run per platform | Windows | Ubuntu |
+|---|---:|---:|
+| Snapshot validation during writes | 206.3 ms | 181.6 ms |
+| Online installation including child index | 237.2 ms | 220.1 ms |
+| Parent / child updates during installation window | 3,328 / 9,984 | 1,664 / 4,992 |
+| Additional reconciliation passes | 4 | 4 |
+| Total parent / child updates | 225,728 / 677,120 | 143,168 / 429,568 |
+| Batch latency p50 / p95 / p99 | 5.41 / 8.64 / 10.78 ms | 8.45 / 12.56 / 14.34 ms |
+| Separate ranges, rows / p99 | 473,216 / 11.14 ms | 294,208 / 14.34 ms |
+| Shared child row, rows / p99 | 429,632 / 10.36 ms | 278,528 / 14.48 ms |
+| Foreground CONFLICT retries | 0 | 0 |
+
+Counts include repeated updates. Job timings include submission and polling. The installation window ends at observed completion. Both phases include all four clients, and only the first includes schema work. The harness verifies a failed install with an orphan, final values for each writer and enforcement before and after restart. Separate Rust tests interleave parent deletion, replacement and composite key changes with child moves. These results cover a small active set on one host.
+
+An earlier Windows attempt returned CONFLICT after 565.9 ms when the event suffix expired repeatedly. The engine now preflights a bounded snapshot comparison after four retries. A separate Windows removal migration took 89.6 ms in the recorded run, an unexplained spike compared with preview 10.
+
+Both platforms passed 88 library tests, 106 tests in 19 selected Rust integration suites, the durable log smoke benchmark and all three .NET package suites. One Ubuntu checkpoint interruption test reported a locked directory during the initial parallel run. The complete serial run and three subsequent parallel library runs passed. The cause remains unconfirmed.

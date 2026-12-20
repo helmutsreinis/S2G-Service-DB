@@ -83,7 +83,16 @@ ALTER TABLE demo.child DROP CHECK ck_id
 
 `DROP CONSTRAINT [IF EXISTS] name` also handles both kinds. The typed forms refuse a different constraint type. For anonymous definitions use `DROP CHECK (id >= 0)` with the same parsed expression or `DROP FOREIGN KEY (tenant,code) REFERENCES demo.parent(tenant,code)`. Supply columns in declared order. Multiple matches return `SCHEMA_MISMATCH`. Removing a foreign key stops future enforcement and cascades. It leaves existing data and child indexes in place because their original ownership can be unknown. Drop unwanted indexes separately after checking dependencies.
 
-Foreign key additions validate existing child tuples synchronously and can conflict with concurrent writes. The binding path excludes tenant-scoped endpoints. Named CHECK additions support `start_validation`, `start_alter` and single-statement ledger reconciliation. A dry run only checks the scanned snapshot.
+Named foreign key and CHECK additions support `start_validation`, `start_alter` and single-statement ledger reconciliation. Direct SQL and ordinary migrations wait for the outcome. Foreign key binding excludes tenant-scoped endpoints.
+
+```json
+{"op":"start_validation","sql":"ALTER TABLE demo.child ADD CONSTRAINT fk_parent FOREIGN KEY (tenant,code) REFERENCES demo.parent(tenant,code)"}
+{"op":"start_alter","sql":"ALTER TABLE demo.child ADD CONSTRAINT fk_parent FOREIGN KEY (tenant,code) REFERENCES demo.parent(tenant,code)"}
+```
+
+Choose the background path instead of applying the same constraint directly. Poll each job to completion before proceeding. A dry run checks a snapshot and discards any private index. Installation rechecks existing data and builds or reuses the child index. Concurrent writes can still invalidate the installation. Only a completed installation enforces future writes.
+
+Before publication the engine patches changed child memberships, checks changed children against current parents and checks old parent tuples against both final indexes. Moving all dependent children or replacing a parent with the same referenced value is safe. An orphan fails installation with `FOREIGN_KEY`, including for cascading constraints. The job never applies cascades retroactively. A tuple containing NULL needs no parent. The same change history and retry limits as UNIQUE apply to each endpoint. If writes evict the event suffix, after four off-lock retries the installer can finish using shared snapshots when a preflight counts at most 256 changed keys across both tables. The final validation still limits each table to 256 changed keys. Replacing the disk root while the stream is expired forces a conflict. An incompatible schema change, missing evidence or sustained churn can produce `CONFLICT`. Check terminal status before submitting a fresh job.
 
 ## Cyclic imports
 
@@ -165,7 +174,7 @@ A human administrator outside a transaction can submit one SQL statement through
 {"op":"cancel_schema","job":2}
 ```
 
-Validation runs on a private snapshot and discards the result. A successful dry run leaves no constraint in effect. Apply reruns the checks and publishes through normal audited DDL. Supported statements include ALTER COLUMN, ADD CHECK, ADD UNIQUE, ADD COLUMN with or without a default, RENAME COLUMN and DROP COLUMN. The same dependency and type restrictions apply as in direct SQL. Use optional `args` for bound values. A successful DROP COLUMN discards the field on every row.
+Validation runs on a private snapshot and discards the result. A successful dry run leaves no constraint in effect. Apply reruns the checks and publishes through normal audited DDL. Supported statements include ALTER COLUMN, ADD CHECK, ADD UNIQUE, named ADD FOREIGN KEY, ADD COLUMN with or without a default, RENAME COLUMN and DROP COLUMN. The same dependency and type restrictions apply as in direct SQL. Use optional `args` for bound values. A successful DROP COLUMN discards the field on every row.
 
 ## Resuming a job after restart
 

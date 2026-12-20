@@ -478,7 +478,7 @@ impl Database {
                 && rounds < 64
                 && !tx.pinned()
                 && (matches!(tx.changes.first(), Some(Change::Ddl(_)))
-                    || tx.unique_target().is_some())
+                    || tx.key_validation().is_some())
             {
                 let live = self.snapshot();
                 let target = tx.validation_table();
@@ -489,12 +489,21 @@ impl Database {
                 } else {
                     256
                 };
-                let trimmed = target
-                    .and_then(|t| live.streams.trimmed.get(t))
-                    .map(|id| crate::streams::position(id))
-                    .transpose()?
-                    .is_some_and(|p| p.0 > tx.base.seq);
-                if trimmed
+                let parent = tx
+                    .key_validation()
+                    .and_then(|plan| plan.foreign)
+                    .map(|fk| fk.parent.as_str());
+                let mut trimmed = false;
+                for t in [target, parent].into_iter().flatten() {
+                    trimmed |= live
+                        .streams
+                        .trimmed
+                        .get(t)
+                        .map(|id| crate::streams::position(id))
+                        .transpose()?
+                        .is_some_and(|p| p.0 > tx.base.seq);
+                }
+                if (trimmed && (rounds < 4 || !tx.small_key_delta(&live)?))
                     || live.events.len() > cap
                         && live.events[live.events.len() - cap - 1].seq > tx.base.seq
                 {
@@ -514,8 +523,8 @@ impl Database {
             // A checkpoint can replace the physical base without advancing seq.
             // Keep the new layout even for an already open explicit transaction.
             let mut current = self.snapshot();
-            if !Arc::ptr_eq(&tx.base, &current) && tx.unique_target().is_some() {
-                tx.catch_up_unique(current, false)?;
+            if !Arc::ptr_eq(&tx.base, &current) && tx.key_validation().is_some() {
+                tx.catch_up_key(current, false)?;
             } else if !Arc::ptr_eq(&tx.base, &current) {
                 if tx.rewrites_rows() {
                     return Err(Error::Conflict);

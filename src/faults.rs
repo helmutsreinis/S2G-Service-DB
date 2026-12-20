@@ -1645,6 +1645,7 @@ fn reconcile_validation_after_event_eviction() -> Result<()> {
     for batch in 0..17 {
         s.sql("bulk insert into test.items(id,label,body) values @rows",json!({"rows":(batch*1000..batch*1000+1000).map(|i|json!([i,i.to_string(),i.to_string()])).collect::<Vec<_>>()}))?;
     }
+    assert!(!tx.small_key_delta(&db.snapshot())?);
     assert!(matches!(db.publish(check), Err(Error::CheckViolation)));
     db.publish(tx)?;
     assert!(matches!(
@@ -1657,6 +1658,62 @@ fn reconcile_validation_after_event_eviction() -> Result<()> {
     s.sql("delete from test.items where id=1", V::Null)?;
     let seq = db.publish(check)?;
     assert_eq!(s.sql("show migrations", V::Null)?[0]["commit_seq"], seq);
+    s.integrity()?;
+    Ok(())
+}
+
+#[test]
+fn foreign_install_rechecks_both_sides_after_eviction() -> Result<()> {
+    let (dir, db, mut s) = store(Default::default())?;
+    for sql in [
+        "create table test.p(id int primary key,a int,b int,unique(a,b))",
+        "create table test.c(id int primary key,x int,y int)",
+        "insert into test.p(id,a,b) values(1,1,1),(2,2,2)",
+        "insert into test.c(id,x,y) values(1,1,1),(2,2,null)",
+    ] {
+        s.sql(sql, V::Null)?;
+    }
+    s.run(json!({"op":"retain_changes","max_events":1,"expire_slow":true}))?;
+    let sql = "alter table test.c add constraint fk foreign key(x,y) references test.p(a,b) on update cascade";
+    let stage = || -> Result<Txn> {
+        let mut tx = db.begin("admin".into(), String::new(), false);
+        tx.execute(&crate::sql::parse(sql, &V::Null)?)?;
+        Ok(tx)
+    };
+    let tx = stage()?;
+    s.sql("update test.p set a=9 where id=1", V::Null)?;
+    s.sql("insert into test.p(id,a,b) values(3,3,3)", V::Null)?;
+    assert!(matches!(db.publish(tx), Err(Error::ForeignKey)));
+    s.sql("update test.p set a=1 where id=1", V::Null)?;
+    let mut tx = stage()?;
+    s.sql("delete from test.p where id=1", V::Null)?;
+    s.sql("insert into test.p(id,a,b) values(4,1,1)", V::Null)?;
+    tx.prepare_schema(&db)?;
+    s.sql("update test.c set y=7 where id=2", V::Null)?;
+    assert!(matches!(db.publish(tx), Err(Error::ForeignKey)));
+    s.sql("update test.c set y=2 where id=2", V::Null)?;
+    let mut tx = db.begin("admin".into(), String::new(), false);
+    tx.execute(&json!({"op":"migrate","version":1,"name":"attach","statements":[sql]}))?;
+    s.sql("delete from test.p where id=4", V::Null)?;
+    s.sql("update test.c set x=3,y=3 where id=1", V::Null)?;
+    tx.prepare_schema(&db)?;
+    s.sql("delete from test.c where id=2", V::Null)?;
+    s.sql("delete from test.p where id=2", V::Null)?;
+    // Simulate the final pass with both tables changed and history expired.
+    let current = db.snapshot();
+    assert!(tx.small_key_delta(&current)?);
+    tx.catch_up_key(current, false)?;
+    let seq = db.publish(tx)?;
+    assert_eq!(s.sql("show migrations", V::Null)?[0]["commit_seq"], seq);
+    s.integrity()?;
+    drop((s, db));
+    let db = Database::open(dir.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    assert!(s.sql("delete from test.p where id=3", V::Null).is_err());
+    assert!(matches!(
+        s.sql("insert into test.c(id,x,y) values(4,2,2)", V::Null),
+        Err(Error::ForeignKey)
+    ));
     s.integrity()?;
     Ok(())
 }

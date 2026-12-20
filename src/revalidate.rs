@@ -101,12 +101,27 @@ fn validation_keys(
     wide: bool,
     mut visit: impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
-    if wide
+    // Even a single writer group can evict the entire event suffix.
+    // In the final pass retain the same key budget as the stream path.
+    let expired = current
+        .streams
+        .trimmed
+        .get(t)
+        .map(|id| crate::streams::position(id))
+        .transpose()?
+        .is_some_and(|p| p.0 > base.seq);
+    let mut remaining = 256usize;
+    if (wide || expired)
         && Arc::ptr_eq(&base.blob_epoch, &current.blob_epoch)
         && base
             .get(t)?
             .rows
-            .visit_changes(&current.get(t)?.rows, &mut visit)?
+            .visit_changes(&current.get(t)?.rows, |k| {
+                if !wide {
+                    remaining = remaining.checked_sub(1).ok_or(Error::Conflict)?;
+                }
+                visit(k)
+            })?
     {
         return Ok(());
     }
@@ -116,11 +131,40 @@ fn validation_keys(
     Ok(())
 }
 
+pub(super) struct KeyValidation<'a> {
+    table: &'a str,
+    columns: &'a str,
+    build: bool,
+    pub(super) foreign: Option<&'a Foreign>,
+}
+
 impl Txn {
+    // Preflight under the gate without reading payloads. If the combined
+    // change set is too large, drain it outside the lock and try again.
+    pub(super) fn small_key_delta(&self, current: &State) -> Result<bool> {
+        let Some(plan) = self.key_validation() else {
+            return Ok(false);
+        };
+        let mut remaining = 256usize;
+        for t in std::iter::once(plan.table).chain(
+            plan.foreign
+                .map(|f| f.parent.as_str())
+                .filter(|p| *p != plan.table),
+        ) {
+            match validation_keys(&self.base, current, t, false, |_| {
+                remaining = remaining.checked_sub(1).ok_or(Error::Conflict)?;
+                Ok(())
+            }) {
+                Err(Error::Conflict) => return Ok(false),
+                result => result?,
+            }
+        }
+        Ok(true)
+    }
     pub(super) fn validation_table(&self) -> Option<&str> {
         use crate::ddl::Edit;
-        if let Some((t, _, _)) = self.unique_target() {
-            return Some(t);
+        if let Some(plan) = self.key_validation() {
+            return Some(plan.table);
         }
         match self.changes.as_slice() {
             [
@@ -140,9 +184,9 @@ impl Txn {
     pub(super) fn rewrites_rows(&self) -> bool {
         self.changes.iter().any(|change|matches!(change, Change::Ddl(crate::ddl::Edit::AddVersion(..))) || matches!(change,Change::Ddl(crate::ddl::Edit::Column(_,schema,from,to)) if from.is_some() || to.as_ref().is_some_and(|c|schema.defaults.contains_key(c))))
     }
-    // Only a standalone unique declaration or a one-statement migration
+    // Only a standalone key declaration or a one-statement migration
     // may move its validation snapshot. Explicit transactions remain pinned.
-    pub(super) fn unique_target(&self) -> Option<(&str, &str, bool)> {
+    pub(super) fn key_validation(&self) -> Option<KeyValidation<'_>> {
         use crate::ddl::Edit;
         if self.pinned() {
             return None;
@@ -151,28 +195,58 @@ impl Txn {
             [Change::Index(t, c), tail @ ..] => (Some((t, c)), tail),
             other => (None, other),
         };
-        let [
-            Change::Ddl(Edit::DeclareUnique(t, c, b)),
-            Change::Audit(a),
-            rest @ ..,
-        ] = tail
-        else {
+        let (rules, tail) = match tail {
+            [Change::Ddl(Edit::Rules), tail @ ..] => (true, tail),
+            other => (false, other),
+        };
+        let [Change::Ddl(edit), Change::Audit(a), rest @ ..] = tail else {
             return None;
         };
-        if a["action"] != "add_unique" || index != b.owns_index.then_some((t, c)) {
-            return None;
-        }
         match rest {
             [] => {}
             [Change::Ddl(Edit::Migration(_)), Change::Audit(m)] if m["action"] == "migrate" => {}
             _ => return None,
         }
-        Some((t, c, b.owns_index))
+        let (table, columns, build, foreign) = match edit {
+            Edit::DeclareUnique(t, c, b) if !rules && a["action"] == "add_unique" => {
+                (t, c, b.owns_index, None)
+            }
+            Edit::Bind(t, keys) if a["action"] == "add_foreign" => {
+                let [fk] = keys.as_slice() else { return None };
+                if rules != fk.update_cascade {
+                    return None;
+                }
+                (t, &fk.col, index.is_some(), Some(fk))
+            }
+            _ => return None,
+        };
+        if index != build.then_some((table, columns)) {
+            return None;
+        }
+        Some(KeyValidation {
+            table,
+            columns,
+            build,
+            foreign,
+        })
     }
 
-    pub(super) fn catch_up_unique(&mut self, current: Arc<State>, wide: bool) -> Result<()> {
+    pub(super) fn catch_up_key(&mut self, current: Arc<State>, wide: bool) -> Result<()> {
         self.compatible(&current)?;
-        let (t, c, build) = self.unique_target().ok_or(Error::Conflict)?;
+        let KeyValidation {
+            table: t,
+            columns: c,
+            build,
+            foreign,
+        } = self.key_validation().ok_or(Error::Conflict)?;
+        if let Some(fk) = foreign
+            && fk
+                .name
+                .as_ref()
+                .is_some_and(|n| current.named(t).is_some_and(|names| names.contains_key(n)))
+        {
+            return Err(Error::Conflict);
+        }
         let live = current.get(t)?;
         let mut next = current.clone();
         let state = Arc::make_mut(&mut next);
@@ -212,6 +286,18 @@ impl Txn {
             if let Some(row) = tab.rows.get(k)?
                 && let Some(value) = tuple(c, |f| row.get(f))
             {
+                if let Some(fk) = foreign {
+                    if state
+                        .get(&fk.parent)?
+                        .lookup(&fk.target, &value)?
+                        .next()
+                        .transpose()?
+                        .is_none()
+                    {
+                        return Err(Error::ForeignKey);
+                    }
+                    return Ok(());
+                }
                 for other in tab.lookup(c, &value)? {
                     if other? != k {
                         return Err(Error::DuplicateKey);
@@ -220,6 +306,28 @@ impl Txn {
             }
             Ok(())
         })?;
+        // Unchanged children can become orphans when parents disappear or
+        // change a referenced UNIQUE tuple. Check the old value against both
+        // final indexes, allowing key reuse and child moves in the same gap.
+        if let Some(fk) = foreign {
+            let before = self.base.get(&fk.parent)?;
+            let after = state.get(&fk.parent)?;
+            validation_keys(&self.base, &current, &fk.parent, wide, |k| {
+                self.check_cancel()?;
+                if let Some(old) = before.rows.get(k)?
+                    && let Some(value) = tuple(&fk.target, |col| old.get(col))
+                    && after
+                        .lookup(&fk.target, &value)?
+                        .next()
+                        .transpose()?
+                        .is_none()
+                    && tab.lookup(c, &value)?.next().transpose()?.is_some()
+                {
+                    return Err(Error::ForeignKey);
+                }
+                Ok(())
+            })?;
+        }
         for change in &mut self.changes {
             match change {
                 Change::Index(..) => continue,
@@ -244,10 +352,10 @@ impl Txn {
         Ok(())
     }
     pub(super) fn prepare_schema(&mut self, db: &Database) -> Result<()> {
-        if self.unique_target().is_some() {
+        if self.key_validation().is_some() {
             let current = db.snapshot();
             if current.seq != self.base.seq {
-                self.catch_up_unique(current, true)?;
+                self.catch_up_key(current, true)?;
             }
             return Ok(());
         }
@@ -476,8 +584,8 @@ impl Txn {
             Arc::make_mut(&mut self.s).change(change)?;
             return Ok(());
         }
-        if self.unique_target().is_some() {
-            return self.catch_up_unique(current, false);
+        if self.key_validation().is_some() {
+            return self.catch_up_key(current, false);
         }
         if !self.pinned() && matches!(self.changes.first(), Some(Change::Index(..))) {
             return self.catch_up_index(current);

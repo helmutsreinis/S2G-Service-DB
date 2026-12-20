@@ -134,6 +134,7 @@ try
                 }
                 Check(job is { State: "completed", Rounds: 391 }, $"automatic recovery {job}");
                 using var seed = await pool.RentAsync();
+                await RejectOrphan(seed);
                 var pending = await seed.ExecuteAsync("select id from graph.children where version=0 limit 1");
                 Check(pending.GetArrayLength() == 0, "unstamped rows after restart");
                 Console.WriteLine("EF server crash recovery passed for 100k rows");
@@ -285,6 +286,7 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
         await BenchmarkPage("checkpoint");
         using var writers = new PulsePool(new PulseOptions(port, "admin", secret, cert), 4);
         await TestRankAndBackfill(graph, seed, writers);
+        await TestOnlineForeignKey(graph, seed, writers);
     }
     using (var client = await pool.RentAsync())
     {
@@ -472,6 +474,118 @@ static async Task TestRelations(Relations db)
     try { await db.SaveChangesAsync(); throw new Exception("missing parent allowed"); }
     catch (DbUpdateException e) when (e.InnerException is PulseException) { }
     db.ChangeTracker.Clear();
+}
+
+static async Task TestOnlineForeignKey(Relations graph, PulseClient seed, PulsePool writers)
+{
+    var db = graph.Database;
+    await seed.ExecuteAsync("create table graph.owners(id int primary key,stamp int)");
+    await seed.ExecuteAsync("create table graph.links(id int primary key,owner int)");
+    await seed.BulkInsertAsync("graph.owners", ["id", "stamp"],
+        Enumerable.Range(0, 1000).Select(k => new object?[] { k, 0 }).ToArray());
+    for (int i = 0; i < 100000; i += 1000)
+        await seed.BulkInsertAsync("graph.links", ["id", "owner"],
+            Enumerable.Range(i, 1000).Select(k => new object?[] { k, k % 1000 }).ToArray());
+
+    async Task<PulseSchemaJob> Install(bool validateOnly)
+    {
+        var job = await db.StartForeignKeyAsync("graph", "links", "fk_owner", ["owner"],
+            "graph", "owners", ["id"], validateOnly: validateOnly);
+        for (int i = 0; i < 3000; i++)
+        {
+            var status = await db.GetSchemaJobAsync(job);
+            if (status.State != "running") return status;
+            await Task.Delay(10);
+        }
+        throw new TimeoutException("Foreign key job did not finish");
+    }
+    Check((await Install(true)).State == "completed", "FK dry run");
+    await seed.ExecuteAsync("update graph.links set owner=1001 where id=0");
+    Check(await Install(false) is { State: "failed", Error: "FOREIGN_KEY" }, "orphan accepted");
+    await seed.ExecuteAsync("update graph.links set owner=0 where id=0");
+    await seed.CommandAsync(new { op = "retain_changes", max_events = 64, expire_slow = true });
+    var clients = await Task.WhenAll(Enumerable.Range(0, 4).Select(async _ => await writers.RentAsync()));
+    const int size = 64;
+    int conflicts = 0;
+    var counts = new int[clients.Length];
+    var samples = clients.Select(_ => new List<double>()).ToArray();
+    var shared = clients.Select(_ => new List<double>()).ToArray();
+    var duration = TimeSpan.FromSeconds(20);
+    var clock = Stopwatch.StartNew();
+    async Task Write(PulseClient client, int lane)
+    {
+        using (client)
+        while (clock.Elapsed < duration)
+        {
+            var hot = clock.Elapsed >= duration / 2;
+            var round = counts[lane] + 1;
+            var rows = Enumerable.Range(lane * size, size)
+                .Select(k => new object?[] { k, lane == 0 ? round : (round + k) % 1000 }).ToArray();
+            // In the second half every child batch also competes for the same row.
+            if (hot && lane != 0) rows[^1] = [99999, (round + lane) % 1000];
+            var start = Stopwatch.GetTimestamp();
+            for (int retry = 0; ; retry++)
+            {
+                try
+                {
+                    await client.BulkInsertAsync(lane == 0 ? "graph.owners" : "graph.links",
+                        ["id", lane == 0 ? "stamp" : "owner"], rows, upsert: true);
+                    break;
+                }
+                catch (PulseException e) when (e.Code == "CONFLICT" && retry < 64)
+                {
+                    Interlocked.Increment(ref conflicts);
+                    await Task.Delay(retry + 1);
+                }
+            }
+            (hot ? shared : samples)[lane].Add(Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+            Interlocked.Increment(ref counts[lane]);
+        }
+    }
+    var writes = Task.WhenAll(clients.Select(Write));
+    async Task Measure(bool dry)
+    {
+        var before = counts.Select((_, i) => Volatile.Read(ref counts[i])).ToArray();
+        var start = Stopwatch.GetTimestamp();
+        var status = await Install(dry);
+        var ms = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        var delta = before.Select((n, i) => (Volatile.Read(ref counts[i]) - n) * size).ToArray();
+        Console.WriteLine($"EF FK dry={dry} {status.State} {ms:F1} ms, parent={delta[0]} child={delta.Skip(1).Sum()} writes, extra passes={status.Rounds}");
+        Check(status.State == "completed", $"online FK {status}");
+    }
+    try
+    {
+        await Task.Delay(1000);
+        await Measure(true);
+        await Task.Delay(2000);
+        await Measure(false);
+    }
+    finally { await writes; }
+    clock.Stop();
+    Check(counts.All(n => n > 0), "idle writer");
+    Check(shared.All(lane => lane.Count > 0), "idle writer in shared phase");
+    var times = samples.Concat(shared).SelectMany(lane => lane).Order().ToArray();
+    foreach (var phase in new[] { samples, shared })
+    {
+        var batches = phase.SelectMany(lane => lane).Order().ToArray();
+        Console.WriteLine($"EF FK shared={phase == shared} rows={batches.Length * size} p95={batches[batches.Length * 95 / 100]:F2} p99={batches[batches.Length * 99 / 100]:F2} ms");
+    }
+    Console.WriteLine($"EF FK load {clock.Elapsed.TotalSeconds:F2}s, {counts[0] * size} parent and {counts.Skip(1).Sum() * size} child rows, {conflicts} write conflicts, batch p50={times[times.Length / 2]:F2} p95={times[times.Length * 95 / 100]:F2} p99={times[times.Length * 99 / 100]:F2} ms");
+    for (int i = 0; i < clients.Length; i++)
+    {
+        var k = i * size;
+        var row = await seed.ExecuteAsync(i == 0 ? "select stamp from graph.owners where id=0" : $"select owner from graph.links where id={k}");
+        Check(row[0].GetProperty(i == 0 ? "stamp" : "owner").GetInt32() ==
+            (i == 0 ? counts[i] : (counts[i] + k) % 1000), "lost writer update");
+    }
+    await RejectOrphan(seed);
+    await seed.CommandAsync(new { op = "checkpoint" });
+}
+
+static async Task RejectOrphan(PulseClient client)
+{
+    try { await client.ExecuteAsync("update graph.links set owner=1001 where id=0"); throw new Exception("FK absent"); }
+    catch (PulseException e) when (e.Code == "FOREIGN_KEY") { }
 }
 
 static async Task TestRankAndBackfill(Relations graph, PulseClient seed, PulsePool writers)

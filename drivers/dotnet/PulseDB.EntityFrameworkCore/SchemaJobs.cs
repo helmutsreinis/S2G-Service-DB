@@ -1,5 +1,7 @@
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.EntityFrameworkCore.Migrations;
+using Microsoft.EntityFrameworkCore.Migrations.Operations;
 using System.Text.Json;
 
 namespace PulseDB.EntityFrameworkCore;
@@ -28,6 +30,35 @@ public static class SchemaJobs
         var fields = columns.Select(Identifiers.Name).ToArray();
         if (fields.Distinct().Count() != fields.Length) throw new ArgumentException("Repeated column", nameof(columns));
         var sql = $"ALTER TABLE {Identifiers.Table(table, schema)} ADD CONSTRAINT {Identifiers.Name(name)} UNIQUE({string.Join(",", fields)})";
+        var job = await Send(database, new { op = validateOnly ? "start_validation" : "start_alter", sql }, cancellationToken)
+            .ConfigureAwait(false);
+        return job.GetProperty("job").GetUInt64();
+    }
+
+    /// <summary>Check an FK on a snapshot or install it after reconciling parent and child writes.</summary>
+    public static async Task<ulong> StartForeignKeyAsync(this DatabaseFacade database,
+        string schema, string table, string name, IReadOnlyList<string> columns,
+        string principalSchema, string principalTable, IReadOnlyList<string> principalColumns,
+        bool validateOnly = false, ReferentialAction onDelete = ReferentialAction.Restrict,
+        ReferentialAction onUpdate = ReferentialAction.Restrict, CancellationToken cancellationToken = default)
+    {
+        static string[] Names(IReadOnlyList<string> keys)
+        {
+            ArgumentNullException.ThrowIfNull(keys);
+            if (keys.Count is < 1 or > 32) throw new ArgumentOutOfRangeException(nameof(keys));
+            var names = keys.Select(Identifiers.Name).ToArray();
+            if (names.Distinct().Count() != names.Length) throw new ArgumentException("Repeated key column");
+            return names;
+        }
+        var fk = new AddForeignKeyOperation
+        {
+            Name = Identifiers.Name(name), Table = Identifiers.Name(table), Schema = Identifiers.Name(schema),
+            Columns = Names(columns), PrincipalSchema = Identifiers.Name(principalSchema),
+            PrincipalTable = Identifiers.Name(principalTable), PrincipalColumns = Names(principalColumns),
+            OnDelete = onDelete, OnUpdate = onUpdate
+        };
+        if (fk.Columns.Length != fk.PrincipalColumns.Length) throw new ArgumentException("Key lengths differ");
+        var sql = $"ALTER TABLE {Identifiers.Table(fk.Table, fk.Schema)} ADD CONSTRAINT {fk.Name} {Schema.ForeignKey(fk)}";
         var job = await Send(database, new { op = validateOnly ? "start_validation" : "start_alter", sql }, cancellationToken)
             .ConfigureAwait(false);
         return job.GetProperty("job").GetUInt64();

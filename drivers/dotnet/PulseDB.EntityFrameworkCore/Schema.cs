@@ -86,7 +86,7 @@ internal static class Schema
         return $"CONSTRAINT {Name(label)} CHECK({expression})";
     }
 
-    private static string ForeignKey(AddForeignKeyOperation fk)
+    internal static string ForeignKey(AddForeignKeyOperation fk)
     {
         var delete = fk.OnDelete switch
         {
