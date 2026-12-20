@@ -61,7 +61,8 @@ fn check_inbound(current: &State, since: u64, table: &str, k: &str) -> Result<()
 
 impl Txn {
     pub(super) fn rebase(&mut self, current: Arc<State>) -> Result<()> {
-        if self.base.schema_epoch() != current.schema_epoch()
+        if self.conflict_read
+            || self.base.schema_epoch() != current.schema_epoch()
             || self.base.revision() != current.revision()
             || !Arc::ptr_eq(&self.base.users, &current.users)
         {

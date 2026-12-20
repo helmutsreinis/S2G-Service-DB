@@ -130,13 +130,13 @@ Use qualified database.table names or select a database with USE. Identifiers ar
 | --- | --- |
 | Catalog | CREATE DATABASE, USE, CREATE TABLE, CREATE COLLECTION, CREATE INDEX, SHOW TABLES |
 | Columns | INT, BIGINT, BOOL, BOOLEAN, DECIMAL up to 28 declared digits, DOUBLE, VARCHAR, TEXT, JSON, base64 BINARY and BLOB. DATE, DATETIME, TIMESTAMP and UUID are strings without semantic validation. |
-| Constraints | Single integer or string primary key, NOT NULL, single-field UNIQUE, single-field foreign key with ON DELETE CASCADE, RESTRICT or SET NULL. |
+| Constraints | Single and composite primary, unique and foreign keys, NOT NULL, CHECK, enums, generators and [cascading key updates](migrations.md). |
 | Reads | SELECT, dotted JSON fields, AS aliases, one inner or left equality join, WHERE comparisons joined by AND, IN lists, IS NULL, IS NOT NULL, GROUP BY, COUNT, SUM, AVG, MIN, MAX, ORDER BY projected fields, LIMIT and EXPLAIN SELECT. Qualify both sides of a join and project explicit fields. |
-| Writes | Single-row and multirow INSERT, UPDATE and DELETE using primary-key or complete composite index equality, EXPLAIN DELETE, BEGIN, COMMIT and ROLLBACK. |
+| Writes | Single-row and multirow INSERT, [UPSERT, ON CONFLICT and BULK INSERT](ingest.md), UPDATE and DELETE using primary-key or complete composite index equality, EXPLAIN DELETE, BEGIN, COMMIT and ROLLBACK. |
 | Access | CREATE USER, ALTER USER, CREATE ROLE, GRANT, REVOKE, DENY, REVOKE DENY, SHOW USERS, SHOW GRANTS and SHOW EFFECTIVE PERMISSIONS. |
 | Delivery | CREATE WEBHOOK for the local destination, SHOW WEBHOOKS and structured pause and resume. |
 
-The default read limit is 1,000 rows and the maximum is 10,000. The join budget is one million candidate pairs. The planner probes primary and fully constrained composite indexes for selected equality-compatible types. Other predicates can scan. There are no optimizer statistics, subqueries, unions, OR expressions, range scans or MySQL protocol compatibility.
+The default read limit is 1,000 rows and the maximum is 10,000. The join budget is one million candidate pairs. The planner costs equality probes, composite membership, integer ranges and scans. [Prepared SELECTs](ingest.md#prepared-statements) can reuse an access path within a session. Subqueries, unions, OR expressions in WHERE and MySQL protocol compatibility remain unavailable.
 
 [Restricted stored procedures](#restricted-stored-procedures) support explicit grants, one atomic call and an optional final point read. User-defined functions, procedural triggers, `EXEC` and persistent prepared statements are unavailable. The internal `execute` operation consumes an approved deletion plan.
 
@@ -289,7 +289,7 @@ Submit a single command outside BEGIN. The writer evaluates steps in order, incl
 
 A guard requires a visible row and equality on all 1–32 readable fields. A failed guard or a mutation reporting zero affected rows returns `GUARD_FAILED`. The reply includes the zero-based `step` of the failed condition. For equality guards and indexed adjustments, `missing:true` means no visible row, including a tenant-hidden row. A visible mismatch yields `missing:false`. A primary-key arithmetic refusal can omit this field. Clients should tolerate absent details on earlier servers. Permission errors do not include a step or values. Any failure rolls back the batch and its outgoing events. Refusals can still be audited. A successful batch commits once, including any optional receipt. Use [receipt retention](#history-limits-and-safe-retries) and durable business IDs for lost responses. A timeout after submission can mean an unknown outcome.
 
-Send 1–64 steps with at least one mutation, up to 1,024 input rows and 4 MiB total, subject to transport and normal transaction limits. Supported mutations are `insert`, `insert_many`, `update`, `decrement`, `increment` and `delete`. Normal row, column, cascade and webhook checks apply. No agents, nested transactions, SQL strings, per-step operation IDs or generated-ID substitution.
+Send 1–64 steps with at least one mutation, up to 1,024 input rows and 4 MiB total, subject to transport and normal transaction limits. Supported mutations are `insert`, `insert_many`, single-row `upsert`, `update`, `decrement`, `increment` and `delete`. Normal row, column, cascade and webhook checks apply. No agents, nested transactions, SQL strings, per-step operation IDs or generated-ID substitution.
 
 ### Indexed mutations
 

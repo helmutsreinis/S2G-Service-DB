@@ -320,6 +320,7 @@ impl Client {
             Some("LOGIN_BUSY") => Err(Error::LoginBusy),
             Some("DUPLICATE_KEY") => Err(Error::DuplicateKey),
             Some("FOREIGN_KEY") => Err(Error::ForeignKey),
+            Some("CHECK_VIOLATION") => Err(Error::CheckViolation),
             Some("NOT_NULL") => Err(Error::NotNull),
             Some("MAINTENANCE_BUSY") => Err(Error::MaintenanceBusy),
             Some("TEMP_LIMIT") => Err(Error::TempLimit),
@@ -363,6 +364,25 @@ impl Client {
         Ok(serde_json::from_value(
             self.run(json!({"op":"get","table":table,"id":id})).await?,
         )?)
+    }
+    pub async fn prepare(&mut self, id: &str, sql: &str) -> Result<V> {
+        self.run(json!({"op":"prepare","name":id,"sql":sql})).await
+    }
+    pub async fn execute_prepared(&mut self, id: &str, params: V) -> Result<V> {
+        self.run(json!({"op":"execute_prepared","name":id,"params":params}))
+            .await
+    }
+    pub async fn deallocate(&mut self, id: &str) -> Result<V> {
+        self.run(json!({"op":"deallocate","name":id})).await
+    }
+    pub async fn bulk_insert(
+        &mut self,
+        table: &str,
+        columns: &[&str],
+        rows: Vec<Vec<V>>,
+    ) -> Result<V> {
+        self.run(json!({"op":"bulk_insert","table":table,"columns":columns,"rows":rows}))
+            .await
     }
     pub async fn sql(&mut self, sql: &str, params: V) -> Result<V> {
         self.run(json!({"op":"sql","sql":sql,"params":params}))

@@ -36,6 +36,8 @@ Use [atomic batches](docs/operations.md#atomic-batches) to check prices, reserve
 
 Use [independent writes in one request](docs/operations.md#independent-writes-in-one-request) to share a WAL sync across ready commands. Check each outcome. For an atomic insert, use `INSERT ... VALUES (...), (...)` or `insert_many`. SQL supports bound parameters and built-in aggregates.
 
+See [UPSERT, ON CONFLICT, prepared statements and bulk loading](docs/ingest.md) for SQL, Rust and protocol examples. Compact batches accept up to 8,192 rows within frame and transaction limits. [Local measurements](benchmarks/ingest.md) compare batch sizes and repeated indexed reads.
+
 For [automatic pipeline sizing](docs/operations.md#automatic-pipeline-sizing), pass a `WritePipeline` and your ready commands to `write_ready` on an embedded session or TLS client. Check all outcomes and advance by the returned length. The [sustained-load report](benchmarks/auto.md) compares adaptive batches and fixed caps with concurrent reads and repeated checkpoints.
 
 Stores configured with a shared maintenance directory queue checkpoints and cleanup in registration order. [Adaptive blob batches](docs/operations.md#adaptive-blob-batches) can adjust how many names to inspect next using the time spent on the preceding page. Fixed batches remain the default.

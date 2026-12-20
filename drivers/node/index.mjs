@@ -50,8 +50,27 @@ class Connection {
     this.timeout = timeout;
     this.created = Date.now();
     this.id = 0;
+    this.statements = new Map();
     socket.on("error", () => socket.destroy());
     socket.on("end", () => socket.destroy());
+  }
+  async prepared(sql, params, operationId) {
+    if (typeof sql !== "string") throw new PulseError("INVALID");
+    let name = this.statements.get(sql);
+    if (!name) {
+      if (this.statements.size === 16) {
+        const [first, oldest] = this.statements.entries().next().value;
+        await this.request({ op: "deallocate", name: oldest }, true);
+        this.statements.delete(first);
+      }
+      name = "stmt_" + this.id;
+      await this.request({ op: "prepare", name, sql }, true);
+      this.statements.set(sql, name);
+    }
+    return this.request(
+      { op: "execute_prepared", name, params, operation_id: operationId },
+      true,
+    );
   }
   async request(command, internal = false) {
     const request = ++this.id;
@@ -206,7 +225,16 @@ function checkCommand(q) {
   if (
     !q ||
     typeof q.op !== "string" ||
-    ["begin", "commit", "rollback", "use"].includes(q.op) ||
+    [
+      "begin",
+      "commit",
+      "rollback",
+      "use",
+      "prepare",
+      "execute_prepared",
+      "deallocate",
+      "prepared_stats",
+    ].includes(q.op) ||
     (q.op === "sql" &&
       (typeof q.sql !== "string" ||
         /^[\s\u0085]*(begin|commit|rollback|use)\b/i.test(q.sql)))
@@ -217,6 +245,15 @@ function reads(run) {
   return {
     run,
     sql: (sql, params = {}) => run({ op: "sql", sql, params }),
+    bulkInsert: (table, columns, rows, { upsert = false, operationId } = {}) =>
+      run({
+        op: "bulk_insert",
+        table,
+        columns,
+        rows,
+        upsert,
+        operation_id: operationId,
+      }),
     readBatch: (table, commands) => run({ op: "read_batch", table, commands }),
     getMany: (table, ids, select) =>
       run({ op: "get_many", table, ids, select }),
@@ -323,6 +360,8 @@ export function createPool({
   const run = (q) => lease((c) => c.request(q));
   return {
     ...reads(run),
+    prepared: (sql, params = {}, operationId) =>
+      lease((c) => c.prepared(sql, params, operationId)),
     atomic: (commands, operationId) =>
       run({ op: "atomic", commands, operation_id: operationId }),
     monitor: () => run({ op: "monitor" }),

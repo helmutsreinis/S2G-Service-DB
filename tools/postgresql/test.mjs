@@ -83,6 +83,28 @@ try {
       UPDATE readings SET payload='{"n":123456789012345678901234.56789}' WHERE id=2;
       UPDATE readings SET payload='null' WHERE id=3;
     `);
+    await pool.sql("create database api");
+    await pool.sql("create table api.x(id int primary key,n int check(n>=0))");
+    const batch = [[1, 2], [2, 3]];
+    const counts = await pool.bulkInsert("api.x", ["id", "n"], batch);
+    assert.equal(counts.inserted, 2);
+    const lookup = "select n from api.x where id=@id";
+    assert.deepEqual(await pool.prepared(lookup, { id: 1 }), [{ n: 2 }]);
+    assert.deepEqual(await pool.prepared(lookup, { id: 2 }), [{ n: 3 }]);
+    const write = "upsert into api.x(id,n) values(@id,@n)";
+    assert.equal(
+      (await pool.prepared(write, { id: 2, n: 7 })).action,
+      "update",
+    );
+    await assert.rejects(pool.prepared(write, { id: 1, n: -1 }), {
+      code: "CHECK_VIOLATION",
+    });
+    for (let i = 0; i < 17; i++)
+      await pool.prepared("select n from api.x where id=" + i);
+    assert.deepEqual(await pool.prepared(lookup, { id: 2 }), [{ n: 7 }]);
+    await assert.rejects(pool.run({ op: "execute_prepared", name: "stmt_1" }), {
+      code: "SESSION_CONTROL",
+    });
     const result = await copy(source, pool, "imported");
     assert.equal(result.rows, 277);
     assert.equal((await verify(pool, "imported")).rows, result.rows);

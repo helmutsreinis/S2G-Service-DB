@@ -2,6 +2,10 @@
 mod atomic;
 #[path = "automation.rs"]
 mod automation;
+#[path = "load.rs"]
+mod load;
+#[path = "prepared.rs"]
+mod prepared;
 pub use automation::AutomaticMaintenance;
 #[path = "audit.rs"]
 mod audit;
@@ -161,6 +165,7 @@ impl Inner {
 #[derive(Clone)]
 pub struct Database(Arc<Inner>);
 pub struct Session {
+    prepared: prepared::Statements,
     pub(crate) db: Database,
     actor: String,
     generation: u64,
@@ -170,6 +175,7 @@ pub struct Session {
     agent: bool,
 }
 pub(crate) struct Txn {
+    conflict_read: bool,
     correlation: Option<String>,
     statement: Option<Statement>,
     expires: Option<u64>,
@@ -426,6 +432,7 @@ impl Database {
             return Err(Error::Denied);
         }
         Ok(Session {
+            prepared: Default::default(),
             db: self.clone(),
             actor: user,
             generation: u.generation,
@@ -494,6 +501,7 @@ impl Database {
     pub(crate) fn begin(&self, actor: String, db: String, agent: bool) -> Txn {
         let base = self.snapshot();
         Txn {
+            conflict_read: false,
             correlation: None,
             statement: None,
             expires: None,
@@ -769,6 +777,7 @@ impl Database {
             return Err(Error::Denied);
         }
         let mut tx = Txn {
+            conflict_read: false,
             correlation: None,
             statement: w.statement.clone(),
             expires: Some(w.expires),
@@ -855,6 +864,7 @@ impl Session {
     #[cfg(feature = "network")]
     pub(crate) fn fork_session(&self) -> Self {
         Self {
+            prepared: Default::default(),
             db: self.db.clone(),
             actor: self.actor.clone(),
             generation: self.generation,
@@ -1199,7 +1209,13 @@ impl Session {
     pub fn sql(&mut self, sql: &str, params: V) -> Result<V> {
         self.run(json!({"op":"sql","sql":sql,"params":params}))
     }
-    fn run_bound(&mut self, q: V, statement: Option<&Statement>, current: Arc<State>) -> Result<V> {
+    fn run_bound(
+        &mut self,
+        q: V,
+        statement: Option<&Statement>,
+        current: Arc<State>,
+        prepared: Option<String>,
+    ) -> Result<V> {
         let u = current.users.get(&self.actor).ok_or(Error::Denied)?;
         let op = text(&q, "op")?;
         // Multi-frame pipelines and maintenance have their own publication
@@ -1209,7 +1225,7 @@ impl Session {
             if matches!(op, "checkpoint" | "reclaim" | "write_pipeline") {
                 fail!("statement cancellation unavailable for maintenance and pipelines")
             }
-            if op == "use" {
+            if matches!(op, "use" | "prepare" | "deallocate") {
                 s.seal()?;
             }
         }
@@ -1235,6 +1251,9 @@ impl Session {
         }) {
             self.tx = None;
             return Err(Error::Denied);
+        }
+        if matches!(op, "prepare" | "deallocate" | "prepared_stats") {
+            return self.statement_control(&q);
         }
         if self.db.0.readonly
             && !matches!(
@@ -1285,6 +1304,8 @@ impl Session {
                 op,
                 "insert"
                     | "insert_many"
+                    | "upsert"
+                    | "bulk_insert"
                     | "atomic"
                     | "decrement"
                     | "increment"
@@ -1335,6 +1356,7 @@ impl Session {
             fail!("operation requires autocommit")
         }
         let make = || Txn {
+            conflict_read: false,
             correlation: None,
             statement: statement.cloned(),
             expires: Some(self.expires.min(current.grant_deadline(&self.actor))),
@@ -1426,7 +1448,14 @@ impl Session {
                 let open = self.tx.is_some();
                 let mut tx = self.tx.take().unwrap_or_else(make);
                 tx.statement = statement.cloned();
-                let result = tx.execute(&q)?;
+                let result = if op == "select"
+                    && let Some(entry) = prepared.and_then(|id| self.prepared.get_mut(&id))
+                {
+                    tx.check_cancel()?;
+                    tx.query_cached(&q, Some(&mut entry.plan))?
+                } else {
+                    tx.execute(&q)?
+                };
                 if open {
                     tx.statement = None;
                     self.tx = Some(tx)
@@ -1589,21 +1618,7 @@ impl Txn {
             "atomic" => self.atomic(q),
             "decrement" | "increment" => self.adjust_integer(q),
             "insert" | "update" => self.write(q),
-            "insert_many" if !self.agent => {
-                let rows = q["rows"]
-                    .as_array()
-                    .filter(|rows| (1..=1024).contains(&rows.len()))
-                    .ok_or_else(|| invalid("insert requires 1..1024 rows"))?;
-                let table = self.target(q)?;
-                self.access(&table, INSERT)?;
-                let mut ids = Vec::with_capacity(rows.len());
-                for row in rows {
-                    ids.push(
-                        self.write(&json!({"op":"insert","table":table,"row":row}))?["id"].take(),
-                    );
-                }
-                Ok(json!({"ids":ids}))
-            }
+            "insert_many" | "upsert" | "bulk_insert" if !self.agent => self.load_rows(q),
             "patch" => {
                 let t = self.target(q)?;
                 let access = self.access(&t, READ | UPDATE)?;
@@ -2076,9 +2091,22 @@ impl Txn {
         Ok(json!({"affected":1}))
     }
     fn write(&mut self, q: &V) -> Result<V> {
-        let insert = q["op"] == "insert";
-        let t = self.target(q)?;
-        let mut patch = normalize(&q["row"])?;
+        let id = (q["op"] != "insert").then_some(&q["id"]);
+        self.write_row(self.target(q)?, normalize(&q["row"])?, id, None)
+    }
+    fn write_row(
+        &mut self,
+        t: String,
+        mut patch: Row,
+        update: Option<&V>,
+        conflict: Option<&load::Conflict>,
+    ) -> Result<V> {
+        let insert = update.is_none();
+        let fields = if conflict.is_some() {
+            patch.keys().cloned().collect::<Vec<_>>()
+        } else {
+            vec![]
+        };
         let base = self.base.clone();
         let access = base.access(&self.actor, &t, if insert { INSERT } else { UPDATE })?;
         for col in patch.keys() {
@@ -2103,10 +2131,14 @@ impl Txn {
         let id = if insert {
             tuple(&schema.pk, |c| patch.get(c)).ok_or_else(|| invalid("missing primary key"))?
         } else {
-            q["id"].clone()
+            update.cloned().ok_or(Error::Conflict)?
         };
         let k = key(&id)?;
-        let old = tab.rows.get(&k)?;
+        let old = if conflict.is_some() {
+            None
+        } else {
+            tab.rows.get(&k)?
+        };
         if old.is_some() == insert {
             if access.scope.is_some() {
                 return Err(Error::Denied);
@@ -2160,6 +2192,20 @@ impl Txn {
         }
         let get = |c: &str| patch.get(c).or_else(|| old.as_ref()?.get(c));
         schema.rules.check(&self.dir, get)?;
+        if let Some(rule) = conflict {
+            if let Some(result) = self.resolve_conflict(&t, &patch, &fields, &k, rule)? {
+                return Ok(result);
+            }
+            if self.s.get(&t)?.rows.contains_key(&k)? {
+                return Err(if access.scope.is_some() {
+                    Error::Denied
+                } else {
+                    Error::DuplicateKey
+                });
+            }
+        }
+        let tab = self.s.get(&t)?;
+        let schema = &tab.schema;
         let touched = |cols: &str| cols.split(',').any(|c| patch.contains_key(c));
         if !insert {
             let pk = touched(&schema.pk);
@@ -2237,7 +2283,11 @@ impl Txn {
         if !patch.is_empty() {
             self.put(Change::Write(t, k, Some(patch)))?;
         }
-        Ok(json!({"id":id}))
+        Ok(if conflict.is_some() {
+            json!({"id":id,"action":"insert"})
+        } else {
+            json!({"id":id})
+        })
     }
 }
 

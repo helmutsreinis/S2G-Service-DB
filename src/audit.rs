@@ -72,6 +72,8 @@ fn action(op: &str) -> &str {
         | "increment"
         | "update"
         | "insert_many"
+        | "upsert"
+        | "bulk_insert"
         | "patch"
         | "changes"
         | "consumer_status"
@@ -104,6 +106,9 @@ fn action(op: &str) -> &str {
         | "stats"
         | "write_stats"
         | "describe_procedure"
+        | "prepare"
+        | "deallocate"
+        | "prepared_stats"
         | "sql"
         | "begin"
         | "rollback" => op,
@@ -185,8 +190,17 @@ impl Session {
             }
             return Err(Error::Denied);
         }
-        let q = if q["op"] == "sql" {
-            match crate::sql::parse(text(&q, "sql")?, &q["params"]) {
+        let mut prepared = None;
+        let q = if q["op"] == "execute_prepared" || q["op"] == "sql" {
+            let parsed = if q["op"] == "execute_prepared" {
+                self.bind_prepared(&q).map(|(id, cmd)| {
+                    prepared = Some(id);
+                    cmd
+                })
+            } else {
+                crate::sql::parse(text(&q, "sql")?, &q["params"])
+            };
+            match parsed {
                 Ok(mut bound) => {
                     if bound["op"] == "select" {
                         for key in ["page", "result_bytes"] {
@@ -252,7 +266,7 @@ impl Session {
         } else {
             None
         };
-        let result = self.run_bound(q, statement, current.clone());
+        let result = self.run_bound(q, statement, current.clone(), prepared);
         let outcome = match &result {
             Ok(_) if read => {
                 let live = self.db.snapshot();
@@ -297,6 +311,7 @@ impl Session {
                 | Error::AmbiguousKey
                 | Error::DuplicateKey
                 | Error::ForeignKey
+                | Error::CheckViolation
                 | Error::NotNull
                 | Error::DatabaseExists
                 | Error::DatabaseNotFound

@@ -37,6 +37,12 @@ export interface PoolStats {
 }
 
 export interface Session {
+  bulkInsert(
+    table: string,
+    columns: readonly string[],
+    rows: readonly (readonly unknown[])[],
+    options?: { upsert?: boolean; operationId?: string },
+  ): Promise<{ inserted: number; updated: number; skipped: number }>;
   run<Result = unknown>(command: {
     op: string;
     [field: string]: unknown;
@@ -68,6 +74,7 @@ type Target =
 export type AtomicStep = { table: string } & (
   | ({ op: "guard"; equals: Record<string, unknown> } & Target)
   | { op: "insert"; row: Record<string, unknown> }
+  | { op: "upsert"; row: Record<string, unknown>; target?: string[]; set?: string[]; nothing?: boolean }
   | { op: "insert_many"; rows: readonly Record<string, unknown>[] }
   | ({ op: "update"; row: Record<string, unknown> } & Target)
   | ({ op: "decrement" | "increment"; column: string; amount: number | bigint } & Target)
@@ -83,6 +90,11 @@ export interface MonitorStats {
   history: Record<string, number | bigint>;
 }
 export interface Pool extends Session {
+  prepared<Result = unknown>(
+    sql: string,
+    params?: Record<string, unknown>,
+    operationId?: string,
+  ): Promise<Result>;
   atomic(
     commands: readonly AtomicStep[],
     operationId?: string,

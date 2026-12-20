@@ -935,6 +935,7 @@ fn history_retains_pending_and_bounds_terminal_bytes_on_replay() -> Result<()> {
         "accept_expiry":true,"expire_dead_letters":true,"expire_slow":true});
     let put = |id: &str, status: &str, n: usize| -> Result<()> {
         let mut tx = Txn {
+            conflict_read: false,
             correlation: None,
             statement: None,
             expires: None,

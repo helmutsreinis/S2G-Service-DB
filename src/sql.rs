@@ -5,9 +5,12 @@ use serde_json::{Value as V, json};
 struct Parser<'a> {
     words: Vec<String>,
     pos: usize,
-    args: &'a V,
+    args: Option<&'a V>,
 }
 pub fn parse(sql: &str, args: &V) -> Result<V> {
+    compile(sql, Some(args))
+}
+pub(crate) fn compile(sql: &str, args: Option<&V>) -> Result<V> {
     if sql.len() > 1048576 {
         fail!("SQL too large")
     }
@@ -91,8 +94,11 @@ impl Parser<'_> {
     fn val(&mut self) -> Result<V> {
         let s = self.next()?;
         if let Some(p) = s.strip_prefix('@') {
-            return self
-                .args
+            let Some(args) = self.args else {
+                name(p)?;
+                return Ok(json!({"$bind":p}));
+            };
+            return args
                 .get(p)
                 .cloned()
                 .ok_or_else(|| invalid("missing parameter"));
@@ -238,13 +244,24 @@ impl Parser<'_> {
                 self.need(if op == "revoke" { "from" } else { "to" })?;
                 json!({"op":op,"denial":denial,"scope":scope,"level":level,"user":self.next()?.trim_start_matches('\'')})
             }
-            "insert" => {
+            "insert" | "upsert" | "bulk" => {
+                if op == "bulk" {
+                    self.need("insert")?;
+                }
                 self.need("into")?;
                 let t = self.next()?;
                 self.need("(")?;
                 let cols = self.list()?;
                 self.need(")")?;
                 self.need("values")?;
+                if op == "bulk" {
+                    if !self.peek().starts_with('@') {
+                        fail!("bulk insert requires a rows parameter")
+                    }
+                    return Ok(
+                        json!({"op":"bulk_insert","table":t,"columns":cols,"rows":self.val()?}),
+                    );
+                }
                 let mut rows = Vec::new();
                 let mut remaining = crate::commit::JsonBudget(crate::storage::MAX);
                 loop {
@@ -271,6 +288,46 @@ impl Parser<'_> {
                     if !self.eat(",") {
                         break;
                     }
+                }
+                if op == "upsert" || self.eat("on") {
+                    let mut q = json!({"op":"upsert","table":t});
+                    if op == "insert" {
+                        self.need("conflict")?;
+                        if self.eat("(") {
+                            q["target"] = json!(self.list()?);
+                            self.need(")")?;
+                        }
+                        self.need("do")?;
+                        if self.eat("nothing") {
+                            q["nothing"] = json!(true);
+                            if q.get("target").is_none() {
+                                q["any"] = json!(true);
+                            }
+                        } else {
+                            if q.get("target").is_none() {
+                                fail!("update requires conflict columns")
+                            }
+                            self.need("update")?;
+                            self.need("set")?;
+                            let mut set = Vec::new();
+                            loop {
+                                let c = name(&self.next()?)?;
+                                self.need("=")?;
+                                self.need(&format!("excluded.{c}"))?;
+                                set.push(c);
+                                if !self.eat(",") {
+                                    break;
+                                }
+                            }
+                            q["set"] = json!(set);
+                        }
+                    }
+                    if rows.len() == 1 {
+                        q["row"] = rows.remove(0)
+                    } else {
+                        q["rows"] = V::Array(rows)
+                    }
+                    return Ok(q);
                 }
                 let mut q = json!({"op":"insert","table":t});
                 if rows.len() == 1 {

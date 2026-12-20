@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 #[path = "planner.rs"]
 mod planner;
+pub(crate) use planner::PlanCache;
 
 type Records<'a> = Box<dyn Iterator<Item = Result<Arc<Record>>> + 'a>;
 
@@ -134,6 +135,9 @@ pub(crate) fn test(a: &V, op: &str, b: &V) -> Result<bool> {
 }
 impl Txn {
     pub fn query(&self, q: &V) -> Result<V> {
+        self.query_cached(q, None)
+    }
+    pub fn query_cached(&self, q: &V, cache: Option<&mut PlanCache>) -> Result<V> {
         let t = self.target(q)?;
         let access = self.access(&t, READ)?;
         let tab = self.s.get(&t)?;
@@ -283,7 +287,9 @@ impl Txn {
             }
         }
         let coverable = access.scope.is_none() && !wildcard && join.is_none();
-        let plan = planner::Plan::choose(
+        let plan = planner::Plan::cached(
+            cache,
+            self,
             tab,
             &bindings,
             &filters,

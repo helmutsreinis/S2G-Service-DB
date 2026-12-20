@@ -194,15 +194,26 @@ export async function copy(source, target, database, progress = () => {}) {
         bytes = 0;
       const flush = async () => {
         if (!rows.length) return;
-        await target.run({ op: "insert_many", table, rows });
-        const found = await target.getMany(
+        const columns = Object.keys(rows[0]);
+        const result = await target.run({
+          op: "bulk_insert",
           table,
-          rows.map((r) =>
-            t.pk.includes(",") ? t.pk.split(",").map((c) => r[c]) : r[t.pk],
-          ),
-        );
-        if (!isDeepStrictEqual(found, rows))
-          throw new Error("readback mismatch");
+          columns,
+          rows: rows.map((r) => columns.map((c) => r[c])),
+        });
+        if (result.inserted !== rows.length)
+          throw new Error("bulk count mismatch");
+        for (let i = 0; i < rows.length; i += 128) {
+          const part = rows.slice(i, i + 128);
+          const found = await target.getMany(
+            table,
+            part.map((r) =>
+              t.pk.includes(",") ? t.pk.split(",").map((c) => r[c]) : r[t.pk],
+            ),
+          );
+          if (!isDeepStrictEqual(found, part))
+            throw new Error("readback mismatch");
+        }
         batches++;
         rows = [];
         bytes = 0;
@@ -212,7 +223,7 @@ export async function copy(source, target, database, progress = () => {}) {
           const row = convert(t, raw, ++n);
           const size = Buffer.byteLength(wire(row)) + 1;
           if (size > 3 * 1024 * 1024) throw new Error("row exceeds copy limit");
-          if (rows.length >= 128 || bytes + size > 3 * 1024 * 1024)
+          if (rows.length >= 1024 || bytes + size > 3 * 1024 * 1024)
             await flush();
           rows.push(row);
           bytes += size;

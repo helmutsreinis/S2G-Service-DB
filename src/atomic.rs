@@ -78,6 +78,7 @@ impl Txn {
             let allowed: &[&str] = match op {
                 "guard" => &["op", "table", "id", "by", "equals"],
                 "insert" => &["op", "table", "row"],
+                "upsert" => &["op", "table", "row", "target", "set", "nothing"],
                 "insert_many" => &["op", "table", "rows"],
                 "update" => &["op", "table", "id", "by", "row"],
                 "decrement" | "increment" => &["op", "table", "id", "by", "column", "amount"],

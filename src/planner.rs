@@ -110,7 +110,125 @@ pub(super) struct Plan {
     rows: usize,
     cost: usize,
 }
+// One value-free physical access path per prepared statement. Do not retain
+// row pages, parameter values, user records or a transaction snapshot.
+#[derive(Default)]
+pub(crate) struct PlanCache {
+    pub hits: u64,
+    pub misses: u64,
+    entry: Option<Cached>,
+}
+struct Cached {
+    epoch: u64,
+    revision: u64,
+    users: std::sync::Weak<BTreeMap<String, User>>,
+    primary: String,
+    indexes: usize,
+    bindings: (usize, usize, usize),
+    bucket: u32,
+    scoped: bool,
+    columns: String,
+    method: Method,
+    covering: bool,
+}
+enum Method {
+    Scan,
+    Keys(bool),
+    Range,
+}
+impl Cached {
+    fn bind(
+        &self,
+        tx: &Txn,
+        tab: &Table,
+        b: &Bindings,
+        filters: &[V],
+        needed: Option<&[String]>,
+        scoped: bool,
+    ) -> Option<Plan> {
+        if self.epoch != tx.s.schema_epoch()
+            || self.revision != tx.base.revision()
+            || !self.users.ptr_eq(&Arc::downgrade(&tx.base.users))
+            || self.primary != tab.schema.pk
+            || self.indexes != tab.idx.len()
+            || self.bindings != (b.equal.len(), b.lists.len(), b.bounds.len())
+            || self.bucket != tab.rows.len().leading_zeros()
+            || self.scoped != scoped
+        {
+            return None;
+        }
+        let c = &self.columns;
+        if !matches!(self.method, Method::Scan) && c != &self.primary && !tab.idx.contains_key(c) {
+            return None;
+        }
+        let path = match self.method {
+            Method::Scan => Path::Scan,
+            Method::Range => Path::Range(windows(*b.bounds.get(c)?)),
+            Method::Keys(list) => {
+                let (keys, is_list) = b.keys(c, filters)?;
+                if list != is_list
+                    || self.covering
+                        && !needed.is_some_and(|fields| {
+                            fields.iter().all(|f| f == &self.primary || includes(c, f))
+                        })
+                {
+                    return None;
+                }
+                Path::Keys(keys, list)
+            }
+        };
+        // Estimates are only displayed by EXPLAIN, which always costs anew.
+        Some(Plan {
+            columns: c.clone(),
+            path,
+            covering: self.covering,
+            rows: 0,
+            cost: 0,
+        })
+    }
+}
 impl Plan {
+    pub fn cached(
+        cache: Option<&mut PlanCache>,
+        tx: &Txn,
+        tab: &Table,
+        b: &Bindings,
+        filters: &[V],
+        needed: Option<&[String]>,
+        scoped: bool,
+    ) -> Self {
+        let Some(cache) = cache else {
+            return Self::choose(tab, b, filters, needed, scoped);
+        };
+        if let Some(plan) = cache
+            .entry
+            .as_ref()
+            .and_then(|e| e.bind(tx, tab, b, filters, needed, scoped))
+        {
+            cache.hits += 1;
+            return plan;
+        }
+        let plan = Self::choose(tab, b, filters, needed, scoped);
+        cache.misses += 1;
+        cache.entry = Some(Cached {
+            epoch: tx.s.schema_epoch(),
+            revision: tx.base.revision(),
+            users: Arc::downgrade(&tx.base.users),
+            primary: tab.schema.pk.clone(),
+            indexes: tab.idx.len(),
+            bindings: (b.equal.len(), b.lists.len(), b.bounds.len()),
+            bucket: tab.rows.len().leading_zeros(),
+            scoped,
+            columns: plan.columns.clone(),
+            covering: plan.covering,
+            method: match plan.path {
+                Path::Scan => Method::Scan,
+                Path::Keys(_, list) => Method::Keys(list),
+                Path::Range(_) => Method::Range,
+            },
+        });
+        plan
+    }
     pub fn choose(
         tab: &Table,
         bindings: &Bindings,
