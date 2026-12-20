@@ -136,7 +136,21 @@ Use qualified database.table names or select a database with USE. Identifiers ar
 | Access | CREATE USER, ALTER USER, CREATE ROLE, GRANT, REVOKE, DENY, REVOKE DENY, SHOW USERS, SHOW GRANTS and SHOW EFFECTIVE PERMISSIONS. |
 | Delivery | CREATE WEBHOOK for the local destination, SHOW WEBHOOKS and structured pause and resume. |
 
-The default read limit is 1,000 rows and the maximum is 10,000. The join budget is one million candidate pairs. The planner costs equality probes, composite membership, integer ranges and scans. [Prepared SELECTs](ingest.md#prepared-statements) can reuse an access path within a session. Subqueries, unions, OR expressions in WHERE and MySQL protocol compatibility remain unavailable.
+The default ordinary read limit is 1,000 rows and the maximum is 10,000. The join budget is one million candidate pairs. The planner costs equality probes, composite membership, integer ranges and scans. It estimates one row per fully bound unique key. [Prepared SELECTs](ingest.md#prepared-statements) can reuse an access path within a session. Unions, correlated subqueries, OR expressions in WHERE and MySQL protocol compatibility remain unavailable.
+
+### Filters and execution measurements
+
+```sql
+SELECT id FROM demo.events WHERE n BETWEEN 10 AND 20 AND label LIKE 'LV%';
+SELECT id FROM demo.events WHERE id IN (SELECT event_id FROM demo.flags WHERE active=true);
+EXPLAIN ANALYZE SELECT id FROM demo.events WHERE n BETWEEN 10 AND 20;
+```
+
+BETWEEN includes both bounds. LIKE and NOT LIKE match the entire string case-sensitively. A percent matches any sequence and an underscore matches one Unicode scalar. A backslash escapes the next character. Null values match neither form. Use equality for an exact country code. Up to eight patterns of 1,024 bytes each are accepted subject to the regex compilation budget.
+
+One uncorrelated IN subquery can project a single column. Both queries use the same snapshot with independent access checks. The inner query must return at most 128 rows within 1 MiB. Overflow fails the statement instead of silently truncating membership. Nested subqueries and subqueries inside read_batch are unavailable.
+
+EXPLAIN ANALYZE executes a SELECT within its normal result budget and returns the plan with actual_rows. Human administrators also see elapsed_us, outer records visited and join_candidates. Plain EXPLAIN skips execution, using an empty membership set for subquery planning. Mutation analysis is rejected.
 
 [Restricted stored procedures](#restricted-stored-procedures) support explicit grants, one atomic call and an optional final point read. User-defined functions, procedural triggers, `EXEC` and persistent prepared statements are unavailable. The internal `execute` operation consumes an approved deletion plan.
 
@@ -145,6 +159,8 @@ Use `SELECT id FROM telemetry.samples WHERE sensor IN (7, @second, 19) ORDER BY 
 An indexed IN plan opens one probe at a time for distinct non-null keys. It can use the primary key, a single secondary index or one IN column plus equality on every other column of a composite index. The list column can be anywhere in the key. Additional predicates still run after lookup. No Cartesian expansion of lists is attempted.
 
 ### Paging and streaming exports
+
+For pull-based reads beyond the ordinary SQL row limit, use [snapshot streaming](streaming.md) in the Rust or Node.js driver.
 
 Opening a table requests up to 10,000 rows, 250 at a time with a 1 MiB page budget. Change Rows per page or Result budget and rerun SQL. Next uses the automatically fetched page. Previous rereads an earlier cursor. Click a truncated cell for its full value. The grid mounts up to 32 data rows per window. Browser numbers use JavaScript precision. Use the export for exact numeric text.
 

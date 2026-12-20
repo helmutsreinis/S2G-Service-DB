@@ -401,7 +401,24 @@ export function createPool({
         }
         await c.request({ op: "begin" }, true);
         try {
-          const result = await fn(reads(send));
+          const result = await fn({
+            ...reads(send),
+            async *pages(sql, params = {}, size = 256) {
+              let cursor = null;
+              do {
+                const page = await send({
+                  op: "stream_page",
+                  sql,
+                  params,
+                  page: { size, cursor },
+                });
+                if (!Array.isArray(page.rows) || !Object.hasOwn(page, "next"))
+                  throw new PulseError("INVALID_STREAM");
+                cursor = page.next;
+                if (page.rows.length) yield page.rows;
+              } while (cursor !== null);
+            },
+          });
           active = false;
           if (failed) throw failed;
           if (busy) throw new PulseError("TRANSACTION_STATE");

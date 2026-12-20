@@ -77,6 +77,47 @@ fn main() -> Result<()> {
         );
     }
     println!("{}", s.run(json!({"op":"prepared_stats","name":"lookup"}))?);
+    let start = Instant::now();
+    s.sql("begin", V::Null)?;
+    s.sql("alter table d.load alter column qty type bigint", V::Null)?;
+    s.sql("alter table d.load add check(qty>0)", V::Null)?;
+    s.sql("commit", V::Null)?;
+    println!(
+        "validate and commit {} rows {:.2} ms",
+        N,
+        start.elapsed().as_secs_f64() * 1000.
+    );
+    s.checkpoint()?;
+    for size in [64, 512, 1000] {
+        let start = Instant::now();
+        s.sql("begin", V::Null)?;
+        let mut q =
+            json!({"op":"stream_page","sql":"select id,qty from d.load","page":{"size":size}});
+        let mut count = 0;
+        let mut pages = 0;
+        loop {
+            let page = s.run(q.clone())?;
+            let rows = page["rows"].as_array().unwrap();
+            for row in rows {
+                assert_eq!(
+                    row["qty"].as_u64().unwrap(),
+                    row["id"].as_u64().unwrap() + 1
+                );
+            }
+            count += rows.len();
+            pages += 1;
+            if page["next"].is_null() {
+                break;
+            }
+            q["page"]["cursor"] = page["next"].clone();
+        }
+        s.sql("rollback", V::Null)?;
+        assert_eq!(count, N);
+        println!(
+            "stream size={size} pages={pages} {:.0} rows/s",
+            N as f64 / start.elapsed().as_secs_f64()
+        );
+    }
     assert_eq!(s.integrity()?["rows"], 5 * N);
     Ok(())
 }

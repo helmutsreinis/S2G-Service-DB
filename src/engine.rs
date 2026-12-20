@@ -1468,6 +1468,9 @@ impl Session {
     }
 }
 impl Txn {
+    pub(crate) fn pinned(&self) -> bool {
+        self.pin.is_some()
+    }
     pub fn user(&self) -> &User {
         &self.base.users[&self.actor]
     }
@@ -1734,7 +1737,7 @@ impl Txn {
             "bind_foreign_keys" => self.bind_keys(q)?,
             "migrate" => return self.migrate(q),
             "drop_table" | "truncate" | "drop_index" | "rename_column" | "drop_column"
-            | "add_column" | "rename_table" => return self.alter(q),
+            | "add_column" | "alter_column" | "add_check" | "rename_table" => return self.alter(q),
             "retain_audit" => {
                 let limits = crate::history::AuditLimits::parse(q, &self.s)?;
                 self.put(Change::AuditLimits(limits))?;

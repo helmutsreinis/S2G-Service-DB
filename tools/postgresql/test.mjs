@@ -88,6 +88,14 @@ try {
     const batch = [[1, 2], [2, 3]];
     const counts = await pool.bulkInsert("api.x", ["id", "n"], batch);
     assert.equal(counts.inserted, 2);
+    await pool.transaction(async (tx) => {
+      const result = [];
+      for await (const page of tx.pages("select id from api.x", {}, 1)) {
+        assert.equal(page.length, 1);
+        result.push(page[0].id);
+      }
+      assert.deepEqual(result, [1, 2]);
+    });
     const lookup = "select n from api.x where id=@id";
     assert.deepEqual(await pool.prepared(lookup, { id: 1 }), [{ n: 2 }]);
     assert.deepEqual(await pool.prepared(lookup, { id: 2 }), [{ n: 3 }]);

@@ -329,6 +329,8 @@ impl Txn {
                     | "drop_table"
                     | "drop_index"
                     | "add_column"
+                    | "alter_column"
+                    | "add_check"
                     | "drop_column"
                     | "rename_column"
                     | "rename_table"
@@ -417,19 +419,124 @@ impl Txn {
         {
             return Err(Error::DependencyExists);
         }
-        if !matches!(op, "add_column" | "drop_index")
+        let metadata = matches!(op, "alter_column" | "add_check");
+        if !metadata
+            && !matches!(op, "add_column" | "drop_index")
             && self.s.hooks.values().any(|h| h["table"] == t)
         {
             return Err(Error::DependencyExists);
         }
-        if self
-            .changes
-            .iter()
-            .any(|c| matches!(c,Change::Write(table,_,_) if table==&t))
+        if !metadata
+            && self
+                .changes
+                .iter()
+                .any(|c| matches!(c,Change::Write(table,_,_) if table==&t))
         {
             fail!("apply schema edits before row writes")
         }
         let edit = match op {
+            "alter_column" | "add_check" => {
+                if schema.collection {
+                    fail!("expected a relational table")
+                }
+                let mut scan = None;
+                let check = op == "add_check";
+                if check {
+                    schema
+                        .rules
+                        .checks
+                        .push(serde_json::from_value(q["check"].clone())?);
+                } else {
+                    let c = name(text(q, "column")?)?;
+                    let old = schema.fields.get(&c).ok_or(Error::ColumnNotFound)?;
+                    if includes(&schema.pk, &c) || self.s.tenant_column(&t) == Some(&c) {
+                        return Err(Error::DependencyExists);
+                    }
+                    match text(q, "action")? {
+                        "type" => {
+                            let ty = text(q, "type")?;
+                            if tab.idx.keys().any(|k| includes(k, &c))
+                                || schema.partial.iter().any(|p| p.field == c)
+                                || schema.rules.generate.contains_key(&c)
+                            {
+                                return Err(Error::DependencyExists);
+                            }
+                            // Only change domains with identical physical representation.
+                            if !matches!(
+                                (old.as_str(), ty),
+                                ("int" | "bigint", "int" | "bigint")
+                                    | ("text" | "varchar", "text" | "varchar")
+                                    | ("decimal", "decimal")
+                            ) {
+                                fail!("unsupported column conversion")
+                            }
+                            schema.sizes.remove(&c);
+                            if let Some(size) = q.get("size") {
+                                let (w, s): (u32, u32) = serde_json::from_value(size.clone())?;
+                                if w == 0
+                                    || !matches!(ty, "decimal" | "varchar")
+                                    || (ty == "varchar" && s != 0)
+                                    || (ty == "decimal" && (w > 1000 || s > w))
+                                {
+                                    fail!("invalid precision")
+                                }
+                                schema.sizes.insert(c.clone(), (w, s));
+                            }
+                            schema.fields.insert(c.clone(), ty.into());
+                            scan = Some(c);
+                        }
+                        "set_not_null" => {
+                            schema.required.insert(c.clone());
+                            scan = Some(c);
+                        }
+                        "drop_not_null" => {
+                            if schema
+                                .rules
+                                .generate
+                                .get(&c)
+                                .is_some_and(|k| k == "identity")
+                            {
+                                return Err(Error::DependencyExists);
+                            }
+                            schema.required.remove(&c);
+                        }
+                        "set_default" | "drop_default" => {
+                            if schema.rules.generate.contains_key(&c)
+                                || schema.rules.literals.contains_key(&c)
+                            {
+                                return Err(Error::DependencyExists);
+                            }
+                            if q["action"] == "set_default" {
+                                schema.defaults.insert(c, q["value"].clone());
+                            } else {
+                                schema.defaults.remove(&c);
+                            }
+                        }
+                        _ => fail!("unknown column change"),
+                    }
+                }
+                schema.validate_defaults()?;
+                schema.rules.validate(&schema, &self.s)?;
+                if check || scan.is_some() {
+                    for row in tab.rows.values() {
+                        self.check_cancel()?;
+                        let row = row?;
+                        if let Some(c) = &scan {
+                            match row.get(c).filter(|v| !v.is_null()) {
+                                Some(v) => schema.validate_cell(c, &mut expand(&self.dir, v)?)?,
+                                None if schema.required.contains(c) => return Err(Error::NotNull),
+                                None => {}
+                            }
+                        } else {
+                            schema.rules.check(&self.dir, |c| row.get(c))?;
+                        }
+                    }
+                }
+                if check {
+                    self.put(Change::Ddl(Edit::Rules))?;
+                }
+                Edit::Column(t.clone(), Box::new(schema), None, None)
+            }
             "drop_table" => Edit::Drop(t.clone()),
             "truncate" => Edit::Truncate(t.clone()),
             "rename_table" => {

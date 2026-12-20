@@ -41,3 +41,19 @@ The PGlite workload transfers 250,277 synthetic rows into seven tables over loop
 The first compact trial overlapped focused tests and took 17.332 seconds. The final release run after the workspace suite took 15.267 seconds (about 16,394 rows/s). Both verified all 250,277 rows. Against the previous 23.902-second run, elapsed time fell by 27–36%. These runs compare the complete importer changes, including batch sizing.
 
 Treat these as local observations. Most of the migration volume is keyless data. Index density, write contention, disk latency, concurrent tests and remote source latency can change these results.
+
+## Transactional schema validation and snapshot streams
+
+Two later runs of the extended harness timed an INT to BIGINT change and an added positive-quantity check over 32,768 existing rows. The combined validation scans and durable transaction commit took **39.21 ms** and **38.56 ms**. Both changes preserve the encoded row layout. This does not measure a data rewrite.
+
+After checkpointing, each run read all 32,768 rows from one table with the embedded stream API. Timing includes opening the snapshot, projecting ID and quantity, checking the relationship between those values for each returned row, requesting subsequent pages and releasing the snapshot. It excludes the preceding checkpoint and network transport.
+
+| Requested rows per page | Pages | First run, rows/s | Second run, rows/s |
+|---:|---:|---:|---:|
+| 64 | 512 | 269,634 | 264,110 |
+| 512 | 64 | 305,668 | 325,982 |
+| 1,000 | 33 | 312,036 | 322,734 |
+
+The harness visits sizes in ascending order, so cache warming can favor later passes. The two larger sizes finished within a few percent of each other. Measure the actual row width and consumer latency before selecting a page size.
+
+The corresponding Node.js TLS integration run also exercised the transaction page iterator. The separate synthetic transfer phase verified all 250,277 rows in 250 batches in 15.439 seconds. No external database was required.

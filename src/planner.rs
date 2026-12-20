@@ -259,7 +259,7 @@ impl Plan {
                                 .iter()
                                 .all(|f| f == pk || columns.split(',').any(|k| k == f))
                         });
-                    let rows = if primary || scoped {
+                    let rows = if primary || scoped || tab.schema.unique.contains(columns) {
                         keys.len()
                     } else {
                         keys.iter()

@@ -97,6 +97,49 @@ async fn stable_native_identity_survives_restart_and_rejects_mismatched_keys() -
         )
         .await?;
         client.run(json!({"op":"list"})).await?;
+        client
+            .sql("create database if not exists pages", V::Null)
+            .await?;
+        client
+            .sql(
+                "create table if not exists pages.x(id int primary key)",
+                V::Null,
+            )
+            .await?;
+        client
+            .sql("upsert into pages.x(id) values(1),(2),(3)", V::Null)
+            .await?;
+        let pool = pulsedb::net::Pool::new(
+            ready["native"].as_str().unwrap().parse()?,
+            pinned.clone(),
+            "admin",
+            PW,
+            1,
+        )?;
+        assert!(pool.sql("begin", V::Null).await.is_err());
+        let mut pages = pool.stream("select id from pages.x", V::Null, 2).await?;
+        assert_eq!(pages.next_page().await?.unwrap().len(), 2);
+        assert!(
+            timeout(
+                Duration::from_millis(30),
+                pool.sql("select id from pages.x", V::Null)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(pages.next_page().await?.unwrap().len(), 1);
+        assert!(pages.next_page().await?.is_none());
+        let mut pages = pool.stream("select id from pages.x", V::Null, 1).await?;
+        pages.next_page().await?;
+        pages.finish().await?;
+        assert_eq!(
+            pool.sql("select id from pages.x", V::Null)
+                .await?
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
         child.kill().await?;
     }
     let wrong = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;

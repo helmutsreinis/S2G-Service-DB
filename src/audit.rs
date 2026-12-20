@@ -15,6 +15,8 @@ fn action(op: &str) -> &str {
         | "rename_column"
         | "drop_column"
         | "add_column"
+        | "alter_column"
+        | "add_check"
         | "drop_index"
         | "rename_table"
         | "drop_table"
@@ -191,14 +193,26 @@ impl Session {
             return Err(Error::Denied);
         }
         let mut prepared = None;
-        let q = if q["op"] == "execute_prepared" || q["op"] == "sql" {
+        let stream = q["op"] == "stream_page";
+        let q = if q["op"] == "execute_prepared" || q["op"] == "sql" || stream {
             let parsed = if q["op"] == "execute_prepared" {
                 self.bind_prepared(&q).map(|(id, cmd)| {
                     prepared = Some(id);
                     cmd
                 })
             } else {
-                crate::sql::parse(text(&q, "sql")?, &q["params"])
+                crate::sql::parse(text(&q, "sql")?, &q["params"]).and_then(|mut cmd| {
+                    if stream {
+                        if cmd["op"] != "select" || self.tx.is_none() || !q["page"].is_object() {
+                            fail!("stream_page requires SELECT, a page and an active transaction")
+                        }
+                        cmd["stream"] = json!(true);
+                        cmd["stream_query"] =
+                            json!(crate::storage::digest(&serde_json::to_vec(&cmd)?));
+                        cmd["result_bytes"] = json!(3 << 20);
+                    }
+                    Ok(cmd)
+                })
             };
             match parsed {
                 Ok(mut bound) => {

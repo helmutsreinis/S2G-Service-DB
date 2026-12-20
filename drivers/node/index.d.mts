@@ -89,6 +89,13 @@ export interface MonitorStats {
   deliveries: Record<string, number | bigint | null>;
   history: Record<string, number | bigint>;
 }
+export interface Transaction extends Session {
+  pages<Row = Record<string, unknown>>(
+    sql: string,
+    params?: Record<string, unknown>,
+    size?: number,
+  ): AsyncIterable<Row[]>;
+}
 export interface Pool extends Session {
   prepared<Result = unknown>(
     sql: string,
@@ -102,7 +109,7 @@ export interface Pool extends Session {
   monitor(): Promise<MonitorStats>;
   ready(): Promise<void>;
   stats(): PoolStats;
-  transaction<T>(callback: (session: Session) => T): Promise<Awaited<T>>;
+  transaction<T>(callback: (session: Transaction) => T): Promise<Awaited<T>>;
   close(): void;
 }
 

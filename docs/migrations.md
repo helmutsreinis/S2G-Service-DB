@@ -79,7 +79,28 @@ ALTER TABLE shop.products RENAME TO inventory
 
 Send one statement per command. Use `CREATE COLLECTION IF NOT EXISTS` for document collections. Index names are table-local. Earlier stores identified indexes by column sequence, so an existing index covering the same ordered columns can satisfy a guarded create. Inspect the index list for the actual name. For unnamed indexes, the structured drop operation also accepts the column sequence.
 
-Adding a required column to populated tables needs a non-null scalar default. Defaults are limited to 1,024 encoded bytes. The engine rewrites existing rows for backfills, renames and column removal. Budget enough memory and disk and schedule large changes during quiet periods. A concurrent checkpoint can return a retryable conflict. The engine rejects key or indexed column changes and incompatible dependencies. Type conversion, online background rewrites and general constraint editing are outside this implementation.
+Adding a required column to populated tables needs a non-null scalar default. Defaults are limited to 1,024 encoded bytes. The engine rewrites existing rows for backfills, renames and column removal. Budget enough memory and disk and schedule large changes during quiet periods. Perform these structural changes before writing rows to that table.
+
+## Validated changes in a transaction
+
+The following example assumes an existing integer column. Send each statement separately on one administrator session.
+
+```sql
+BEGIN;
+UPDATE shop.products SET pickup_days=2 WHERE id=17;
+ALTER TABLE shop.products ALTER COLUMN pickup_days TYPE BIGINT;
+ALTER TABLE shop.products ALTER COLUMN pickup_days SET DEFAULT 2;
+ALTER TABLE shop.products ALTER COLUMN pickup_days SET NOT NULL;
+ALTER TABLE shop.products ADD CHECK (pickup_days >= 0);
+COMMIT;
+```
+
+These changes see earlier repairs in the transaction. An execution failure discards the transaction. Other sessions see the prior definition until commit. A competing commit can cause CONFLICT. Retry the whole unit against fresh data. The schema-only statements can also run through the migration ledger. Each ADD CHECK appends a rule, so use a migration version for idempotent application.
+
+- SET DEFAULT and DROP DEFAULT affect future inserts. Existing scalar defaults must fit the new type. Generated and special literal defaults cannot be replaced this way.
+- SET NOT NULL checks existing rows. DROP NOT NULL keeps existing values. Identity columns remain required.
+- TYPE supports INT and BIGINT interchange, TEXT and VARCHAR interchange, VARCHAR length and DECIMAL precision and scale changes. These share their stored representation. PulseDB validates each existing value without rounding or truncating. Indexed columns, generated columns and partial-index predicates block type changes. Primary keys and tenant columns are protected from ALTER COLUMN.
+- ADD CHECK validates all existing rows and uses PC14. Validation is synchronous, cancellation-aware and can read external values. No background rewrite or arbitrary USING expression is available.
 
 **Destructive operations** include `TRUNCATE TABLE shop.inventory` and `DROP TABLE IF EXISTS shop.inventory`. These clear retained change events for the table without generating individual delete events. Outstanding consumer cursors and several other dependencies block the operation. Remove dependencies intentionally. Use regular deletes when row events are required.
 

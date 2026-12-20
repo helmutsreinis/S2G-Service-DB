@@ -1,5 +1,79 @@
 use pulsedb::{Database, Result};
 use serde_json::{Value as V, json};
+
+#[test]
+fn pull_stream_rejects_rebinding_and_revoked_readers() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pw = "temporary test pass";
+    let db = Database::create(dir.path().join("store"), pw)?;
+    let mut admin = db.login("admin", pw)?;
+    admin.sql("create database d", V::Null)?;
+    admin.sql("create table d.x(id int primary key)", V::Null)?;
+    admin.sql("insert into d.x(id) values(1),(2),(3)", V::Null)?;
+    admin.run(json!({"op":"user","user":"reader","password":pw}))?;
+    admin.sql("grant r on d.x to reader", V::Null)?;
+    let mut s = db.login("reader", pw)?;
+    for revoke in [false, true] {
+        s.sql("begin", V::Null)?;
+        let mut q = json!({"op":"stream_page","sql":"select id from d.x where id>=@lo","params":{"lo":1},"page":{"size":1}});
+        let first = s.run(q.clone())?;
+        q["page"]["cursor"] = first["next"].clone();
+        if revoke {
+            admin.sql("revoke r on d.x from reader", V::Null)?;
+            assert!(matches!(s.run(q), Err(pulsedb::Error::Denied)));
+        } else {
+            q["params"]["lo"] = json!(2);
+            assert!(s.run(q).is_err());
+        }
+    }
+    Ok(())
+}
+#[test]
+fn pull_stream_crosses_regular_limit_and_holds_snapshot() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pw = "temporary test pass";
+    let db = Database::create(dir.path().join("store"), pw)?;
+    let mut s = db.login("admin", pw)?;
+    let mut writer = db.login("admin", pw)?;
+    s.sql("create database d", V::Null)?;
+    s.sql("create table d.x(id int primary key)", V::Null)?;
+    for i in 0..2 {
+        let rows = (0..5100).map(|k| json!([i * 5100 + k])).collect::<Vec<_>>();
+        s.sql(
+            "bulk insert into d.x(id) values @rows",
+            json!({"rows":rows}),
+        )?;
+    }
+    let mut q = json!({"op":"stream_page","sql":"select id from d.x","page":{"size":731}});
+    assert!(s.run(q.clone()).is_err());
+    s.sql("begin", V::Null)?;
+    assert!(
+        s.run(json!({"op":"stream_page","sql":"delete from d.x where id=1","page":{"size":1}}))
+            .is_err()
+    );
+    let mut ids = std::collections::BTreeSet::new();
+    loop {
+        let page = s.run(q.clone())?;
+        if ids.is_empty() {
+            writer.sql("insert into d.x(id) values(99999)", V::Null)?;
+            writer.checkpoint()?;
+        }
+        let rows = page["rows"].as_array().unwrap();
+        assert!(rows.len() <= 731);
+        for r in rows {
+            assert!(ids.insert(r["id"].as_i64().unwrap()));
+        }
+        if page["next"].is_null() {
+            break;
+        }
+        q["page"]["cursor"] = page["next"].clone();
+    }
+    assert_eq!(ids, (0..10200).collect());
+    s.sql("rollback", V::Null)?;
+    s.sql("begin", V::Null)?;
+    assert!(s.run(q).is_err());
+    Ok(())
+}
 #[test]
 fn bounded_pages_resume_across_disk_overlay_and_compound_keys() -> Result<()> {
     let root = tempfile::tempdir()?;

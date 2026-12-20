@@ -1,6 +1,80 @@
 use pulsedb::{Database, Result, Session};
 use serde_json::{Value as V, json};
 
+#[test]
+fn expressions_and_diagnostics_are_bounded_and_authorized() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pw = "temporary test password";
+    let db = Database::create(dir.path().join("store"), pw)?;
+    let mut s = db.login("admin", pw)?;
+    for sql in [
+        "create database d",
+        "create table d.x(id int primary key,code text unique)",
+        "create table d.y(id int primary key,n int)",
+        "insert into d.x(id,code) values(1,'LV'),(2,'LVA'),(3,'Ī%'),(4,null),(5,'Ī_')",
+        "insert into d.y(id,n) values(1,1),(2,1),(3,null),(4,5)",
+    ] {
+        s.sql(sql, V::Null)?;
+    }
+    let sql = "select id from d.x where id in (select n from d.y where id between @lo and @hi) order by id";
+    s.prepare("membership", sql)?;
+    assert_eq!(
+        s.execute_prepared("membership", json!({"lo":1,"hi":4}))?,
+        json!([{"id":1},{"id":5}])
+    );
+    assert_eq!(
+        s.execute_prepared("membership", json!({"lo":4,"hi":3}))?,
+        json!([])
+    );
+    for (pattern, expected) in [("LV", 1), ("LV_", 2), (r"_\%", 3), (r"Ī\_", 5)] {
+        assert_eq!(
+            s.sql(
+                "select id from d.x where code like @p",
+                json!({"p":pattern})
+            )?,
+            json!([{"id":expected}])
+        );
+    }
+    assert_eq!(
+        s.sql(
+            "select id from d.x where code not like 'LV%' order by id",
+            V::Null
+        )?,
+        json!([{"id":3},{"id":5}])
+    );
+    let report = s.sql(
+        "explain analyze select id from d.x where code='LV'",
+        V::Null,
+    )?;
+    assert_eq!(report["actual_rows"], 1);
+    assert_eq!(report["visited"], 1);
+    assert_eq!(report["estimated_rows"], 1);
+    assert!(
+        s.sql("explain analyze delete from d.x where id=1", V::Null)
+            .is_err()
+    );
+    s.run(json!({"op":"user","user":"reader","password":pw}))?;
+    s.sql("grant r on d.x to reader", V::Null)?;
+    let mut reader = db.login("reader", pw)?;
+    assert!(matches!(
+        reader.sql(sql, json!({"lo":1,"hi":4})),
+        Err(pulsedb::Error::Denied)
+    ));
+    s.sql(
+        "bulk insert into d.y(id,n) values @rows",
+        json!({"rows":(5..135).map(|k|json!([k,k])).collect::<Vec<_>>()}),
+    )?;
+    assert!(
+        s.sql(
+            "select id from d.x where id in (select n from d.y)",
+            V::Null
+        )
+        .is_err()
+    );
+    assert_eq!(s.integrity()?["rows"], 139);
+    Ok(())
+}
+
 fn verify(s: &mut Session) -> Result<()> {
     let membership =
         "select id from d.events where zone=1 and sensor in (3,1,3,2,null) order by id";

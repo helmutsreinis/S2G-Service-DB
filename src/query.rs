@@ -9,6 +9,37 @@ pub(crate) use planner::PlanCache;
 
 type Records<'a> = Box<dyn Iterator<Item = Result<Arc<Record>>> + 'a>;
 
+fn like(pattern: &str) -> Result<regex::Regex> {
+    if pattern.len() > 1024 {
+        fail!("LIKE pattern length")
+    }
+    let mut chars = pattern.chars();
+    let mut expr = String::from(r"\A");
+    while let Some(c) = chars.next() {
+        match c {
+            '%' => expr.push_str(".*"),
+            '_' => expr.push('.'),
+            _ => {
+                let literal = if c == '\\' {
+                    chars
+                        .next()
+                        .ok_or_else(|| invalid("trailing LIKE escape"))?
+                } else {
+                    c
+                };
+                expr.push_str(&regex::escape(&literal.to_string()))
+            }
+        }
+    }
+    expr.push_str(r"\z");
+    regex::RegexBuilder::new(&expr)
+        .dot_matches_new_line(true)
+        .size_limit(256 << 10)
+        .dfa_size_limit(128 << 10)
+        .build()
+        .map_err(|_| invalid("LIKE pattern budget"))
+}
+
 #[derive(PartialEq)]
 enum Domain {
     Integer,
@@ -138,6 +169,11 @@ impl Txn {
         self.query_cached(q, None)
     }
     pub fn query_cached(&self, q: &V, cache: Option<&mut PlanCache>) -> Result<V> {
+        let analyze = q["op"] == "explain" && q["analyze"] == true;
+        let started = analyze.then(std::time::Instant::now);
+        if analyze && q.get("page").is_some() {
+            fail!("EXPLAIN ANALYZE does not accept a page")
+        }
         let t = self.target(q)?;
         let access = self.access(&t, READ)?;
         let tab = self.s.get(&t)?;
@@ -226,11 +262,76 @@ impl Txn {
             }
         }
         let mut filters = q["where"].as_array().cloned().unwrap_or_default();
+        let mut patterns = BTreeMap::new();
+        let mut subquery = false;
         let mut bindings = planner::Bindings::default();
         for (position, pred) in filters.iter_mut().enumerate() {
             let f = pred[0].as_str().ok_or_else(|| invalid("filter"))?;
             let (right, c) = resolve(f)?;
             needed.push(c.clone());
+            if matches!(pred[1].as_str(), Some("like" | "not like")) {
+                if patterns.len() >= 8 {
+                    fail!("too many LIKE patterns")
+                }
+                patterns.insert(
+                    position,
+                    like(
+                        pred[2]
+                            .as_str()
+                            .ok_or_else(|| invalid("LIKE expects a text pattern"))?,
+                    )?,
+                );
+                continue;
+            }
+            if pred[1] == "in_select" {
+                if subquery {
+                    fail!("one IN subquery per query")
+                }
+                subquery = true;
+                let mut inner = pred[2].clone();
+                if inner["op"] != "select"
+                    || inner["cols"].as_array().map(Vec::len) != Some(1)
+                    || inner["cols"][0]["col"] == "*"
+                    || inner.get("page").is_some()
+                    || inner["where"]
+                        .as_array()
+                        .is_some_and(|ps| ps.iter().any(|p| p[1] == "in_select"))
+                {
+                    fail!("expected a single projected subquery field")
+                }
+                let alias = text(&inner["cols"][0], "as")?.to_owned();
+                let limit = if inner["limit"].is_null() {
+                    129
+                } else {
+                    inner["limit"]
+                        .as_u64()
+                        .ok_or_else(|| invalid("subquery limit"))?
+                        .min(129)
+                };
+                inner["limit"] = json!(limit);
+                inner["result_bytes"] = json!(1 << 20);
+                let mut values = vec![];
+                if q["op"] == "explain" && !analyze {
+                    inner["op"] = json!("explain");
+                    inner["analyze"] = json!(false);
+                    self.query(&inner)?;
+                } else {
+                    let result = self.query(&inner)?;
+                    let rows = result.as_array().ok_or_else(|| invalid("subquery rows"))?;
+                    if rows.len() > 128 {
+                        fail!("IN subquery exceeds 128 rows")
+                    }
+                    for row in rows {
+                        values.push(row[&alias].clone())
+                    }
+                }
+                // An empty membership set cannot match a row.
+                if values.is_empty() {
+                    values.push(V::Null)
+                }
+                pred[1] = json!("in");
+                pred[2] = V::Array(values);
+            }
             if pred[1] == "in" {
                 let schema = if right {
                     &join.ok_or_else(|| invalid("alias"))?.schema
@@ -315,13 +416,18 @@ impl Txn {
                 join_key = Some((first.1, second.1));
             }
         }
+        let mut report = V::Null;
         if q["op"] == "explain" {
             let mut description = plan.describe(self.user().admin && !self.agent);
             description["join"] = json!(join.is_some());
             description["join_access"] =
                 json!(join.map(|_| join_key.as_ref().map_or("scan", |(_, c)| c.as_str())));
             description["group"] = json!(group);
-            return Ok(description);
+            description["subquery"] = json!(subquery);
+            if !analyze {
+                return Ok(description);
+            }
+            report = description;
         }
         let ceiling = std::env::var("PULSE_RESULT_BYTES")
             .ok()
@@ -333,6 +439,7 @@ impl Txn {
             })
             .transpose()?
             .unwrap_or(16 << 20);
+        let stream = q["stream"] == true;
         let budget = match q.get("result_bytes") {
             None => ceiling,
             Some(n) => n
@@ -341,12 +448,16 @@ impl Txn {
                 .ok_or_else(|| invalid("result_bytes must be 1024..67108864"))?
                 as usize,
         }
-        .min(ceiling);
+        .min(ceiling)
+        .min(if stream { 3 << 20 } else { usize::MAX });
         let paged = q.get("page").is_some()
             && !aggregate
             && group.is_empty()
             && join.is_none()
             && q["order"].as_array().is_none_or(Vec::is_empty);
+        if stream && (!paged || !self.pinned() || !self.changes.is_empty()) {
+            fail!("streaming requires a read-only transaction and an unordered single-table SELECT")
+        }
         let mut page_size = 0;
         let mut consumed = 0;
         let rows: Records<'_> = if paged {
@@ -363,11 +474,19 @@ impl Txn {
                 let cursor = &p["cursor"];
                 consumed = cursor["read"]
                     .as_u64()
-                    .filter(|n| *n <= 10000)
+                    .filter(|n| {
+                        if stream {
+                            *n <= tab.rows.len() as u64
+                        } else {
+                            *n <= 10000
+                        }
+                    })
                     .ok_or_else(|| invalid("Invalid cursor. Run the query again."))?
                     as usize;
                 let after = text(cursor, "after")?;
                 if after.len() > 1024
+                    || stream && cursor["snapshot"] != self.base.seq
+                    || stream && cursor["query"] != q["stream_query"]
                     || cursor["table"] != t
                     || cursor["epoch"] != self.s.schema_epoch()
                 {
@@ -384,7 +503,14 @@ impl Txn {
         }
         let mut output = vec![];
         let mut work = 0;
-        let max = if q["limit"].is_null() {
+        let max = if stream {
+            if q["limit"].is_null() {
+                usize::MAX
+            } else {
+                usize::try_from(q["limit"].as_u64().ok_or_else(|| invalid("limit"))?)
+                    .map_err(|_| invalid("limit"))?
+            }
+        } else if q["limit"].is_null() {
             1000
         } else {
             q["limit"]
@@ -404,12 +530,14 @@ impl Txn {
                 (budget.saturating_mul(count) / bytes.max(1)).max(1)
             ))
         };
+        let mut visited = 0usize;
         'scan: for r in rows {
             self.check_cancel()?;
             if unordered && output.len() >= max {
                 break;
             }
             let r = &*r?;
+            visited += 1;
             if !access.visible(r) {
                 continue;
             }
@@ -457,7 +585,17 @@ impl Txn {
                 };
                 matched = true;
                 let o = other.as_deref();
-                for p in &filters {
+                for (i, p) in filters.iter().enumerate() {
+                    if let Some(pattern) = patterns.get(&i) {
+                        let value = field(r, o, p[0].as_str().unwrap_or(""))?;
+                        if !value
+                            .as_str()
+                            .is_some_and(|v| pattern.is_match(v) == (p[1] == "like"))
+                        {
+                            continue 'outer;
+                        }
+                        continue;
+                    }
                     if !test(
                         &field(r, o, p[0].as_str().unwrap_or(""))?,
                         p[1].as_str().unwrap_or(""),
@@ -544,7 +682,14 @@ impl Txn {
             }
         }
         if paged {
-            let next=more.then(||json!({"table":t,"epoch":self.s.schema_epoch(),"after":last,"read":consumed+output.len()}));
+            let next = more.then(|| {
+                let mut next = json!({"table":t,"epoch":self.s.schema_epoch(),"after":last,"read":consumed+output.len()});
+                if stream {
+                    next["snapshot"] = json!(self.base.seq);
+                    next["query"] = q["stream_query"].clone();
+                }
+                next
+            });
             let mut answer = json!({"next":next,"bytes":result_bytes,"budget":budget});
             answer["rows"] = V::Array(output);
             return Ok(answer);
@@ -582,6 +727,15 @@ impl Txn {
             }
         }
         output.truncate(max);
+        if let Some(start) = started {
+            report["actual_rows"] = json!(output.len());
+            if self.user().admin && !self.agent {
+                report["elapsed_us"] = json!(start.elapsed().as_micros());
+                report["visited"] = json!(visited);
+                report["join_candidates"] = json!(work);
+            }
+            return Ok(report);
+        }
         Ok(V::Array(output))
     }
 }

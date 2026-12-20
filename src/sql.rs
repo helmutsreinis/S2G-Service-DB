@@ -167,7 +167,42 @@ impl Parser<'_> {
             }
             "alter" if self.eat("table") => {
                 let table = self.next()?;
-                if self.eat("rename") {
+                if self.eat("alter") {
+                    self.need("column")?;
+                    let c = name(&self.next()?)?;
+                    let mut q = json!({"op":"alter_column","table":table,"column":c});
+                    if self.eat("type") {
+                        q["action"] = json!("type");
+                        q["type"] = json!(self.next()?);
+                        if self.eat("(") {
+                            let width =
+                                self.next()?.parse::<u32>().map_err(|_| invalid("width"))?;
+                            let scale = if self.eat(",") {
+                                self.next()?.parse::<u32>().map_err(|_| invalid("scale"))?
+                            } else {
+                                0
+                            };
+                            self.need(")")?;
+                            q["size"] = json!([width, scale]);
+                        }
+                    } else {
+                        let set = self.eat("set");
+                        if !set {
+                            self.need("drop")?;
+                        }
+                        if self.eat("default") {
+                            q["action"] = json!(if set { "set_default" } else { "drop_default" });
+                            if set {
+                                q["value"] = self.val()?;
+                            }
+                        } else {
+                            self.need("not")?;
+                            self.need("null")?;
+                            q["action"] = json!(if set { "set_not_null" } else { "drop_not_null" });
+                        }
+                    }
+                    q
+                } else if self.eat("rename") {
                     if self.eat("column") {
                         let column = self.next()?;
                         self.need("to")?;
@@ -181,6 +216,12 @@ impl Parser<'_> {
                     json!({"op":"drop_column","table":table,"if_exists":self.guard(false)?,"column":self.next()?})
                 } else {
                     self.need("add")?;
+                    if self.eat("check") {
+                        self.need("(")?;
+                        let expr = self.check_expr(0, 0)?;
+                        self.need(")")?;
+                        return Ok(json!({"op":"add_check","table":table,"check":expr}));
+                    }
                     self.need("column")?;
                     let guard = self.guard(true)?;
                     let mut schema = Schema::default();
@@ -396,13 +437,19 @@ impl Parser<'_> {
                 self.mutation_target(json!({"op":"update","table":t,"row":row}))?
             }
             "delete" => return self.delete(false),
-            "select" => return self.select(false),
+            "select" => return self.select(false, false),
             "explain" => {
+                if self.eat("analyze") {
+                    self.need("select")?;
+                    let mut q = self.select(true, false)?;
+                    q["analyze"] = json!(true);
+                    return Ok(q);
+                }
                 if self.eat("delete") {
                     return self.delete(true);
                 } else {
                     self.need("select")?;
-                    return self.select(true);
+                    return self.select(true, false);
                 }
             }
             "alter" => {
@@ -815,7 +862,16 @@ impl Parser<'_> {
         }
         if matches!(
             self.peek(),
-            "" | ";" | "where" | "group" | "order" | "limit" | "inner" | "left" | "on" | "join"
+            "" | ";"
+                | ")"
+                | "where"
+                | "group"
+                | "order"
+                | "limit"
+                | "inner"
+                | "left"
+                | "on"
+                | "join"
         ) {
             Ok(None)
         } else {
@@ -885,7 +941,7 @@ impl Parser<'_> {
         }
         Ok(json!({"op":"create_procedure","name":id,"definition":{"params":params,"steps":steps}}))
     }
-    fn select(&mut self, explain: bool) -> Result<V> {
+    fn select(&mut self, explain: bool, nested: bool) -> Result<V> {
         let mut cols = vec![];
         loop {
             let mut col = self.next()?;
@@ -930,21 +986,43 @@ impl Parser<'_> {
             let mut predicates = vec![];
             loop {
                 let c = self.next()?;
-                let op = self.next()?;
-                let v = if op == "in" {
+                let mut op = self.next()?;
+                if op == "in_select" {
+                    fail!("expected operator")
+                }
+                let v = if op == "between" {
+                    predicates.push(json!([c, ">=", self.val()?]));
+                    self.need("and")?;
+                    op = "<=".into();
+                    self.val()?
+                } else if op == "not" {
+                    self.need("like")?;
+                    op = "not like".into();
+                    self.val()?
+                } else if op == "in" {
                     self.need("(")?;
-                    let mut values = Vec::new();
-                    loop {
-                        if values.len() == 128 {
-                            fail!("IN accepts up to 128 values")
+                    if self.eat("select") {
+                        if nested {
+                            fail!("nested subquery")
                         }
-                        values.push(self.val()?);
-                        if !self.eat(",") {
-                            break;
+                        let inner = self.select(false, true)?;
+                        self.need(")")?;
+                        op = "in_select".into();
+                        inner
+                    } else {
+                        let mut values = Vec::new();
+                        loop {
+                            if values.len() == 128 {
+                                fail!("IN accepts up to 128 values")
+                            }
+                            values.push(self.val()?);
+                            if !self.eat(",") {
+                                break;
+                            }
                         }
+                        self.need(")")?;
+                        V::Array(values)
                     }
-                    self.need(")")?;
-                    V::Array(values)
                 } else if op == "is" {
                     let n = self.eat("not");
                     self.need("null")?;

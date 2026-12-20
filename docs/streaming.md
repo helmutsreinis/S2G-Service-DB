@@ -1,0 +1,64 @@
+# Snapshot streaming and native pooling
+
+Use streaming when a single result would exceed the normal SELECT row or byte limits. Each request pulls one page. The client decides when to ask for the next one. No background task fills another page while the consumer is busy.
+
+## Rust
+
+The async TLS pool uses one principal and a trusted server certificate. Use fully qualified names. The following example accepts a configured pool.
+
+```rust
+use pulsedb::{Result, net::Pool};
+use serde_json::json;
+
+async fn count_active(pool: &Pool) -> Result<usize> {
+    let mut stream = pool.stream(
+        "select id from demo.events where status=@state",
+        json!({"state":"active"}),
+        512,
+    ).await?;
+    let mut count = 0;
+    while let Some(rows) = stream.next_page().await? {
+        count += rows.len();
+    }
+    Ok(count)
+}
+```
+
+Construct the pool with `Pool::new(address, certificate_der, user, password, size)?`. Connections open lazily. Choose 1–32 connections. At most 128 additional callers wait for a permit with a 30-second acquisition deadline. The pool keeps credentials to establish new connections. Protect its process and never put credentials in SQL.
+
+- `pool.sql(sql, params)` accepts one stateless SELECT, EXPLAIN SELECT or DML command. Use a dedicated Client for session control, prepared handles or administrative commands.
+- A stream leases one connection until exhaustion. The first page request executes the SELECT. Call `stream.finish().await?` to stop early and recycle the session. Dropping early, cancelling an in-flight page or receiving an error discards the connection.
+- Idle sessions older than four minutes or sessions opened at least 55 minutes ago are replaced on checkout. A server restart can still invalidate a socket. The pool does not replay a failed request. Reconcile uncertain mutations before retrying.
+
+## Node.js
+
+Use the transaction handle to keep the stream on a single connection.
+
+```js
+await pool.transaction(async (tx) => {
+  for await (const page of tx.pages(
+    "select id from demo.events where status=@state",
+    { state: "active" },
+    512,
+  )) {
+    await processPage(page);
+  }
+});
+```
+
+Finish consuming pages inside the callback. Keep parameters unchanged throughout. A normal loop break ends the iterator. Return from the callback promptly to release the snapshot. Do not mix pending calls on the same connection.
+
+## Native protocol
+
+Send `{"op":"begin"}`, then send the following command on the same authenticated session.
+
+```json
+{"op":"stream_page","sql":"select id from demo.events where status=@state","params":{"state":"active"},"page":{"size":512}}
+```
+
+Process `rows`. If `next` is non-null, copy it verbatim to `page.cursor` on the next request. Keep the same query and bindings. The cursor includes the table, schema epoch, snapshot sequence, query digest, resume key and consumed count. It is a continuation position, never a permission grant. End the transaction with rollback when done. On session loss restart the scan and account for any previously consumed rows.
+
+- A page contains up to 1–1,000 requested rows and at most 3 MiB of serialized row data, subject to the configured result budget. A single oversized row fails. Select fewer fields. Without LIMIT the scan runs to exhaustion. An explicit LIMIT applies across all pages.
+- The outer SELECT must scan a single table without ordering, grouping, joins or aggregates. It walks primary storage order and requires read access to the primary key. This order may differ from numeric order. A selective filter can still require substantial scanning. No writes may be staged in the transaction before requesting a page.
+- Other sessions can commit between pages. Their new rows remain outside the pinned snapshot. Each page rechecks authorization. A schema change or revoked access can end a scan. Long streams pin data and can delay reclamation. Native connections have a five-minute idle timeout.
+- The existing console paging API and ordinary SQL limits are unchanged.

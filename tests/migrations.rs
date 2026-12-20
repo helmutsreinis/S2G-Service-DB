@@ -3,6 +3,77 @@ use serde_json::{Value as V, json};
 const PW: &str = "isolated fixture only";
 
 #[test]
+fn validated_column_changes_are_atomic_and_recoverable() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("store");
+    let db = Database::create(&path, PW)?;
+    let mut a = db.login("admin", PW)?;
+    let mut b = db.login("admin", PW)?;
+    for sql in [
+        "create database d",
+        "create table d.x(id int primary key,n bigint,label text,price decimal(10,2))",
+        "insert into d.x(id,label,price) values(1,'blue',12.34)",
+        "begin",
+        "alter table d.x alter column n set default 2",
+    ] {
+        a.sql(sql, V::Null)?;
+    }
+    assert!(matches!(
+        a.sql("alter table d.x alter column n set not null", V::Null),
+        Err(Error::NotNull)
+    ));
+    let desc = "describe table d.x";
+    assert!(a.sql(desc, V::Null)?["defaults"].is_null());
+    for sql in [
+        "alter table d.x alter column price type decimal(4,1)",
+        "alter table d.x alter column label type varchar(2)",
+        "alter table d.x alter column id drop not null",
+        "alter table d.x add check(price>20)",
+    ] {
+        assert!(a.sql(sql, V::Null).is_err());
+    }
+    a.sql("begin", V::Null)?;
+    a.sql("alter table d.x alter column n type int", V::Null)?;
+    b.sql("insert into d.x(id,n) values(2,3)", V::Null)?;
+    assert!(matches!(a.sql("commit", V::Null), Err(Error::Conflict)));
+    for sql in [
+        "begin",
+        "update d.x set n=1 where id=1",
+        "alter table d.x alter column n set not null",
+        "alter table d.x alter column n type int",
+        "alter table d.x alter column n set default 4",
+        "alter table d.x add check(n>0)",
+        "insert into d.x(id) values(3)",
+    ] {
+        a.sql(sql, V::Null)?;
+    }
+    assert_eq!(b.sql(desc, V::Null)?["fields"]["n"], "bigint");
+    a.sql("commit", V::Null)?;
+    assert_eq!(b.run(json!({"op":"get","table":"d.x","id":3}))?["n"], 4);
+    let migration = json!({"op":"migrate","version":1,"name":"resize","statements":["alter table d.x alter column label type varchar(4)","alter table d.x alter column n drop default"]});
+    a.checkpoint()?;
+    a.run(migration.clone())?;
+    drop((a, b, db));
+    let db = Database::open(&path)?;
+    let mut a = db.login("admin", PW)?;
+    assert_eq!(a.run(migration)?["applied"], false);
+    assert!(matches!(
+        a.sql("insert into d.x(id) values(4)", V::Null),
+        Err(Error::NotNull)
+    ));
+    assert!(matches!(
+        a.sql("update d.x set n=0 where id=1", V::Null),
+        Err(Error::CheckViolation)
+    ));
+    assert!(
+        a.sql("update d.x set label='longer' where id=1", V::Null)
+            .is_err()
+    );
+    a.integrity()?;
+    Ok(())
+}
+
+#[test]
 fn guarded_ddl_is_strict_and_noops_do_not_advance_the_log() -> Result<()> {
     let root = tempfile::tempdir()?;
     let db = Database::create(root.path().join("store"), PW)?;

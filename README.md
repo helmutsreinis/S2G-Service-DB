@@ -38,6 +38,8 @@ Use [independent writes in one request](docs/operations.md#independent-writes-in
 
 See [UPSERT, ON CONFLICT, prepared statements and bulk loading](docs/ingest.md) for SQL, Rust and protocol examples. Compact batches accept up to 8,192 rows within frame and transaction limits. [Local measurements](benchmarks/ingest.md) compare batch sizes and repeated indexed reads.
 
+Use [transactional schema changes](docs/migrations.md#validated-changes-in-a-transaction) to validate existing rows, [snapshot streams and the Rust TLS pool](docs/streaming.md) for large reads, and [EXPLAIN ANALYZE](docs/operations.md#filters-and-execution-measurements) to compare a plan with actual execution.
+
 For [automatic pipeline sizing](docs/operations.md#automatic-pipeline-sizing), pass a `WritePipeline` and your ready commands to `write_ready` on an embedded session or TLS client. Check all outcomes and advance by the returned length. The [sustained-load report](benchmarks/auto.md) compares adaptive batches and fixed caps with concurrent reads and repeated checkpoints.
 
 Stores configured with a shared maintenance directory queue checkpoints and cleanup in registration order. [Adaptive blob batches](docs/operations.md#adaptive-blob-batches) can adjust how many names to inspect next using the time spent on the preceding page. Fixed batches remain the default.

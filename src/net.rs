@@ -1,4 +1,7 @@
+#[path = "client_pool.rs"]
+mod client_pool;
 use crate::{Database, Error, Result, Session, fail, model::*};
+pub use client_pool::{PageStream, Pool};
 use serde_json::{Value as V, json};
 use std::{
     net::SocketAddr,

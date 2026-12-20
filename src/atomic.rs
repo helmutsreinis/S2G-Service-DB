@@ -30,6 +30,9 @@ impl Txn {
                 .map_err(|_| invalid("read_batch too large"))?;
             let mut query = command.clone();
             if !matches!(text(&query, "op")?, "get" | "get_many" | "select")
+                || query["where"]
+                    .as_array()
+                    .is_some_and(|p| p.iter().any(|f| f[1] == "in_select"))
                 || [
                     "table",
                     "join",
