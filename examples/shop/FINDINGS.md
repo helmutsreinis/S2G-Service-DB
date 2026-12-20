@@ -1,12 +1,98 @@
 # Findings from building the sample shop
 
-Engine under test: `4023056` (PC12), Windows 11 x64 release build, Rust 1.100.1, Node.js 22.15.1, stock `drivers/node/index.mjs`. Previous assessment: `62df25d`. The engine (`src/`) was not modified. Every workaround lives in `examples/shop/`.
+Engine under test: `de4c67e` (PC12), Windows 11 x64 release build, Rust 1.100.1, Node.js 22.15.1, stock `drivers/node/index.mjs`. Previous assessments: `62df25d`, `4023056`. The engine (`src/`) was not modified. Every workaround lives in `examples/shop/`.
 
 Most reproductions are automated in the `findings` scenario of `tests/shop.mjs`, which prints `confirmed` or `RESOLVED` per probe:
 
 ```sh
 SHOP_ONLY=findings node tests/shop.mjs target/release/pulsedb.exe
 ```
+
+## Assessment of `de4c67e`
+
+Three full suite runs (atomic, transaction, atomic): all 14 scenarios passed each time. Sections further down keep their numbers. Their text describes `4023056` unless this section says otherwise.
+
+### Engine fixes verified
+
+| # | Finding at `4023056` | Status at `de4c67e` | Evidence |
+| --- | --- | --- | --- |
+| 17 | Startup fails on Windows while `server.der` is open | **Fixed.** | The `findings` probe starts the server with the file held open: `RESOLVED` in all three runs. Zero start retries across 18 server starts. |
+| 18 | `GUARD_FAILED` does not say which step refused | **Fixed.** | The reply carries `step` and, for guards and indexed adjustments, `missing`. A sold-out answer is now 1 request (was 3). The 100-buyer burst uses 100 native requests (was 280). |
+| 19 | Guarded decrement only | **Partly fixed.** | `increment` works in SQL, JSON, by index key, in batches and inside a transaction by primary key. Compare-and-set works as guard plus update in one batch. An increment with an upper bound is still not accepted. |
+| 20 | Indexed mutation in a transaction returns `DENIED` | **Fixed.** | Now `INVALID: indexed mutations require autocommit or an atomic batch`. `EXPLAIN DELETE` by index key still does not parse. |
+| 7 | Missing SQL | **`IN` added.** Rest open. | `IN` works on primary keys, single-column indexes, text, parameters, the joined table and with two lists. `EXPLAIN` reports `probes`. `LIKE`, `OR`, `OFFSET`, `NOT IN`, a second join and range scans are unchanged. |
+
+### Effect on the same workloads
+
+| Measure | `4023056` atomic | `de4c67e` atomic |
+| --- | --- | --- |
+| Burst 100 buyers for 10 units, all buyers p50 / p95 | 475 to 550 / 528 to 610 ms | 180 to 204 / 264 to 301 ms |
+| Burst, native requests | 280 | 100 |
+| Burst, the 10 winners p50 | 92 to 123 ms | 85 to 113 ms |
+| 60 two-item carts p50 / p95 | 236 to 240 / 281 to 294 ms | 65 to 70 / 112 to 124 ms |
+| Sustained 240 orders p50 / p95 | 39 to 46 / 43 to 95 ms | 39 to 43 / 42 to 60 ms |
+| Sustained orders per second | 437 to 598 | 520 to 595 |
+
+The transaction path on `de4c67e` measured the same as before (burst p95 740 to 961 ms, 210 to 229 conflicts in the sustained run), so nothing regressed for existing code.
+
+### 23. Once any column policy exists, every read in the store costs one durable sync
+
+**Status: new, measured. High. This is the engine's largest remaining cost for a read-heavy application.** It sharpens #10.
+
+[read-latency.mjs](read-latency.mjs) uses its own store: one reader issuing a point `get` every 5 ms, alone and next to 16 writer loops, before and after one account is given a column list.
+
+| Case | Read p50 / p95 / p99 | WAL flushes per read |
+| --- | --- | ---: |
+| No policy in the store, idle | 0.77 / 1.00 / 1.22 ms | 0 |
+| No policy, next to about 717 writes/s | 0.28 / 0.51 / 0.70 ms | not measured |
+| Policy active, **unrestricted** reader, idle | 3.58 / 4.06 / 5.20 ms | 1 |
+| Policy active, unrestricted reader, next to writers | 5.55 / 6.50 / 11.63 ms | not measured |
+| Policy active, column-restricted reader, idle | 3.51 / 3.84 / 5.61 ms | 1 |
+| Policy active, column-restricted reader, next to writers | 5.49 / 6.32 / 8.90 ms | not measured |
+
+What this shows:
+
+- **The cost is the sync, not contention with writers.** Without a policy, reads are under 1 ms and writers do not slow them at all. With a policy, each read performs exactly one flush, and writers add about 2 ms on top.
+- **It is store-wide.** Giving one account a column list made reads by a different, unrestricted account five to twenty times slower. An operator who adds a column list for one sensitive table slows every reader of every table.
+- **Writers were unaffected:** 717 to 726 inserts per second in all three loaded cases.
+
+Where it comes from (`src/engine.rs`, `Session::run`): only autocommit writes go through `grouped()`. A read that carries an audit entry falls to the default branch and calls `publish()` directly, which takes the log lock and syncs alone. Reads never share a sync with each other or with writers.
+
+**Suggested change, in order:**
+
+1. When a transaction's changes are all `Change::Audit`, hand them to the group-commit queue and reply after that group's sync. Concurrent readers and writers then share one sync.
+2. Audit only reads that touch a table or account that has a policy, not every read in the store.
+3. A per-table setting to skip read auditing for public data.
+
+Single run, one machine, loopback. The flush count is exact. The latencies are indicative.
+
+### 24. The reported rise in read p95 during bursts is a sampling effect
+
+**Status: explained. Not an engine regression.** `benchmarks/membership.md` notes that catalogue read p95 during the burst rose from 24 to 43 ms to 86 to 109 ms. I see the same figures and they come from the test, not the engine:
+
+- The burst now finishes in about 300 ms (was 750 to 980 ms), so the background reader completes 12 or 13 catalogue loads where it used to complete 38 to 40.
+- Every burst has exactly one slow load of 75 to 115 ms, at the moment all 100 requests arrive. On the transaction path the same sample appears as p99 and max (74 to 115 ms).
+- With 13 samples, p95 is the largest sample. With 39, it is the second largest. The median is unchanged at 17 to 22 ms on both paths.
+
+The one slow load per burst is real and is consistent with #23: a catalogue load is three audited reads, each waiting for its own sync behind the arriving writes. A fixed-rate reader over a longer window, as in [read-latency.mjs](read-latency.mjs), is the right way to measure this.
+
+### 25. `IN` does not use a composite index
+
+**Status: new. Medium.** `WHERE productid IN (1,2,3) AND locationid = 1` on a table with an index on `(productid, locationid)` plans as `access: "locationid"`: it reads every stock row at the location and filters. `IN` is planned only for a primary key or a single-column index, and any equality index takes precedence. This is the natural "stock for all cart lines" query. A correct plan is three composite probes.
+
+Related: `WHERE id > 20` and other ranges on the primary key still plan as `scan`.
+
+### 26. Small inconsistencies in the new operations
+
+**Status: new. Low.**
+
+- In a batch, an `update` by a primary key that does not exist returns `INVALID: missing key`. A `decrement` of a missing row returns `GUARD_FAILED`. The documentation says a mutation that affects zero rows yields `GUARD_FAILED`.
+- `GUARD_FAILED` from a decrement by primary key has `step` but no `missing`, so "no such row" and "not enough" cannot be told apart. The indexed form reports both. This is documented. It means a client should prefer the indexed form or add a guard.
+- `NOT IN` and an empty `IN ()` are rejected with a parser position rather than a message naming the limit.
+
+### Driver observation: four sessions now limit write throughput
+
+In the read-latency runs, 16 concurrent writer loops on one pool reached 717 to 726 inserts per second with p50 22 ms per insert, while a single insert takes about 5 ms. The pool allows four requests in flight, so each group commit carries at most four writes from one process. The engine's group commit accepts 32. Letting a connection carry several autocommit requests at once (replies already carry the request number) would raise throughput per process without more logins.
 
 ## What changed between `62df25d` and `4023056`
 
