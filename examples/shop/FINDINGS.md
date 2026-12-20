@@ -8,6 +8,10 @@ Most reproductions are automated in the `findings` scenario of `tests/shop.mjs`,
 SHOP_ONLY=findings node tests/shop.mjs target/release/pulsedb.exe
 ```
 
+## Reading this report on current main
+
+The numbered assessments are historical. The current engine supports LIKE, OR, multiple joins, ordered OFFSET, bounded indexed ranges and composite IN probes. Index choice depends on the predicate, available indexes and estimated cost. A scan on the shop's unindexed price field cannot establish that range scans are unavailable. The findings scenario reports a bounded primary-key plan and a composite membership plan separately. Scalar equality subqueries and IN subqueries are different tests.
+
 ## Assessment of `de4c67e`
 
 Three full suite runs (atomic, transaction, atomic): all 14 scenarios passed each time. Sections further down keep their numbers. Their text describes `4023056` unless this section says otherwise.
@@ -35,11 +39,11 @@ Three full suite runs (atomic, transaction, atomic): all 14 scenarios passed eac
 
 The transaction path on `de4c67e` measured the same as before (burst p95 740 to 961 ms, 210 to 229 conflicts in the sustained run), so nothing regressed for existing code.
 
-### 23. Once any column policy exists, every read in the store costs one durable sync
+### 23. Isolated point reads incurred one WAL flush each with a policy active
 
 **Status: new, measured. High. This is the engine's largest remaining cost for a read-heavy application.** It sharpens #10.
 
-[read-latency.mjs](read-latency.mjs) uses its own store: one reader issuing a point `get` every 5 ms, alone and next to 16 writer loops, before and after one account is given a column list.
+[read-latency.mjs](read-latency.mjs) uses its own store: one reader waiting 5 ms after each completed point `get`, alone and next to 16 writer loops, before and after one account is given a column list.
 
 | Case | Read p50 / p95 / p99 | WAL flushes per read |
 | --- | --- | ---: |
@@ -50,33 +54,21 @@ The transaction path on `de4c67e` measured the same as before (burst p95 740 to 
 | Policy active, column-restricted reader, idle | 3.51 / 3.84 / 5.61 ms | 1 |
 | Policy active, column-restricted reader, next to writers | 5.49 / 6.32 / 8.90 ms | not measured |
 
-What this shows:
+The idle run measured one WAL flush per audited point read. Both accounts read the same table. The loaded run measured 717 to 726 writes per second, but did not measure how many requests shared a flush.
 
-- **The cost is the sync, not contention with writers.** Without a policy, reads are under 1 ms and writers do not slow them at all. With a policy, each read performs exactly one flush, and writers add about 2 ms on top.
-- **It is store-wide.** Giving one account a column list made reads by a different, unrestricted account five to twenty times slower. An operator who adds a column list for one sensitive table slows every reader of every table.
-- **Writers were unaffected:** 717 to 726 inserts per second in all three loaded cases.
-
-Where it comes from (`src/engine.rs`, `Session::run`): only autocommit writes go through `grouped()`. A read that carries an audit entry falls to the default branch and calls `publish()` directly, which takes the log lock and syncs alone. Reads never share a sync with each other or with writers.
-
-**Suggested change, in order:**
-
-1. When a transaction's changes are all `Change::Audit`, hand them to the group-commit queue and reply after that group's sync. Concurrent readers and writers then share one sync.
-2. Audit only reads that touch a table or account that has a policy, not every read in the store.
-3. A per-table setting to skip read auditing for public data.
-
-Single run, one machine, loopback. The flush count is exact. The latencies are indicative.
+**Correction after merge.** Even at `de4c67e`, `src/audit.rs` queued protected read decisions through `record_access`. The engine processes `Item::Decision` alongside mutations and replies after durability. The policy catalog activates auditing for designated read operations across the store, including point reads by unrestricted accounts. Some operations, including list and audit, are exempt. A serial idle reader leaves little opportunity to share a flush. Under load, the updated experiment reports audit frames, shared audit frames and mixed groups directly. These counters cover the whole measurement window. See the [rerun](RESULTS.md#post-merge-read-verification).
 
 ### 24. The reported rise in read p95 during bursts is a sampling effect
 
-**Status: explained. Not an engine regression.** `benchmarks/membership.md` notes that catalogue read p95 during the burst rose from 24 to 43 ms to 86 to 109 ms. I see the same figures and they come from the test, not the engine:
+**Status: sensitive to sample size.** `benchmarks/membership.md` notes that catalogue read p95 during the burst rose from 24 to 43 ms to 86 to 109 ms. Sample counts affect how the reported figures should be interpreted.
 
 - The burst now finishes in about 300 ms (was 750 to 980 ms), so the background reader completes 12 or 13 catalogue loads where it used to complete 38 to 40.
 - Every burst has exactly one slow load of 75 to 115 ms, at the moment all 100 requests arrive. On the transaction path the same sample appears as p99 and max (74 to 115 ms).
 - With 13 samples, p95 is the largest sample. With 39, it is the second largest. The median is unchanged at 17 to 22 ms on both paths.
 
-The one slow load per burst is real and is consistent with #23: a catalogue load is three audited reads, each waiting for its own sync behind the arriving writes. A fixed-rate reader over a longer window, as in [read-latency.mjs](read-latency.mjs), is the right way to measure this.
+The slow load is real. Its cause requires separate investigation. The experiment uses a closed-loop reader with a delay after each reply. A fixed arrival rate would require an independent schedule.
 
-### 25. `IN` does not use a composite index
+### 25. Composite IN planned as a single-column lookup on `de4c67e`
 
 **Status: new. Medium.** `WHERE productid IN (1,2,3) AND locationid = 1` on a table with an index on `(productid, locationid)` plans as `access: "locationid"`: it reads every stock row at the location and filters. `IN` is planned only for a primary key or a single-column index, and any equality index takes precedence. This is the natural "stock for all cart lines" query. A correct plan is three composite probes.
 
@@ -90,7 +82,7 @@ Related: `WHERE id > 20` and other ranges on the primary key still plan as `scan
 - `GUARD_FAILED` from a decrement by primary key has `step` but no `missing`, so "no such row" and "not enough" cannot be told apart. The indexed form reports both. This is documented. It means a client should prefer the indexed form or add a guard.
 - `NOT IN` and an empty `IN ()` are rejected with a parser position rather than a message naming the limit.
 
-### Driver observation: four sessions now limit write throughput
+### Driver observation on `de4c67e` with one four-session pool
 
 In the read-latency runs, 16 concurrent writer loops on one pool reached 717 to 726 inserts per second with p50 22 ms per insert, while a single insert takes about 5 ms. The pool allows four requests in flight, so each group commit carries at most four writes from one process. The engine's group commit accepts 32. Letting a connection carry several autocommit requests at once (replies already carry the request number) would raise throughput per process without more logins.
 

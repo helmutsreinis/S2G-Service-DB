@@ -1,4 +1,21 @@
-# Results: sample shop on PulseDB `de4c67e`
+# Sample shop measurements
+
+## Post-merge read verification
+
+Windows x64, Node 22.15.1, release server with the OFFSET and HAS_ROWS changes on top of merge 7600299. One six-second run per case with synthetic rows, a 5 ms delay after each reply, 16 writer loops and one four-session writer pool when loaded. Warmup reads precede the timed interval. Throughput uses actual elapsed time through completion. These runs differ from the historical environment and cannot establish a performance trend.
+
+| Case | Reads | Read p50 / p95 (ms) | Idle flushes/read | Shared / total audit frames | Mixed groups | Writes/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| No policy, idle | 361 | 0.72 / 1.03 | 0 | 0 / 0 | 0 | — |
+| No policy, loaded | 1141 | 0.20 / 0.40 | — | 0 / 0 | 0 | 1904 |
+| Policy, unrestricted, idle | 359 | 1.44 / 1.83 | 1 | 0 / 359 | 0 | — |
+| Policy, unrestricted, loaded | 869 | 1.86 / 2.23 | — | 867 / 869 | 867 | 2106 |
+| Policy, restricted, idle | 366 | 1.46 / 1.92 | 1 | 0 / 366 | 0 | — |
+| Policy, restricted, loaded | 869 | 1.87 / 2.35 | — | 868 / 869 | 868 | 2084 |
+
+The two loaded policy cases show audit frames sharing commits with mutations. The unrestricted loaded run had a 48.25 ms maximum. The restricted loaded run peaked at 4.06 ms. The two shop acceptance scenarios rerun here passed all 40 permission checks and the findings probes. The bounded primary-key query used a range plan. The composite membership query used three probes on (productid, locationid).
+
+## Historical results on PulseDB `de4c67e`
 
 Three runs of `node tests/shop.mjs target/release/pulsedb.exe` on 2026-12-20: atomic checkout, transaction checkout (`SHOP_CHECKOUT=transaction`), atomic again. Windows 11 x64 (build 26300), Node.js 22.15.1, release build with Rust 1.100.1. All 14 scenarios passed in all three runs with no start retries and no flaky failures. One run per configuration per column: indicative, not a benchmark.
 
@@ -20,7 +37,7 @@ Milliseconds at the HTTP client. Ranges cover the four maintenance and audit-exp
 
 ## Reads
 
-Point `get` of one row, one reader every 5 ms, from `node examples/shop/read-latency.mjs target/release/pulsedb.exe`:
+Point `get` of one row, one reader pausing 5 ms after each reply, from `node examples/shop/read-latency.mjs target/release/pulsedb.exe`:
 
 | Case | Read p50 / p95 / p99 (ms) | WAL flushes per read |
 | --- | --- | ---: |
@@ -46,8 +63,8 @@ Engine start: 35 to 67 ms, 201 ms once. No order lost or duplicated. The stable-
 ## Reading the numbers
 
 - **The guard diagnostics more than halved the sold-out burst** by removing two reads per refusal.
-- **Reads, not writes, are now the slow operation** once a column policy exists: about 0.3 to 0.8 ms without one, 3.5 to 5.5 ms with one, because each read syncs alone.
-- **Write throughput per process is bounded by the driver's four sessions** (about 720 single inserts per second, 520 to 595 orders per second).
+- **Point reads slowed when the column policy was enabled.** Medians rose from 0.3–0.8 ms to 3.5–5.5 ms, with one flush per idle read. Loaded flush sharing was not measured in that run.
+- **One four-session driver pool achieved the measured throughput** (about 720 single inserts per second before correcting the timing window, 520 to 595 orders per second).
 - **Maintenance is still not meaningfully exercised on the atomic path:** the sustained run lasts under half a second and no rotation occurred in most runs. The transaction-path run saw 7 or 8 rotations with no error.
 
 ---

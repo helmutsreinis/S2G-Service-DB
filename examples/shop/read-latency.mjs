@@ -18,8 +18,10 @@ import { createAdmin } from "./db.mjs";
 import { retry } from "./schema.mjs";
 
 const exe = resolve(process.argv[2] || "target/release/pulsedb");
-const seconds = Number(process.env.READ_SECONDS) || 6;
-const writers = Number(process.env.READ_WRITERS) || 16;
+const seconds = Number(process.env.READ_SECONDS ?? 6);
+const writers = Number(process.env.READ_WRITERS ?? 16);
+if (!Number.isFinite(seconds) || seconds <= 0 || !Number.isInteger(writers) || writers < 1 || writers > 128)
+  throw new RangeError("Expected positive READ_SECONDS and READ_WRITERS in 1..128");
 const secret = () => randomBytes(24).toString("hex");
 const tmp = mkdtempSync(join(realpathSync(tmpdir()), "pulse-shop-read-"));
 const dir = join(tmp, "store");
@@ -79,44 +81,54 @@ try {
   await user("plain", [["bench.items", "select"]]);
   await user("writer", [["bench.events", "select,insert"]]);
 
-  const flushes = async () => (await admin({ op: "write_stats" })).writes?.flushes ?? null;
-  const read = (db) => db.run({ op: "get", table: "bench.items", id: 1 + Math.floor(Math.random() * 200), select: ["id", "name", "price"] });
+  const stats = async () => (await admin({ op: "write_stats" })).writes;
+  const read = async (db) => {
+    const id = 1 + Math.floor(Math.random() * 200);
+    const row = await db.run({ op: "get", table: "bench.items", id, select: ["id", "name", "price"] });
+    if (row?.id !== id || row.name !== "item " + id || row.price !== 99 + id || "secret" in row)
+      throw new Error("Point read returned unexpected data");
+  };
 
-  // One reader issuing a read every 5 ms. Optional write load beside it.
+  // Closed-loop reader with a 5 ms pause after each completed request.
   async function measure(label, db, { load }) {
     const reads = [], writes = [];
-    let running = true, n = 0;
+    let n = 0;
     const writerPool = load ? pool("writer", 4) : null;
     await writerPool?.ready();
     await db.ready();
-    const loops = load
-      ? Array.from({ length: writers }, async () => {
-          while (running) {
-            const t = performance.now();
-            await writerPool.run({ op: "insert", table: "bench.events", row: { id: randomUUID(), n: n++ } });
-            writes.push(performance.now() - t);
-          }
-        })
-      : [];
-    for (let i = 0; i < 20; i++) await read(db); // warm
-    const before = await flushes();
-    const end = performance.now() + seconds * 1000;
-    while (performance.now() < end) {
-      const t = performance.now();
-      await read(db);
-      reads.push(performance.now() - t);
-      await sleep(5);
-    }
-    running = false;
-    await Promise.all(loops);
-    const after = await flushes();
+    for (let i = 0; i < 20; i++) await read(db);
+    const before = await stats();
+    const start = performance.now();
+    const end = start + seconds * 1000;
+    const reader = async () => {
+      do {
+        const t = performance.now();
+        await read(db);
+        reads.push(performance.now() - t);
+        await sleep(5);
+      } while (performance.now() < end);
+    };
+    const writer = async () => {
+      while (performance.now() < end) {
+        const t = performance.now();
+        await writerPool.run({ op: "insert", table: "bench.events", row: { id: randomUUID(), n: n++ } });
+        writes.push(performance.now() - t);
+      }
+    };
+    await Promise.all([reader(), ...Array.from({ length: load ? writers : 0 }, writer)]);
+    const elapsed = (performance.now() - start) / 1000;
+    const after = await stats();
     writerPool?.close();
+    const delta = (key) => Number.isFinite(after[key]) && Number.isFinite(before[key]) ? after[key] - before[key] : null;
     const result = {
       case: label,
       read: percentiles(reads),
-      ...(load ? { write: percentiles(writes), writesPerSecond: Math.round(writes.length / seconds) } : {}),
+      ...(load ? { write: percentiles(writes), writesPerSecond: Math.round(writes.length / elapsed) } : {}),
       // At idle, flushes per read shows whether a read costs a durable sync.
-      ...(load || before === null ? {} : { flushesPerRead: round((after - before) / reads.length) }),
+      ...(load || delta("flushes") === null ? {} : { flushesPerRead: round(delta("flushes") / reads.length) }),
+      auditFrames: delta("audit_frames"),
+      sharedAuditFrames: delta("shared_audit_frames"),
+      mixedGroups: delta("mixed_groups"),
     };
     console.log(JSON.stringify(result));
     return result;
@@ -140,7 +152,7 @@ try {
   for (const p of pools) p.close();
   await admin.logout().catch(() => {});
   child.stdin.end("shutdown\n");
-  await Promise.race([once(child, "exit"), sleep(15000)]);
+  await Promise.race([once(child, "exit"), sleep(15000, undefined, { ref: false })]);
   if (child.exitCode === null) child.kill("SIGKILL");
   rmSync(tmp, { recursive: true, force: true, maxRetries: 5 });
 }

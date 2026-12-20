@@ -289,7 +289,7 @@ async function findings(ctx) {
   await accepts("guarded decrement by index key", GUARDED + "productid = @p AND locationid = @l AND available >= @q", { q: 1, p: 1, l: 1 }, { affected: 1 });
   await accepts("guarded decrement refuses when short", GUARDED + "id = @k AND available >= @q", { q: 1000000, k: 1 }, { affected: 0 });
   await setStock(admin, 1, 1, seededStock.get(1));
-  await sqlFails("subquery", "SELECT id FROM shop.products WHERE id = (SELECT productid FROM shop.stock WHERE id = 1)");
+  await sqlFails("scalar subquery", "SELECT id FROM shop.products WHERE id = (SELECT productid FROM shop.stock WHERE id = 1)");
   await sqlFails("LIKE search", "SELECT id FROM shop.products WHERE name LIKE '%oak%'");
   await sqlFails("IN list", "SELECT id FROM shop.products WHERE id IN (1,2)");
   await sqlFails("OR predicate", "SELECT id FROM shop.products WHERE id = 1 OR id = 2");
@@ -305,11 +305,13 @@ async function findings(ctx) {
   assert.equal(stockPlan.access, "productid,locationid");
   const linePlan = await explain("SELECT id, productid, quantity, unit_cents FROM shop.order_lines WHERE orderid = @id", { id: "x" });
   assert.equal(linePlan.access, "orderid");
-  const rangePlan = await explain("SELECT id FROM shop.products WHERE price_cents >= 20000");
-  status["range predicate uses an index"] =
-    rangePlan.access === "scan" ? "confirmed (range predicates scan)" : "RESOLVED";
+  // A scan on the unindexed price column cannot diagnose range support.
+  const rangePlan = await explain("SELECT id FROM shop.products WHERE id >= 2 AND id < 5");
+  status["bounded primary key range"] = rangePlan.method ?? rangePlan.access;
+  const listPlan = await explain("SELECT id FROM shop.stock WHERE productid IN (1,2,3) AND locationid = 1");
+  status["composite IN plan"] = `access=${listPlan.access}, probes=${listPlan.probes ?? 0}`;
 
-  // Unsafe integers: the server keeps 2^53+1 exactly, the driver rounds it.
+  // Probe whether the driver preserves values above 2^53.
   const big = "9007199254740993";
   await admin({ op: "sql", sql: `INSERT INTO shop.payments (id,status,cents,delivery,recorded) VALUES ('unsafe','probe',${big},'none','never')` });
   const raw = createPool({ ...ctx.endpoint(), user: ctx.users.payments, password: ctx.passwords.payments, size: 1 });

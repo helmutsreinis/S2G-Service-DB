@@ -43,7 +43,7 @@ node tests/shop.mjs target/release/pulsedb.exe
 
 The suite takes a few minutes and creates seven disposable stores. `SHOP_ONLY=oversell,webhooks` runs a subset (`permissions`, `findings`, `oversell`, `multi-item`, `lost-reply`, `latency`, `webhooks`, `crash`, `restart`, `stable-identity`). `SHOP_CHECKOUT=transaction` runs the whole suite on the original checkout path. `stable-identity` needs `openssl` on the PATH to make a throwaway certificate and reports itself as skipped without it. `SHOP_RESULTS=path.json` also writes the summary as JSON. The `findings` scenario re-probes each known engine gap and prints `confirmed` or `RESOLVED`, so rerunning it against a new engine build shows what changed.
 
-Engine read-latency experiment (own disposable store, about 40 seconds). It measures a point read with and without a column policy, idle and next to writers:
+Engine read-latency experiment (own disposable store, about 40 seconds). It measures a point read with and without a column policy, idle and next to writers. The reader pauses 5 ms after each response. The report includes idle WAL flushes per read, audit frames sharing a flush and groups containing both audit decisions and mutations. Set `READ_SECONDS` for the duration per case and `READ_WRITERS` for the number of loops sharing the four-session writer pool.
 
 ```sh
 node examples/shop/read-latency.mjs target/release/pulsedb.exe
