@@ -9,7 +9,8 @@ using PulseDB.Client;
 
 bool rankBench = args.Length is 2 or 3 && args[1] == "--rank-bench";
 bool migrationBench = args.Length == 2 && args[1] == "--migration-bench";
-if (args.Length != 1 && !rankBench && !migrationBench) throw new ArgumentException("Pass the release pulsedb executable [--migration-bench | --rank-bench [upgrade-server]]");
+bool loadBench = args.Length == 2 && args[1] == "--load-bench";
+if (args.Length != 1 && !rankBench && !migrationBench && !loadBench) throw new ArgumentException("Pass the release pulsedb executable [--load-bench | --migration-bench | --rank-bench [upgrade-server]]");
 var exe = Path.GetFullPath(args[0]);
 var secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
 var temp = Directory.CreateTempSubdirectory("pulsedb-client-");
@@ -56,6 +57,14 @@ try
             Console.WriteLine($"Runtime {Environment.Version}");
             using var pool = new PulsePool(options, 2);
             await using var graph = new Relations(new DbContextOptionsBuilder<Relations>().UsePulseDB(pool).Options);
+            if (loadBench)
+            {
+                using var seed = await pool.RentAsync();
+                using var writers = new PulsePool(options, 4);
+                await seed.ExecuteAsync("create database graph");
+                await TestOnlineForeignKey(graph, seed, writers);
+                break;
+            }
             if (rankBench)
             {
                 using var client = await pool.RentAsync();
@@ -513,34 +522,46 @@ static async Task MeasureRemovals(PulseClient seed)
     await seed.ExecuteAsync("create table history.probe(id bigint primary key,parent bigint,n int)");
     await seed.ExecuteAsync("insert into history.probe(id,parent,n) values(1,1,1)");
     var version = (await seed.ExecuteAsync("show migrations")).GetArrayLength();
-    async Task Apply(string name, string[] statements)
+    async Task<(JsonElement Result, PulseExchangeTiming Timing)> Apply(string name, string[] statements)
     {
-        var result = await seed.CommandAsync(new { op = "migrate", version = ++version, name, statements });
-        Check(result.GetProperty("applied").GetBoolean(), "probe migration was skipped");
+        var result = await seed.TimedCommandAsync(new { op = "migrate", version = ++version, name, statements, timings = true });
+        Check(result.Result.GetProperty("applied").GetBoolean(), "probe migration was skipped");
+        return result;
     }
     async Task<JsonElement> Counters() =>
         (await seed.CommandAsync(new { op = "write_stats" })).GetProperty("writes");
-    var results = new List<(double Ms, double Append, double Sync, int Gc)>();
-    for (int i = -5; i < 100; i++)
+    const int count = 500;
+    var results = new List<(double Ms, double Append, double Sync, int Gc, PulseExchangeTiming Client,
+        double Queue, double Run, double Resume)>();
+    for (int i = -5; i < count; i++)
     {
         await Apply($"attach_{version}", ["alter table history.probe add constraint probe_fk foreign key(parent) references history.events(id)",
             "alter table history.probe add constraint probe_ck check(n > 0)"]);
         var before = await Counters();
         var gc = GC.CollectionCount(0);
         var started = Stopwatch.GetTimestamp();
-        await Apply($"detach_{version}", ["alter table history.probe drop foreign key probe_fk",
+        var (reply, timing) = await Apply($"detach_{version}", ["alter table history.probe drop foreign key probe_fk",
             "alter table history.probe drop check probe_ck"]);
         var ms = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
         var collections = GC.CollectionCount(0) - gc;
         var after = await Counters();
         long Delta(string field) => after.GetProperty(field).GetInt64() - before.GetProperty(field).GetInt64();
         Check(Delta("direct_commits") == 1, "expected one WAL commit");
-        if (i >= 0) results.Add((ms, Delta("direct_append_ns") / 1e6, Delta("direct_sync_ns") / 1e6, collections));
+        var phases = reply.GetProperty("timing_ns");
+        double Phase(string key) => phases.GetProperty(key).GetInt64() / 1e6;
+        if (i >= 0) results.Add((ms, Delta("direct_append_ns") / 1e6, Delta("direct_sync_ns") / 1e6,
+            collections, timing, Phase("queue"), Phase("run"), Phase("resume")));
     }
-    results.Sort();
+    results.Sort((a, b) => a.Ms.CompareTo(b.Ms));
     var worst = results[^1];
     var syncs = results.Select(x => x.Sync).Order().ToArray();
-    Console.WriteLine($"Native FK+CHECK drop ms p50={results[49].Ms:F3} p95={results[94].Ms:F3} p99={results[98].Ms:F3} max={worst.Ms:F3} (append={worst.Append:F3} sync={worst.Sync:F3} GC={worst.Gc}) sync p95={syncs[94]:F3}");
+    const int p95 = count * 95 / 100 - 1;
+    Console.WriteLine($"Native FK+CHECK drop n={count} ms p50={results[count / 2 - 1].Ms:F3} p95={results[p95].Ms:F3} p99={results[count * 99 / 100 - 1].Ms:F3} max={worst.Ms:F3} sync p95={syncs[p95]:F3} over10ms={results.Count(x => x.Ms > 10)}");
+    foreach (var sample in results.TakeLast(3))
+    {
+        var c = sample.Client;
+        Console.WriteLine($"Drop {sample.Ms:F3}ms client encode={c.Encode.TotalMilliseconds:F3} write={c.Write.TotalMilliseconds:F3} header={c.HeaderWait.TotalMilliseconds:F3} body={c.BodyRead.TotalMilliseconds:F3} decode={c.Decode.TotalMilliseconds:F3} GC={sample.Gc} server queue={sample.Queue:F3} run={sample.Run:F3} resume={sample.Resume:F3} append={sample.Append:F3} sync={sample.Sync:F3}");
+    }
 }
 
 static async Task TestOnlineForeignKey(Relations graph, PulseClient seed, PulsePool writers)
@@ -577,7 +598,12 @@ static async Task TestOnlineForeignKey(Relations graph, PulseClient seed, PulseP
     var counts = new int[clients.Length];
     var samples = clients.Select(_ => new List<double>()).ToArray();
     var shared = clients.Select(_ => new List<double>()).ToArray();
-    var duration = TimeSpan.FromSeconds(60);
+    int seconds = int.Parse(Environment.GetEnvironmentVariable("PULSE_EF_LOAD_SECONDS") ?? "120");
+    if (seconds is < 15 or > 1800) throw new ArgumentOutOfRangeException(nameof(seconds));
+    var duration = TimeSpan.FromSeconds(seconds);
+    async Task<JsonElement> Counters() =>
+        (await seed.CommandAsync(new { op = "write_stats" })).GetProperty("writes");
+    var initial = await Counters();
     var clock = Stopwatch.StartNew();
     async Task Write(PulseClient client, int lane)
     {
@@ -632,6 +658,9 @@ static async Task TestOnlineForeignKey(Relations graph, PulseClient seed, PulseP
     }
     finally { await writes; }
     clock.Stop();
+    var final = await Counters();
+    long Delta(string key) => final.GetProperty(key).GetInt64() - initial.GetProperty(key).GetInt64();
+    Console.WriteLine($"Grouped writes frames={Delta("frames")} flushes={Delta("flushes")} prep={Delta("prepare_ns") / 1e9:F2}s events={Delta("events_ns") / 1e9:F2}s apply={Delta("apply_ns") / 1e9:F2}s sync={Delta("sync_ns") / 1e9:F2}s");
     Check(counts.All(n => n > 0), "idle writer");
     Check(shared.All(lane => lane.Count > 0), "idle writer in shared phase");
     var times = samples.Concat(shared).SelectMany(lane => lane).Order().ToArray();

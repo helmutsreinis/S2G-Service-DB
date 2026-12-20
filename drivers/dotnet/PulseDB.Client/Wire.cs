@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Data.Common;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -37,6 +38,21 @@ public sealed class PulseOptions
         Password = password;
         Pin = certificate.ToArray();
     }
+}
+
+/// <summary>Local elapsed times for one successful native command. Header wait includes server work.</summary>
+public readonly record struct PulseExchangeTiming(TimeSpan Encode, TimeSpan Write, TimeSpan HeaderWait,
+    TimeSpan BodyRead, TimeSpan Decode);
+
+internal sealed class ExchangeProbe
+{
+    internal long Started = Stopwatch.GetTimestamp();
+    internal long Encoded, Written, Header, Body;
+
+    internal PulseExchangeTiming Finish() => new(
+        Stopwatch.GetElapsedTime(Started, Encoded), Stopwatch.GetElapsedTime(Encoded, Written),
+        Stopwatch.GetElapsedTime(Written, Header), Stopwatch.GetElapsedTime(Header, Body),
+        Stopwatch.GetElapsedTime(Body));
 }
 
 internal sealed class Wire : IDisposable
@@ -91,13 +107,13 @@ internal sealed class Wire : IDisposable
         }
     }
 
-    internal Task<JsonElement> Send(object command, CancellationToken token)
+    internal Task<JsonElement> Send(object command, CancellationToken token, ExchangeProbe? probe = null)
     {
         var request = ++next;
-        return Exchange(new { request, command }, request, token);
+        return Exchange(new { request, command }, request, token, probe);
     }
 
-    private async Task<JsonElement> Exchange(object envelope, long? request, CancellationToken token)
+    private async Task<JsonElement> Exchange(object envelope, long? request, CancellationToken token, ExchangeProbe? probe = null)
     {
         token.ThrowIfCancellationRequested();
         var body = JsonSerializer.SerializeToUtf8Bytes(envelope);
@@ -112,12 +128,16 @@ internal sealed class Wire : IDisposable
         token.ThrowIfCancellationRequested();
         try
         {
+            if (probe != null) probe.Encoded = Stopwatch.GetTimestamp();
             await tls.WriteAsync(packet, limit.Token).ConfigureAwait(false);
+            if (probe != null) probe.Written = Stopwatch.GetTimestamp();
             await tls.ReadExactlyAsync(prefix, limit.Token).ConfigureAwait(false);
+            if (probe != null) probe.Header = Stopwatch.GetTimestamp();
             int length = BinaryPrimitives.ReadInt32BigEndian(prefix.Span);
             if (length is <= 0 or > (4 << 20)) throw new InvalidDataException("Invalid PulseDB frame");
             byte[] data = new byte[length];
             await tls.ReadExactlyAsync(data, limit.Token).ConfigureAwait(false);
+            if (probe != null) probe.Body = Stopwatch.GetTimestamp();
             using var doc = JsonDocument.Parse(data, new JsonDocumentOptions { AllowDuplicateProperties = false });
             var root = doc.RootElement;
             if (request.HasValue ? root.GetProperty("request").GetInt64() != request : root.TryGetProperty("request", out _))

@@ -96,11 +96,15 @@ async fn read_bounded(io: &mut (impl AsyncRead + Unpin), limit: usize) -> Result
     Ok(serde_json::from_slice(&buf)?)
 }
 async fn send(io: &mut (impl AsyncWrite + Unpin), v: &V) -> Result<()> {
-    let raw = serde_json::to_vec(v)?;
-    if raw.len() > MAX {
+    // Keep the length and payload in one write for small TLS replies.
+    let mut raw = Vec::with_capacity(256);
+    raw.extend_from_slice(&[0; 4]);
+    serde_json::to_writer(&mut raw, v)?;
+    let len = raw.len() - 4;
+    if len > MAX {
         fail!("response too large")
     }
-    io.write_u32(raw.len() as u32).await?;
+    raw[..4].copy_from_slice(&(len as u32).to_be_bytes());
     io.write_all(&raw).await?;
     io.flush().await?;
     Ok(())
@@ -135,12 +139,22 @@ pub async fn dispatch(h: Handle, q: V) -> Result<V> {
     let permit = pool
         .try_acquire()
         .map_err(|_| invalid("command capacity reached"))?;
-    tokio::task::spawn_blocking(move || {
+    // Only successful, explicitly timed administrator migrations expose
+    // these intervals. No query text or timing data enters the ledger.
+    let queued = (q["op"] == "migrate" && q["timings"] == true).then(std::time::Instant::now);
+    let (mut value, started, finished) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        h.lock().map_err(|_| Error::Unknown)?.run(q)
+        let mut session = h.lock().map_err(|_| Error::Unknown)?;
+        let started = queued.map(|_| std::time::Instant::now());
+        let value = session.run(q)?;
+        Ok::<_, Error>((value, started, queued.map(|_| std::time::Instant::now())))
     })
     .await
-    .map_err(|_| Error::Unknown)?
+    .map_err(|_| Error::Unknown)??;
+    if let (Some(q), Some(start), Some(end)) = (queued, started, finished) {
+        value["timing_ns"] = json!({"queue":crate::commit::nanos(start-q),"run":crate::commit::nanos(end-start),"resume":crate::commit::nanos(end.elapsed())});
+    }
+    Ok(value)
 }
 pub fn response(r: Result<V>) -> V {
     match r {
@@ -232,7 +246,7 @@ async fn connection(db: Database, socket: TcpStream, acceptor: TlsAcceptor) {
         }
     };
     loop {
-        let request = tokio::select! {
+        let mut request = tokio::select! {
             biased;
             _=db.stopping()=>break,
             r=timeout(Duration::from_secs(300),read(&mut io))=>match r {
@@ -247,7 +261,13 @@ async fn connection(db: Database, socket: TcpStream, acceptor: TlsAcceptor) {
             }
             continue;
         }
-        let mut value = response(dispatch(h.clone(), request["command"].clone()).await);
+        let mut value = response(
+            dispatch(
+                h.clone(),
+                request.get_mut("command").map(V::take).unwrap_or_default(),
+            )
+            .await,
+        );
         value["request"] = request["request"].clone();
         if !matches!(timeout(TIMEOUT, send(&mut io, &value)).await, Ok(Ok(()))) {
             break;

@@ -275,3 +275,48 @@ The earlier 89.6 ms removal did not recur in the observed timings. In a repeat a
 | Foreground conflict retries | 0 | 0 |
 
 The [harness](../drivers/dotnet/EfTests/Program.cs) keeps the preview 11 four-client workload and 64-row batches. Each phase now lasts 30 seconds. It checks orphan rejection during the shared-row phase, after writers finish and after restart. Counts include repeated updates to a small working set. These are single runs and do not establish production tail latency.
+
+## Preview 13 request timing and sustained writes
+
+### Windows latency investigation
+
+Run `dotnet EfTests/bin/Release/net10.0/EfTests.dll <server> --migration-bench` against the updated server. The harness excludes five warmups, measures 100 history replays and times 500 native ledger commits that each drop a foreign key and CHECK. It reports the three slowest removals. Each sample checks that exactly one direct WAL commit occurred. See [client and server timing boundaries](../drivers/dotnet/README.md#measuring-native-commands).
+
+In four fresh Windows runs (2,000 measured drops), run p99 ranged from 1.589 to 1.714 ms. One exceeded 10 ms. Of its 11.319 ms, 9.736 ms elapsed after receipt of the body, including JSON parsing and completion of the driver call. The server ran for 1.116 ms, including 0.889 ms in WAL sync. There was no recorded generation-zero collection during that request. A separate 6.749 ms sample spent 5.468 ms in client preparation and coincided with a collection.
+
+For comparison, four more runs with `DOTNET_TieredCompilation=0` only in the probe process had p99 between 1.512 and 1.906 ms. The longest took 9.692 ms, including 9.315 ms in sync. These measurements show different sources of delay. They do not establish that tiering caused any spike or explain the historical 89.6 ms observation. The runtime defaults and durable sync policy remain unchanged.
+
+### Reproducing the load test
+
+The full [EF harness](../drivers/dotnet/EfTests/Program.cs) defaults to 120 seconds. Set `PULSE_EF_LOAD_SECONDS` to an integer from 15 through 1800 to vary the duration. Pass `--load-bench` after the server path for an isolated load run without the other integration tests. One client updates parents and three update child references in 64-row batches. For the second half all child writers compete for one common row per batch. Only the full suite checks restart recovery. A grouped frame can contain many rows. Preparation includes application and events, so the component times overlap.
+
+### Ubuntu server comparison
+
+Using the same preview 13 client and fresh isolated stores on Ubuntu 24.04 under WSL, the previous server at 1a06c44 and the new server ran in A, B, B, A order. Each run targeted 45 seconds. Both versions use the same WAL sync policy. The new server reuses the encoded primary key during upsert, skips redundant unscoped lookups, avoids cloning ordinary values for blob handling and combines frame length and payload into one TLS write. The typed client also avoids a second serialization of bulk requests, a change shared by both arms of this comparison.
+
+| Server | Updates | Seconds | Batch p99, ms |
+|---|---:|---:|---:|
+| Previous | 1,453,952 | 45.01 | 11.54 |
+| Updated | 1,475,776 | 45.00 | 11.59 |
+| Updated | 1,517,376 | 45.01 | 10.58 |
+| Previous | 1,431,936 | 45.01 | 25.42 |
+
+Combined rates were 32,058 and 33,254 updates/s respectively, a 3.7% gain in this sample. There were no foreground conflict retries. Two runs per version on one host do not establish a general improvement in tail latency.
+
+### Full suite, two minutes
+
+The .NET 10.0.16 suites ran sequentially against local release servers. These stores had already run migration, ranking, backfill and other tests. The standalone comparison above starts from an empty store.
+
+| Metric | Windows | Ubuntu under WSL |
+|---|---:|---:|
+| Total row updates | 6,033,280 | 3,110,336 |
+| Updates/s | 50,277 | 25,917 |
+| Batch p50 / p95 / p99, ms | 4.91 / 6.66 / 7.99 | 9.31 / 13.47 / 25.77 |
+| First / second half p99, ms | 7.24 / 8.58 | 33.97 / 14.96 |
+| Grouped frames / flushes | 94,270 / 23,572 | 48,599 / 12,150 |
+| Group preparation / sync, seconds | 87.30 / 21.65 | 72.15 / 36.32 |
+| FK installation, ms | 233.5 | 364.6 |
+| Native FK and CHECK removal p99, ms | 1.866 | 4.312 |
+| Foreground conflict retries | 0 | 0 |
+
+The Ubuntu first-half p99 and FK install time are higher than in the previous 60-second run. The counters do not isolate a cause. Both operating systems passed 89 Rust library tests, 118 tests in 20 selected integration suites, the separate durable log smoke benchmark and the .NET client, ADO.NET, webhook and EF Core tests including restart recovery.

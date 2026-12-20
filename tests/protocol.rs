@@ -1212,3 +1212,29 @@ async fn tenant_bound_service_over_native_http_and_mcp() -> R<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn migration_timings_are_opt_in_and_ephemeral() -> R<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = Database::create(tmp.path().join("store"), PW)?;
+    let mut session = db.login("admin", PW)?;
+    session.run(json!({"op":"user","user":"observer","password":PW}))?;
+    let handle = |s| std::sync::Arc::new(std::sync::Mutex::new(s));
+    let admin = handle(session);
+    let mut command = json!({"op":"migrate","version":1,"name":"timed","statements":["create database timed"],"timings":true});
+    assert!(matches!(
+        pulsedb::net::dispatch(handle(db.login("observer", PW)?), command.clone()).await,
+        Err(pulsedb::Error::Denied)
+    ));
+    let result = pulsedb::net::dispatch(admin.clone(), command.clone()).await?;
+    assert_eq!(result["applied"], true);
+    for field in ["queue", "run", "resume"] {
+        assert!(result["timing_ns"][field].is_u64())
+    }
+    command["timings"] = json!(false);
+    let replay = pulsedb::net::dispatch(admin, command).await?;
+    assert_eq!(replay["applied"], false);
+    assert!(replay.get("timing_ns").is_none());
+    assert!(replay["migration"].get("timing_ns").is_none());
+    Ok(())
+}

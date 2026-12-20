@@ -115,11 +115,14 @@ pub fn key(v: &V) -> Result<String> {
     if !(scalar(v)
         || v.as_array()
             .is_some_and(|a| (2..=32).contains(&a.len()) && a.iter().all(scalar)))
-        || v.to_string().len() > 1024
     {
         fail!("expected integer or string key")
     }
-    Ok(v.to_string())
+    let encoded = v.to_string();
+    if encoded.len() > 1024 {
+        fail!("expected integer or string key")
+    }
+    Ok(encoded)
 }
 pub(crate) fn tuple<'a>(cols: &str, get: impl Fn(&str) -> Option<&'a V>) -> Option<V> {
     let part = |c: &str| get(c).filter(|v| !v.is_null()).cloned();
@@ -154,23 +157,23 @@ pub fn expand(dir: &Path, v: &V) -> Result<V> {
 }
 pub fn external(
     dir: &Path,
-    v: &V,
+    v: &mut V,
     pool: &crate::pool::Pool,
     writer: &mut Option<BlobWriter>,
-) -> Result<V> {
+) -> Result<()> {
     if v.get("$pulse").is_some() {
         fail!("reserved field")
     }
     if v.is_object() || v.is_array() || v.as_str().is_some_and(|s| s.len() > 32768) {
-        let b = serde_json::to_vec(v)?;
+        let b = serde_json::to_vec(&*v)?;
         if b.len() > 32768 {
             if writer.is_none() {
                 *writer = Some(pool.blobs.writer()?);
             }
-            return Ok(json!({"$pulse":stage_blob(dir,&b,writer.as_ref())?,"bytes":b.len()}));
+            *v = json!({"$pulse":stage_blob(dir,&b,writer.as_ref())?,"bytes":b.len()});
         }
     }
-    Ok(v.clone())
+    Ok(())
 }
 pub fn normalize(v: &V) -> Result<Row> {
     let mut r = Row::new();

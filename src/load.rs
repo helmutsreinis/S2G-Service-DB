@@ -20,7 +20,7 @@ fn columns(v: &V) -> Result<Vec<String>> {
 }
 
 pub(super) struct Conflict {
-    target: String,
+    pub(super) target: String,
     set: Option<Vec<String>>,
     nothing: bool,
     any: bool,
@@ -153,6 +153,7 @@ impl Txn {
         patch: &Row,
         fields: &[String],
         k: &str,
+        input_id: &V,
         rule: &Conflict,
     ) -> Result<Option<V>> {
         let tab = self.s.get(t)?;
@@ -164,8 +165,15 @@ impl Txn {
             fail!("excluded column must appear in input")
         }
         let get = |c: &str| patch.get(c);
-        let hit = if let Some(v) = tuple(&rule.target, get) {
-            tab.lookup(&rule.target, &v)?.next().transpose()?
+        let hit = if rule.target == s.pk {
+            tab.rows
+                .contains_key(k)?
+                .then_some(std::borrow::Cow::Borrowed(k))
+        } else if let Some(v) = tuple(&rule.target, get) {
+            tab.lookup(&rule.target, &v)?
+                .next()
+                .transpose()?
+                .map(std::borrow::Cow::Owned)
         } else {
             None
         };
@@ -178,8 +186,9 @@ impl Txn {
             }
             return Ok(None);
         };
-        let old = tab.rows.get(&key)?.ok_or(Error::Conflict)?;
-        if !access.visible(&old) {
+        if access.scope.is_some()
+            && !access.visible(tab.rows.get(&key)?.ok_or(Error::Conflict)?.as_ref())
+        {
             return Err(Error::Denied);
         }
         if rule.nothing {
@@ -194,11 +203,17 @@ impl Txn {
                 updates.insert(c.clone(), expand(&self.dir, value)?);
             }
         }
-        let id = serde_json::from_str::<V>(&key)?;
+        let parsed;
+        let id = if key == k {
+            input_id
+        } else {
+            parsed = serde_json::from_str::<V>(&key)?;
+            &parsed
+        };
         if updates.is_empty() {
             return Ok(Some(json!({"action":"skip","id":id})));
         }
-        let mut result = self.write_row(t.to_owned(), updates, Some(&id), None)?;
+        let mut result = self.write_row(t.to_owned(), updates, Some(id), None)?;
         result["action"] = json!("update");
         Ok(Some(result))
     }

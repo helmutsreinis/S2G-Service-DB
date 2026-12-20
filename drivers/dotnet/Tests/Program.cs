@@ -116,6 +116,11 @@ try
         }
         using (var db = await pool.RentAsync())
         {
+            try { await db.TimedCommandAsync(new { op = "begin" }); throw new Exception("timed session control accepted"); }
+            catch (PulseException e) when (e.Code == "SESSION_CONTROL") { }
+            var (stats, timing) = await db.TimedCommandAsync(new { op = "write_stats" });
+            Check(stats.GetProperty("writes").ValueKind == JsonValueKind.Object &&
+                timing.HeaderWait > TimeSpan.Zero && timing.BodyRead >= TimeSpan.Zero, "timed exchange");
             await db.ExecuteAsync("create table demo.ids(id bigint primary key,n int)");
             var rows = Enumerable.Range(0, 257).Select(i => new object?[] { 9007199254740993L + i, i }).ToArray();
             for (int i = 0; i < 2; i++)

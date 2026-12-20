@@ -72,14 +72,26 @@ public sealed class PulseClient : IDisposable, IAsyncDisposable
             return wire.Send(new { op = "sql", sql, @params = parameters }, token);
         });
 
-    public Task<JsonElement> CommandAsync(object command, CancellationToken token = default) => Run(() =>
+    public Task<JsonElement> CommandAsync(object command, CancellationToken token = default)
+        => Command(command, token, null);
+
+    /// <summary>Measure a single exchange without storing a command or timing on the pooled session.</summary>
+    public async Task<(JsonElement Result, PulseExchangeTiming Timing)> TimedCommandAsync(object command,
+        CancellationToken token = default)
+    {
+        var probe = new ExchangeProbe();
+        var result = await Command(command, token, probe).ConfigureAwait(false);
+        return (result, probe.Finish());
+    }
+
+    private Task<JsonElement> Command(object command, CancellationToken token, ExchangeProbe? probe) => Run(() =>
     {
         var q = JsonSerializer.SerializeToElement(command);
         if (q.ValueKind != JsonValueKind.Object || !q.TryGetProperty("op", out var op) ||
             op.GetString() is "begin" or "commit" or "rollback" or "use" or "prepare" or "execute_prepared" or "deallocate")
             throw new PulseException("SESSION_CONTROL", "Reserved native command");
         if (op.GetString() == "sql") CheckSql(q.GetProperty("sql").GetString()!);
-        return wire.Send(q, token);
+        return wire.Send(q, token, probe);
     });
 
     public async Task<T[]> QueryAsync<T>(string sql, object? parameters = null, CancellationToken token = default) =>
@@ -97,8 +109,8 @@ public sealed class PulseClient : IDisposable, IAsyncDisposable
 
     public Task<JsonElement> BulkInsertAsync(string table, string[] columns, object?[][] rows, bool upsert = false,
         string? operationId = null, CancellationToken token = default) =>
-        CommandAsync(operationId == null ? new { op = "bulk_insert", table, columns, rows, upsert } :
-            (object)new { op = "bulk_insert", table, columns, rows, upsert, operation_id = operationId }, token);
+        Run(() => wire.Send(operationId == null ? new { op = "bulk_insert", table, columns, rows, upsert } :
+            (object)new { op = "bulk_insert", table, columns, rows, upsert, operation_id = operationId }, token));
 
     private async Task<string> Prepare(string sql, CancellationToken token)
     {

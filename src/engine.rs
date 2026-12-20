@@ -2330,15 +2330,15 @@ impl Txn {
                 schema.validate_cell(c, v)?;
             }
 
-            *v = external(&self.dir, v, &self.s.pool, &mut self.blob_writer)?;
+            external(&self.dir, v, &self.s.pool, &mut self.blob_writer)?;
         }
         let get = |c: &str| patch.get(c).or_else(|| old.as_ref()?.get(c));
         schema.rules.check(&self.dir, get)?;
         if let Some(rule) = conflict {
-            if let Some(result) = self.resolve_conflict(&t, &patch, &fields, &k, rule)? {
+            if let Some(result) = self.resolve_conflict(&t, &patch, &fields, &k, &id, rule)? {
                 return Ok(result);
             }
-            if self.s.get(&t)?.rows.contains_key(&k)? {
+            if rule.target != self.s.get(&t)?.schema.pk && self.s.get(&t)?.rows.contains_key(&k)? {
                 return Err(if access.scope.is_some() {
                     Error::Denied
                 } else {
