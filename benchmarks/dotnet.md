@@ -244,3 +244,34 @@ Counts include repeated updates. Job timings include submission and polling. The
 An earlier Windows attempt returned CONFLICT after 565.9 ms when the event suffix expired repeatedly. The engine now preflights a bounded snapshot comparison after four retries. A separate Windows removal migration took 89.6 ms in the recorded run, an unexplained spike compared with preview 10.
 
 Both platforms passed 88 library tests, 106 tests in 19 selected Rust integration suites, the durable log smoke benchmark and all three .NET package suites. One Ubuntu checkpoint interruption test reported a locked directory during the initial parallel run. The complete serial run and three subsequent parallel library runs passed. The cause remains unconfirmed.
+
+## Preview 12 lock investigation, migration replay and 60-second load
+
+Windows and Ubuntu 24.04 under WSL used native release servers on the same host. Both passed 89 Rust library tests, 106 tests in 19 selected integration suites, the separate durable log smoke benchmark and the .NET 10.0.16 package suites.
+
+### Linux reopen
+
+Running the release library test binary with default parallelism 20 times per revision produced five directory lock failures at 4e03831 (four checkpoint interruption cases and one mixed group case) and zero with explicit Linux unlock. A duplicate descriptor can keep the open file description locked after the store closes its own handle. This can happen during concurrent process creation. The regression test holds a duplicate past teardown with and without a WAL switch and checks exclusion while the real owner is alive. The precise descriptor lifetime during the original failure was not traced.
+
+### Windows migration latency
+
+Run `dotnet EfTests/bin/Release/net10.0/EfTests.dll <server> --migration-bench` for the focused probe. Use a server with direct WAL counters. Each series excludes five warmups and measures 100 samples. Replay calls MigrateAsync against nine applied steps. The separate native probe adds a foreign key and CHECK to a one-row child table before timing removal of both in one ledger commit. The harness checks the direct commit count and samples append and sync counters outside the timed interval.
+
+In the first Windows pair, using the same updated server and disposable stores, preview 11 took 2.290 ms median and 3.137 ms p95 to replay nine migrations. Preview 12 measured 0.422 ms and 0.592 ms respectively. The provider verifies exact ledger matches locally after one history read. Changed definitions still reach native validation and the integration test checks MIGRATION_MISMATCH. The one-off EF removal in that pair took 3.9 and 1.9 ms respectively.
+
+The earlier 89.6 ms removal did not recur in the observed timings. In a repeat a 12.765 ms native removal spent 0.015 ms in WAL append and 0.860 ms in sync, with no client generation-zero collection recorded. The rest includes scheduling, transport and engine work outside these counters. The cause of the earlier spike remains unknown.
+
+### Full suite observations
+
+| Measurement | Windows | Ubuntu |
+|---|---:|---:|
+| Nine-step replay p50 / p95, ms | 0.412 / 0.579 | 0.777 / 1.167 |
+| Native removal p50 / p95 / p99, ms | 1.123 / 1.475 / 1.593 | 3.554 / 4.332 / 4.954 |
+| Slowest native removal / its sync, ms | 10.770 / 0.930 | 5.380 / 2.794 |
+| Online FK validation / installation, ms | 216.9 / 234.8 | 188.5 / 227.2 |
+| Parent / child updates in 60.01 s | 649,536 / 1,948,096 | 376,960 / 1,130,944 |
+| Separate ranges / shared-row phase updates | 1,346,880 / 1,250,752 | 781,184 / 726,720 |
+| Batch p50 / p95 / p99, ms | 5.88 / 7.62 / 8.78 | 10.00 / 13.41 / 15.11 |
+| Foreground conflict retries | 0 | 0 |
+
+The [harness](../drivers/dotnet/EfTests/Program.cs) keeps the preview 11 four-client workload and 64-row batches. Each phase now lasts 30 seconds. It checks orphan rejection during the shared-row phase, after writers finish and after restart. Counts include repeated updates to a small working set. These are single runs and do not establish production tail latency.

@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text.Encodings.Web;
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -28,6 +31,20 @@ internal sealed class Ledger(IMigrationsAssembly assembly, IRelationalConnection
             assembly.CreateMigration(assembly.Migrations[id], "PulseDB.EntityFrameworkCore").UpOperations, unique: unique, foreign: foreign))).ToArray();
     }
 
+    // The engine hashes the compact JSON array of SQL strings. A positive
+    // match on the append-only ledger avoids an extra command per version.
+    // Different escaping or a changed migration falls back to native validation.
+    private static readonly JsonSerializerOptions LedgerJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    private static bool Matches(JsonElement row, int version, string name, string[] statements)
+    {
+        if (!row.TryGetProperty("version", out var v) || !v.TryGetInt32(out var actual) || actual != version ||
+            !row.TryGetProperty("name", out var n) || n.GetString() != name ||
+            !row.TryGetProperty("checksum", out var checksum)) return false;
+        var encoded = JsonSerializer.SerializeToUtf8Bytes(statements, LedgerJson);
+        return checksum.GetString() == Convert.ToHexStringLower(SHA256.HashData(encoded));
+    }
+
     public void Migrate(string? targetMigration = null) => MigrateAsync(targetMigration).GetAwaiter().GetResult();
 
     public async Task MigrateAsync(string? targetMigration = null, CancellationToken cancellationToken = default)
@@ -37,9 +54,12 @@ internal sealed class Ledger(IMigrationsAssembly assembly, IRelationalConnection
         var rows = await db.ExecuteAsync("SHOW MIGRATIONS", null, cancellationToken).ConfigureAwait(false);
         if (rows.GetArrayLength() > plan.Length)
             throw new NotSupportedException("Store is ahead of target. Downgrades are unsupported");
+        var history = rows.EnumerateArray();
         for (int i = 0; i < plan.Length; i++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var (name, statements) = plan[i];
+            if (history.MoveNext() && Matches(history.Current, i + 1, name, statements)) continue;
             await db.CommandAsync(new { op = "migrate", version = i + 1, name, statements }, cancellationToken).ConfigureAwait(false);
         }
     }

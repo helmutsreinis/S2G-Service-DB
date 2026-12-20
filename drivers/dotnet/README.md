@@ -22,14 +22,14 @@ On Linux, `bash test-linux.sh ../../target/release/pulsedb` runs the whole seque
 From a consuming .NET 10 project, replace the path with the absolute artifacts directory containing the packages.
 
 ```sh
-dotnet add package PulseDB.Data --version 0.1.0-preview.11 --source /path/to/drivers/dotnet/artifacts
+dotnet add package PulseDB.Data --version 0.1.0-preview.12 --source /path/to/drivers/dotnet/artifacts
 ```
 
 For the typed API alone, substitute `PulseDB.Client`. Configure the local feed for subsequent restores. This preview is built locally.
 
 ## EF Core 10
 
-For EF, enable the local artifacts feed alongside a source for Microsoft packages in the consuming project. Run `dotnet add package PulseDB.EntityFrameworkCore --version 0.1.0-preview.11`. Reuse an application-owned pool per identity. Each context gets its own connection and borrows a session as needed.
+For EF, enable the local artifacts feed alongside a source for Microsoft packages in the consuming project. Run `dotnet add package PulseDB.EntityFrameworkCore --version 0.1.0-preview.12`. Reuse an application-owned pool per identity. Each context gets its own connection and borrows a session as needed.
 
 ```csharp
 using Microsoft.EntityFrameworkCore;
@@ -74,7 +74,7 @@ The schema argument is the PulseDB database. Use simple ASCII identifiers. This 
 
 Use `EnsureCreatedAsync()` for an application with a stable model. It creates missing databases, tables, primary keys, foreign keys and ordinary indexes in a transaction. It returns false for an identical schema. Inspect the DDL with `GenerateCreateScript()`. Use a migration to upgrade existing tables.
 
-For evolving schemas, start a separate store with EF Migration classes and call `await db.Database.MigrateAsync()`. Use `EnsureSchema("demo")` and schema-qualified tables in the initial migration. The [example](EfTests/Program.cs) shows a targeted migration, pending and applied history, and replay. Each migration runs atomically through the native store-wide ledger, which verifies the ordered ID and DDL checksum on replay. Use one migration series per store and run it with a schema administrator and closed context connection. Keep migrations separate from EnsureCreated on the same tables.
+For evolving schemas, start a separate store with EF Migration classes and call `await db.Database.MigrateAsync()`. Use `EnsureSchema("demo")` and schema-qualified tables in the initial migration. The [example](EfTests/Program.cs) shows a targeted migration, pending and applied history, and replay. Each migration runs atomically through the native store-wide ledger. On replay the provider checks the version, name and DDL checksum against the append-only history returned by `SHOW MIGRATIONS`. Matching steps require no additional round trips. New steps, mismatches and encoding differences go to the server for authoritative validation. Use one migration series per store and run it with a schema administrator and closed context connection. Keep migrations separate from EnsureCreated on the same tables.
 
 Supported operations include creating databases and tables with inline constraints, adding, renaming and dropping columns, ordinary index creation and removal, adding and removing UNIQUE, foreign key and CHECK constraints on populated tables, and dropping tables. Use supported CLR scalar types and specify precision and scale for decimal columns (default 18,2). Downgrades, arbitrary SQL steps, computed columns, script export and snapshot comparisons are unsupported. Unsupported operation types fail during planning.
 
@@ -157,7 +157,7 @@ Tracked inserts, modified columns and deletes use parameterized commands in one 
 
 ### Identities and concurrency
 
-Use the matching server for preview.11. Single int and long primary keys generated on add become native identity columns with EnsureCreated. Leave the key at its CLR default to obtain a generated value. SaveChanges propagates the returned key before inserting dependent rows. Use `ValueGeneratedNever()` for application-assigned keys. In a hand-written migration use `t.Column<long>(nullable: false).Annotation("PulseDB:Identity", true)`. Existing tables need matching DDL.
+Use the matching server for preview.12. Single int and long primary keys generated on add become native identity columns with EnsureCreated. Leave the key at its CLR default to obtain a generated value. SaveChanges propagates the returned key before inserting dependent rows. Use `ValueGeneratedNever()` for application-assigned keys. In a hand-written migration use `t.Column<long>(nullable: false).Annotation("PulseDB:Identity", true)`. Existing tables need matching DDL.
 
 Configure an application-managed version with `model.Entity<Stock>().Property(p => p.Version).IsConcurrencyToken()`. On tracked updates and deletes the provider matches the original values and the primary key. Increment the token in every writer that changes the row. A stale match raises DbUpdateConcurrencyException. Use a fresh context to reload and resolve conflicts. Both single and composite keys support original-value checks, including nullable tokens.
 

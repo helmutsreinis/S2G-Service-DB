@@ -40,6 +40,8 @@ pub(crate) struct Log {
     pub head: Option<String>,
     pub cut: u64,
     owner: Option<File>,
+    #[cfg(target_os = "linux")]
+    opener: u32,
     pub readonly: bool,
     wal: File,
     watch: reclaim::Watch,
@@ -74,6 +76,18 @@ fn number(b: &[u8]) -> Result<u32> {
         b.try_into().map_err(|_| Error::Invalid("frame".into()))?,
     ))
 }
+// On Linux an inherited descriptor can outlive close() in this process
+// until another thread's fork/exec completes. Release the original lock
+// explicitly at final Log teardown, never from a forked copy.
+#[cfg(target_os = "linux")]
+impl Drop for Log {
+    fn drop(&mut self) {
+        if self.opener == std::process::id() {
+            let _ = self.owner.as_ref().unwrap_or(&self.wal).unlock();
+        }
+    }
+}
+
 impl Log {
     pub(crate) fn finish(&mut self) -> Result<()> {
         if self.poisoned {
@@ -96,8 +110,11 @@ impl Log {
             .write(!readonly)
             .create_new(create)
             .open(path.join("pulse.wal"))?;
-        wal.try_lock()
-            .map_err(|_| Error::Invalid("directory locked".into()))?;
+        match wal.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => fail!("directory locked"),
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
         if create {
             wal.write_all(MAGIC)?;
             wal.sync_all()?;
@@ -114,6 +131,8 @@ impl Log {
             head: None,
             cut: 0,
             owner: None,
+            #[cfg(target_os = "linux")]
+            opener: std::process::id(),
             readonly,
             wal,
             watch: Default::default(),
@@ -288,7 +307,10 @@ impl Log {
     pub fn commit(&mut self, changes: &impl Serialize) -> Result<u64> {
         let mut frame = Vec::new();
         Self::encode_into(&mut frame, self.seq + 1, changes)?;
-        self.append(&frame, self.seq + 1)?;
+        let (append, sync) = self.append(&frame, self.seq + 1)?;
+        self.writes.direct_commits += 1;
+        self.writes.direct_append_ns += append;
+        self.writes.direct_sync_ns += sync;
         Ok(self.seq)
     }
     // Append directly into a group buffer, restoring its last complete boundary
@@ -447,6 +469,32 @@ mod tests {
             fs::write(&ordinary, b"still here")?;
             assert!(sync_dir(&ordinary).is_err());
             assert_eq!(fs::read(ordinary)?, b"still here");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn directory_lock_tracks_original_wal_across_rotation() -> Result<()> {
+        for rotate in [false, true] {
+            let root = tempfile::tempdir()?;
+            let dir = root.path().join("store");
+            let mut log = Log::open(&dir, true)?;
+            #[cfg(target_os = "linux")]
+            // A duplicate models the shared open file description during fork.
+            let inherited = log.wal.try_clone()?;
+            if rotate {
+                log.activate(File::create(dir.join("next.wal"))?, 0)?;
+            }
+            assert!(
+                matches!(Log::open(&dir,false),Err(Error::Invalid(s)) if s=="directory locked")
+            );
+            drop(log);
+            let reopened = Log::open(&dir, false)?;
+            #[cfg(target_os = "linux")]
+            drop(inherited);
+            assert!(Log::access(&dir, false, true).is_err());
+            drop(reopened);
+            Log::access(&dir, false, true)?;
         }
         Ok(())
     }

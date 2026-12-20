@@ -51,6 +51,10 @@ impl CommitOptions {
 /// request. Append, sync and publication are wall time per group.
 #[derive(Default, Debug, Serialize)]
 pub(crate) struct WriteStats {
+    /// Ungrouped WAL commits (including DDL) are separate from group totals.
+    pub direct_commits: u64,
+    pub direct_append_ns: u64,
+    pub direct_sync_ns: u64,
     /// Physical syncs. A mixed group contributes to both group counters.
     pub flushes: u64,
     pub audit_groups: u64,

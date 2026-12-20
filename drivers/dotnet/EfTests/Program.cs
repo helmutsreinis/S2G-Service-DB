@@ -8,7 +8,8 @@ using System.Text.Json;
 using PulseDB.Client;
 
 bool rankBench = args.Length is 2 or 3 && args[1] == "--rank-bench";
-if (args.Length != 1 && !rankBench) throw new ArgumentException("Pass the release pulsedb executable [--rank-bench [upgrade-server]]");
+bool migrationBench = args.Length == 2 && args[1] == "--migration-bench";
+if (args.Length != 1 && !rankBench && !migrationBench) throw new ArgumentException("Pass the release pulsedb executable [--migration-bench | --rank-bench [upgrade-server]]");
 var exe = Path.GetFullPath(args[0]);
 var secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
 var temp = Directory.CreateTempSubdirectory("pulsedb-client-");
@@ -110,7 +111,8 @@ try
             }
             else if (pass == 0)
             {
-                await Run(pool, port, secret, cert);
+                await Run(pool, port, secret, cert, migrationBench);
+                if (migrationBench) break;
                 recoveryId = await graph.Database.StartVersionBackfillAsync("graph", "children", "version", 256);
                 for (int i = 0; i < 500; i++)
                 {
@@ -158,7 +160,7 @@ static void Check(bool ok, string detail)
     if (!ok) throw new Exception(detail);
 }
 
-static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
+static async Task Run(PulsePool pool, int port, string secret, byte[] cert, bool migrationBench)
 {
     await TestWrites(new DbContextOptionsBuilder<Inventory>().UsePulseDB(pool).Options);
     var relations = new DbContextOptionsBuilder<Relations>().UsePulseDB(pool).Options;
@@ -224,9 +226,24 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
         var rulesStart = Stopwatch.GetTimestamp();
         await graph.Database.MigrateAsync();
         Console.WriteLine($"EF drop FK and CHECK {Stopwatch.GetElapsedTime(rulesStart).TotalMilliseconds:F1} ms");
+        await MeasureReplays(graph);
+        if (migrationBench)
+        {
+            await MeasureRemovals(seed);
+            return;
+        }
         await seed.ExecuteAsync("insert into history.links(id,parent,n) values(1,3,12)");
         await graph.Database.MigrateAsync();
         Check(!(await graph.Database.GetPendingMigrationsAsync()).Any(), "migration replay");
+        try
+        {
+            RemoveRules.Drift = true;
+            await graph.Database.MigrateAsync();
+            throw new Exception("EF missed migration drift");
+        }
+        catch (PulseException e) when (e.Code == "MIGRATION_MISMATCH") { }
+        finally { RemoveRules.Drift = false; }
+        await MeasureRemovals(seed);
         await seed.ExecuteAsync("insert into history.events(id,note) values(2,'fixed')");
         await seed.ExecuteAsync("insert into history.aliases(id,code) values(1,1),(2,1)");
         Check((await seed.CommandAsync(new { op = "indexes", table = "history.events" })).GetArrayLength() == 0, "owned indexes removed");
@@ -476,6 +493,56 @@ static async Task TestRelations(Relations db)
     db.ChangeTracker.Clear();
 }
 
+static async Task MeasureReplays(Relations graph)
+{
+    var times = new List<double>();
+    for (int i = -5; i < 100; i++)
+    {
+        var started = Stopwatch.GetTimestamp();
+        await graph.Database.MigrateAsync();
+        if (i >= 0) times.Add(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+    }
+    times.Sort();
+    Console.WriteLine($"EF nine-step replay ms p50={times[49]:F3} p95={times[94]:F3} p99={times[98]:F3} max={times[^1]:F3}");
+}
+
+// Use a separate fixture table and the native ledger after all EF migrations.
+// This isolates a single durable drop from the cost of replaying EF history.
+static async Task MeasureRemovals(PulseClient seed)
+{
+    await seed.ExecuteAsync("create table history.probe(id bigint primary key,parent bigint,n int)");
+    await seed.ExecuteAsync("insert into history.probe(id,parent,n) values(1,1,1)");
+    var version = (await seed.ExecuteAsync("show migrations")).GetArrayLength();
+    async Task Apply(string name, string[] statements)
+    {
+        var result = await seed.CommandAsync(new { op = "migrate", version = ++version, name, statements });
+        Check(result.GetProperty("applied").GetBoolean(), "probe migration was skipped");
+    }
+    async Task<JsonElement> Counters() =>
+        (await seed.CommandAsync(new { op = "write_stats" })).GetProperty("writes");
+    var results = new List<(double Ms, double Append, double Sync, int Gc)>();
+    for (int i = -5; i < 100; i++)
+    {
+        await Apply($"attach_{version}", ["alter table history.probe add constraint probe_fk foreign key(parent) references history.events(id)",
+            "alter table history.probe add constraint probe_ck check(n > 0)"]);
+        var before = await Counters();
+        var gc = GC.CollectionCount(0);
+        var started = Stopwatch.GetTimestamp();
+        await Apply($"detach_{version}", ["alter table history.probe drop foreign key probe_fk",
+            "alter table history.probe drop check probe_ck"]);
+        var ms = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        var collections = GC.CollectionCount(0) - gc;
+        var after = await Counters();
+        long Delta(string field) => after.GetProperty(field).GetInt64() - before.GetProperty(field).GetInt64();
+        Check(Delta("direct_commits") == 1, "expected one WAL commit");
+        if (i >= 0) results.Add((ms, Delta("direct_append_ns") / 1e6, Delta("direct_sync_ns") / 1e6, collections));
+    }
+    results.Sort();
+    var worst = results[^1];
+    var syncs = results.Select(x => x.Sync).Order().ToArray();
+    Console.WriteLine($"Native FK+CHECK drop ms p50={results[49].Ms:F3} p95={results[94].Ms:F3} p99={results[98].Ms:F3} max={worst.Ms:F3} (append={worst.Append:F3} sync={worst.Sync:F3} GC={worst.Gc}) sync p95={syncs[94]:F3}");
+}
+
 static async Task TestOnlineForeignKey(Relations graph, PulseClient seed, PulsePool writers)
 {
     var db = graph.Database;
@@ -510,7 +577,7 @@ static async Task TestOnlineForeignKey(Relations graph, PulseClient seed, PulseP
     var counts = new int[clients.Length];
     var samples = clients.Select(_ => new List<double>()).ToArray();
     var shared = clients.Select(_ => new List<double>()).ToArray();
-    var duration = TimeSpan.FromSeconds(20);
+    var duration = TimeSpan.FromSeconds(60);
     var clock = Stopwatch.StartNew();
     async Task Write(PulseClient client, int lane)
     {
@@ -559,6 +626,9 @@ static async Task TestOnlineForeignKey(Relations graph, PulseClient seed, PulseP
         await Measure(true);
         await Task.Delay(2000);
         await Measure(false);
+        // Keep checking the installed relationship during the shared-row phase.
+        await Task.Delay(duration / 2);
+        await RejectOrphan(seed);
     }
     finally { await writes; }
     clock.Stop();
@@ -1032,10 +1102,11 @@ public sealed class ReplaceRules : Migration
 [DbContext(typeof(Relations)), Migration("20261220000009_RemoveRules")]
 public sealed class RemoveRules : Migration
 {
+    public static bool Drift { get; set; }
     protected override void Up(MigrationBuilder migration)
     {
         migration.DropForeignKey("fk_new", "links", "history");
-        migration.DropCheckConstraint("ck_high", "links", "history");
+        migration.DropCheckConstraint(Drift ? "changed" : "ck_high", "links", "history");
     }
 }
 
