@@ -43,6 +43,8 @@ Row inserts now distinguish DUPLICATE_KEY (primary or unique), FOREIGN_KEY (miss
 
 ## Connecting a website
 
+For a .NET 10 backend, use the [typed client or ADO.NET provider](../drivers/dotnet/README.md). Both use the native TLS listener and a trusted DER certificate. Keep database credentials on the server. The optional C# webhook example runs separately.
+
 Keep the database on the development host. The browser calls the website's own backend. Have the backend authorize the visitor and execute a specific operation such as fetching one product by ID. Keep database credentials, tokens and arbitrary SQL out of the browser. The console and database listeners are local development tools.
 
 * **Rust** uses [`pulsedb::net::Client`](../src/net.rs) with the default `network` feature. Connect with the native socket address, trusted `server.der` bytes, user and password. Use `client.sql(...)` with bound parameters or `client.get(...)` by primary key. See the [complete TLS example](../examples/pipeline_tls.rs) for connection setup. A Rust application can also own the store directly with the [embedded API](../examples/embedded.rs) when no server has it open.

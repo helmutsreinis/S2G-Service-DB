@@ -1,0 +1,105 @@
+# PulseDB for .NET 10
+
+Two optional preview packages connect to the loopback Rust server. **PulseDB.Client** exposes async network operations and typed records. **PulseDB.Data** adds ADO.NET and brings in the client as a NuGet dependency. Neither package embeds the engine. Both target `net10.0`.
+
+## Build and install
+
+From the repository root, build a release server with `cargo build --locked --release --bin pulsedb` or use an existing release binary. The optional projects use the .NET 10 target packs and the tests also need the ASP.NET Core 10 runtime. Under `drivers/dotnet`, run these commands.
+
+```sh
+dotnet pack PulseDB.Client -c Release -o artifacts
+dotnet pack PulseDB.Data -c Release -o artifacts
+dotnet run -c Release --project Tests -- ../../target/release/pulsedb
+```
+
+Append `.exe` on Windows. The test project references the Data package from the local feed in NuGet.Config and resolves Client transitively. Use a fresh NUGET_PACKAGES directory when rebuilding the same preview version to avoid a cached copy. The harness launches a disposable store, a local TLS test peer and a signed webhook receiver. It also measures sequential reads after warm-up.
+
+From a consuming .NET 10 project, replace the path with the absolute artifacts directory containing both packages.
+
+```sh
+dotnet add package PulseDB.Data --version 0.1.0-preview.1 --source /path/to/drivers/dotnet/artifacts
+```
+
+For the typed API alone, substitute `PulseDB.Client`. Configure the local feed for subsequent restores. This preview is built locally.
+
+## Typed client
+
+Read the native port from the startup JSON. Provision a trusted copy of the server's public DER file before connecting. The server generates a fresh certificate at startup unless a stable certificate is configured. Recreate pools after rotating the pin. Do not fetch a replacement pin from an unverified endpoint or log credentials.
+
+The example assumes an authorized account and an existing demo.products row. It updates only the price. Previewing a delete does not delete the product.
+
+```csharp
+using PulseDB.Client;
+
+var options = new PulseOptions(
+    int.Parse(Environment.GetEnvironmentVariable("PULSE_PORT")!),
+    Environment.GetEnvironmentVariable("PULSE_USER")!,
+    Environment.GetEnvironmentVariable("PULSE_PASSWORD")!,
+    await File.ReadAllBytesAsync("server.der"));
+
+using var pool = new PulsePool(options, size: 4);
+await using (var db = await pool.RentAsync())
+{
+    Product? product = await db.GetAsync<Product>("demo.products", 42);
+    if (product is null) return;
+    await db.UpdateAsync("demo.products", 42, new { price = 19.99m });
+    var preview = await db.PreviewDeleteAsync("demo.products", 42);
+    Console.WriteLine(preview.Deleted);
+    var matches = await db.QueryAsync<Product>(
+        "select id,label,price from demo.products where id=@id", new { id = 42 });
+}
+
+await foreach (var row in pool.StreamAsync<Product>(
+    "select id,label,price from demo.products order by id", pageSize: 128))
+    Console.WriteLine(row.Id);
+
+record Product(long Id, string Label, decimal Price);
+```
+
+Use one pool per identity. Each lease allows one operation at a time. The pool supports 1–128 sessions, up to 128 waiting callers and a configurable acquisition and I/O timeout (15 seconds by default). StreamAsync leases its own snapshot and requests each page on demand. Page sizes are 1–1,000. Disposing the enumerator releases the snapshot. Avoid holding the last available lease while requesting another.
+
+Use `BeginAsync`, `CommitAsync` and `RollbackAsync` on the same lease. Use qualified table names. SQL transaction control and USE are reserved. A transaction error closes the session to prevent accidental autocommit. Disposing an unfinished transaction discards its socket. `ExecutePreparedAsync` maintains up to 16 prepared statements per physical session. `CommandAsync` accepts structured native commands and returns a JsonElement. `BulkInsertAsync` accepts ordered column names and row arrays. Supply a stable operation ID for supported autocommit writes such as UpdateAsync or BulkInsertAsync when you need receipt-based reconciliation.
+
+## ADO.NET
+
+The following example uses the same pool. For an unpooled connection pass PulseOptions instead. Factory-based applications can register `DbProviderFactories.RegisterFactory("PulseDB.Data", PulseFactory.Instance)`. A connection string accepts Port, User, Password, Certificate (DER file path) and optional Timeout in seconds. Use a DbConnectionStringBuilder to quote values and keep the result private.
+
+```csharp
+using System.Data.Common;
+using PulseDB.Data;
+
+await using DbConnection connection = new PulseConnection(pool);
+await connection.OpenAsync();
+await using var tx = await connection.BeginTransactionAsync();
+using var cmd = connection.CreateCommand();
+cmd.Transaction = tx;
+cmd.CommandText = "select price from demo.products where id=@id";
+cmd.Parameters.Add(new PulseParameter("id", 42));
+await cmd.PrepareAsync();
+await using (var reader = await cmd.ExecuteReaderAsync())
+{
+    if (await reader.ReadAsync())
+        Console.WriteLine(reader.GetDecimal(reader.GetOrdinal("price")));
+}
+await tx.CommitAsync();
+```
+
+The provider supports text commands with named input parameters, snapshot transactions, synchronous and asynchronous calls, scalar and affected-row results, and one buffered forward-only result set. A parameter's CLR value determines its JSON representation. The wire format carries JSON rows without a separate column schema. Use names for ordinals, since response field order can differ from projection order. Use one output column for ExecuteScalar. Empty results expose no columns. Field types are inferred from values. Use decimal for values within CLR decimal precision and raw JsonElement.GetRawText() through the typed client for arbitrary precision. No output parameters, ambient transactions, EF Core integration or schema-only commands are provided.
+
+## Failure handling
+
+Native v1 uses a four-byte big-endian size followed by UTF-8 JSON. Authentication is limited to 4 KiB and each later frame to 4 MiB. TLS validates the exact pin, validity dates and localhost name. Catch PulseException for stable Code values. Guard failures can also carry Step and Missing.
+
+Cancellation before sending can throw OperationCanceledException. After dispatch, cancellation, timeout, malformed frames or a lost response can produce `UNKNOWN`, including for COMMIT. The driver discards the session and never retries automatically. Cancel stops local I/O and cannot establish server rollback. Reconcile with a durable application identifier or a valid operation receipt before deciding whether to repeat a mutation.
+
+## Signed webhook example
+
+Set PULSE_HOOK_KEY to a private signing secret of at least 32 UTF-8 bytes. Optionally set PULSE_PREVIOUS_HOOK_KEY during rotation. Start the receiver from drivers/dotnet.
+
+```sh
+dotnet run -c Release --project WebhookExample -- /path/to/private-inbox
+```
+
+It prints a loopback URL ending in /events. For a local fixture, give the Rust server the same PULSE_HOOK_KEY and set PULSE_FIXTURE_ADDR to the printed host and port only. The receiver verifies X-PulseDB-Timestamp, Idempotency-Key and X-PulseDB-Signature using HMAC-SHA256 over the UTF-8 prefix `v1.{timestamp}.{id}.` followed by the exact body bytes. It compares all configured keys in constant time and enforces a five-minute window in either direction.
+
+The example flushes each body to a private file and installs it under a hash of the delivery ID without overwriting an existing entry. An identical signed retry returns 204, a conflicting body returns 409 and invalid authentication returns 401. Keep a separate private inbox per source. This local example stores plaintext and does not implement retention, directory flush guarantees after power loss, or a transaction covering external business effects. Use a transactional inbox with your own retention and recovery policy for those cases.
