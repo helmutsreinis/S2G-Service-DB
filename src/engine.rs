@@ -481,7 +481,22 @@ impl Database {
                     || tx.unique_target().is_some())
             {
                 let live = self.snapshot();
-                if live.events.len() > 256 && live.events[live.events.len() - 257].seq > tx.base.seq
+                let target = tx.validation_table();
+                // Drain moderate bursts off-gate first, then allow the usual
+                // bounded final pass to avoid chasing small writes forever.
+                let cap = if target.is_some() && rounds < 4 {
+                    32
+                } else {
+                    256
+                };
+                let trimmed = target
+                    .and_then(|t| live.streams.trimmed.get(t))
+                    .map(|id| crate::streams::position(id))
+                    .transpose()?
+                    .is_some_and(|p| p.0 > tx.base.seq);
+                if trimmed
+                    || live.events.len() > cap
+                        && live.events[live.events.len() - cap - 1].seq > tx.base.seq
                 {
                     drop(log);
                     tx.prepare_schema(self)?;
@@ -1809,6 +1824,7 @@ impl Txn {
             "migrate" => return self.migrate(q),
             "drop_table" | "truncate" | "drop_index" | "rename_column" | "drop_column"
             | "add_column" | "alter_column" | "add_check" | "add_unique" | "drop_unique"
+            | "drop_constraint" | "drop_foreign" | "drop_check" | "add_foreign"
             | "rename_table" => {
                 return self.alter(q);
             }

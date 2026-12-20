@@ -165,7 +165,7 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
     {
         Check(await graph.Database.EnsureCreatedAsync() && !graph.Database.EnsureCreated(), "idempotent schema");
         Check(graph.Database.GenerateCreateScript().Contains("FOREIGN KEY"), "relationship DDL");
-        Check((await graph.Database.GetPendingMigrationsAsync()).Count() == 6, "pending migrations");
+        Check((await graph.Database.GetPendingMigrationsAsync()).Count() == 9, "pending migrations");
         await graph.Database.MigrateAsync("Initial");
         Check(graph.Database.GetAppliedMigrations().Count() == 1, "migration target");
         await graph.Database.MigrateAsync("AddNote");
@@ -206,8 +206,24 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
         catch (PulseException e) when (e.Code == "DUPLICATE_KEY") { }
         await graph.Database.MigrateAsync("InlineKeys");
         var dropStart = Stopwatch.GetTimestamp();
-        await graph.Database.MigrateAsync();
+        await graph.Database.MigrateAsync("RemoveKeys");
         Console.WriteLine($"EF drop unique migration {Stopwatch.GetElapsedTime(dropStart).TotalMilliseconds:F1} ms");
+        await graph.Database.MigrateAsync("Rules");
+        async Task Reject(int parent, int n, string code)
+        {
+            try { await seed.ExecuteAsync($"insert into history.links(id,parent,n) values(1,{parent},{n})"); }
+            catch (PulseException e) when (e.Code == code) { return; }
+            throw new Exception($"Missing {code}");
+        }
+        await Reject(3, 5, "FOREIGN_KEY");
+        await Reject(1, 0, "CHECK_VIOLATION");
+        await graph.Database.MigrateAsync("ReplaceRules");
+        await Reject(3, 5, "FOREIGN_KEY");
+        await Reject(1, 12, "CHECK_VIOLATION");
+        var rulesStart = Stopwatch.GetTimestamp();
+        await graph.Database.MigrateAsync();
+        Console.WriteLine($"EF drop FK and CHECK {Stopwatch.GetElapsedTime(rulesStart).TotalMilliseconds:F1} ms");
+        await seed.ExecuteAsync("insert into history.links(id,parent,n) values(1,3,12)");
         await graph.Database.MigrateAsync();
         Check(!(await graph.Database.GetPendingMigrationsAsync()).Any(), "migration replay");
         await seed.ExecuteAsync("insert into history.events(id,note) values(2,'fixed')");
@@ -267,7 +283,8 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
         await BenchmarkPage("overlay");
         await seed.CommandAsync(new { op = "checkpoint" });
         await BenchmarkPage("checkpoint");
-        await TestRankAndBackfill(graph, seed);
+        using var writers = new PulsePool(new PulseOptions(port, "admin", secret, cert), 4);
+        await TestRankAndBackfill(graph, seed, writers);
     }
     using (var client = await pool.RentAsync())
     {
@@ -457,7 +474,7 @@ static async Task TestRelations(Relations db)
     db.ChangeTracker.Clear();
 }
 
-static async Task TestRankAndBackfill(Relations graph, PulseClient seed)
+static async Task TestRankAndBackfill(Relations graph, PulseClient seed, PulsePool writers)
 {
     for (int i = 0; i < 100000; i += 1000)
         await seed.BulkInsertAsync("graph.ratings", ["id", "score", "segment"],
@@ -537,6 +554,53 @@ static async Task TestRankAndBackfill(Relations graph, PulseClient seed)
     try { await seed.ExecuteAsync("update graph.ratings set score=-49996 where id=99999"); throw new Exception("constraint absent"); }
     catch (PulseException e) when (e.Code == "DUPLICATE_KEY") { }
     await seed.ExecuteAsync("alter table graph.ratings drop constraint uq_rating");
+    await seed.CommandAsync(new { op = "retain_changes", max_events = 64, expire_slow = true });
+    var clients = await Task.WhenAll(Enumerable.Range(0, 4).Select(async _ => await writers.RentAsync()));
+    int conflicts = 0, committed = 0;
+    async Task Write(PulseClient client, int lane)
+    {
+        using (client)
+        for (int round = 0; round < 8; round++)
+        {
+            var rows = Enumerable.Range(1000 + lane * 256, 256)
+                .Select(k => new object?[] { k, 1000000 + round * 100000 + k, k % 4 }).ToArray();
+            for (int retry = 0; ; retry++)
+            {
+                try { await client.BulkInsertAsync("graph.ratings", ["id", "score", "segment"], rows, upsert: true); break; }
+                catch (PulseException e) when (e.Code == "CONFLICT" && retry < 64)
+                {
+                    Interlocked.Increment(ref conflicts);
+                    await Task.Delay(retry + 1);
+                }
+            }
+            Interlocked.Add(ref committed, rows.Length);
+        }
+    }
+    var busy = Stopwatch.GetTimestamp();
+    var jobId = await db.StartUniqueConstraintAsync("graph", "ratings", "uq_busy", ["score", "segment"]);
+    var writes = Task.WhenAll(clients.Select(Write));
+    var result = await AwaitUnique(jobId);
+    var during = Volatile.Read(ref committed);
+    var publishMs = Stopwatch.GetElapsedTime(busy).TotalMilliseconds;
+    await writes;
+    Check(result.State == "completed" && committed == 8192, $"validation under load {result}");
+    Console.WriteLine($"EF unique under load {publishMs:F1} ms, {during} rows by observed completion, {committed} rows in {Stopwatch.GetElapsedTime(busy).TotalMilliseconds:F1} ms, {conflicts} write conflicts");
+    for (int lane = 0; lane < 4; lane++)
+    {
+        var key = 1000 + lane * 256;
+        var sample = await seed.ExecuteAsync($"select score from graph.ratings where id={key}");
+        Check(sample[0].GetProperty("score").GetInt32() == 1700000 + key, "final writer value");
+    }
+    try { await seed.ExecuteAsync("update graph.ratings set score=1701000 where id=1004"); throw new Exception("late duplicate accepted"); }
+    catch (PulseException e) when (e.Code == "DUPLICATE_KEY") { }
+    await seed.ExecuteAsync("alter table graph.ratings drop constraint uq_busy");
+    try { await db.StartCheckConstraintAsync("graph", "ratings", "ck_bad", "segment >= 0), CHECK(id > 0"); throw new Exception("unbalanced CHECK accepted"); }
+    catch (NotSupportedException) { }
+    var checkJob = await db.StartCheckConstraintAsync("graph", "ratings", "ck_segment", "segment >= 0");
+    Check((await AwaitUnique(checkJob)).State == "completed", "online CHECK");
+    try { await seed.ExecuteAsync("update graph.ratings set segment=-1 where id=1000"); throw new Exception("CHECK missing"); }
+    catch (PulseException e) when (e.Code == "CHECK_VIOLATION") { }
+    await seed.ExecuteAsync("alter table graph.ratings drop check ck_segment");
     var startJob = Stopwatch.GetTimestamp();
     var id = await db.StartVersionBackfillAsync("graph", "ratings", "version", 512, maxBatches: 1);
     async Task<PulseSchemaJob> Wait()
@@ -820,6 +884,44 @@ public sealed class RemoveKeys : Migration
         migration.DropIndex("ix_event_pair", "events", "history");
         migration.DropUniqueConstraint("uq_event_note", "events", "history");
         migration.DropUniqueConstraint("uq_alias_code", "aliases", "history");
+    }
+}
+
+[DbContext(typeof(Relations)), Migration("20261220000007_Rules")]
+public sealed class Rules : Migration
+{
+    protected override void Up(MigrationBuilder migration)
+    {
+        migration.CreateTable("links", t => new { id = t.Column<int>(), parent = t.Column<long>(), n = t.Column<int>() },
+            schema: "history", constraints: t =>
+            {
+                t.PrimaryKey("pk_links", e => e.id);
+                t.ForeignKey("fk_link", e => e.parent, "events", "id", principalSchema: "history");
+                t.CheckConstraint("ck_low", "n > 0");
+            });
+    }
+}
+
+[DbContext(typeof(Relations)), Migration("20261220000008_ReplaceRules")]
+public sealed class ReplaceRules : Migration
+{
+    protected override void Up(MigrationBuilder migration)
+    {
+        migration.DropForeignKey("fk_link", "links", "history");
+        migration.DropCheckConstraint("ck_low", "links", "history");
+        migration.AddForeignKey("fk_new", "links", "parent", "events", schema: "history",
+            principalSchema: "history", principalColumn: "id");
+        migration.AddCheckConstraint("ck_high", "links", "n < 10", "history");
+    }
+}
+
+[DbContext(typeof(Relations)), Migration("20261220000009_RemoveRules")]
+public sealed class RemoveRules : Migration
+{
+    protected override void Up(MigrationBuilder migration)
+    {
+        migration.DropForeignKey("fk_new", "links", "history");
+        migration.DropCheckConstraint("ck_high", "links", "history");
     }
 }
 

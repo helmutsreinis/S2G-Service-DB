@@ -214,8 +214,36 @@ impl Parser<'_> {
                 } else if self.eat("drop") {
                     if self.eat("constraint") {
                         return Ok(
-                            json!({"op":"drop_unique","table":table,"if_exists":self.guard(false)?,"index":self.next()?}),
+                            json!({"op":"drop_constraint","table":table,"if_exists":self.guard(false)?,"index":self.next()?}),
                         );
+                    }
+                    if self.eat("foreign") {
+                        self.need("key")?;
+                        if !self.eat("(") {
+                            return Ok(
+                                json!({"op":"drop_foreign","table":table,"index":self.next()?}),
+                            );
+                        }
+                        let col = self.list()?.join(",");
+                        self.need(")")?;
+                        let mut q = json!({"op":"drop_foreign","table":table,"column":col});
+                        if self.eat("references") {
+                            q["parent"] = json!(self.next()?);
+                            self.need("(")?;
+                            q["target"] = json!(self.list()?.join(","));
+                            self.need(")")?;
+                        }
+                        return Ok(q);
+                    }
+                    if self.eat("check") {
+                        if !self.eat("(") {
+                            return Ok(
+                                json!({"op":"drop_check","table":table,"index":self.next()?}),
+                            );
+                        }
+                        let expr = self.check_expr(0, 0)?;
+                        self.need(")")?;
+                        return Ok(json!({"op":"drop_check","table":table,"check":expr}));
                     }
                     if self.eat("unique") {
                         self.need("(")?;
@@ -228,7 +256,20 @@ impl Parser<'_> {
                 } else {
                     self.need("add")?;
                     if self.eat("constraint") {
-                        let label = self.next()?;
+                        let label = name(&self.next()?)?;
+                        if self.eat("check") {
+                            self.need("(")?;
+                            let expr = self.check_expr(0, 0)?;
+                            self.need(")")?;
+                            return Ok(
+                                json!({"op":"add_check","table":table,"check":expr,"index":label}),
+                            );
+                        }
+                        if self.eat("foreign") {
+                            return Ok(
+                                json!({"op":"add_foreign","table":table,"foreign":self.foreign_clause(Some(label))?}),
+                            );
+                        }
                         self.need("unique")?;
                         self.need("(")?;
                         let cols = self.list()?.join(",");
@@ -620,6 +661,50 @@ impl Parser<'_> {
         }
         Ok(left)
     }
+    fn foreign_clause(&mut self, label: Option<String>) -> Result<Foreign> {
+        self.need("key")?;
+        self.need("(")?;
+        let col = self.list()?.join(",");
+        self.need(")")?;
+        self.need("references")?;
+        let parent = self.next()?;
+        self.need("(")?;
+        let target = self.list()?.join(",");
+        self.need(")")?;
+        let mut action = "restrict".to_string();
+        let (mut update, mut delete) = (None, None);
+        while self.eat("on") {
+            if self.eat("update") {
+                if update.is_some() {
+                    fail!("duplicate on update")
+                }
+                update = Some(if self.eat("cascade") {
+                    true
+                } else {
+                    self.need("restrict")?;
+                    false
+                });
+            } else {
+                self.need("delete")?;
+                if delete.replace(true).is_some() {
+                    fail!("duplicate on delete")
+                }
+                action = self.next()?;
+                if action == "set" {
+                    self.need("null")?;
+                    action = "set null".into()
+                }
+            }
+        }
+        Ok(Foreign {
+            name: label,
+            update_cascade: update.unwrap_or(false),
+            col,
+            parent,
+            target,
+            action,
+        })
+    }
     fn check_clause(&mut self, s: &mut Schema) -> Result<()> {
         self.need("(")?;
         s.rules.checks.push(self.check_expr(0, 0)?);
@@ -806,50 +891,26 @@ impl Parser<'_> {
                 let mut s = Schema::default();
                 self.need("(")?;
                 loop {
+                    let label = if self.eat("constraint") {
+                        Some(name(&self.next()?)?)
+                    } else {
+                        None
+                    };
+                    if label.is_some() && !matches!(self.peek(), "foreign" | "check") {
+                        fail!("expected FOREIGN KEY or CHECK")
+                    }
                     if self.eat("check") {
+                        if let Some(label) = label
+                            && s.rules
+                                .check_names
+                                .insert(label, s.rules.checks.len())
+                                .is_some()
+                        {
+                            fail!("duplicate check name")
+                        }
                         self.check_clause(&mut s)?;
                     } else if self.eat("foreign") {
-                        self.need("key")?;
-                        self.need("(")?;
-                        let col = self.list()?.join(",");
-                        self.need(")")?;
-                        self.need("references")?;
-                        let parent = self.next()?;
-                        self.need("(")?;
-                        let target = self.list()?.join(",");
-                        self.need(")")?;
-                        let mut action = "restrict".to_string();
-                        let (mut update, mut delete) = (None, None);
-                        while self.eat("on") {
-                            if self.eat("update") {
-                                if update.is_some() {
-                                    fail!("duplicate on update")
-                                }
-                                update = Some(if self.eat("cascade") {
-                                    true
-                                } else {
-                                    self.need("restrict")?;
-                                    false
-                                });
-                            } else {
-                                self.need("delete")?;
-                                if delete.replace(true).is_some() {
-                                    fail!("duplicate on delete")
-                                }
-                                action = self.next()?;
-                                if action == "set" {
-                                    self.need("null")?;
-                                    action = "set null".into()
-                                }
-                            }
-                        }
-                        s.foreign.push(Foreign {
-                            update_cascade: update.unwrap_or(false),
-                            col,
-                            parent,
-                            target,
-                            action,
-                        });
+                        s.foreign.push(self.foreign_clause(label)?);
                     } else if self.eat("primary") {
                         self.need("key")?;
                         self.need("(")?;

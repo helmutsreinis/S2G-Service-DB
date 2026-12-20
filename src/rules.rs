@@ -17,6 +17,8 @@ pub struct Rules {
     pub generate: Map<String, String>,
     pub enums: Map<String, Set<String>>,
     pub checks: Vec<Expr>,
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub check_names: Map<String, usize>,
     pub literals: Row,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -253,6 +255,7 @@ impl Rules {
             && self.row_version.is_none()
             && self.generate.is_empty()
             && self.checks.is_empty()
+            && self.check_names.is_empty()
             && self.enums.is_empty()
             && self.literals.is_empty()
     }
@@ -281,6 +284,21 @@ impl Rules {
                 || s.foreign.iter().any(|f| includes(&f.col, c)))
         {
             fail!("rowversion requires a dedicated non-null bigint column")
+        }
+        let mut positions = Set::new();
+        for (label, pos) in &self.check_names {
+            if *pos >= self.checks.len() || name(label)? != *label || !positions.insert(pos) {
+                fail!("invalid check label")
+            }
+        }
+        let mut labels = Set::new();
+        for label in s.foreign.iter().filter_map(|f| f.name.as_ref()) {
+            if name(label)? != *label
+                || self.check_names.contains_key(label)
+                || !labels.insert(label)
+            {
+                fail!("invalid foreign key label")
+            }
         }
         if self.checks.len() > 128
             || self.generate.values().filter(|v| *v == "identity").count() > 1
@@ -441,6 +459,13 @@ impl Txn {
             fail!("expected table without rules")
         }
         s.rules = serde_json::from_value(q["rules"].clone())?;
+        if self
+            .s
+            .named(&t)
+            .is_some_and(|names| s.rules.check_names.keys().any(|n| names.contains_key(n)))
+        {
+            return Err(Error::IndexExists);
+        }
         if s.rules.row_version.is_some() {
             fail!("declare rowversion at table creation")
         }

@@ -91,7 +91,52 @@ fn changed_keys(current: &State, t: &str, since: u64, wide: bool) -> Result<BTre
     Ok(keys)
 }
 
+// The wide pass runs outside the writer gate. Walk changed table keys
+// without materializing a set or depending on unrelated stream retention.
+// Across checkpoint generations fall back to the checked event suffix.
+fn validation_keys(
+    base: &State,
+    current: &State,
+    t: &str,
+    wide: bool,
+    mut visit: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    if wide
+        && Arc::ptr_eq(&base.blob_epoch, &current.blob_epoch)
+        && base
+            .get(t)?
+            .rows
+            .visit_changes(&current.get(t)?.rows, &mut visit)?
+    {
+        return Ok(());
+    }
+    for k in changed_keys(current, t, base.seq, wide)? {
+        visit(&k)?;
+    }
+    Ok(())
+}
+
 impl Txn {
+    pub(super) fn validation_table(&self) -> Option<&str> {
+        use crate::ddl::Edit;
+        if let Some((t, _, _)) = self.unique_target() {
+            return Some(t);
+        }
+        match self.changes.as_slice() {
+            [
+                Change::Ddl(Edit::Rules),
+                Change::Ddl(Edit::Column(t, _, None, None)),
+                Change::Audit(a),
+                ..,
+            ] if a["action"] == "add_check" => Some(t),
+            [
+                Change::Ddl(Edit::Column(t, _, None, None)),
+                Change::Audit(a),
+            ] if a["action"] == "alter_column" => Some(t),
+            _ => None,
+        }
+    }
+
     pub(super) fn rewrites_rows(&self) -> bool {
         self.changes.iter().any(|change|matches!(change, Change::Ddl(crate::ddl::Edit::AddVersion(..))) || matches!(change,Change::Ddl(crate::ddl::Edit::Column(_,schema,from,to)) if from.is_some() || to.as_ref().is_some_and(|c|schema.defaults.contains_key(c))))
     }
@@ -128,7 +173,6 @@ impl Txn {
     pub(super) fn catch_up_unique(&mut self, current: Arc<State>, wide: bool) -> Result<()> {
         self.compatible(&current)?;
         let (t, c, build) = self.unique_target().ok_or(Error::Conflict)?;
-        let keys = changed_keys(&current, t, self.base.seq, wide)?;
         let live = current.get(t)?;
         let mut next = current.clone();
         let state = Arc::make_mut(&mut next);
@@ -141,7 +185,7 @@ impl Txn {
             let mut work = self.s.get(t)?.clone();
             work.idx.retain(|cols, _| cols == c);
             let base = self.base.get(t)?;
-            for k in &keys {
+            validation_keys(&self.base, &current, t, wide, |k| {
                 self.check_cancel()?;
                 work.update_indexes(
                     k,
@@ -150,8 +194,8 @@ impl Txn {
                     None,
                     current.seq + 1,
                     &current.pool,
-                )?;
-            }
+                )
+            })?;
             let tab = Arc::make_mut(state.tables.get_mut(t).ok_or(Error::Conflict)?);
             tab.statistics = None;
             tab.idx.append(&mut work.idx);
@@ -163,9 +207,9 @@ impl Txn {
             }
         }
         let tab = state.get(t)?;
-        for k in keys {
+        validation_keys(&self.base, &current, t, wide, |k| {
             self.check_cancel()?;
-            if let Some(row) = tab.rows.get(&k)?
+            if let Some(row) = tab.rows.get(k)?
                 && let Some(value) = tuple(c, |f| row.get(f))
             {
                 for other in tab.lookup(c, &value)? {
@@ -174,7 +218,8 @@ impl Txn {
                     }
                 }
             }
-        }
+            Ok(())
+        })?;
         for change in &mut self.changes {
             match change {
                 Change::Index(..) => continue,
@@ -260,6 +305,17 @@ impl Txn {
                 Change::Ddl(Edit::Rules),
                 Change::Ddl(Edit::Column(t, s, None, None)),
                 Change::Audit(a),
+                Change::Ddl(Edit::Migration(m)),
+                Change::Audit(ma),
+            ] if a["action"] == "add_check" && ma["action"] == "migrate" => {
+                m["commit_seq"] = json!(current.seq + 1);
+                ma["seq"] = json!(current.seq + 1);
+                (t, s, None, None, a)
+            }
+            [
+                Change::Ddl(Edit::Rules),
+                Change::Ddl(Edit::Column(t, s, None, None)),
+                Change::Audit(a),
             ] if a["action"] == "add_check" => (t, s, None, None, a),
             [
                 Change::Ddl(Edit::Column(t, s, None, None)),
@@ -314,14 +370,15 @@ impl Txn {
                     || (!old.required.contains(*c) && schema.required.contains(*c))
             });
             if column.is_some() || audit["action"] == "add_check" {
-                for k in changed_keys(&current, t, self.base.seq, wide)? {
+                validation_keys(&self.base, &current, t, wide, |k| {
                     if let Some(s) = &self.statement {
                         s.check()?
                     }
-                    if let Some(row) = tab.rows.get(&k)? {
+                    if let Some(row) = tab.rows.get(k)? {
                         schema.validate_edit_row(&self.dir, &row, column.map(String::as_str))?;
                     }
-                }
+                    Ok(())
+                })?;
             }
         }
         audit["seq"] = json!(current.seq + 1);

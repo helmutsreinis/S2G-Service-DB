@@ -710,6 +710,28 @@ impl Rows {
         self.iter().map(|entry| entry.map(|(_, _, r)| r))
     }
 
+    // Diff committed overlays only within one immutable page generation.
+    // Tombstones retain deleted keys and repeated writes collapse naturally.
+    pub(crate) fn visit_changes(
+        &self,
+        newer: &Self,
+        mut visit: impl FnMut(&str) -> Result<()>,
+    ) -> Result<bool> {
+        match (&self.base, &newer.base) {
+            (None, None) => {}
+            (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
+            _ => return Ok(false),
+        }
+        for change in self.delta.diff(&newer.delta) {
+            let k = match change {
+                DiffItem::Add(k, _) | DiffItem::Update { new: (k, _), .. } => k,
+                DiffItem::Remove(..) => return Err(Error::Conflict),
+            };
+            visit(k)?;
+        }
+        Ok(true)
+    }
+
     // Only committed snapshots are compared. A commit sequence identifies
     // the final version for a key even if a later commit restored its value.
     fn carry(&mut self, old: &Self, new: &Self, convert: bool) -> Result<()> {

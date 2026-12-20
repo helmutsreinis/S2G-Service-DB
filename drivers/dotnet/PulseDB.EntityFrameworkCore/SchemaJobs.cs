@@ -33,6 +33,17 @@ public static class SchemaJobs
         return job.GetProperty("job").GetUInt64();
     }
 
+    /// <summary>Validate a CHECK expression on a snapshot or install it after reconciling writes.</summary>
+    public static async Task<ulong> StartCheckConstraintAsync(this DatabaseFacade database,
+        string schema, string table, string name, string expression, bool validateOnly = false,
+        CancellationToken cancellationToken = default)
+    {
+        var sql = $"ALTER TABLE {Identifiers.Table(table, schema)} ADD {Schema.CheckClause(name, expression)}";
+        var job = await Send(database, new { op = validateOnly ? "start_validation" : "start_alter", sql }, cancellationToken)
+            .ConfigureAwait(false);
+        return job.GetProperty("job").GetUInt64();
+    }
+
     /// <summary>Request cancellation. A job that has already committed remains applied.</summary>
     public static async Task<bool> CancelSchemaJobAsync(this DatabaseFacade database, ulong id,
         CancellationToken cancellationToken = default)

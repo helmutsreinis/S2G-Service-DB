@@ -259,3 +259,67 @@ fn validate_unique_publish_and_remove_with_dependencies() -> Result<()> {
     db.login("admin", PW)?.integrity()?;
     Ok(())
 }
+
+#[test]
+fn remove_foreign_and_check_constraints() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = Database::create(root.path().join("store"), PW)?;
+    let mut s = db.login("admin", PW)?;
+    for sql in [
+        "create database d",
+        "create table d.p(a int,b int,primary key(a,b))",
+        "create table d.c(id int primary key,a int,b int,constraint fk foreign key(a,b) references d.p(a,b) on delete cascade,constraint positive check(a > 0),constraint cap check(b < 10),check(id > 0))",
+        "insert into d.p(a,b) values(1,1)",
+        "insert into d.c(id,a,b) values(1,1,1)",
+    ] {
+        s.sql(sql, V::Null)?;
+    }
+    assert!(
+        s.sql("alter table d.c add constraint fk unique(a)", V::Null)
+            .is_err()
+    );
+    assert!(s.sql("alter table d.c drop check fk", V::Null).is_err());
+    assert!(s.run(json!({"op":"migrate","version":1,"name":"bad","statements":["alter table d.c drop foreign key fk","alter table d.c drop check missing"]})).is_err());
+    assert!(matches!(
+        s.sql("insert into d.c(id,a,b) values(2,2,2)", V::Null),
+        Err(Error::ForeignKey)
+    ));
+    for sql in [
+        "alter table d.c drop constraint fk",
+        "alter table d.c drop constraint if exists fk",
+        "alter table d.c drop check positive",
+        "alter table d.c drop check(id > 0)",
+        "delete from d.p where a=1 and b=1",
+    ] {
+        s.sql(sql, V::Null)?;
+    }
+    assert_eq!(s.sql("select id from d.c", V::Null)?, json!([{"id":1}]));
+    assert!(
+        s.sql(
+            "alter table d.c add constraint fk foreign key(a,b) references d.p(a,b)",
+            V::Null
+        )
+        .is_err()
+    );
+    s.sql("insert into d.p(a,b) values(1,1)", V::Null)?;
+    s.sql(
+        "alter table d.c add constraint fk foreign key(a,b) references d.p(a,b)",
+        V::Null,
+    )?;
+    s.checkpoint()?;
+    drop((db, s));
+    let db = Database::open(root.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    s.sql(
+        "alter table d.c drop foreign key(a,b) references d.p(a,b)",
+        V::Null,
+    )?;
+    assert!(matches!(
+        s.sql("insert into d.c(id,a,b) values(0,0,10)", V::Null),
+        Err(Error::CheckViolation)
+    ));
+    s.sql("alter table d.c drop constraint cap", V::Null)?;
+    s.sql("insert into d.c(id,a,b) values(0,0,10)", V::Null)?;
+    s.integrity()?;
+    Ok(())
+}

@@ -58,7 +58,7 @@ Administrators can submit either command outside a transaction. The first only v
 
 Poll the returned ID using `schema_job`. These jobs run outside the migration ledger and share its store's two schema worker slots. An eligible interrupted request restarts the scan on server startup. A dry run reserves no values. While installation scans, writers can commit values that cause the job to fail with `DUPLICATE_KEY`. Check terminal status before depending on enforcement.
 
-A standalone unique addition and a single-step unique migration validate a private snapshot. The engine applies all changed memberships before checking new tuples, so a deleted or moved key can be reused. It processes up to 16,384 changed keys from 65,536 retained events per pass outside the writer gate. Final reconciliation allows up to 256 keys within 8,192 events. Missing history, concurrent schema changes and excessive churn can require a fresh attempt. Explicit transactions and multi-step migrations keep conservative conflict behavior.
+A standalone unique addition and a single-step unique migration validate a private snapshot. The engine applies all changed memberships before checking new tuples, so a deleted or moved key can be reused. When the two snapshots share disk and blob generations, a validation pass streams changed keys directly from the persistent row maps outside the writer gate. Repeated writes to one key count once per pass. Event eviction alone no longer invalidates this proof. A change of physical base requires the retained stream, limited to 16,384 keys from 65,536 events per wide pass. The same strategy covers CHECK and column validation. The first four publication retries send bursts over 32 events back outside the gate. Final reconciliation allows up to 256 keys within 8,192 events. Missing history, concurrent schema changes and excessive churn can require a fresh attempt. Explicit transactions and multi-step migrations keep conservative conflict behavior.
 
 Use the name or the exact ordered columns to remove uniqueness.
 
@@ -67,7 +67,23 @@ ALTER TABLE demo.parent DROP CONSTRAINT IF EXISTS uq_slug
 ALTER TABLE demo.parent DROP UNIQUE (tenant,slug)
 ```
 
-Only UNIQUE constraints are removable this way. An inbound foreign key targeting the tuple blocks removal. The engine removes a dedicated backing index and retains reused indexes and indexes needed by another rule. Older named indexes without ownership metadata are retained. The same label can be reused on the same ordered columns. A missing named constraint reports `INDEX_NOT_FOUND` unless guarded. `DROP INDEX` still refuses to bypass uniqueness. Take a backup and upgrade every server before using the new WAL edits.
+An inbound foreign key targeting the tuple blocks UNIQUE removal. The engine removes a dedicated backing index and retains reused indexes and indexes needed by another rule. Older named indexes without ownership metadata are retained. The same label can be reused on the same ordered columns. A missing named constraint reports `INDEX_NOT_FOUND` unless guarded. `DROP INDEX` still refuses to bypass uniqueness. Take a backup and upgrade every server before using the new WAL edits.
+
+## Foreign keys and CHECK constraints
+
+Administrators can name these constraints at creation or add them to populated tables. Each example is a separate statement.
+
+```sql
+ALTER TABLE demo.child ADD COLUMN code int
+ALTER TABLE demo.child ADD CONSTRAINT fk_parent FOREIGN KEY (tenant,code) REFERENCES demo.parent(tenant,code)
+ALTER TABLE demo.child ADD CONSTRAINT ck_id CHECK (id >= 0)
+ALTER TABLE demo.child DROP FOREIGN KEY fk_parent
+ALTER TABLE demo.child DROP CHECK ck_id
+```
+
+`DROP CONSTRAINT [IF EXISTS] name` also handles both kinds. The typed forms refuse a different constraint type. For anonymous definitions use `DROP CHECK (id >= 0)` with the same parsed expression or `DROP FOREIGN KEY (tenant,code) REFERENCES demo.parent(tenant,code)`. Supply columns in declared order. Multiple matches return `SCHEMA_MISMATCH`. Removing a foreign key stops future enforcement and cascades. It leaves existing data and child indexes in place because their original ownership can be unknown. Drop unwanted indexes separately after checking dependencies.
+
+Foreign key additions validate existing child tuples synchronously and can conflict with concurrent writes. The binding path excludes tenant-scoped endpoints. Named CHECK additions support `start_validation`, `start_alter` and single-statement ledger reconciliation. A dry run only checks the scanned snapshot.
 
 ## Cyclic imports
 
@@ -173,7 +189,7 @@ The first durable request adds a job entry to the WAL. Subsequent checkpoints us
 
 A default backfill, column rename or column removal builds private versions using the store's page pool and metadata budget. Writers continue on the previous schema. A change to a row during the scan causes the worker to transform its latest version. Deleted keys remain absent. A checkpoint switch during a rewrite can cause CONFLICT to avoid reinstalling retired pages. Recovery replays a committed transformation from its catalog edit until the next checkpoint. Plan for extra space and recovery time on large tables.
 
-Standalone eligible ALTER statements perform an initial catch-up pass and up to 64 further passes when a large group arrives before publication, all outside the writer lock. Each pass considers at most 65,536 recent events across the store and 16,384 distinct target keys. A completed mutation reports the number of additional passes in `catch_up_rounds`. The final locked check retains the tighter 8,192-event and 256-key limits. Missing history, excessive churn or incompatible metadata can yield CONFLICT. A newly invalid value can fail validation. Metadata edits with no row checks need no event scan. Final checks can still delay writers, particularly with external values. Explicit transactions and migration batches retain their existing conflict rules. See the [concurrent rewrite measurements](../benchmarks/rewrite.md).
+Standalone eligible ALTER statements perform an initial catch-up pass and up to 64 further passes when a large group arrives before publication, all outside the writer lock. Passes using the event stream consider at most 65,536 recent events across the store and 16,384 distinct target keys. Validation over shared row maps streams the changed keys directly. A completed mutation reports the number of additional passes in `catch_up_rounds`. The final locked check retains the tighter 8,192-event and 256-key limits. Missing history, excessive churn or incompatible metadata can yield CONFLICT. A newly invalid value can fail validation. Metadata edits with no row checks need no event scan. Final checks can still delay writers, particularly with external values. Explicit transactions and migration batches retain their existing conflict rules. See the [concurrent rewrite measurements](../benchmarks/rewrite.md).
 
 ## Stable errors
 

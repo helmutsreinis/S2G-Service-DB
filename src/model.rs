@@ -287,6 +287,8 @@ pub struct PartialUnique {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Foreign {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub col: String,
     pub parent: String,
     pub target: String,

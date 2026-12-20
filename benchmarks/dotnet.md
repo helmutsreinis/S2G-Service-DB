@@ -207,3 +207,18 @@ The converting checkpoint wrote 2,710,632 index bytes and the compact control wr
 The [EF harness](../drivers/dotnet/EfTests/Program.cs) checks a composite index without enforcing it, introduces a duplicate, confirms the failed installation, repairs the row and starts a fresh installation with reversed columns to require a new index. A second connection issues 20 updates before polling for completion. The install timing includes those writes and the final poll. It does not measure individual write latency. The removal timing includes migration history replay and removes a unique index, a named UNIQUE and an inline UNIQUE. Subsequent duplicate inserts and index inspection verify removal.
 
 Each platform passed 86 Rust library tests, 104 tests across 19 selected Rust integration suites, the separate durable log smoke benchmark and the .NET client, ADO.NET and EF Core suites. The Rust tests include deterministic writes on both sides of a checkpoint cut, duplicate detection during publication, foreign-key dependencies and backing-index ownership.
+
+## Constraint removal and validation during writes
+
+Preview 10 ran against native release servers on Windows and Ubuntu 24.04 under WSL, sequentially on one host with .NET 10.0.16. Timings are single loopback observations in milliseconds, including migration history replay or job polling where applicable.
+
+| Operation | Windows | Ubuntu |
+|---|---:|---:|
+| Migration dropping one named foreign key and one CHECK | 4.2 | 8.2 |
+| Validate existing composite index, 100k rows | 33.4 | 27.5 |
+| Build unique index, 100k rows and 20 sequential updates | 201.1 | 208.8 |
+| Build unique index, 100k rows and four concurrent writers | 241.4 | 225.8 |
+
+The [EF harness](../drivers/dotnet/EfTests/Program.cs) limits change retention to 64 events. Each writer sends eight 256-row upserts to its own range, revisiting 1,024 distinct rows across four sessions. All 8,192 updates had completed by the first poll reporting success on each platform. Neither run needed a foreground conflict retry. The harness verifies a final score per writer, rejection of a duplicate involving an updated key and enforcement of a subsequent online CHECK. Polling cannot establish the exact overlap with the scan. These short bursts do not establish sustained throughput or a speedup over preview 9.
+
+Both platforms passed 87 Rust library tests and 105 tests in 19 selected integration suites, plus the separate durable log smoke benchmark and the .NET client, ADO.NET, webhook and EF Core suites. The deterministic Rust test interleaves 17,000 distinct writes between validation and publication, including an invalid row outside the retained suffix. Another test checks that a changed disk root and expired history together still force a conflict.

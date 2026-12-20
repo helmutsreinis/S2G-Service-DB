@@ -22,9 +22,10 @@ internal sealed class Ledger(IMigrationsAssembly assembly, IRelationalConnection
             var id = assembly.FindMigrationId(target) ?? throw new InvalidOperationException("Unknown target migration");
             ids = ids.Take(ids.IndexOf(id) + 1).ToList();
         }
+        var foreign = new Dictionary<(string Table, string Label), string>();
         var unique = new Dictionary<(string Table, string Label), string?>();
         return ids.Select(id => (Label(id), Schema.Translate(
-            assembly.CreateMigration(assembly.Migrations[id], "PulseDB.EntityFrameworkCore").UpOperations, unique: unique))).ToArray();
+            assembly.CreateMigration(assembly.Migrations[id], "PulseDB.EntityFrameworkCore").UpOperations, unique: unique, foreign: foreign))).ToArray();
     }
 
     public void Migrate(string? targetMigration = null) => MigrateAsync(targetMigration).GetAwaiter().GetResult();

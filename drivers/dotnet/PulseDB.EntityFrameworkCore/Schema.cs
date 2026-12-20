@@ -67,6 +67,25 @@ internal static class Schema
         return Name(c.Name) + " " + type + (c.IsNullable ? "" : " NOT NULL") + suffix;
     }
 
+    internal static string CheckClause(string label, string expression)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(expression);
+        int depth = 0;
+        bool quoted = false;
+        foreach (var c in expression)
+        {
+            if (c == '\'') quoted = !quoted;
+            else if (!quoted)
+            {
+                if (c == '(') depth++;
+                if (c is ';' or '@' or '"' || (c == ')' && --depth < 0))
+                    throw new NotSupportedException("Expected one CHECK expression");
+            }
+        }
+        if (depth != 0 || quoted) throw new NotSupportedException("Unbalanced CHECK expression");
+        return $"CONSTRAINT {Name(label)} CHECK({expression})";
+    }
+
     private static string ForeignKey(AddForeignKeyOperation fk)
     {
         var delete = fk.OnDelete switch
@@ -84,11 +103,19 @@ internal static class Schema
     }
 
     internal static string[] Translate(IReadOnlyList<MigrationOperation> operations, bool ensure = false,
-        Dictionary<(string Table, string Label), string?>? unique = null)
+        Dictionary<(string Table, string Label), string?>? unique = null,
+        Dictionary<(string Table, string Label), string>? foreign = null)
     {
         // Older migrations emitted anonymous inline UNIQUE clauses. Retain
         // their columns across the ordered Up plans without changing checksums.
         unique ??= new();
+        foreign ??= new();
+        string RemoveForeign(string table, string label)
+        {
+            // Inline FKs predate named keys. Replay the original SQL unchanged.
+            var clause = foreign.Remove((table, label), out var legacy) ? legacy : "FOREIGN KEY " + label;
+            return $"ALTER TABLE {table} DROP {clause}";
+        }
         string RemoveUnique(string table, string label, bool index)
         {
             if (unique.Remove((table, label), out var columns))
@@ -108,6 +135,9 @@ internal static class Schema
             if (op is CreateTableOperation create)
             {
                 var tableName = Table(create.Name, create.Schema);
+                foreach (var fk in create.ForeignKeys)
+                    if (!string.IsNullOrEmpty(fk.Name))
+                        foreign.Add((tableName, Name(fk.Name)), ForeignKey(fk).Split(" ON DELETE ")[0]);
                 foreach (var constraint in create.UniqueConstraints)
                     if (!string.IsNullOrEmpty(constraint.Name))
                         unique[(tableName, Name(constraint.Name))] = Fields(constraint.Columns);
@@ -124,18 +154,30 @@ internal static class Schema
             if (op is CreateIndexOperation { IsUnique: true } added)
                 unique[(Table(added.Table, added.Schema), Name(added.Name))] = null;
             if (op is DropTableOperation drop)
+            {
+                foreach (var key in foreign.Keys.Where(k => k.Table == Table(drop.Name, drop.Schema)).ToArray())
+                    foreign.Remove(key);
                 foreach (var key in unique.Keys.Where(k => k.Table == Table(drop.Name, drop.Schema)).ToArray())
                     unique.Remove(key);
+            }
             sql.Add(op switch
             {
                 EnsureSchemaOperation db => "CREATE DATABASE IF NOT EXISTS " + Name(db.Name),
-                CreateTableOperation t when t.PrimaryKey != null && t.CheckConstraints.Count == 0 =>
+                CreateTableOperation t when t.PrimaryKey != null =>
                     $"CREATE TABLE {guard}{Table(t.Name, t.Schema)} (" + string.Join(",",
                         t.Columns.Select(Column).Append("PRIMARY KEY" + Fields(t.PrimaryKey.Columns))
                         .Concat(t.UniqueConstraints.Select(u => "UNIQUE" + Fields(u.Columns)))
                         .Concat(inline.Where(i => i.Table == t.Name && i.Schema == t.Schema)
                             .OrderBy(i => i.Name, StringComparer.Ordinal).Select(i => "UNIQUE" + Fields(i.Columns)))
+                        .Concat(t.CheckConstraints.Select(c => CheckClause(c.Name, c.Sql)))
                         .Concat(t.ForeignKeys.Select(ForeignKey))) + ")",
+                AddForeignKeyOperation f =>
+                    $"ALTER TABLE {Table(f.Table, f.Schema)} ADD CONSTRAINT {Name(f.Name)} {ForeignKey(f)}",
+                DropForeignKeyOperation f => RemoveForeign(Table(f.Table, f.Schema), Name(f.Name)),
+                AddCheckConstraintOperation c =>
+                    $"ALTER TABLE {Table(c.Table, c.Schema)} ADD {CheckClause(c.Name, c.Sql)}",
+                DropCheckConstraintOperation c =>
+                    $"ALTER TABLE {Table(c.Table, c.Schema)} DROP CHECK {Name(c.Name)}",
                 AddUniqueConstraintOperation u =>
                     $"ALTER TABLE {Table(u.Table, u.Schema)} ADD CONSTRAINT {Name(u.Name)} UNIQUE{Fields(u.Columns)}",
                 CreateIndexOperation i when i.IsUnique && i.Filter == null && i.IsDescending == null =>

@@ -413,17 +413,30 @@ impl State {
 impl Txn {
     pub(crate) fn bind_keys(&mut self, q: &V) -> Result<()> {
         let t = self.target(q)?;
-        let tab = self.s.get(&t)?;
         let keys: Vec<Foreign> = serde_json::from_value(q["foreign"].clone())?;
+        let edit = self.foreign_edit(t, keys, false)?;
+        self.put(Change::Ddl(edit))
+    }
+    fn foreign_edit(&mut self, t: String, keys: Vec<Foreign>, append: bool) -> Result<Edit> {
+        let tab = self.s.get(&t)?;
         if tab.schema.collection
-            || !tab.schema.foreign.is_empty()
+            || (!append && !tab.schema.foreign.is_empty())
             || keys.is_empty()
-            || keys.len() > 1024
+            || keys.len() + tab.schema.foreign.len() > 1024
             || self.s.tenant_column(&t).is_some()
         {
             fail!("invalid binding")
         }
+        let mut combined = tab.schema.clone();
+        combined.foreign.extend(keys.iter().cloned());
+        combined.rules.validate(&combined, &self.s)?;
         for f in &keys {
+            if f.name
+                .as_ref()
+                .is_some_and(|n| self.s.named(&t).is_some_and(|names| names.contains_key(n)))
+            {
+                return Err(Error::IndexExists);
+            }
             let parent = self.s.get(&f.parent)?;
             if self.s.tenant_column(&f.parent).is_some() {
                 return Err(Error::Denied);
@@ -456,7 +469,7 @@ impl Txn {
         if keys.iter().any(|k| k.update_cascade) {
             self.put(Change::Ddl(Edit::Rules))?;
         }
-        self.put(Change::Ddl(Edit::Bind(t, keys)))
+        Ok(Edit::Bind(t, keys))
     }
     pub(crate) fn migrate(&mut self, q: &V) -> Result<V> {
         let version = q["version"]
@@ -510,6 +523,10 @@ impl Txn {
                     | "add_check"
                     | "add_unique"
                     | "drop_unique"
+                    | "drop_constraint"
+                    | "drop_foreign"
+                    | "drop_check"
+                    | "add_foreign"
                     | "drop_column"
                     | "rename_column"
                     | "rename_table"
@@ -535,6 +552,16 @@ impl Txn {
             .get("index")
             .map(|_| name(text(q, "index")?))
             .transpose()?;
+        if label.as_ref().is_some_and(|n| {
+            tab.schema.rules.check_names.contains_key(n)
+                || tab
+                    .schema
+                    .foreign
+                    .iter()
+                    .any(|f| f.name.as_ref() == Some(n))
+        }) {
+            return Err(Error::IndexExists);
+        }
         if let Some(old) = label.as_ref().and_then(|n| self.s.named(t)?.get(n)) {
             if !guard {
                 return Err(Error::IndexExists);
@@ -578,6 +605,22 @@ impl Txn {
             return Err(Error::TableNotFound);
         };
         let mut schema = tab.schema.clone();
+        let other_label = |n: &String| {
+            schema.rules.check_names.contains_key(n)
+                || schema.foreign.iter().any(|f| f.name.as_ref() == Some(n))
+        };
+        let op = if op == "drop_constraint" {
+            let n = name(text(q, "index")?)?;
+            if schema.rules.check_names.contains_key(&n) {
+                "drop_check"
+            } else if other_label(&n) {
+                "drop_foreign"
+            } else {
+                "drop_unique"
+            }
+        } else {
+            op
+        };
         if schema.rules.backfilling && !online {
             fail!("version backfill pending")
         }
@@ -608,7 +651,14 @@ impl Txn {
         if !metadata
             && !matches!(
                 op,
-                "add_column" | "drop_index" | "add_unique" | "drop_unique"
+                "add_column"
+                    | "drop_index"
+                    | "add_unique"
+                    | "drop_unique"
+                    | "drop_constraint"
+                    | "drop_foreign"
+                    | "drop_check"
+                    | "add_foreign"
             )
             && self.s.hooks.values().any(|h| h["table"] == t)
         {
@@ -630,6 +680,18 @@ impl Txn {
                 let mut scan = None;
                 let check = op == "add_check";
                 if check {
+                    if q.get("index").is_some() {
+                        let n = name(text(q, "index")?)?;
+                        if other_label(&n)
+                            || self.s.named(&t).is_some_and(|names| names.contains_key(&n))
+                        {
+                            return Err(Error::IndexExists);
+                        }
+                        schema
+                            .rules
+                            .check_names
+                            .insert(n, schema.rules.checks.len());
+                    }
                     schema
                         .rules
                         .checks
@@ -727,6 +789,70 @@ impl Txn {
                 }
                 Edit::Rename(t.clone(), to)
             }
+            "add_foreign" => {
+                let mut f: Foreign = serde_json::from_value(q["foreign"].clone())?;
+                f.parent = table(t.split('.').next().unwrap_or_default(), &f.parent)?;
+                self.foreign_edit(t.clone(), vec![f], true)?
+            }
+            "drop_check" | "drop_foreign" => {
+                let label = q
+                    .get("index")
+                    .map(|_| name(text(q, "index")?))
+                    .transpose()?;
+                let mut found = None;
+                if op == "drop_check" {
+                    if let Some(label) = label {
+                        found = schema.rules.check_names.get(&label).copied();
+                    } else {
+                        for (i, c) in schema.rules.checks.iter().enumerate() {
+                            if serde_json::to_value(c)? == q["check"] && found.replace(i).is_some()
+                            {
+                                return Err(Error::SchemaMismatch);
+                            }
+                        }
+                    }
+                } else {
+                    let parent = q
+                        .get("parent")
+                        .map(|_| table(t.split('.').next().unwrap_or_default(), text(q, "parent")?))
+                        .transpose()?;
+                    for (i, f) in schema.foreign.iter().enumerate() {
+                        let matches = if let Some(n) = &label {
+                            f.name.as_ref() == Some(n)
+                        } else {
+                            f.col == text(q, "column")?
+                                && parent
+                                    .as_ref()
+                                    .is_none_or(|p| p == &f.parent && q["target"] == f.target)
+                        };
+                        if matches && found.replace(i).is_some() {
+                            return Err(Error::SchemaMismatch);
+                        }
+                    }
+                }
+                let Some(i) = found else {
+                    if guard {
+                        return Ok(json!(false));
+                    }
+                    return Err(Error::IndexNotFound);
+                };
+                if op == "drop_check" {
+                    schema.rules.checks.remove(i);
+                    schema.rules.check_names.retain(|_, pos| {
+                        if *pos == i {
+                            return false;
+                        }
+                        if *pos > i {
+                            *pos -= 1
+                        }
+                        true
+                    });
+                } else {
+                    // Legacy metadata cannot distinguish user-created and implicit indexes.
+                    schema.foreign.remove(i);
+                }
+                Edit::Column(t.clone(), Box::new(schema), None, None)
+            }
             "drop_unique" => {
                 let cols = if let Some(label) = q.get("index") {
                     let label = name(label.as_str().ok_or_else(|| invalid("constraint name"))?)?;
@@ -772,7 +898,8 @@ impl Txn {
                     .transpose()?;
                 let existing = label.as_ref().and_then(|n| self.s.named(&t)?.get(n));
                 let shared_label = existing.is_some();
-                if schema.unique.contains(&cols)
+                if label.as_ref().is_some_and(other_label)
+                    || schema.unique.contains(&cols)
                     || cols == schema.pk
                     || existing.is_some_and(|c| c != &cols)
                 {

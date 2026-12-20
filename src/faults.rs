@@ -173,6 +173,13 @@ fn online_schema_rechecks_suffix_before_publication() -> Result<()> {
         "insert into test.items(id,label,body) values(2,'two','ok'),(3,'three','ok')",
         V::Null,
     )?;
+    // Shared roots still prove the change set after stream eviction.
+    db.publish(tx)?;
+    let tx = stage("alter table test.items add check(id<10)")?;
+    s.sql("update test.items set body='again' where id=2", V::Null)?;
+    s.sql("update test.items set body='again' where id=3", V::Null)?;
+    // With both a new disk root and an expired stream reconciliation must fail closed.
+    s.checkpoint()?;
     assert!(matches!(db.publish(tx), Err(Error::Conflict)));
     drop((s, db));
     let db = Database::open(dir.path().join("store"))?;
@@ -1619,6 +1626,37 @@ fn unique_install_reconciles_writers_and_rejects_late_duplicates() -> Result<()>
         s.sql("update test.items set body='a' where id=3", V::Null),
         Err(Error::DuplicateKey)
     ));
+    s.integrity()?;
+    Ok(())
+}
+
+#[test]
+fn reconcile_validation_after_event_eviction() -> Result<()> {
+    let (_dir, db, mut s) = store(Default::default())?;
+    s.run(json!({"op":"retain_changes","max_events":64,"expire_slow":true}))?;
+    let mut tx = db.begin("admin".into(), String::new(), false);
+    tx.execute(&crate::sql::parse(
+        "alter table test.items add constraint uq unique(body)",
+        &V::Null,
+    )?)?;
+    let mut check = db.begin("admin".into(), String::new(), false);
+    let q = json!({"op":"migrate","version":1,"name":"positive","statements":["alter table test.items add constraint positive check(id > 0)"]});
+    check.execute(&q)?;
+    for batch in 0..17 {
+        s.sql("bulk insert into test.items(id,label,body) values @rows",json!({"rows":(batch*1000..batch*1000+1000).map(|i|json!([i,i.to_string(),i.to_string()])).collect::<Vec<_>>()}))?;
+    }
+    assert!(matches!(db.publish(check), Err(Error::CheckViolation)));
+    db.publish(tx)?;
+    assert!(matches!(
+        s.sql("update test.items set body='0' where id=16999", V::Null),
+        Err(Error::DuplicateKey)
+    ));
+    s.sql("delete from test.items where id=0", V::Null)?;
+    let mut check = db.begin("admin".into(), String::new(), false);
+    check.execute(&q)?;
+    s.sql("delete from test.items where id=1", V::Null)?;
+    let seq = db.publish(check)?;
+    assert_eq!(s.sql("show migrations", V::Null)?[0]["commit_seq"], seq);
     s.integrity()?;
     Ok(())
 }
