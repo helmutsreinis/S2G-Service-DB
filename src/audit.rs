@@ -87,6 +87,8 @@ fn action(op: &str) -> &str {
         | "insert_many"
         | "upsert"
         | "bulk_insert"
+        | "update_set"
+        | "delete_set"
         | "patch"
         | "changes"
         | "consumer_status"
@@ -254,7 +256,10 @@ impl Session {
             q
         };
         let op = action(text(&q, "op")?).to_owned();
-        let read = (matches!(op.as_str(), "decrement" | "increment") && self.tx.is_some())
+        let read = (matches!(
+            op.as_str(),
+            "decrement" | "increment" | "update_set" | "delete_set"
+        ) && self.tx.is_some())
             || matches!(
                 op.as_str(),
                 "get"

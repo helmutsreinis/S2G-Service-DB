@@ -71,6 +71,7 @@ static void Check(bool ok, string detail)
 
 static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
 {
+    await TestWrites(new DbContextOptionsBuilder<Inventory>().UsePulseDB(pool).Options);
     var relations = new DbContextOptionsBuilder<Relations>().UsePulseDB(pool).Options;
     await using (var graph = new Relations(relations))
     {
@@ -174,8 +175,7 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
     try { await products.Skip(1).Take(1).ToListAsync(); throw new Exception("unordered offset"); }
     catch (NotSupportedException) { }
     Check(await products.AnyAsync(p => p.Label == label) && !products.Any(p => p.Id == 42), "exists");
-    try { await products.ExecuteDeleteAsync(); throw new Exception("set delete"); }
-    catch (NotSupportedException) { }
+    Check(await products.Where(p => p.Id == 99).ExecuteDeleteAsync() == 0, "empty delete");
     Check(await products.SingleOrDefaultAsync(p => p.Id == 42) == null, "empty result");
     Check(await products.CountAsync(p => p.Note != null && p.Label == "O'Neil; --") == 1, "escaped literal");
     using var cancel = new CancellationTokenSource();
@@ -186,6 +186,8 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
     await using (var reader = new Store(new DbContextOptionsBuilder<Store>().UsePulseDB(limited).Options))
     {
         var item = await reader.Set<Product>().SingleAsync(p => p.Id == 1);
+        try { await reader.Set<Product>().ExecuteUpdateAsync(s => s.SetProperty(x => x.Label, "refused")); throw new Exception("set privilege leak"); }
+        catch (PulseException e) when (e.Code == "DENIED") { }
         item.Label = "forbidden";
         try { await reader.SaveChangesAsync(); throw new Exception("privilege leak"); }
         catch (DbUpdateException e) when (e.InnerException is PulseException { Code: "DENIED" }) { }
@@ -202,6 +204,73 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
     }
     samples.Sort();
     Console.WriteLine($"EF SingleAsync: p50={samples[99]:F1} us p95={samples[189]:F1} us");
+}
+
+static async Task TestWrites(DbContextOptions<Inventory> settings)
+{
+    await using var db = new Inventory(settings);
+    Check(await db.Database.EnsureCreatedAsync() && !db.Database.EnsureCreated(), "identity schema");
+    var items = db.Set<Stock>();
+    var parent = new Bin();
+    var a = new Stock { Bin = parent, Qty = 2, Price = 1.25m };
+    var b = new Stock { Bin = parent, Qty = 3, Price = 2.50m };
+    db.AddRange(a, b);
+    Check(await db.SaveChangesAsync() == 3 && a.Id > 0 && b.Id > 0 && a.Id != b.Id &&
+          parent.Id > 0 && b.BinId == parent.Id && a.BinId == parent.Id, "identity graph");
+    db.ChangeTracker.Clear();
+    Check(await items.SumAsync(p => p.Qty) == 5 && items.Average(p => p.Qty) == 2.5, "int aggregates");
+    Check(await items.SumAsync(p => p.Price) == 3.75m && items.Max(p => p.Price) == 2.5m &&
+          items.Min(p => p.Qty) == 2 && items.LongCount() == 2, "numeric aggregates");
+    Check(await items.Where(p => p.Id < 0).SumAsync(p => p.Qty) == 0, "empty sum");
+    Check(await items.AverageAsync(p => p.Price) == 1.875m, "decimal average");
+    Check(await items.Where(p => p.Id < 0).MaxAsync(p => (int?)p.Qty) == null, "empty nullable max");
+    var grouped = await items.GroupBy(p => p.BinId).Select(g => new { g.Key, Count = g.Count(), Total = g.Sum(p => p.Qty) }).ToListAsync();
+    Check(grouped.Single().Key == parent.Id && grouped[0].Count == 2 && grouped[0].Total == 5, "group projection");
+    await using var other = new Inventory(settings);
+    var stale = await other.Set<Stock>().SingleAsync(p => p.Id == a.Id);
+    var winner = items.Single(p => p.Id == a.Id);
+    winner.Version++;
+    winner.Qty = 10;
+    db.SaveChanges();
+    stale.Qty = 99;
+    var uncommitted = new Bin();
+    other.Add(uncommitted);
+    try { await other.SaveChangesAsync(); throw new Exception("stale update"); }
+    catch (DbUpdateConcurrencyException ex) { Check(ex.Entries.Single().Entity == stale, "conflict entry"); }
+    Check(await db.Set<Bin>().CountAsync() == 1 && uncommitted.Id == 0, "identity rollback");
+    other.Entry(uncommitted).State = EntityState.Detached;
+    other.Remove(stale);
+    try { other.SaveChanges(); throw new Exception("stale delete"); }
+    catch (DbUpdateConcurrencyException) { }
+    var delta = 2;
+    var changed = await items.Where(p => p.BinId == parent.Id)
+        .ExecuteUpdateAsync(set => set.SetProperty(p => p.Qty, p => p.Qty + delta)
+            .SetProperty(p => p.Version, p => p.Version + 1).SetProperty(p => p.Price, 1.50m));
+    Check(changed == 2 && items.Sum(p => p.Qty) == 17 && items.Sum(p => p.Price) == 3m, "set update");
+    Check(await items.Where(p => p.Qty == 5).ExecuteDeleteAsync() == 1 && items.Count() == 1, "set delete");
+    await using (var tx = await db.Database.BeginTransactionAsync())
+    {
+        Check(await items.ExecuteUpdateAsync(s => s.SetProperty(x => x.Qty, 0)) == 1, "all update");
+        Check(items.Sum(p => p.Qty) == 0, "set change inside transaction");
+        await tx.RollbackAsync();
+    }
+    Check(items.Sum(p => p.Qty) == 12, "set rollback");
+    var bin = new Bin();
+    db.AddRange(Enumerable.Range(0, 100).Select(_ => new Stock { Bin = bin, Qty = 0 }));
+    await db.SaveChangesAsync();
+    var batch = items.Where(p => p.BinId == bin.Id);
+    var samples = new List<double>();
+    for (int i = -5; i < 30; i++)
+    {
+        var start = Stopwatch.GetTimestamp();
+        var rows = await batch.ExecuteUpdateAsync(s => s.SetProperty(x => x.Qty, x => x.Qty + 1));
+        if (i >= 0) samples.Add(Stopwatch.GetElapsedTime(start).TotalMicroseconds);
+        Check(rows == 100, "set benchmark affected");
+    }
+    Check(await batch.SumAsync(x => x.Qty) == 3500, "set benchmark total");
+    samples.Sort();
+    Console.WriteLine($"EF 100-row update: p50={samples[14]:F1} us p95={samples[28]:F1} us");
+    Console.WriteLine("EF generated graph, aggregates, concurrency and set writes passed");
 }
 
 static async Task TestRelations(Relations db)
@@ -242,6 +311,28 @@ static async Task TestRelations(Relations db)
     try { await db.SaveChangesAsync(); throw new Exception("missing parent allowed"); }
     catch (DbUpdateException e) when (e.InnerException is PulseException) { }
     db.ChangeTracker.Clear();
+}
+
+sealed class Bin { public long Id { get; set; } }
+sealed class Stock
+{
+    public int Id { get; set; }
+    public long BinId { get; set; }
+    public required Bin Bin { get; set; }
+    public int Version { get; set; }
+    public int Qty { get; set; }
+    public decimal Price { get; set; }
+}
+
+sealed class Inventory(DbContextOptions<Inventory> options) : DbContext(options)
+{
+    protected override void OnModelCreating(ModelBuilder model)
+    {
+        model.Entity<Bin>().ToTable("bins", "inv");
+        model.Entity<Stock>().ToTable("stock", "inv");
+        model.Entity<Stock>().Property(p => p.Version).IsConcurrencyToken();
+        model.Entity<Stock>().Property(p => p.Price).HasPrecision(18, 2);
+    }
 }
 
 sealed class Parent

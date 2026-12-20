@@ -1348,6 +1348,8 @@ impl Session {
                     | "insert_many"
                     | "upsert"
                     | "bulk_insert"
+                    | "update_set"
+                    | "delete_set"
                     | "atomic"
                     | "decrement"
                     | "increment"
@@ -1670,6 +1672,7 @@ impl Txn {
             "read_batch" if !self.agent => self.read_batch(q),
             "select" | "explain" => self.query(q),
             "atomic" => self.atomic(q),
+            "update_set" | "delete_set" if !self.agent => self.mutate_set(q),
             "decrement" | "increment" => self.adjust_integer(q),
             "insert" | "update" => self.write(q),
             "insert_many" | "upsert" | "bulk_insert" if !self.agent => self.load_rows(q),

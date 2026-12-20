@@ -247,7 +247,7 @@ pub(super) fn accumulate(acc: &mut [(V, u64)], cols: &[V], values: V) -> Result<
         *n += 1;
         match text(c, "fn")? {
             "count" | "has_rows" => (),
-            "sum" | "avg" => {
+            "sum" | "sum_zero" | "avg" => {
                 let sum = dec(cur)
                     .unwrap_or_default()
                     .checked_add(dec(&v).ok_or_else(|| invalid("numeric input"))?)
@@ -267,6 +267,7 @@ pub(super) fn grouped_row(cols: &[V], acc: &[(V, u64)]) -> Result<V> {
         row[text(c, "as")?] = match text(c, "fn")? {
             "count" => json!(n),
             "has_rows" => json!(*n > 0),
+            "sum_zero" if *n == 0 => json!(0),
             "avg" if *n > 0 => serde_json::from_str(
                 &(dec(v).ok_or_else(|| invalid("number"))? / Decimal::from(*n)).to_string(),
             )?,

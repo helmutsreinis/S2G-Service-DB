@@ -70,9 +70,56 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
 {
     protected override void GenerateRootCommand(Expression expression)
     {
-        if (expression is not SelectExpression)
-            throw new NotSupportedException("Use SaveChanges for writes");
-        base.GenerateRootCommand(expression);
+        switch (expression)
+        {
+            case UpdateExpression update when update.Tags.Count == 0:
+                Mutation(update.Table, update.SelectExpression, update.ColumnValueSetters);
+                break;
+            case DeleteExpression delete when delete.Tags.Count == 0:
+                Mutation(delete.Table, delete.SelectExpression, null);
+                break;
+            case SelectExpression:
+                base.GenerateRootCommand(expression);
+                break;
+            default:
+                throw new NotSupportedException("Unsupported PulseDB command");
+        }
+    }
+
+    private void Mutation(TableExpression table, SelectExpression select, IReadOnlyList<ColumnValueSetter>? setters)
+    {
+        if (select.Tables is not [TableExpression source] || source.Alias != table.Alias ||
+            select.Offset != null || select.Limit != null || select.IsDistinct || select.Orderings.Count > 0 ||
+            select.GroupBy.Count != 0 || select.Having != null || select.Tags.Count != 0)
+            throw new NotSupportedException("Set writes require a single table with an optional filter");
+        Sql.Append(setters == null ? "DELETE FROM " : "UPDATE ");
+        Source(table);
+        if (setters != null)
+        {
+            for (int i = 0; i < setters.Count; i++)
+            {
+                var setter = setters[i];
+                Sql.Append(i == 0 ? " SET " : ", ").Append(Identifiers.Name(setter.Column.Name)).Append(" = ");
+                var value = setter.Value;
+                if (value is SqlBinaryExpression { OperatorType: ExpressionType.Add, Left: ColumnExpression column } plus &&
+                    column.Name == setter.Column.Name && column.TableAlias == table.Alias &&
+                    (column.Type == typeof(int) || column.Type == typeof(long)))
+                {
+                    Visit(column);
+                    Sql.Append(" + ");
+                    value = plus.Right;
+                }
+                if (value is not (SqlConstantExpression or SqlParameterExpression))
+                    throw new NotSupportedException("Assign a value or add an integer to the same column");
+                Visit(value);
+            }
+        }
+        if (select.Predicate == null) Sql.Append(" ALL");
+        else
+        {
+            Sql.Append(" WHERE ");
+            Visit(select.Predicate);
+        }
     }
 
     protected override Expression VisitSelect(SelectExpression select)
@@ -86,8 +133,8 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
     private Expression GenerateSelect(SelectExpression select, bool any)
     {
         if (select.Tables.Count == 0 || select.IsDistinct ||
-            select.GroupBy.Count != 0 || select.Having != null || select.Tags.Count != 0)
-            throw new NotSupportedException("Unsupported projection, grouping, Distinct or tags");
+            select.Having != null || select.Tags.Count != 0)
+            throw new NotSupportedException("Unsupported projection, HAVING, Distinct or tags");
         if (any && (select.Limit != null || select.Offset != null || select.Orderings.Count > 0))
             throw new NotSupportedException("Apply Any directly to a filtered set");
         if (select.Offset != null && select.Orderings.Count == 0)
@@ -100,8 +147,9 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
             root.IsDistinct || root.GroupBy.Count != 0 || root.Having != null || root.Tags.Count != 0 ||
             root.Projection.Any(p => p.Expression is not ColumnExpression c || c.Name != p.Alias)))
             throw new NotSupportedException("Unsupported derived table");
-        bool count = select.Projection is [{ Expression: SqlFunctionExpression { Name: "COUNT", Arguments: [SqlFragmentExpression { Sql: "*" }] } }];
-        if (!any && !count && select.Projection.Count == 0)
+        bool scalarAggregate = select.GroupBy.Count == 0 && select.Projection.Count == 1 &&
+            select.Projection[0].Expression is SqlFunctionExpression;
+        if (!any && select.Projection.Count == 0)
             throw new NotSupportedException("Expected a column projection");
 
         Sql.Append("SELECT ");
@@ -109,9 +157,8 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
         for (int i = 0; !any && i < select.Projection.Count; i++)
         {
             if (i > 0) Sql.Append(", ");
-            if (count) Sql.Append("COUNT(*)");
-            else if (select.Projection[i].Expression is ColumnExpression column) Visit(column);
-            else throw new NotSupportedException("Only column and Count projections are supported");
+            if (select.Projection[i].Expression is ColumnExpression column) Visit(column);
+            else Aggregate(select.Projection[i].Expression);
             // PulseDB serializes row objects in key order. EF reads by ordinal.
             Sql.Append($" AS p{i:D5}");
         }
@@ -155,6 +202,13 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
             Visit(select.Predicate);
             Sql.Append(")");
         }
+        for (int i = 0; i < select.GroupBy.Count; i++)
+        {
+            if (select.GroupBy[i] is not ColumnExpression column)
+                throw new NotSupportedException("Group by mapped columns");
+            Sql.Append(i == 0 ? " GROUP BY " : ", ");
+            Visit(column);
+        }
         for (int i = 0; i < select.Orderings.Count; i++)
         {
             var order = select.Orderings[i];
@@ -167,13 +221,33 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
             Sql.Append(" LIMIT ");
             Visit(select.Limit);
         }
-        else if (!count && !any)
+        else if (!scalarAggregate && !any)
         {
             Sql.Append(" LIMIT 10000");
             Sql.AddParameter(new ResultGuard());
         }
         Offset(select);
         return select;
+    }
+
+    private void Aggregate(SqlExpression expression)
+    {
+        // EF translates Sum to COALESCE(SUM(...), 0), including empty sets.
+        bool zero = expression is SqlFunctionExpression { Name: "COALESCE", Arguments:
+            [SqlFunctionExpression { Name: "SUM" }, SqlConstantExpression { Value: 0 or 0L or 0m or 0d }] };
+        if (zero) expression = ((SqlFunctionExpression)expression).Arguments![0];
+        if (expression is not SqlFunctionExpression { Name: "COUNT" or "MIN" or "MAX" or "SUM" or "AVG", Arguments: [var arg] } fn)
+            throw new NotSupportedException("Expected a mapped column or aggregate");
+        Sql.Append(zero ? "SUM_ZERO" : fn.Name).Append("(");
+        if (fn.Name == "COUNT" && arg is SqlFragmentExpression { Sql: "*" }) Sql.Append("*");
+        else
+        {
+            if (fn.Name == "AVG" && arg is SqlUnaryExpression { OperatorType: ExpressionType.Convert, Type: var type } cast &&
+                type == typeof(double)) arg = cast.Operand;
+            if (arg is not ColumnExpression column) throw new NotSupportedException("Aggregate a mapped column");
+            Visit(column);
+        }
+        Sql.Append(")");
     }
 
     private void Offset(SelectExpression select)

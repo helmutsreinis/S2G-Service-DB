@@ -62,3 +62,21 @@ Windows and Ubuntu under WSL passed the two .NET package suites and 26 Rust test
 | SingleAsync | 0.31 / 0.71 | 0.47 / 0.75 |
 
 The first two cases alternate 10 warmups and 50 measured calls each over 10,000 rows. The no-tracking page orders by ascending numeric ID and verifies its size and first key. Any stops at the first qualifying row. The last two cases follow the previous methodology. Run-to-run variance was substantial. Two earlier Windows deep-page medians were 47.11 ms during compilation and 103.00 ms in a separate full run (p95 80.06 and 202.80 ms). The difference remains unexplained. OFFSET avoids transferring skipped rows, but ordered execution can still scan and sort the candidate set. For long sequential reads prefer snapshot streaming.
+
+## Integer page selection and EF Core preview.3
+
+The EF harness runs on disposable native release servers, using .NET runtime 10.0.16 on Windows x64 and Ubuntu 24.04 x64 under WSL. The following runs were sequential after Rust compilation finished. Cells are milliseconds p50 / p95.
+
+| Operation | Windows | Ubuntu |
+| --- | ---: | ---: |
+| Skip 9,000 and take 20 | 1.31 / 1.86 | 1.22 / 1.99 |
+| ExecuteUpdate, 100 rows | 2.08 / 2.78 | 3.31 / 3.99 |
+| AnyAsync, nonempty | 0.23 / 0.36 | 0.40 / 0.58 |
+| Collection Include | 0.44 / 0.60 | 0.54 / 0.75 |
+| SingleAsync | 0.29 / 0.39 | 0.48 / 0.61 |
+
+The deep page and other reads follow the workloads above. The previous recorded deep-page medians were 33.04 ms on Windows and 19.09 ms on Ubuntu. An earlier preview.3 run during build activity measured 2.51 / 3.57 ms on Windows and 2.02 / 3.26 ms on Ubuntu. These are separate runs with variable host load. The new path partitions signed integer primary keys and fetches only the requested window. It still scans keys and applies only to eligible unfiltered queries on up to 65,536 rows. Larger or filtered workloads need separate measurements.
+
+The update benchmark uses one autocommitted statement per call, increments 100 rows by foreign key and checks each affected count and the final total. It uses five warmups and 30 measured calls. Earlier runs during build activity measured 3.17 / 4.30 ms on Windows and 4.73 / 6.18 ms on Ubuntu.
+
+Both platforms passed the .NET package suites and 43 Rust release tests across atomic, rules, join_planning, transactions, planner, migrations, ingest, streams and index_access. The tests cover identity propagation and rollback, stale updates and deletes from separate contexts, grouped and empty aggregates, checked integer arithmetic, scope and column restrictions, overlapping transactions, operation replay and rejection of oversized sets. Run the [driver harness](../drivers/dotnet/README.md) with a matching Rust binary.

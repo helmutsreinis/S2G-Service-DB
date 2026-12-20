@@ -18,6 +18,48 @@ pub(super) struct OrderedIndex {
     pub compact: bool,
 }
 impl Txn {
+    // Lexical JSON key order differs from signed numeric order. Partition a
+    // bounded vector of integers and fetch records only for the requested page.
+    pub(super) fn integer_page<'a>(
+        &self,
+        tab: &'a Table,
+        offset: usize,
+        limit: usize,
+        desc: bool,
+    ) -> Result<Records<'a>> {
+        if offset >= tab.rows.len() || limit == 0 {
+            return Ok(Box::new(std::iter::empty()));
+        }
+        let mut keys = Vec::with_capacity(tab.rows.len());
+        for entry in tab.rows.primary_keys() {
+            self.check_cancel()?;
+            keys.push(entry?.parse::<i64>().map_err(|_| invalid("integer key"))?);
+        }
+        let compare = |a: &i64, b: &i64| if desc { b.cmp(a) } else { a.cmp(b) };
+        let start = offset.min(keys.len());
+        let end = start.saturating_add(limit).min(keys.len());
+        if end > start {
+            if end < keys.len() {
+                keys.select_nth_unstable_by(end, compare);
+            }
+            if start != 0 {
+                keys[..end].select_nth_unstable_by(start, compare);
+            }
+            keys[start..end].sort_unstable_by(compare);
+        }
+        self.check_cancel()?;
+        Ok(Box::new(
+            keys.into_iter()
+                .skip(start)
+                .take(end - start)
+                .map(move |id| {
+                    tab.rows
+                        .get(&id.to_string())?
+                        .ok_or_else(|| invalid("missing primary row"))
+                }),
+        ))
+    }
+
     pub(super) fn ordered_index(
         &self,
         table: &str,

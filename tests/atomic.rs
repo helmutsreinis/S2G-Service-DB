@@ -206,3 +206,130 @@ fn monitor_is_redacted_audited_and_revocable() -> Result<()> {
     assert!(matches!(s.run(json!({"op":"monitor"})), Err(Error::Denied)));
     Ok(())
 }
+
+#[test]
+fn set_writes_are_bounded_scoped_and_atomic() -> Result<()> {
+    let (_tmp, db, mut s) = fixture()?;
+    s.sql("update d.stock set n=2147483647 where id=2", V::Null)?;
+    assert!(
+        s.sql("update d.stock as x set n=x.n+1 all", V::Null)
+            .is_err()
+    );
+    assert_eq!(
+        s.sql("select n from d.stock where id=1", V::Null)?,
+        json!([{"n":10}])
+    );
+    assert!(s.sql("delete from d.stock as s", V::Null).is_err());
+    assert_eq!(
+        s.sql("update d.stock as x set n=3 where x.n=0", V::Null)?["affected"],
+        0
+    );
+    s.sql("insert into d.stock(id,n,org) values(3,5,'west')", V::Null)?;
+    s.run(json!({"op":"user","user":"worker","password":PW}))?;
+    s.sql("grant rw on d.stock to worker", V::Null)?;
+    s.run(json!({"op":"protect_table","table":"d.stock","column":"org"}))?;
+    s.run(json!({"op":"set_tenant","user":"worker","tenant":"east"}))?;
+    s.run(json!({"op":"set_columns","table":"d.stock","user":"worker","read":["id","n"],"write":["n"]}))?;
+    let mut worker = db.login("worker", PW)?;
+    assert_eq!(
+        worker.sql("update d.stock as s set n=@v all", json!({"v":7}))?["affected"],
+        2
+    );
+    assert_eq!(
+        s.sql("select n from d.stock where id=3", V::Null)?,
+        json!([{"n":5}])
+    );
+    for sql in [
+        "update d.stock as x set n=0 where x.secret=5",
+        "update d.stock as x set secret=99 all",
+        "delete from d.stock as x all",
+    ] {
+        assert!(matches!(worker.sql(sql, V::Null), Err(Error::Denied)));
+    }
+    let rows = (-512..=512).map(|id| json!([id, id])).collect::<Vec<_>>();
+    s.sql(
+        "bulk insert into d.orders(id,qty) values @rows",
+        json!({"rows":rows}),
+    )?;
+    assert!(
+        s.sql("update d.orders as x set qty=0 all", V::Null)
+            .is_err()
+    );
+    assert!(s.sql("delete from d.orders as x all", V::Null).is_err());
+    assert_eq!(
+        s.sql("select count(*) as n from d.orders where qty<>0", V::Null)?,
+        json!([{"n":1024}])
+    );
+    assert_eq!(
+        s.sql("delete from d.orders as x where x.qty<0", V::Null)?["affected"],
+        512
+    );
+    Ok(())
+}
+
+#[test]
+fn signed_integer_pages_match_sorted_results() -> Result<()> {
+    let (_tmp, _db, mut s) = fixture()?;
+    let rows = (-1500..=1500).map(|id| json!([id, id])).collect::<Vec<_>>();
+    s.sql(
+        "bulk insert into d.orders(id,qty) values @rows",
+        json!({"rows":rows}),
+    )?;
+    for direction in ["asc", "desc"] {
+        let sql = format!("select id,qty from d.orders order by id {direction} limit 4000");
+        let all = s.sql(&sql, V::Null)?;
+        for offset in [1, 1498, 2999, 3001, 3002] {
+            let page = s.sql(
+                &format!(
+                    "select id,qty from d.orders order by id {direction} limit 5 offset {offset}"
+                ),
+                V::Null,
+            )?;
+            assert_eq!(
+                page,
+                V::Array(
+                    all.as_array()
+                        .unwrap()
+                        .iter()
+                        .skip(offset)
+                        .take(5)
+                        .cloned()
+                        .collect()
+                )
+            );
+        }
+    }
+    assert_eq!(
+        s.sql(
+            "select id from d.orders where id>0 order by id limit 1 offset 9",
+            V::Null
+        )?,
+        json!([{"id":10}])
+    );
+    Ok(())
+}
+
+#[test]
+fn guarded_sets_revalidate_and_replay() -> Result<()> {
+    let (_tmp, db, mut a) = fixture()?;
+    let mut b = db.login("admin", PW)?;
+    let guarded = "update d.stock as x set n=x.n+1 where x.id=1 and x.n=10";
+    a.sql("begin", V::Null)?;
+    assert_eq!(a.sql(guarded, V::Null)?["affected"], 1);
+    assert_eq!(b.sql(guarded, V::Null)?["affected"], 1);
+    assert!(matches!(a.sql("commit", V::Null), Err(Error::Conflict)));
+    assert_eq!(a.sql(guarded, V::Null)?["affected"], 0);
+    let q = json!({"op":"update_set","table":"d.stock","operation_id":"adjust","all":true,"row":{},"add":{"n":1}});
+    for _ in 0..2 {
+        assert_eq!(a.run(q.clone())?["affected"], 2);
+    }
+    assert_eq!(
+        a.sql("select n from d.stock order by n", V::Null)?,
+        json!([{"n":2},{"n":12}])
+    );
+    assert!(
+        a.run(json!({"op":"delete_set","table":"d.stock","all":true,"limit":1}))
+            .is_err()
+    );
+    Ok(())
+}

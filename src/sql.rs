@@ -293,6 +293,10 @@ impl Parser<'_> {
                 }
                 self.need("into")?;
                 let t = self.next()?;
+                if op == "insert" && self.eat("default") {
+                    self.need("values")?;
+                    return Ok(json!({"op":"insert","table":t,"row":{}}));
+                }
                 self.need("(")?;
                 let cols = self.list()?;
                 self.need(")")?;
@@ -383,6 +387,9 @@ impl Parser<'_> {
             }
             "update" => {
                 let t = self.next()?;
+                if self.eat("as") {
+                    return self.set_mutation(t, false);
+                }
                 self.need("set")?;
                 // Narrow arithmetic form. The guard must cover exactly the decrement.
                 if self.words.get(self.pos + 1).is_some_and(|s| s == "=")
@@ -496,6 +503,9 @@ impl Parser<'_> {
     fn delete(&mut self, preview: bool) -> Result<V> {
         self.need("from")?;
         let t = self.next()?;
+        if !preview && self.eat("as") {
+            return self.set_mutation(t, true);
+        }
         if !preview {
             return self.mutation_target(json!({"op":"delete","table":t}));
         }
@@ -1005,6 +1015,53 @@ impl Parser<'_> {
         } else if !joins.is_empty() {
             q["join"] = V::Array(joins);
         }
+        self.filter(&mut q, nested)?;
+        self.select_tail(q)
+    }
+    fn set_mutation(&mut self, table: String, delete: bool) -> Result<V> {
+        let alias = name(&self.next()?)?;
+        let mut q =
+            json!({"op":if delete {"delete_set"} else {"update_set"}, "table":table,"alias":alias});
+        if !delete {
+            self.need("set")?;
+            let mut row = Row::new();
+            let mut add = Row::new();
+            let mut budget = crate::commit::JsonBudget(crate::storage::MAX);
+            loop {
+                let col = name(&self.next()?)?;
+                self.need("=")?;
+                if row.contains_key(&col) || add.contains_key(&col) {
+                    fail!("duplicate assignment")
+                }
+                let target = if self.peek() == format!("{alias}.{col}") {
+                    self.next()?;
+                    self.need("+")?;
+                    &mut add
+                } else {
+                    &mut row
+                };
+                let value = self.val()?;
+                serde_json::to_writer(&mut budget, &(&col, &value))
+                    .map_err(|_| invalid("set assignments too large"))?;
+                target.insert(col, value);
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            q["row"] = json!(row);
+            q["add"] = json!(add);
+        }
+        if self.eat("all") {
+            q["all"] = json!(true);
+        } else {
+            self.filter(&mut q, true)?;
+            if q.get("where").is_none() {
+                fail!("set mutation requires WHERE or ALL")
+            }
+        }
+        Ok(q)
+    }
+    fn filter(&mut self, q: &mut V, nested: bool) -> Result<()> {
         if self.eat("where") {
             let mut predicates = vec![];
             // Postfix bytecode. Zero consumes a predicate, 1 means OR, 2 means AND.
@@ -1126,6 +1183,9 @@ impl Parser<'_> {
             }
             q["where"] = json!(predicates);
         }
+        Ok(())
+    }
+    fn select_tail(&mut self, mut q: V) -> Result<V> {
         if self.eat("group") {
             self.need("by")?;
             q["group"] = json!(self.list()?);

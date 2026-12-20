@@ -133,12 +133,26 @@ Use qualified database.table names or select a database with USE. Identifiers ar
 | Catalog | CREATE DATABASE, USE, CREATE TABLE, CREATE COLLECTION, CREATE INDEX, SHOW TABLES |
 | Columns | INT, BIGINT, BOOL, BOOLEAN, DECIMAL up to 28 declared digits, DOUBLE, VARCHAR, TEXT, JSON, base64 BINARY and BLOB. DATE, DATETIME, TIMESTAMP and UUID are strings without semantic validation. |
 | Constraints | Single and composite primary, unique and foreign keys, NOT NULL, CHECK, enums, generators and [cascading key updates](migrations.md). |
-| Reads | SELECT, dotted JSON fields, AS aliases, up to seven INNER or LEFT joins with [compound conditions](optimizer.md#compound-joins-and-predicate-pushdown), WHERE comparisons with AND and OR, IN lists, IS NULL, IS NOT NULL, GROUP BY, COUNT, SUM, AVG, MIN, MAX, ORDER BY projected fields, LIMIT and EXPLAIN SELECT. Qualify both sides of a join and project explicit fields. |
-| Writes | Single-row and multirow INSERT, [UPSERT, ON CONFLICT and BULK INSERT](ingest.md), UPDATE and DELETE using primary-key or complete composite index equality, EXPLAIN DELETE, BEGIN, COMMIT and ROLLBACK. |
+| Reads | SELECT, dotted JSON fields, AS aliases, up to seven INNER or LEFT joins with [compound conditions](optimizer.md#compound-joins-and-predicate-pushdown), WHERE comparisons with AND and OR, IN lists, IS NULL, IS NOT NULL, GROUP BY, COUNT, SUM, AVG, MIN, MAX, ORDER BY projected fields, LIMIT, OFFSET, HAS_ROWS(*), SUM_ZERO and EXPLAIN SELECT. Qualify both sides of a join and project explicit fields. |
+| Writes | Single-row and multirow INSERT, [UPSERT, ON CONFLICT and BULK INSERT](ingest.md), INSERT DEFAULT VALUES, UPDATE and DELETE using primary-key or complete composite index equality, [aliased set writes](#bounded-set-writes), EXPLAIN DELETE, BEGIN, COMMIT and ROLLBACK. |
 | Access | CREATE USER, ALTER USER, CREATE ROLE, GRANT, REVOKE, DENY, REVOKE DENY, SHOW USERS, SHOW GRANTS and SHOW EFFECTIVE PERMISSIONS. |
 | Delivery | CREATE WEBHOOK for the local destination, SHOW WEBHOOKS and structured pause and resume. |
 
 The default ordinary read limit is 1,000 rows and the maximum is 10,000. The join budget is one million candidate pairs. The planner costs equality probes, composite membership, integer ranges and scans. It estimates one row per fully bound unique key. [Prepared SELECTs](ingest.md#prepared-statements) can reuse an access path within a session. See [compound filters and indexed EXISTS](optimizer.md) for supported disjunctions and correlation. Unions and MySQL protocol compatibility remain unavailable.
+
+### Bounded set writes
+
+Use a table alias to opt into multirow UPDATE or DELETE. This example assumes a stock table with a single primary key, a bin column, a quantity and an application-managed version number.
+
+```sql
+UPDATE inv.stock AS s SET qty=@new_qty, version=s.version+1
+WHERE s.id=@id AND s.version=@expected;
+DELETE FROM inv.stock AS s WHERE s.binid=@retired_bin AND s.qty=0;
+```
+
+Supply a WHERE predicate or explicitly append ALL to affect all visible rows. The engine selects up to 1,025 qualifying keys on one snapshot before writing. It refuses more than 1,024 matches and limits repeated assignment data to 16 MiB. The result field `affected` counts matching roots, including unchanged values. A zero count can indicate a missing row or a stale version. Assign a scalar value or add a signed integer to the same integer column. Null arithmetic, overflow, key edits, subqueries and joins are unsupported. Table read and mutation grants, column rights, tenant restrictions and normal delete protections still apply. Failed statements abort the transaction. Existing single-key SQL retains its previous semantics.
+
+For tables with at most 65,536 integer primary keys, eligible unfiltered OFFSET queries use the `integer_page` plan. This reads the key directory into up to 512 KiB of integers, partitions around the page boundaries, sorts the selected slice and fetches only the requested records. The engine uses the general ordering path for other shapes. SUM_ZERO returns zero for empty or all-null inputs, preserving LINQ Sum semantics without changing SQL SUM.
 
 ### Filters and execution measurements
 

@@ -87,6 +87,7 @@ internal sealed class Mappings(TypeMappingSourceDependencies dependencies, Relat
             Type t when t == typeof(long) => new LongTypeMapping("bigint"),
             Type t when t == typeof(bool) => new BoolTypeMapping("bool"),
             Type t when t == typeof(string) => new StringTypeMapping("text", DbType.String),
+            Type t when t == typeof(double) => new DoubleTypeMapping("double"),
             Type t when t == typeof(decimal) => new DecimalTypeMapping("decimal", DbType.Decimal, info.Precision, info.Scale),
             _ => base.FindMapping(info)
         };

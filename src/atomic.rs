@@ -116,6 +116,130 @@ impl Txn {
         Ok(json!({"applied":commands.len()}))
     }
 
+    // Freeze the qualifying primary keys before touching rows. The extra key
+    // turns a too-large statement into an error instead of a partial change.
+    pub(super) fn mutate_set(&mut self, q: &V) -> Result<V> {
+        fields(
+            q,
+            &[
+                "op",
+                "table",
+                "alias",
+                "where",
+                "logic",
+                "all",
+                "row",
+                "add",
+                "operation_id",
+                "operation_seq",
+                "statement_id",
+                "statement_timeout_ms",
+            ],
+        )?;
+        let t = self.target(q)?;
+        let delete = q["op"] == "delete_set";
+        if delete && (q.get("row").is_some() || q.get("add").is_some()) {
+            fail!("unexpected delete assignment")
+        }
+        let access = self.access(&t, READ | if delete { DELETE } else { UPDATE })?;
+        let tab = self.s.get(&t)?;
+        let pk = tab.schema.pk.clone();
+        if tab.schema.collection || pk.contains(',') {
+            fail!("set mutations require one primary key")
+        }
+        access.read(&pk)?;
+        let mut select =
+            json!({"op":"select","table":t,"cols":[{"col":pk,"fn":"","as":"k"}],"limit":1025});
+        if let Some(alias) = q.get("alias") {
+            select["alias"] = json!(name(alias.as_str().ok_or_else(|| invalid("alias"))?)?);
+        }
+        if let Some(predicates) = q.get("where") {
+            let args = predicates.as_array().ok_or_else(|| invalid("where"))?;
+            if args.is_empty()
+                || q.get("all").is_some()
+                || args
+                    .iter()
+                    .any(|a| matches!(a[1].as_str(), Some("exists" | "in_select")))
+            {
+                fail!("expected simple predicates")
+            }
+            select["where"] = predicates.clone();
+            if let Some(logic) = q.get("logic") {
+                select["logic"] = logic.clone();
+            }
+        } else if q["all"] != true || q.get("logic").is_some() {
+            fail!("set mutation requires WHERE or ALL")
+        }
+        let mut row = Row::new();
+        let mut add = Row::new();
+        if delete {
+            access.full()?;
+        } else {
+            row = normalize(&q["row"])?;
+            if let Some(fields) = q.get("add") {
+                add = normalize(fields)?;
+            }
+            if row.is_empty() && add.is_empty() {
+                fail!("empty update")
+            }
+            for c in row.keys().chain(add.keys()) {
+                access.write(c)?;
+                if c == &pk || !tab.schema.fields.contains_key(c) {
+                    fail!("expected non-key column")
+                }
+            }
+            for (c, amount) in &add {
+                access.read(c)?;
+                if row.contains_key(c)
+                    || !amount.is_i64()
+                    || !matches!(tab.schema.fields[c].as_str(), "int" | "bigint")
+                {
+                    fail!("expected integer addition")
+                }
+                select["cols"]
+                    .as_array_mut()
+                    .ok_or_else(|| invalid("projection"))?
+                    .push(json!({"col":c,"fn":"","as":format!("v_{c}")}));
+            }
+        }
+        let keys = self.query(&select)?;
+        let keys = keys.as_array().ok_or_else(|| invalid("key selection"))?;
+        if keys.len() > 1024 {
+            fail!("set mutation exceeds 1024 matches")
+        }
+        // Bound repeated large literal patches before copying any row.
+        if !delete && !keys.is_empty() {
+            serde_json::to_writer(
+                crate::commit::JsonBudget(crate::storage::MAX / keys.len()),
+                &(&row, &add),
+            )
+            .map_err(|_| invalid("set assignments exceed the transaction budget"))?;
+        }
+        for item in keys {
+            self.check_cancel()?;
+            if delete {
+                self.cascade(&json!({"op":"delete","table":t,"id":item["k"]}))?;
+            } else {
+                let mut patch = row.clone();
+                for (col, amount) in &add {
+                    let delta = amount.as_i64().ok_or_else(|| invalid("amount"))?;
+                    let next = item[format!("v_{col}")]
+                        .as_i64()
+                        .and_then(|n| n.checked_add(delta))
+                        .ok_or_else(|| invalid("null or overflowing integer"))?;
+                    patch.insert(col.clone(), json!(next));
+                }
+                self.write_row(t.clone(), patch, Some(&item["k"]), None)?;
+            }
+        }
+        if self.base.policy.is_some() && self.pin.is_none() {
+            self.put(Change::Audit(
+                json!({"action":q["op"],"table":t,"affected":keys.len()}),
+            ))?;
+        }
+        Ok(json!({"affected":keys.len()}))
+    }
+
     fn guard_row(&mut self, q: &V, step: usize) -> Result<()> {
         let failed = |missing| Error::GuardFailed {
             step: Some(step),

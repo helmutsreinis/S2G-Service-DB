@@ -62,6 +62,13 @@ public sealed class PulseCommand : DbCommand
         if (result.TryGetProperty("action", out var action) && action.GetString() == "skip") return 0;
         return result.TryGetProperty("id", out _) ? 1 : -1;
     }
+    /// <summary>Execute a single INSERT and return the server's primary key.</summary>
+    public async Task<JsonElement> ExecuteInsertAsync(CancellationToken cancellationToken = default)
+    {
+        var result = await Execute(false, cancellationToken).ConfigureAwait(false);
+        return result.GetProperty("id");
+    }
+
     public override int ExecuteNonQuery() => ExecuteNonQueryAsync().GetAwaiter().GetResult();
     public override async Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken) =>
         Affected(await Execute(false, cancellationToken).ConfigureAwait(false));

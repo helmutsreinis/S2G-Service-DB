@@ -330,7 +330,11 @@ impl Txn {
             let k = text(c, "col")?;
             let f = text(c, "fn")?;
             text(c, "as")?;
-            if !scalar(f) && !matches!(f, "" | "count" | "has_rows" | "sum" | "avg" | "min" | "max")
+            if !scalar(f)
+                && !matches!(
+                    f,
+                    "" | "count" | "has_rows" | "sum_zero" | "sum" | "avg" | "min" | "max"
+                )
             {
                 fail!("aggregate")
             }
@@ -596,6 +600,7 @@ impl Txn {
         let existence_only = group.is_empty() && cols.len() == 1 && cols[0]["fn"] == "has_rows";
         let ordered = q["order"].as_array().filter(|v| !v.is_empty());
         let mut order_index = None;
+        let mut integer_page = None;
         if let Some(terms) = ordered
             && terms.len() == 1
             && !grouped
@@ -615,7 +620,21 @@ impl Txn {
                 && c["fn"] == ""
             {
                 let column = resolve(text(c, "col")?)?.1;
-                order_index = self.ordered_index(&t, column, terms[0][1] == true, Some(&needed))?;
+                if offset > 0
+                    && filters.is_empty()
+                    && column == tab.schema.pk
+                    && !tab.schema.collection
+                    && tab.rows.len() <= 65536
+                    && matches!(
+                        domain(tab.schema.fields.get(&column)),
+                        Some(Domain::Integer)
+                    )
+                {
+                    integer_page = Some(terms[0][1] == true);
+                } else {
+                    order_index =
+                        self.ordered_index(&t, column, terms[0][1] == true, Some(&needed))?;
+                }
             }
         }
         if order_index
@@ -628,7 +647,7 @@ impl Txn {
             .as_ref()
             .filter(|i| i.compact)
             .map(|i| (i.column.clone(), i.covering));
-        let indexed = order_index.is_some() && compact.is_none();
+        let indexed = integer_page.is_some() || order_index.is_some() && compact.is_none();
         let mut report = V::Null;
         if q["op"] == "explain" {
             let mut description = plan.describe(self.user().admin && !self.agent);
@@ -662,6 +681,9 @@ impl Txn {
                 description["covering"] = json!(index.covering);
                 description["method"] = json!("ordered_index");
                 description["access"] = json!(index.column);
+            } else if integer_page.is_some() {
+                description["sort"] = json!("integer_page");
+                description["access"] = json!(tab.schema.pk);
             } else if ordered.is_some() {
                 description["sort"] = json!("merge");
             }
@@ -757,6 +779,9 @@ impl Txn {
                     Box::new(tab.rows.after(after))
                 }
             }
+        } else if let Some(desc) = integer_page {
+            let limit = q["limit"].as_u64().unwrap_or(1000).min(10000) as usize;
+            self.integer_page(tab, offset, limit, desc)?
         } else if let Some(index) = order_index {
             index.open(tab, None)?
         } else {
@@ -794,7 +819,9 @@ impl Txn {
         };
         let unordered = !materialize;
         let max = max.saturating_sub(consumed);
-        let mut skip = if restart && !materialize {
+        let mut skip = if integer_page.is_some() {
+            0
+        } else if restart && !materialize {
             consumed
         } else {
             offset
