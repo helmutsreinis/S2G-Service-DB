@@ -602,7 +602,51 @@ impl Txn {
         let mut order_index = None;
         let mut integer_page = None;
         let mut ranked = None;
+        let mut composite = None;
         if let Some(terms) = ordered
+            && offset > 0
+            && !terms.is_empty()
+            && !tab.composites.is_empty()
+            && !grouped
+            && !has_join
+            && !wildcard
+            && !logic.contains(&1)
+            && access.scope.is_none()
+            && access.full().is_ok()
+            && self.changes.is_empty()
+            && terms.iter().all(|term| term[1] == terms[0][1])
+        {
+            let order = terms
+                .iter()
+                .map(|term| {
+                    let mut candidates = cols.iter().filter(|c| c["as"] == term[0]);
+                    let c = candidates.next()?;
+                    if candidates.next().is_some() || c["fn"] != "" {
+                        return None;
+                    }
+                    Some(resolve(c["col"].as_str()?).ok()?.1)
+                })
+                .collect::<Option<Vec<_>>>();
+            let predicates = filters
+                .iter()
+                .map(|p| {
+                    Some((
+                        resolve(p[0].as_str()?).ok()?.1,
+                        p[1].as_str()?.to_owned(),
+                        p[2].as_i64()?,
+                    ))
+                })
+                .collect::<Option<Vec<_>>>();
+            if let (Some(order), Some(predicates)) = (order, predicates) {
+                composite =
+                    crate::rank::Selection::choose(tab, &order, terms[0][1] == true, &predicates);
+                if composite.is_some() {
+                    integer_page = Some(terms[0][1] == true);
+                }
+            }
+        }
+        if let Some(terms) = ordered
+            && composite.is_none()
             && terms.len() == 1
             && !grouped
             && !has_join
@@ -728,6 +772,11 @@ impl Txn {
                 description["covering"] = json!(index.covering);
                 description["method"] = json!("ordered_index");
                 description["access"] = json!(index.column);
+            } else if let Some(index) = &composite {
+                description["sort"] = json!("composite_rank");
+                description["method"] = json!("ordered_index");
+                description["access"] = json!(index.column);
+                description["rank_filtered"] = json!(!filters.is_empty());
             } else if integer_page.is_some() {
                 description["sort"] = json!(if ranked
                     .as_ref()
@@ -841,9 +890,14 @@ impl Txn {
             }
         } else if let Some(desc) = integer_page {
             let limit = q["limit"].as_u64().unwrap_or(1000).min(10000) as usize;
-            if let Some((rank, source, _, bounds)) = ranked {
-                let page =
-                    rank.page(source, offset, limit, desc, bounds, || self.check_cancel())?;
+            let page = if let Some(index) = composite {
+                Some(index.page(offset, limit, || self.check_cancel())?)
+            } else if let Some((rank, source, _, bounds)) = ranked {
+                Some(rank.page(source, offset, limit, desc, bounds, || self.check_cancel())?)
+            } else {
+                None
+            };
+            if let Some(page) = page {
                 Box::new(page.into_iter().map(move |entry| {
                     let pk = entry.split_once('\0').map_or(entry.as_str(), |v| v.1);
                     tab.rows

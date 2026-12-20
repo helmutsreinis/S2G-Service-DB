@@ -319,7 +319,11 @@ impl State {
                 .map(|t| t.rows.pending())
                 .sum::<usize>()
         );
-        let indexes = || self.tables.values().flat_map(|t| t.idx.values());
+        let indexes = || {
+            self.tables
+                .values()
+                .flat_map(|t| t.idx.values().chain(t.composites.values().map(|i| &i.rows)))
+        };
         stats["index_pages"] = serde_json::json!(indexes().map(Rows::pages).sum::<usize>());
         stats["index_overlay_keys"] =
             serde_json::json!(indexes().map(Rows::pending).sum::<usize>());
@@ -725,6 +729,22 @@ pub(crate) fn advance(staged: &mut State, old: &State, new: &State) -> Result<()
             rows.carry(&prev.rows, &table.rows)?;
             let table = Arc::make_mut(table);
             table.rows = rows;
+            for (c, index) in &mut table.composites {
+                if let Some(old) = prev.composites.get(c) {
+                    if !Arc::ptr_eq(&old.generation, &index.generation) {
+                        continue;
+                    }
+                    let mut merged = staged
+                        .get(name)?
+                        .composites
+                        .get(c)
+                        .ok_or_else(|| invalid("missing staged rank"))?
+                        .rows
+                        .clone();
+                    merged.carry(&old.rows, &index.rows)?;
+                    index.rows = merged;
+                }
+            }
             for (columns, idx) in &mut table.idx {
                 if let Some(old_idx) = prev.idx.get(columns) {
                     let mut merged = staged

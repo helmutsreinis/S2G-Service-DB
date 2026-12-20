@@ -11,6 +11,8 @@ pub(crate) struct Layout {
     pub depth: u8,
     pub rows: Directory,
     pub indexes: BTreeMap<String, Directory>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub composites: BTreeMap<String, Directory>,
     pub parents: BTreeMap<String, Parent>,
 }
 #[derive(Serialize, Deserialize)]
@@ -167,6 +169,22 @@ pub(crate) fn attach(
             for (columns, pages) in indexes {
                 table.idx.insert(columns, binder.bind(pages, true)?);
             }
+            let mut ordered = layout.composites.remove(name).unwrap_or_default();
+            for (c, index) in &mut table.composites {
+                index.rows = binder.bind(
+                    ordered
+                        .remove(c)
+                        .ok_or_else(|| invalid("missing composite pages"))?,
+                    true,
+                )?;
+                if index.rows.len() != table.rows.len() {
+                    fail!("invalid composite row count")
+                }
+                index.rank.attach(&index.rows, &s.pool.metadata)?;
+            }
+            if !ordered.is_empty() {
+                fail!("unused composite pages")
+            }
             for (c, rank) in &mut table.secondary_ranks {
                 rank.attach(
                     table
@@ -190,7 +208,11 @@ pub(crate) fn attach(
             }
         }
     }
-    if !layout.rows.is_empty() || !layout.indexes.is_empty() || binder.offset != end {
+    if !layout.composites.is_empty()
+        || !layout.rows.is_empty()
+        || !layout.indexes.is_empty()
+        || binder.offset != end
+    {
         fail!("segment length mismatch")
     }
     s.generation = (!legacy).then_some(layout.depth);
@@ -387,6 +409,15 @@ pub(crate) fn write_pages(s: &State, out: &mut impl Write, incremental: bool) ->
             indexes.insert(columns.clone(), w.build(idx, true)?);
         }
         w.plan.layout.indexes.insert(name.clone(), indexes);
+        for (c, index) in &tab.composites {
+            let pages = w.build(&index.rows, true)?;
+            w.plan
+                .layout
+                .composites
+                .entry(name.clone())
+                .or_default()
+                .insert(c.clone(), pages);
+        }
     }
     if w.plan.files.is_empty() {
         w.plan.layout.depth = 0;

@@ -301,7 +301,9 @@ impl Txn {
     }
     pub(super) fn rebase(&mut self, current: Arc<State>) -> Result<()> {
         self.compatible(&current)?;
-        if let [change @ (Change::Job(..) | Change::VersionBatch(..))] = self.changes.as_slice() {
+        if let [change @ (Change::Job(..) | Change::JobMode(..) | Change::VersionBatch(..))] =
+            self.changes.as_slice()
+        {
             self.base = current.clone();
             self.s = current;
             Arc::make_mut(&mut self.s).change(change)?;
@@ -341,25 +343,45 @@ impl Txn {
                 Change::Write(table, k, patch) => {
                     let before = unchanged(&self.base, &current, table, k)?;
                     let tab = next.get(table)?;
-                    // A guarded update can retain its reserved token when a
-                    // different row commits. Keep dependency-sensitive changes
-                    // (including inserts, rekeys and unique edits) conservative.
-                    let independent = before.is_some()
-                        && tab.schema.rules.row_version.is_some()
-                        && patch.as_ref().is_some_and(|p| {
-                            p.keys().all(|c| {
-                                !includes(&tab.schema.pk, c)
-                                    && !tab.schema.unique.iter().any(|cols| includes(cols, c))
-                                    && !tab
+                    // Reconstruct the candidate against the evolving commit
+                    // snapshot, including earlier changes in this transaction.
+                    if before.is_some()
+                        && let Some(values) = patch
+                        && values.keys().all(|c| {
+                            !includes(&tab.schema.pk, c)
+                                && !tab.schema.foreign.iter().any(|fk| includes(&fk.col, c))
+                                && !tab.schema.rules.generate.contains_key(c)
+                        })
+                    {
+                        let touched = |cols: &str| cols.split(',').any(|c| values.contains_key(c));
+                        let unique = tab.schema.unique.iter().any(|c| touched(c))
+                            || tab
+                                .schema
+                                .partial
+                                .iter()
+                                .any(|u| touched(&u.columns) || touched(&u.field));
+                        if unique {
+                            let old = tab.rows.get(k)?.ok_or(Error::Conflict)?;
+                            if tab.duplicate(
+                                k,
+                                |c| values.get(c).or_else(|| old.get(c)),
+                                touched,
+                            )? {
+                                return Err(Error::Conflict);
+                            }
+                            // The old key may have acquired a referencing child
+                            // since staging. Never silently extend a cascade.
+                            if current.tables.iter().any(|(name, child)| {
+                                !same(name)
+                                    && child
                                         .schema
-                                        .partial
+                                        .foreign
                                         .iter()
-                                        .any(|u| u.field == *c || includes(&u.columns, c))
-                                    && !tab.schema.foreign.iter().any(|fk| includes(&fk.col, c))
-                                    && !tab.schema.rules.generate.contains_key(c)
-                            })
-                        });
-                    if independent {
+                                        .any(|f| f.parent == *table && touched(&f.target))
+                            }) {
+                                return Err(Error::Conflict);
+                            }
+                        }
                         if let Some(pin) = &self.pin {
                             pin.charge(change)?;
                         }

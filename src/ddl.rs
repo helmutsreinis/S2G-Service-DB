@@ -212,6 +212,9 @@ impl State {
             }
             Edit::Unindex(t, c) => {
                 Arc::make_mut(self.tables.get_mut(t).ok_or_else(bad)?)
+                    .composites
+                    .remove(c);
+                Arc::make_mut(self.tables.get_mut(t).ok_or_else(bad)?)
                     .secondary_ranks
                     .remove(c);
                 Arc::make_mut(self.tables.get_mut(t).ok_or_else(bad)?).statistics = None;
@@ -250,6 +253,7 @@ impl State {
                 tab.rows = Default::default();
                 tab.rank = None;
                 tab.secondary_ranks.clear();
+                tab.composites.clear();
                 for index in tab.idx.values_mut() {
                     *index = Default::default();
                 }
@@ -298,6 +302,8 @@ impl State {
             }
             Edit::Column(t, schema, from, to) => {
                 let tab = Arc::make_mut(self.tables.get_mut(t).ok_or_else(bad)?);
+                tab.composites
+                    .retain(|c, _| crate::rank::Composite::eligible(schema, c));
                 tab.secondary_ranks
                     .retain(|c, _| schema.required.contains(c));
                 let default = to.as_ref().and_then(|c| schema.defaults.get(c));

@@ -4,7 +4,10 @@ using System.Text.Json;
 
 namespace PulseDB.EntityFrameworkCore;
 
-public sealed record PulseSchemaJob(ulong Id, string State, uint Rounds, string? Error);
+public sealed record PulseSchemaJob(ulong Id, string State, uint Rounds, string? Error)
+{
+    public bool AutoResume { get; init; }
+}
 
 public static class SchemaJobs
 {
@@ -23,8 +26,10 @@ public static class SchemaJobs
         if (batchSize is < 1 or > 512) throw new ArgumentOutOfRangeException(nameof(batchSize));
         if (maxBatches is <= 0) throw new ArgumentOutOfRangeException(nameof(maxBatches));
         var sql = $"ALTER TABLE {Identifiers.Table(table, schema)} ADD COLUMN IF NOT EXISTS {Identifiers.Name(column)} BIGINT GENERATED ALWAYS AS ROWVERSION";
-        var result = await Send(database, new { op = "start_alter", sql, online = true,
-            batch_size = batchSize, max_batches = maxBatches ?? int.MaxValue }, cancellationToken).ConfigureAwait(false);
+        object command = maxBatches is int count
+            ? new { op = "start_alter", sql, online = true, batch_size = batchSize, max_batches = count }
+            : new { op = "start_alter", sql, online = true, batch_size = batchSize };
+        var result = await Send(database, command, cancellationToken).ConfigureAwait(false);
         return result.GetProperty("job").GetUInt64();
     }
 
@@ -33,7 +38,10 @@ public static class SchemaJobs
     {
         var result = await Send(database, new { op = "schema_job", job = id }, cancellationToken).ConfigureAwait(false);
         return new(id, result.GetProperty("state").GetString()!, result.GetProperty("catch_up_rounds").GetUInt32(),
-            result.GetProperty("error").GetString());
+            result.GetProperty("error").GetString())
+        {
+            AutoResume = result.TryGetProperty("auto_resume", out var enabled) && enabled.GetBoolean()
+        };
     }
 
     public static async Task ResumeSchemaJobAsync(this DatabaseFacade database, ulong id,

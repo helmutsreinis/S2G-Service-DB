@@ -261,7 +261,7 @@ The engine does not detect every read/write dependency. Transactions making deci
 
 A standalone column rewrite builds a private row overlay. Catch-up replaces only keys in the retained change suffix with transformed versions of the current committed rows. The engine rejects incomplete evidence and a switched checkpoint base. Publishing the catalog advances the schema epoch, invalidating transactions that rely on the previous definition. WAL replay uses the same row transformation without serializing an entire rewritten table into one frame.
 
-Background schema and index jobs store a bounded command and its identity and catalog guards before execution. The job registry has a separate WAL change, so recording a job does not invalidate unrelated schema snapshots. A successful DDL frame also clears the stored command and records completion. Interrupted work requires [explicit resumption](migrations.md#resuming-a-job-after-restart). PC15 distinguishes stores containing job records from earlier checkpoint formats. Normal operations on a store without jobs continue to select the previous applicable format.
+Background schema and index jobs store a bounded command and its identity and catalog guards before execution. The job registry has a separate WAL change, so recording a job does not invalidate unrelated schema snapshots. A successful DDL frame also clears the stored command and records completion. The server schedules eligible pending work during [startup recovery](migrations.md#resuming-a-job-after-restart). PC15 distinguishes stores containing job records from earlier checkpoint formats. Normal operations on a store without jobs continue to select the previous applicable format.
 
 ### Accounts and authorization
 

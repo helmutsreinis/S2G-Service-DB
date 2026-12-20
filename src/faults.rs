@@ -74,6 +74,7 @@ fn interrupted_jobs_resume_once_and_reject_stale_schema() -> Result<()> {
     for id in 1..=2 {
         let mut tx = db.begin("admin".into(), String::new(), false);
         let job = StoredJob {
+            auto_resume: false,
             catch_up_rounds: 0,
             kind: "start_alter".into(),
             owner: "admin".into(),
@@ -1467,6 +1468,56 @@ fn mandatory_decisions_survive_queue_saturation_and_byte_splits() -> Result<()> 
             .filter(|a| a["outcome"] == "read")
             .count(),
         132
+    );
+    Ok(())
+}
+
+#[test]
+fn startup_recovers_durable_cursor_once_and_skips_revoked_jobs() -> Result<()> {
+    let (dir, db, mut s) = store(Default::default())?;
+    s.sql(
+        "insert into test.items(id,label) values(1,'a'),(2,'b'),(3,'c')",
+        V::Null,
+    )?;
+    let start = json!({"op":"start_alter","sql":"alter table test.items add column v bigint generated always as rowversion","online":true,"batch_size":1,"max_batches":1});
+    let id = s.run(start)?["job"].as_u64().unwrap();
+    for _ in 0..500 {
+        if s.run(json!({"op":"schema_job","job":id}))?["state"] != "running" {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    s.checkpoint()?;
+    // Simulate process loss after a manual resume is durable but before
+    // the next batch has started. A stale owner must not be impersonated.
+    let mut tx = db.begin("admin".into(), String::new(), false);
+    tx.put(Change::JobMode(id, true))?;
+    let mut stale = (*tx.s.jobs[&id]).clone();
+    stale.generation += 1;
+    tx.put(Change::Job(id + 1, stale))?;
+    db.publish(tx)?;
+    drop((db, s));
+    let db = Database::open(dir.path().join("store"))?;
+    db.recover_schema_jobs()?;
+    db.recover_schema_jobs()?;
+    let mut s = db.login("admin", PW)?;
+    let mut job = V::Null;
+    for _ in 0..500 {
+        job = s.run(json!({"op":"schema_job","job":id}))?;
+        if job["state"] != "running" {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(job["state"], "completed");
+    assert_eq!(job["catch_up_rounds"], 4);
+    assert_eq!(
+        s.run(json!({"op":"schema_job","job":id+1}))?["state"],
+        "interrupted"
+    );
+    assert_eq!(
+        s.sql("select id,v from test.items order by id", V::Null)?,
+        json!([{"id":1,"v":1},{"id":2,"v":2},{"id":3,"v":3}])
     );
     Ok(())
 }

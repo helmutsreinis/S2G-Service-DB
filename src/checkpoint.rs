@@ -252,7 +252,15 @@ impl Checkpoint {
         let mut segment = Segment::new(temp.as_file_mut(), pacer);
         // Coalesce small index pages and the catalog before hashing and I/O.
         let mut buffered = BufWriter::with_capacity(CHUNK, &mut segment);
-        let mut plan = pages::write_pages(s, &mut buffered, incremental)?;
+        let mut view = s.clone();
+        for table in view.tables.values_mut() {
+            if table.rows.len() >= crate::rank::START
+                && (table.schema.pk.contains(',') || table.idx.keys().any(|c| c.contains(',')))
+            {
+                Arc::make_mut(table).build_composites(s.seq, &s.pool, None)?;
+            }
+        }
+        let mut plan = pages::write_pages(&view, &mut buffered, incremental)?;
         // An open handle may outlive its directory entry. Never knowingly
         // publish references to absent or truncated files. Reopen checks
         // full digests, including same-length damage.
@@ -262,7 +270,6 @@ impl Checkpoint {
             }
         }
         let offset = plan.offset;
-        let mut view = s.clone();
         // Upgrade existing stores off the writer path at their next checkpoint.
         for table in view.tables.values_mut() {
             if table.rows.len() >= crate::rank::START

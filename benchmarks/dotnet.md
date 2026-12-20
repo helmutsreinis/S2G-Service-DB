@@ -131,3 +131,21 @@ In 20 controlled pairs, each transaction held an uncommitted guarded update whil
 One online migration per platform processed 100,000 rows in 196 batches of up to 512 keys. Elapsed time including a deliberate pause, a foreground update, resume and polling was 681.5 ms on Windows and 844.7 ms on Ubuntu. The worker preserved the foreground token. The atomic 10,000-row migration took 28.7 and 17.4 ms respectively. The workloads and durability boundaries differ.
 
 Both platforms passed the .NET package suites and 66 selected Rust tests across the same 13 suites as preview 5. [Recovery and permission tests](../tests/atomic.rs) exercise cursor persistence across checkpoints, replay, cancellation and readmission, signed bounds, repeated secondary values and index maintenance.
+
+## Preview 7 • composite ordering, unique updates and restart recovery
+
+Windows and Ubuntu 24.04 under WSL on the same host used native release servers and .NET 10.0.16 with locally packed NuGet packages. These are sequential loopback runs after compilation. The table gives milliseconds per operation.
+
+| EF operation | Windows p50 | Windows p95 | Ubuntu p50 | Ubuntu p95 |
+|---|---:|---:|---:|---:|
+| Filtered composite order, skip 18,000 and take 20 | 0.661 | 0.966 | 0.768 | 1.533 |
+| Filtered secondary order, skip 70,000 and take 20 | 0.597 | 0.909 | 0.669 | 1.184 |
+| Primary page after checkpoint, skip 90,000 | 0.520 | 0.801 | 0.594 | 0.738 |
+| Guarded composite save | 1.609 | 2.149 | 3.346 | 4.237 |
+| Update 100 rows | 1.873 | 2.813 | 4.518 | 6.091 |
+
+[EfTests](../drivers/dotnet/EfTests/Program.cs) loads 100,000 rows, partitions scores into four segments by ID and verifies the plan and returned IDs. The composite query fixes one segment, bounds the score to [−40,000, 40,000) and orders by score and ID. Both filtered queries use five warmups and 30 timed reads. They have different selectivity and offsets. These samples do not measure a speedup over general sorting. During Windows compilation the Ubuntu composite page median was 0.978 ms. Ubuntu set-update p95 was higher than in preview 6. Repeat on dedicated hardware before sizing a deployment.
+
+All 20 overlapping transaction pairs changing separate unique tuples committed in 81.7 ms on Windows and 166.5 ms on Ubuntu in total. The harness stages one update, commits the other session and then commits the first. A separate same-tuple race rejected the late commit on both systems. The 100,000-row online backfill with a deliberate pause and resume took 606.8 ms and 853.2 ms respectively. Another test killed the disposable server during a continuous backfill. After restart the job finished in 391 total batches with no unstamped rows.
+
+Each platform passed 84 Rust unit tests, 68 integration tests in 13 selected suites and the client, ADO.NET and EF package suites. The separately invoked durable log smoke benchmark passed on each platform. For 200 small commits and 200 commits with 100 KiB bodies, respectively, Windows measured 1,227 and 978 commits/s and Ubuntu measured 431 and 365 commits/s. The Ubuntu log test overlapped Windows compilation.

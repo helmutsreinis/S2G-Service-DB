@@ -709,3 +709,154 @@ fn cancelled_backfill_can_be_readmitted_without_replacing_tokens() -> Result<()>
     s.integrity()?;
     Ok(())
 }
+
+#[test]
+fn tuple_order_matches_numeric_sort_across_writes_and_checkpoints() -> Result<()> {
+    let (tmp, db, mut s) = fixture()?;
+    s.sql(
+        "create table d.multi(id bigint primary key,site int not null,score bigint not null)",
+        V::Null,
+    )?;
+    s.sql("create index site_score on d.multi(site,score)", V::Null)?;
+    s.sql(
+        "create table d.pair(site int,score bigint,primary key(site,score))",
+        V::Null,
+    )?;
+    let mut records = (-4000i64..4000)
+        .map(|id| (id % 3, id / 4, id))
+        .collect::<Vec<_>>();
+    records.push((1, i64::MIN, 10001));
+    records.push((1, i64::MAX, 10002));
+    for chunk in records.chunks(1000) {
+        s.sql(
+            "bulk insert into d.multi(site,score,id) values @r",
+            json!({"r":chunk}),
+        )?;
+        let pairs = chunk
+            .iter()
+            .map(|(site, _, id)| json!([site, id]))
+            .collect::<Vec<_>>();
+        s.sql(
+            "bulk insert into d.pair(site,score) values @r",
+            json!({"r":pairs}),
+        )?;
+    }
+    s.checkpoint()?;
+    s.sql("update d.multi set score=250 where id=55", V::Null)?;
+    s.sql("delete from d.multi where id=-3", V::Null)?;
+    records.retain(|r| r.2 != 55 && r.2 != -3);
+    records.push((1, 250, 55));
+    s.checkpoint()?;
+    s.sql(
+        "insert into d.multi(id,site,score) values(9000,1,-17)",
+        V::Null,
+    )?;
+    records.push((1, -17, 9000));
+    records.sort();
+    drop((s, db));
+    let db = Database::open(tmp.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    s.integrity()?;
+    for (filter, order, reverse) in [
+        ("", "site,score,id", false),
+        (
+            "where site=1 and score>=20 and score<950",
+            "score desc,id desc",
+            true,
+        ),
+        (
+            "where site>=-1 and site<=1 and score<50",
+            "site,score,id",
+            false,
+        ),
+    ] {
+        let mut selected = records
+            .iter()
+            .filter(|(site, n, _)| {
+                if filter.is_empty() {
+                    true
+                } else if reverse {
+                    *site == 1 && *n >= 20 && *n < 950
+                } else {
+                    (-1..=1).contains(site) && *n < 50
+                }
+            })
+            .collect::<Vec<_>>();
+        if reverse {
+            selected.reverse()
+        }
+        for skip in [1, 257, 600, 2199, 7500, 8001] {
+            let sql = format!(
+                "select site,score,id from d.multi {filter} order by {order} limit 39 offset {skip}"
+            );
+            assert_eq!(
+                s.sql(&format!("explain {sql}"), V::Null)?["sort"],
+                "composite_rank"
+            );
+            let expected = selected
+                .iter()
+                .skip(skip)
+                .take(39)
+                .map(|(a, b, c)| json!({"site":a,"score":b,"id":c}))
+                .collect::<Vec<_>>();
+            assert_eq!(s.sql(&sql, V::Null)?, V::Array(expected), "{sql}");
+        }
+    }
+    let sql = "select site,score from d.pair where site=1 order by score limit 2 offset 100";
+    assert_eq!(
+        s.sql(&format!("explain {sql}"), V::Null)?["sort"],
+        "composite_rank"
+    );
+    assert_eq!(
+        s.sql(sql, V::Null)?,
+        json!([{"site":1,"score":301},{"site":1,"score":304}])
+    );
+    for order in ["score,site", "site desc,score asc"] {
+        assert_ne!(
+            s.sql(
+                &format!(
+                    "explain select site,score from d.multi order by {order} limit 1 offset 9"
+                ),
+                V::Null
+            )?["sort"],
+            "composite_rank"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn concurrent_unique_targets_are_rechecked_as_complete_tuples() -> Result<()> {
+    let (tmp, db, mut a) = fixture()?;
+    let mut b = db.login("admin", PW)?;
+    a.sql("create table d.aliases(id int primary key,site int not null,code text not null,v bigint generated always as rowversion,unique(site,code))",V::Null)?;
+    a.sql(
+        "insert into d.aliases(id,site,code) values(1,1,'a'),(2,1,'b'),(3,2,'a')",
+        V::Null,
+    )?;
+    a.sql("begin", V::Null)?;
+    a.sql(
+        "update d.aliases as x set code='new' where id=1 and v=1",
+        V::Null,
+    )?;
+    b.sql("update d.aliases set code='new' where id=3", V::Null)?;
+    a.sql("commit", V::Null)?;
+    a.sql("begin", V::Null)?;
+    a.sql("update d.aliases set code='race' where id=1", V::Null)?;
+    b.sql("update d.aliases set code='race' where id=2", V::Null)?;
+    assert!(matches!(a.sql("commit", V::Null), Err(Error::Conflict)));
+    a.sql("begin", V::Null)?;
+    a.sql("update d.aliases set code='moved' where id=1", V::Null)?;
+    a.sql("update d.aliases set code='new' where id=2", V::Null)?;
+    b.sql("update d.aliases set code='another' where id=3", V::Null)?;
+    a.sql("commit", V::Null)?;
+    drop((a, b, db));
+    let db = Database::open(tmp.path().join("store"))?;
+    let mut a = db.login("admin", PW)?;
+    assert_eq!(
+        a.sql("select id,code from d.aliases order by id", V::Null)?,
+        json!([{"id":1,"code":"moved"},{"id":2,"code":"new"},{"id":3,"code":"another"}])
+    );
+    a.integrity()?;
+    Ok(())
+}

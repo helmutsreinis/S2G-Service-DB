@@ -12,11 +12,19 @@ use imbl::OrdMap;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+#[path = "composite.rs"]
+mod composite;
+pub(crate) use composite::{Composite, Selection};
+
 const HALF: usize = 256;
 const MAX_BLOCKS: usize = 32768;
 pub(crate) const START: usize = 4096;
 
 pub(crate) fn bucket(key: &str) -> Result<usize> {
+    // Ordered composite memberships are already in numeric tuple order.
+    if key.starts_with('~') {
+        return Ok(19);
+    }
     let key = key.split_once('\0').map_or(key, |p| p.0);
     let neg = key.starts_with('-');
     let width = key.len() - usize::from(neg);

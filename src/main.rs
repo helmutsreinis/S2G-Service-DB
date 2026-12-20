@@ -247,6 +247,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 db
             };
+            db.recover_schema_jobs()?;
             let app = http::router(db.clone());
             let mut services = JoinSet::new();
             let http_db = db.clone();

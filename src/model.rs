@@ -310,6 +310,8 @@ pub struct Table {
     pub(crate) rank: Option<crate::rank::Rank>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub(crate) secondary_ranks: Map<String, crate::rank::Rank>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub(crate) composites: Map<String, crate::rank::Composite>,
     #[serde(skip)]
     pub(crate) reservations: Arc<std::sync::atomic::AtomicI64>,
     pub schema: Schema,
@@ -462,6 +464,7 @@ impl Table {
                 fail!("invalid index column")
             }
         }
+        let prepared_rank = prepared.is_none();
         let idx = match prepared {
             Some(idx) => idx,
             None => self.rows.build_index(seq, pool, c, statement)?,
@@ -471,6 +474,9 @@ impl Table {
                 .insert(c.into(), crate::rank::Rank::build(&idx, &pool.metadata)?);
         }
         self.idx.insert(c.into(), idx);
+        if c.contains(',') && prepared_rank {
+            self.build_composites(seq, pool, statement)?;
+        }
         self.statistics = None;
         Ok(())
     }
@@ -523,6 +529,12 @@ impl Table {
             let previous = old.as_ref().and_then(|r| index_key(r, c));
             let next = new.as_ref().and_then(|r| index_key(r, c));
             if previous != next {
+                if c != &self.schema.pk
+                    && let Some(rank) = self.composites.get_mut(c)
+                    && !rank.change(previous.as_deref(), next.as_deref(), k, seq, pool)?
+                {
+                    self.composites.remove(c);
+                }
                 if let Some(v) = previous {
                     i.member(&v, k, false, seq, pool)?;
                     if let Some(rank) = self.secondary_ranks.get_mut(c)
@@ -550,12 +562,23 @@ impl Table {
         self.rows.put(k, old.is_some(), new, seq, pool)?;
         if old.is_some() != add {
             self.update_rank(k, add, &pool.metadata)?;
+            if let Some(rank) = self.composites.get_mut(&self.schema.pk)
+                && !rank.change((!add).then_some(k), add.then_some(k), k, seq, pool)?
+            {
+                self.composites.remove(&self.schema.pk);
+            }
+            if add && self.rows.len() == crate::rank::START {
+                self.build_composites(seq, pool, None)?;
+            }
         }
         Ok(())
     }
     // Verify every expected membership, then count actual memberships.
     // This detects extras without constructing a duplicate table or index.
     pub fn verify_indexes(&self) -> Result<()> {
+        for (c, rank) in &self.composites {
+            rank.verify(self, c)?;
+        }
         if let Some(rank) = &self.rank {
             rank.verify(&self.rows)?;
         }
@@ -643,6 +666,9 @@ impl PendingKey {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct StoredJob {
+    // Legacy requests and explicit batch limits require a manual resume.
+    #[serde(default)]
+    pub auto_resume: bool,
     #[serde(default)]
     pub catch_up_rounds: u32,
     pub kind: String,
@@ -715,6 +741,7 @@ pub struct State {
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Change {
     Job(u64, StoredJob),
+    JobMode(u64, bool),
     VersionBatch(u64, u32, Vec<(String, i64)>, bool),
     Statistics(String, Arc<crate::statistics::Statistics>),
     Ddl(crate::ddl::Edit),
@@ -805,6 +832,13 @@ impl State {
         match c {
             VersionBatch(id, round, keys, last) => {
                 self.apply_version_batch(*id, *round, keys, *last)?
+            }
+            JobMode(id, auto) => {
+                let job = Arc::make_mut(self.jobs.get_mut(id).ok_or(Error::Conflict)?);
+                if job.command.is_none() {
+                    return Err(Error::Conflict);
+                }
+                job.auto_resume = *auto;
             }
             Job(id, job) => {
                 if job.command.is_some() {

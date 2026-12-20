@@ -40,25 +40,59 @@ try
         await init.WaitForExitAsync();
         Check(init.ExitCode == 0, "init");
     }
-    using var server = Start("serve");
-    try
+    ulong recoveryId = 0;
+    for (int pass = 0; pass < 2; pass++)
     {
-        var line = await server.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30));
-        var port = int.Parse(JsonSerializer.Deserialize<JsonElement>(line!).GetProperty("native").GetString()!.Split(':')[1]);
-        var file = Path.Combine(path, "server.der");
-        var cert = await File.ReadAllBytesAsync(file);
-        var options = new PulseOptions(port, "admin", secret, cert);
-        Console.WriteLine($"Runtime {Environment.Version}");
-        using var pool = new PulsePool(options, 2);
-        await Run(pool, port, secret, cert);
-    }
-    finally
-    {
-        if (!server.HasExited)
+        using var server = Start("serve");
+        try
         {
-            await server.StandardInput.WriteAsync("shutdown\n");
-            await server.StandardInput.FlushAsync();
-            if (!server.WaitForExit(15000)) server.Kill(true);
+            var line = await server.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            var port = int.Parse(JsonSerializer.Deserialize<JsonElement>(line!).GetProperty("native").GetString()!.Split(':')[1]);
+            var file = Path.Combine(path, "server.der");
+            var cert = await File.ReadAllBytesAsync(file);
+            var options = new PulseOptions(port, "admin", secret, cert);
+            Console.WriteLine($"Runtime {Environment.Version}");
+            using var pool = new PulsePool(options, 2);
+            await using var graph = new Relations(new DbContextOptionsBuilder<Relations>().UsePulseDB(pool).Options);
+            if (pass == 0)
+            {
+                await Run(pool, port, secret, cert);
+                recoveryId = await graph.Database.StartVersionBackfillAsync("graph", "children", "version", 256);
+                for (int i = 0; i < 500; i++)
+                {
+                    var job = await graph.Database.GetSchemaJobAsync(recoveryId);
+                    Check(job is { State: "running", AutoResume: true }, $"continuous job {job}");
+                    if (job.Rounds > 0) break;
+                    await Task.Delay(10);
+                    if (i == 499) throw new TimeoutException("No committed batch");
+                }
+                // Interrupt only this disposable test server mid-backfill.
+                server.Kill();
+                await server.WaitForExitAsync();
+            }
+            else
+            {
+                var job = await graph.Database.GetSchemaJobAsync(recoveryId);
+                for (int i = 0; i < 3000 && job.State == "running"; i++)
+                {
+                    await Task.Delay(10);
+                    job = await graph.Database.GetSchemaJobAsync(recoveryId);
+                }
+                Check(job is { State: "completed", Rounds: 391 }, $"automatic recovery {job}");
+                using var seed = await pool.RentAsync();
+                var pending = await seed.ExecuteAsync("select id from graph.children where version=0 limit 1");
+                Check(pending.GetArrayLength() == 0, "unstamped rows after restart");
+                Console.WriteLine("EF server crash recovery passed for 100k rows");
+            }
+        }
+        finally
+        {
+            if (!server.HasExited)
+            {
+                await server.StandardInput.WriteAsync("shutdown\n");
+                await server.StandardInput.FlushAsync();
+                if (!server.WaitForExit(15000)) server.Kill(true);
+            }
         }
     }
 }
@@ -247,6 +281,7 @@ static async Task TestWrites(DbContextOptions<Inventory> settings)
     await using var db = new Inventory(settings);
     Check(await db.Database.EnsureCreatedAsync() && !db.Database.EnsureCreated(), "identity schema");
     await TestVersions(settings);
+    await TestUnique(settings);
     var items = db.Set<Stock>();
     var parent = new Bin();
     var a = new Stock { Bin = parent, Qty = 2, Price = 1.25m };
@@ -353,8 +388,8 @@ static async Task TestRelations(Relations db)
 static async Task TestRankAndBackfill(Relations graph, PulseClient seed)
 {
     for (int i = 0; i < 100000; i += 1000)
-        await seed.BulkInsertAsync("graph.ratings", ["id", "score"],
-            Enumerable.Range(i, 1000).Select(id => new object?[] { id, 49999 - id }).ToArray());
+        await seed.BulkInsertAsync("graph.ratings", ["id", "score", "segment"],
+            Enumerable.Range(i, 1000).Select(id => new object?[] { id, 49999 - id, id % 4 }).ToArray());
     var plan = await seed.ExecuteAsync("explain select id,score from graph.ratings where score>=-40000 and score<40000 order by score limit 20 offset 70000");
     Check(plan.GetProperty("sort").GetString() == "secondary_rank" && plan.GetProperty("rank_filtered").GetBoolean(), "filtered rank plan");
     var ratings = graph.Set<Rating>().AsNoTracking();
@@ -369,6 +404,22 @@ static async Task TestRankAndBackfill(Relations graph, PulseClient seed)
     }
     times.Sort();
     Console.WriteLine($"EF filtered secondary 100k p50={times[14]:F1} us p95={times[28]:F1} us");
+    plan = await seed.ExecuteAsync("explain select id,score,segment from graph.ratings where segment=2 and score>=-40000 and score<40000 order by score,id limit 20 offset 18000");
+    Check(plan.GetProperty("sort").GetString() == "composite_rank" && plan.GetProperty("rank_filtered").GetBoolean(), "tuple plan");
+    times.Clear();
+    for (int i = -5; i < 30; i++)
+    {
+        var start = Stopwatch.GetTimestamp();
+        var page = await ratings.Where(x => x.Segment == 2 && x.Score >= -40000 && x.Score < 40000)
+            .OrderBy(x => x.Score).ThenBy(x => x.Id).Skip(18000).Take(20).ToListAsync();
+        if (i >= 0) times.Add(Stopwatch.GetElapsedTime(start).TotalMicroseconds);
+        Check(page.Count == 20 && page.Select((x, j) => x.Segment == 2 && x.Score == 32001 + 4 * j && x.Id == 49999 - x.Score).All(x => x), "tuple page");
+    }
+    times.Sort();
+    Console.WriteLine($"EF filtered tuple 100k p50={times[14]:F1} us p95={times[28]:F1} us");
+    var reverse = await ratings.OrderByDescending(x => x.Segment).ThenByDescending(x => x.Score)
+        .Skip(25400).Take(20).ToListAsync();
+    Check(reverse.Count == 20 && reverse.Select((x, j) => x.Segment == 2 && x.Id == 1602 + 4 * j).All(x => x), "reverse tuple");
     var db = graph.Database;
     var startJob = Stopwatch.GetTimestamp();
     var id = await db.StartVersionBackfillAsync("graph", "ratings", "version", 512, maxBatches: 1);
@@ -382,7 +433,7 @@ static async Task TestRankAndBackfill(Relations graph, PulseClient seed)
         }
         throw new TimeoutException("Backfill did not finish");
     }
-    Check(await Wait() is { State: "interrupted", Rounds: 1 }, "paused version migration");
+    Check(await Wait() is { State: "interrupted", Rounds: 1, AutoResume: false }, "paused version migration");
     var saved = await seed.ExecuteAsync("update graph.ratings as r set score=888 where id=99999 and version=0 returning version");
     var token = saved.GetProperty("version").GetInt64();
     await db.ResumeSchemaJobAsync(id);
@@ -391,6 +442,41 @@ static async Task TestRankAndBackfill(Relations graph, PulseClient seed)
     Console.WriteLine($"EF online 100k backfill with pause and resume {Stopwatch.GetElapsedTime(startJob).TotalMilliseconds:F1} ms");
     var row = (await seed.ExecuteAsync("select score,version from graph.ratings where id=99999"))[0];
     Check(row.GetProperty("version").GetInt64() == token && row.GetProperty("score").GetInt32() == 888, "foreground version preserved");
+}
+
+static async Task TestUnique(DbContextOptions<Inventory> settings)
+{
+    await using var db = new Inventory(settings);
+    await using var other = new Inventory(settings);
+    var a = new Badge { GroupId = 1, Code = "a" };
+    var b = new Badge { GroupId = 1, Code = "b" };
+    db.Add(a);
+    other.Add(b);
+    await db.SaveChangesAsync();
+    await other.SaveChangesAsync();
+    var start = Stopwatch.GetTimestamp();
+    for (int i = 0; i < 20; i++)
+    {
+        await using var tx = await db.Database.BeginTransactionAsync();
+        a.Code = "a" + i;
+        await db.SaveChangesAsync();
+        b.Code = "b" + i;
+        await other.SaveChangesAsync();
+        await tx.CommitAsync();
+    }
+    Console.WriteLine($"EF 20 overlapping unique update pairs {Stopwatch.GetElapsedTime(start).TotalMilliseconds:F1} ms");
+    await using (var tx = await db.Database.BeginTransactionAsync())
+    {
+        a.Code = "race";
+        await db.SaveChangesAsync();
+        b.Code = "race";
+        await other.SaveChangesAsync();
+        try { await tx.CommitAsync(); throw new Exception("duplicate committed"); }
+        catch (PulseException e) when (e.Code == "CONFLICT") { }
+    }
+    var rows = await other.Set<Badge>().AsNoTracking().ToListAsync();
+    Check(rows.Count == 2 && rows.Single(x => x.Id == a.Id).Code == "a19" &&
+        rows.Single(x => x.Id == b.Id).Code == "race", "unique race winner");
 }
 
 static async Task TestVersions(DbContextOptions<Inventory> settings)
@@ -501,10 +587,20 @@ sealed class Stock
     public decimal Price { get; set; }
 }
 
+sealed class Badge
+{
+    public int Id { get; set; }
+    public int GroupId { get; set; }
+    public required string Code { get; set; }
+    public long Version { get; set; }
+}
+
 sealed class Inventory(DbContextOptions<Inventory> options) : DbContext(options)
 {
     protected override void OnModelCreating(ModelBuilder model)
     {
+        model.Entity<Badge>().ToTable("badges", "inv").Property(p => p.Version).IsRowVersion();
+        model.Entity<Badge>().HasIndex(p => new { p.GroupId, p.Code }).IsUnique();
         model.Entity<Stamp>().ToTable("stamps", "inv").Property(p => p.Time).IsRowVersion().IsRequired();
         model.Entity<StockLine>().ToTable("lines", "inv").HasKey(p => new { p.Site, p.Code });
         model.Entity<StockLine>().Property(p => p.Version).IsRowVersion();
@@ -533,6 +629,7 @@ sealed class Child
 sealed class Rating
 {
     public long Id { get; set; }
+    public int Segment { get; set; }
     public long Score { get; set; }
 }
 
@@ -542,6 +639,7 @@ sealed class Relations(DbContextOptions<Relations> options) : DbContext(options)
     {
         model.Entity<Rating>().ToTable("ratings", "graph").Property(p => p.Id).ValueGeneratedNever();
         model.Entity<Rating>().HasIndex(p => p.Score);
+        model.Entity<Rating>().HasIndex(p => new { p.Segment, p.Score });
         model.Entity<Parent>().ToTable("parents", "graph").Property(p => p.Id).ValueGeneratedNever();
         model.Entity<Child>().ToTable("children", "graph").Property(p => p.Id).ValueGeneratedNever();
         model.Entity<Child>().HasOne(c => c.Parent).WithMany(p => p.Children)

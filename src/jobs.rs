@@ -3,7 +3,70 @@ use super::*;
 use std::collections::BTreeMap;
 
 #[derive(Default)]
-pub(super) struct Jobs(BTreeMap<u64, Statement>);
+pub(super) struct Jobs(
+    BTreeMap<u64, Statement>,
+    std::collections::VecDeque<u64>,
+    bool,
+);
+
+impl Database {
+    /// Call once after configuring an embedded writable store. The server
+    /// does this before enabling client traffic. Never run on inspection.
+    pub fn recover_schema_jobs(&self) -> Result<()> {
+        let _permit = self.enter()?;
+        if self.0.readonly {
+            fail!("read-only inspection")
+        }
+        let mut jobs = self.0.jobs.lock().map_err(|_| Error::Unknown)?;
+        if !jobs.2 {
+            jobs.2 = true;
+            for (&id, job) in &self.snapshot().jobs {
+                if job.auto_resume && job.command.is_some() && !jobs.0.contains_key(&id) {
+                    jobs.1.push_back(id);
+                }
+            }
+            self.fill_recovery_slots(&mut jobs);
+        }
+        Ok(())
+    }
+
+    fn fill_recovery_slots(&self, jobs: &mut Jobs) {
+        while jobs.0.len() < 2 {
+            let Some(id) = jobs.1.pop_front() else { break };
+            let state = self.snapshot();
+            let Some(job) = state.jobs.get(&id) else {
+                continue;
+            };
+            if !job.auto_resume
+                || jobs.0.contains_key(&id)
+                || state.expired(&job.owner)
+                || !state
+                    .users
+                    .get(&job.owner)
+                    .is_some_and(|u| !u.ai && !u.role)
+            {
+                continue;
+            }
+            // Resume only the persisted operation as its original principal.
+            // No client session or reusable credentials are exposed.
+            let session = Session {
+                worker: None,
+                prepared: Default::default(),
+                db: self.clone(),
+                actor: job.owner.clone(),
+                generation: job.generation,
+                selected: String::new(),
+                tx: None,
+                expires: (now() + 3600).min(state.grant_deadline(&job.owner)),
+                agent: false,
+            };
+            if session.check_job(&state, id).is_ok() {
+                // Failed launches stay interrupted for a later explicit retry.
+                let _ = session.launch(jobs, id, (**job).clone(), u64::MAX);
+            }
+        }
+    }
+}
 
 fn status(id: u64, job: &StoredJob, active: bool) -> V {
     let state = if active {
@@ -15,7 +78,7 @@ fn status(id: u64, job: &StoredJob, active: bool) -> V {
     } else {
         "completed"
     };
-    json!({"job":id,"catch_up_rounds":job.catch_up_rounds,"kind":job.kind,"state":state,"error":job.error})
+    json!({"job":id,"auto_resume":job.auto_resume && job.command.is_some(),"catch_up_rounds":job.catch_up_rounds,"kind":job.kind,"state":state,"error":job.error})
 }
 
 impl Session {
@@ -68,7 +131,8 @@ impl Session {
 
     pub(super) fn check_job(&self, state: &State, id: u64) -> Result<()> {
         let job = state.jobs.get(&id).ok_or(Error::Conflict)?;
-        if job.owner != self.actor
+        if state.expired(&self.actor)
+            || job.owner != self.actor
             || job.generation != self.generation
             || self.agent
             || !state
@@ -182,6 +246,7 @@ impl Session {
             }
             let id = state.seq.checked_add(1).ok_or(Error::Unknown)?;
             let job = StoredJob {
+                auto_resume: q.get("max_batches").is_none(),
                 catch_up_rounds: 0,
                 kind: op.into(),
                 owner: self.actor.clone(),
@@ -211,8 +276,22 @@ impl Session {
                 fail!("job already active or busy")
             }
             self.check_job(&state, id)?;
-            (id, (**job).clone())
+            let mut job = (**job).clone();
+            let auto = q.get("max_batches").is_none();
+            if auto != job.auto_resume {
+                let mut tx = self.db.begin(self.actor.clone(), String::new(), false);
+                self.check_job(&tx.base, id)?;
+                tx.put(Change::JobMode(id, auto))?;
+                self.db.publish(tx)?;
+                job.auto_resume = auto;
+            }
+            (id, job)
         };
+        registry.1.retain(|pending| *pending != id);
+        self.launch(&mut registry, id, job, max_batches)
+    }
+
+    fn launch(&self, registry: &mut Jobs, id: u64, job: StoredJob, max_batches: u64) -> Result<V> {
         let command = job.command.clone().ok_or(Error::Conflict)?;
         let backfill = command.get("batch_size").is_some();
         let statement = Statement::new();
@@ -251,6 +330,7 @@ impl Session {
                     let _ = session.save_job(id, job.finished(outcome.err().map(|e| e.code())));
                 }
                 active.0.remove(&id);
+                db.fill_recovery_slots(&mut active);
             })?;
         registry.0.insert(id, statement);
         Ok(json!({"job":id}))

@@ -87,8 +87,18 @@ internal static class Schema
     {
         var sql = new List<string>();
         var guard = ensure ? "IF NOT EXISTS " : "";
+        // PulseDB enforces uniqueness as an inline constraint. Only fold
+        // indexes declared alongside a newly created table in this plan.
+        var inline = new HashSet<CreateIndexOperation>();
         foreach (var op in operations)
         {
+            if (op is CreateTableOperation create)
+            {
+                foreach (var index in operations.OfType<CreateIndexOperation>().Where(i => i.IsUnique &&
+                    i.Filter == null && i.IsDescending == null && i.Table == create.Name && i.Schema == create.Schema))
+                    inline.Add(index);
+            }
+            if (op is CreateIndexOperation folded && inline.Contains(folded)) continue;
             sql.Add(op switch
             {
                 EnsureSchemaOperation db => "CREATE DATABASE IF NOT EXISTS " + Name(db.Name),
@@ -96,6 +106,8 @@ internal static class Schema
                     $"CREATE TABLE {guard}{Table(t.Name, t.Schema)} (" + string.Join(",",
                         t.Columns.Select(Column).Append("PRIMARY KEY" + Fields(t.PrimaryKey.Columns))
                         .Concat(t.UniqueConstraints.Select(u => "UNIQUE" + Fields(u.Columns)))
+                        .Concat(inline.Where(i => i.Table == t.Name && i.Schema == t.Schema)
+                            .OrderBy(i => i.Name, StringComparer.Ordinal).Select(i => "UNIQUE" + Fields(i.Columns)))
                         .Concat(t.ForeignKeys.Select(ForeignKey))) + ")",
                 CreateIndexOperation i when !i.IsUnique && i.Filter == null && i.IsDescending == null =>
                     $"CREATE INDEX {guard}{Name(i.Name)} ON {Table(i.Table, i.Schema)}{Fields(i.Columns)}",
