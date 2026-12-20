@@ -146,6 +146,9 @@ pub(crate) fn attach(
                 .ok_or_else(|| invalid("missing table directory"))?,
             false,
         )?;
+        if let Some(rank) = &mut table.rank {
+            rank.attach(&table.rows, &s.pool.metadata)?;
+        }
         if legacy {
             table.import_indexes(s.seq, &s.pool)?;
         } else {

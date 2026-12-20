@@ -33,6 +33,8 @@ pub(crate) enum Edit {
     Drop(String),
     Rename(String, String),
     Truncate(String),
+    // A distinct WAL edit prevents older readers from skipping the backfill.
+    AddVersion(String, Box<Schema>),
     // Only non-key, unindexed scalar columns may be rewritten.
     Column(String, Box<Schema>, Option<String>, Option<String>),
 }
@@ -242,11 +244,41 @@ impl State {
                 let tab = Arc::make_mut(self.tables.get_mut(t).ok_or_else(bad)?);
                 tab.statistics = None;
                 tab.rows = Default::default();
+                tab.rank = None;
                 for index in tab.idx.values_mut() {
                     *index = Default::default();
                 }
                 self.events.retain(|v| v.table != *t);
                 self.streams.trimmed.remove(t);
+            }
+            Edit::AddVersion(t, schema) => {
+                cat.rules = true;
+                cat.extended = true;
+                let tab = Arc::make_mut(self.tables.get_mut(t).ok_or_else(bad)?);
+                let col = schema.rules.row_version.as_ref().ok_or_else(bad)?;
+                if tab.schema.rules.row_version.is_some() || tab.version_clock != 0 {
+                    return Err(bad());
+                }
+                if let Some(rows) = ready {
+                    tab.rows = rows;
+                } else {
+                    // Replay and publication enumerate the same logical lexical
+                    // key order irrespective of page layout or checkpoint age.
+                    let original = tab.rows.clone();
+                    for (i, item) in original.iter().enumerate() {
+                        if let Some(s) = statement {
+                            s.check()?;
+                        }
+                        let (key, _, row) = item?;
+                        let version = i64::try_from(i + 1).map_err(|_| bad())?;
+                        let patch = Row::from([(col.clone(), json!(version))]);
+                        let new = Arc::new(Record::patch(Some(&row), &patch));
+                        tab.rows
+                            .put(&key, true, Some(new), self.seq + 1, &self.pool)?;
+                    }
+                }
+                tab.version_clock = i64::try_from(tab.rows.len()).map_err(|_| bad())?;
+                tab.schema = (**schema).clone();
             }
             Edit::Column(t, schema, from, to) => {
                 let tab = Arc::make_mut(self.tables.get_mut(t).ok_or_else(bad)?);
@@ -607,6 +639,7 @@ impl Txn {
             }
             "add_column" => {
                 let mut add: Schema = serde_json::from_value(q["schema"].clone())?;
+                let version = add.rules.row_version.take();
                 if add.fields.len() != 1
                     || add.collection
                     || schema.collection
@@ -647,6 +680,9 @@ impl Txn {
                     fail!("invalid column definition")
                 }
                 let ty = ty.clone();
+                if version.as_ref().is_some_and(|v| v != &c) {
+                    fail!("invalid rowversion column")
+                }
                 add.validate_defaults()?;
                 if let Some(old) = schema.fields.get(&c) {
                     if q["if_not_exists"] != true {
@@ -656,19 +692,32 @@ impl Txn {
                         || schema.sizes.get(&c) != add.sizes.get(&c)
                         || schema.required.contains(&c) != add.required.contains(&c)
                         || schema.defaults.get(&c) != add.defaults.get(&c)
+                        || (schema.rules.row_version.as_ref() == Some(&c)) != version.is_some()
                     {
                         return Err(Error::SchemaMismatch);
                     }
                     return Ok(json!(false));
                 }
-                if !add.required.is_empty() && add.defaults.is_empty() && tab.rows.len() > 0 {
+                if version.is_none()
+                    && !add.required.is_empty()
+                    && add.defaults.is_empty()
+                    && tab.rows.len() > 0
+                {
                     fail!("nonempty table requires a default for a required column")
                 }
                 schema.fields.insert(c.clone(), ty);
                 schema.sizes.extend(add.sizes);
                 schema.required.extend(add.required);
                 schema.defaults.extend(add.defaults);
-                Edit::Column(t.clone(), Box::new(schema), None, Some(c))
+                if let Some(col) = version {
+                    if schema.rules.row_version.replace(col).is_some() {
+                        fail!("duplicate rowversion")
+                    }
+                    schema.rules.validate(&schema, &self.s)?;
+                    Edit::AddVersion(t.clone(), Box::new(schema))
+                } else {
+                    Edit::Column(t.clone(), Box::new(schema), None, Some(c))
+                }
             }
             "drop_column" | "rename_column" => {
                 let c = name(text(q, "column")?)?;

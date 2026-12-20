@@ -94,3 +94,20 @@ Release builds of the .NET 10 packages and native Rust server, local disposable 
 The page test projects two integer columns with no tracking and checks all returned keys. The large-table plan scans the key directory up to twice and retains 38 counters plus the requested key window. Latency still scales with key count. The guarded save increments a tracked quantity and checks the returned version after each commit. It uses two key fields, a nullable application token and a database-generated long. Conflict cases run outside the timed section. During the Windows build the Ubuntu page and save medians were 31.47 and 4.57 ms respectively.
 
 Both platforms passed the client, ADO.NET, webhook and EF integration checks plus 45 Rust tests across the same nine suites as preview 3. The Rust page regression uses 70,002 signed keys with a checkpoint and subsequent changes. Recovery tests cover rollback, WAL replay and delete followed by reinsertion. See the [EF harness](../drivers/dotnet/EfTests/Program.cs) and [engine tests](../tests/atomic.rs).
+
+## Preview 5 • persistent ranks, version backfill and overlapping commits
+
+The [EF harness](../drivers/dotnet/EfTests/Program.cs) ran against native release servers on Windows and Ubuntu 24.04 under WSL on one host. Both used .NET 10.0.16 and disposable stores. The table shows end-to-end milliseconds per operation with five warmups and 30 measured calls, after compilation finished.
+
+| EF operation | Windows p50 | Windows p95 | Ubuntu p50 | Ubuntu p95 |
+|---|---:|---:|---:|---:|
+| Skip 90,000 and take 20 of 100,000 before checkpoint | 0.465 | 0.752 | 0.655 | 1.092 |
+| Same page after checkpoint | 0.493 | 0.749 | 0.697 | 0.909 |
+| Guarded composite save | 1.536 | 2.190 | 3.608 | 4.284 |
+| Update 100 rows | 2.147 | 2.875 | 3.587 | 4.160 |
+
+Compared with the preview 4 measurements above, median latency for the same pre-checkpoint page fell from 27.99 to 0.465 ms on Windows and from 32.01 to 0.655 ms on Ubuntu. These are separate runs. Each request verifies every returned key. The post-checkpoint test uses warm reads. An earlier Ubuntu run during compilation measured 0.811 and 0.769 ms for those two pages. The [rank directory](../src/rank.rs) scans counts per range and reads keys in matching ranges. Maintaining it adds metadata and work on inserts and deletes. Filtered queries and other orderings can use different plans.
+
+One forward EF migration per platform added a generated version to 10,000 existing rows in 18.6 ms on Windows and 16.1 ms on Ubuntu. The test checks existing data, migration replay and version 10,001 on the next insert. A separate test held each of 20 guarded transactions open across an independent commit on another table. All 20 completed on both platforms in 122.7 ms total on Windows and 219.5 ms on Ubuntu. The test controls the interleaving and measures elapsed time for both commits in each pair.
+
+The client, ADO.NET, webhook and EF checks passed on both platforms. All 63 selected Rust release tests passed per platform across the previous nine suites plus checkpoints, online, pages and storage_limits. Coverage includes reopen with signed keys and WAL changes, rollback and replay of the backfill, and rejection of competing clock advances and new foreign-key dependencies.

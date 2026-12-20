@@ -681,7 +681,9 @@ impl Txn {
                 description["method"] = json!("ordered_index");
                 description["access"] = json!(index.column);
             } else if integer_page.is_some() {
-                description["sort"] = json!(if tab.rows.len() > 65536 {
+                description["sort"] = json!(if tab.rank.is_some() {
+                    "persistent_rank"
+                } else if tab.rows.len() > 65536 {
                     "integer_rank_page"
                 } else {
                     "integer_page"

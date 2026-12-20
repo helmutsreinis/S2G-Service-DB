@@ -554,6 +554,17 @@ impl Rows {
         })
     }
 
+    pub(crate) fn rank_keys<'a>(
+        &'a self,
+        low: &str,
+    ) -> impl Iterator<Item = Result<String>> + use<'a> {
+        let start = self
+            .base
+            .as_ref()
+            .map_or(0, |b| b.pages.partition_point(|p| p.last.before(low)));
+        self.range(Included(low.into()), Unbounded, start..self.pages(), false)
+            .map(|e| Ok(e?.0))
+    }
     pub(crate) fn primary_keys(&self) -> impl Iterator<Item = Result<String>> + '_ {
         self.entries().map(|e| Ok(e?.0))
     }

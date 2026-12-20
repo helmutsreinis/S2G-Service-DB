@@ -336,7 +336,7 @@ fn guarded_sets_revalidate_and_replay() -> Result<()> {
 
 #[test]
 fn large_integer_pages_match_signed_order_on_disk() -> Result<()> {
-    let (_tmp, _db, mut s) = fixture()?;
+    let (tmp, db, mut s) = fixture()?;
     s.sql("create table d.large(id bigint primary key,n int)", V::Null)?;
     let mut ids = vec![i64::MIN, i64::MAX];
     ids.extend(-35000i64..35000);
@@ -353,13 +353,17 @@ fn large_integer_pages_match_signed_order_on_disk() -> Result<()> {
     s.sql("insert into d.large(id,n) values(-123456789,3)", V::Null)?;
     ids.push(-123456789);
     ids.sort_unstable();
+    drop((s, db));
+    let db = Database::open(tmp.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    s.integrity()?;
     for dir in ["asc", "desc"] {
         let sql = format!("select id,n from d.large order by id {dir} limit 19 offset @offset");
         assert_eq!(
             s.sql(&format!("explain {sql}"), json!({"offset":66000}))?["sort"],
-            "integer_rank_page"
+            "persistent_rank"
         );
-        for offset in [1, 24997, 34995, 65536, 69995, 70002] {
+        for offset in [1, 255, 512, 24997, 34995, 35008, 65536, 69995, 70002] {
             let expected = ids
                 .iter()
                 .skip(offset)
@@ -432,5 +436,97 @@ fn composite_versions_recover_and_guard_exact_rows() -> Result<()> {
     assert_eq!(s.sql(update, json!({"v":5}))?["version"], 6);
     s.sql("commit", V::Null)?;
     s.integrity()?;
+    Ok(())
+}
+
+#[test]
+fn version_backfill_is_atomic_replayable_and_idempotent() -> Result<()> {
+    let (tmp, db, mut s) = fixture()?;
+    let alter =
+        "alter table d.stock add column if not exists v bigint generated always as rowversion";
+    let query = "select id,v from d.stock order by id";
+    let rows = json!([{"id":1,"v":1},{"id":2,"v":2}]);
+    s.sql("begin", V::Null)?;
+    s.sql(alter, V::Null)?;
+    assert_eq!(s.sql(query, V::Null)?, rows);
+    s.sql("rollback", V::Null)?;
+    assert!(s.sql(query, V::Null).is_err());
+    s.checkpoint()?;
+    s.sql(alter, V::Null)?;
+    assert_eq!(s.sql(alter, V::Null)?, false);
+    assert!(matches!(
+        s.sql(
+            "alter table d.stock add column if not exists v bigint not null",
+            V::Null
+        ),
+        Err(Error::SchemaMismatch)
+    ));
+    assert!(
+        s.sql(
+            "alter table d.stock add column wrong int generated always as rowversion",
+            V::Null
+        )
+        .is_err()
+    );
+    drop((s, db));
+    let db = Database::open(tmp.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    assert_eq!(s.sql(query, V::Null)?, rows);
+    assert_eq!(
+        s.sql(
+            "update d.stock as x set n=40 where id=2 and v=2 returning v",
+            V::Null
+        )?["version"],
+        3
+    );
+    s.checkpoint()?;
+    drop((s, db));
+    let db = Database::open(tmp.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    assert_eq!(
+        s.sql(
+            "insert into d.stock(id,org) values(3,'west') returning v",
+            V::Null
+        )?["version"],
+        4
+    );
+    s.integrity()?;
+    Ok(())
+}
+
+#[test]
+fn guarded_commit_ignores_unrelated_writes_but_checks_clock_and_foreign_keys() -> Result<()> {
+    let (_tmp, db, mut a) = fixture()?;
+    let mut b = db.login("admin", PW)?;
+    a.sql(
+        "create table d.p(id int primary key,n int,v bigint generated always as rowversion)",
+        V::Null,
+    )?;
+    a.sql(
+        "create table d.c(id int primary key,pid int,foreign key(pid) references d.p(id))",
+        V::Null,
+    )?;
+    a.sql("insert into d.p(id,n) values(1,1),(2,2)", V::Null)?;
+    let guarded = "update d.p as x set n=9 where id=1 and v=1 returning v";
+    a.sql("begin", V::Null)?;
+    assert_eq!(a.sql(guarded, V::Null)?["version"], 3);
+    b.sql("update d.stock set n=3 where id=1", V::Null)?;
+    a.sql("commit", V::Null)?;
+    assert_eq!(
+        a.sql("select v from d.p where id=1", V::Null)?,
+        json!([{"v":3}])
+    );
+    a.sql("begin", V::Null)?;
+    a.sql(
+        "update d.p as x set n=2 where id=1 and v=3 returning v",
+        V::Null,
+    )?;
+    b.sql("update d.p set n=4 where id=2", V::Null)?;
+    assert!(matches!(a.sql("commit", V::Null), Err(Error::Conflict)));
+    a.sql("begin", V::Null)?;
+    a.sql("delete from d.p as x where id=1 and v=3", V::Null)?;
+    b.sql("insert into d.c(id,pid) values(5,1)", V::Null)?;
+    assert!(matches!(a.sql("commit", V::Null), Err(Error::Conflict)));
+    b.integrity()?;
     Ok(())
 }

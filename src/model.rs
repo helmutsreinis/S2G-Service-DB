@@ -306,6 +306,8 @@ pub struct Table {
     pub identity: i64,
     #[serde(default)]
     pub version_clock: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) rank: Option<crate::rank::Rank>,
     pub schema: Schema,
     // Only the two legacy JSON formats carried rows inside the catalog.
     #[serde(rename = "rows", skip_serializing)]
@@ -494,11 +496,19 @@ impl Table {
                 }
             }
         }
-        self.rows.put(k, old.is_some(), new, seq, pool)
+        let add = new.is_some();
+        self.rows.put(k, old.is_some(), new, seq, pool)?;
+        if old.is_some() != add {
+            self.update_rank(k, add, &pool.metadata)?;
+        }
+        Ok(())
     }
     // Verify every expected membership, then count actual memberships.
     // This detects extras without constructing a duplicate table or index.
     pub fn verify_indexes(&self) -> Result<()> {
+        if let Some(rank) = &self.rank {
+            rank.verify(&self.rows)?;
+        }
         for col in self
             .schema
             .foreign

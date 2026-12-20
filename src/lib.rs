@@ -16,6 +16,7 @@ mod maintenance;
 mod model;
 mod pages;
 mod pipeline;
+mod rank;
 pub use pipeline::WritePipeline;
 mod pool;
 mod procedure;

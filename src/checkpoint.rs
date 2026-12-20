@@ -262,7 +262,14 @@ impl Checkpoint {
             }
         }
         let offset = plan.offset;
-        serde_json::to_writer(&mut buffered, &(s, &plan.layout))?;
+        let mut view = s.clone();
+        // Upgrade existing stores off the writer path at their next checkpoint.
+        for table in view.tables.values_mut() {
+            if table.rank.is_none() && table.rows.len() >= crate::rank::START {
+                Arc::make_mut(table).build_rank(&s.pool.metadata)?;
+            }
+        }
+        serde_json::to_writer(&mut buffered, &(&view, &plan.layout))?;
         buffered.flush()?;
         drop(buffered);
         let size = segment.bytes - offset;
@@ -303,7 +310,6 @@ impl Checkpoint {
         let segment_path = dir.join(format!("{prefix}.seg"));
         publish_file(temp, &segment_path)?;
         let segment_guard = TempPath::try_from_path(segment_path)?;
-        let mut view = s.clone();
         plan.files.insert(
             prefix.clone(),
             pages::Segment::open(

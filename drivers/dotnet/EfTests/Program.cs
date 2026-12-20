@@ -77,10 +77,19 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
     {
         Check(await graph.Database.EnsureCreatedAsync() && !graph.Database.EnsureCreated(), "idempotent schema");
         Check(graph.Database.GenerateCreateScript().Contains("FOREIGN KEY"), "relationship DDL");
-        Check((await graph.Database.GetPendingMigrationsAsync()).Count() == 2, "pending migrations");
+        Check((await graph.Database.GetPendingMigrationsAsync()).Count() == 3, "pending migrations");
         await graph.Database.MigrateAsync("Initial");
         Check(graph.Database.GetAppliedMigrations().Count() == 1, "migration target");
+        await graph.Database.MigrateAsync("AddNote");
+        using (var history = await pool.RentAsync())
+        {
+            for (int i = 0; i < 10000; i += 1000)
+                await history.BulkInsertAsync("history.events", ["id", "note"],
+                    Enumerable.Range(i + 10, 1000).Select(id => new object?[] { id, "existing" }).ToArray());
+        }
+        var migrationStart = Stopwatch.GetTimestamp();
         graph.Database.Migrate();
+        Console.WriteLine($"EF backfill 10k rows {Stopwatch.GetElapsedTime(migrationStart).TotalMilliseconds:F1} ms");
         await graph.Database.MigrateAsync();
         Check(!(await graph.Database.GetPendingMigrationsAsync()).Any(), "migration replay");
         try { await graph.Database.MigrateAsync("Initial"); throw new Exception("downgrade allowed"); }
@@ -94,7 +103,10 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
             throw new Exception("migration drift allowed");
         }
         catch (PulseException e) when (e.Code == "MIGRATION_MISMATCH") { }
-        await seed.ExecuteAsync("insert into history.events(id,note) values(1,'migrated')");
+        var first = await seed.ExecuteAsync("select id,version,note from history.events where id=10");
+        Check(first[0].GetProperty("version").GetInt64() == 1 && first[0].GetProperty("note").GetString() == "existing", "version backfill");
+        var inserted = await seed.ExecuteAsync("insert into history.events(id,note) values(1,'migrated') returning version");
+        Check(inserted.GetProperty("version").GetInt64() == 10001, "migrated clock");
         for (int i = 0; i < 10000; i += 500)
             await seed.BulkInsertAsync("graph.children", ["id", "parentid"],
                 Enumerable.Range(i + 100, 500).Select(id => new object?[] { id, 2 }).ToArray());
@@ -129,18 +141,26 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
         for (int i = 10000; i < 100000; i += 1000)
             await seed.BulkInsertAsync("graph.children", ["id", "parentid"],
                 Enumerable.Range(i + 100, 1000).Select(id => new object?[] { id, 2 }).ToArray());
+        var plan = await seed.ExecuteAsync("explain select id,parentid from graph.children order by id limit 20 offset 90000");
+        Check(plan.GetProperty("sort").GetString() == "persistent_rank", "rank plan");
         var tail = await children.OrderByDescending(c => c.Id).Skip(99998).Take(10).ToListAsync();
         Check(tail.Select(c => c.Id).SequenceEqual(new long[] { 101, 100 }), "descending tail");
-        pageTimes.Clear();
-        for (int i = -5; i < 30; i++)
+        async Task BenchmarkPage(string layout)
         {
-            var start = Stopwatch.GetTimestamp();
-            var items = await children.OrderBy(c => c.Id).Skip(90000).Take(20).ToListAsync();
-            if (i >= 0) pageTimes.Add(Stopwatch.GetElapsedTime(start).TotalMicroseconds);
-            Check(items.Select(c => c.Id).SequenceEqual(Enumerable.Range(90100, 20).Select(id => (long)id)), "large page");
+            pageTimes.Clear();
+            for (int i = -5; i < 30; i++)
+            {
+                var start = Stopwatch.GetTimestamp();
+                var items = await children.OrderBy(c => c.Id).Skip(90000).Take(20).ToListAsync();
+                if (i >= 0) pageTimes.Add(Stopwatch.GetElapsedTime(start).TotalMicroseconds);
+                Check(items.Select(c => c.Id).SequenceEqual(Enumerable.Range(90100, 20).Select(id => (long)id)), "large page");
+            }
+            pageTimes.Sort();
+            Console.WriteLine($"EF 100k page {layout} p50={pageTimes[14]:F1} us p95={pageTimes[28]:F1} us");
         }
-        pageTimes.Sort();
-        Console.WriteLine($"EF 100k page p50={pageTimes[14]:F1} us p95={pageTimes[28]:F1} us");
+        await BenchmarkPage("overlay");
+        await seed.CommandAsync(new { op = "checkpoint" });
+        await BenchmarkPage("checkpoint");
     }
     using (var client = await pool.RentAsync())
     {
@@ -363,6 +383,18 @@ static async Task TestVersions(DbContextOptions<Inventory> settings)
     }
     times.Sort();
     Console.WriteLine($"EF guarded composite save p50={times[14]:F1} us p95={times[28]:F1} us");
+    // Hold each guarded write open across an independent commit from a second session.
+    var overlap = Stopwatch.GetTimestamp();
+    for (int i = 0; i < 20; i++)
+    {
+        await using var tx = await db.Database.BeginTransactionAsync();
+        a.Qty++;
+        await db.SaveChangesAsync();
+        Check(await other.Set<Stamp>().ExecuteUpdateAsync(s => s.SetProperty(p => p.Qty, p => p.Qty + 1)) == 1, "other commit");
+        await tx.CommitAsync();
+    }
+    Console.WriteLine($"EF unrelated commits 20/20 in {Stopwatch.GetElapsedTime(overlap).TotalMilliseconds:F1} ms");
+    Check((await db.Set<Stamp>().AsNoTracking().SingleAsync()).Qty == 21, "unrelated writes persisted");
     async Task ExpectConflict(Inventory context)
     {
         try { await context.SaveChangesAsync(); throw new Exception("accepted stale version"); }
@@ -469,6 +501,13 @@ public sealed class AddNote : Migration
 {
     protected override void Up(MigrationBuilder migration)
         => migration.AddColumn<string>("note", "events", schema: "history", nullable: true);
+}
+
+[DbContext(typeof(Relations)), Migration("20261220000003_AddVersion")]
+public sealed class AddVersion : Migration
+{
+    protected override void Up(MigrationBuilder migration)
+        => migration.AddColumn<long>("version", "events", schema: "history", rowVersion: true, nullable: false);
 }
 
 sealed class Store(DbContextOptions<Store> options) : DbContext(options)

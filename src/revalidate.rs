@@ -93,7 +93,7 @@ fn changed_keys(current: &State, t: &str, since: u64, wide: bool) -> Result<BTre
 
 impl Txn {
     pub(super) fn rewrites_rows(&self) -> bool {
-        self.changes.iter().any(|change|matches!(change,Change::Ddl(crate::ddl::Edit::Column(_,schema,from,to)) if from.is_some() || to.as_ref().is_some_and(|c|schema.defaults.contains_key(c))))
+        self.changes.iter().any(|change|matches!(change, Change::Ddl(crate::ddl::Edit::AddVersion(..))) || matches!(change,Change::Ddl(crate::ddl::Edit::Column(_,schema,from,to)) if from.is_some() || to.as_ref().is_some_and(|c|schema.defaults.contains_key(c))))
     }
     pub(super) fn prepare_schema(&mut self, db: &Database) -> Result<()> {
         if self.pinned() || !matches!(self.changes.first(), Some(Change::Ddl(_))) {
@@ -111,6 +111,40 @@ impl Txn {
     // switch invalidates the old physical base, so never resurrect it.
     fn catch_up_schema(&mut self, current: Arc<State>, wide: bool) -> Result<()> {
         use crate::ddl::Edit;
+        if let [Change::Ddl(edit @ Edit::AddVersion(..)), Change::Audit(a)] =
+            self.changes.as_mut_slice()
+        {
+            let Edit::AddVersion(t, _) = &*edit else {
+                return Err(Error::Conflict);
+            };
+            if !Arc::ptr_eq(
+                self.base.tables.get(t).ok_or(Error::Conflict)?,
+                current.tables.get(t).ok_or(Error::Conflict)?,
+            ) || !Arc::ptr_eq(&self.base.blob_epoch, &current.blob_epoch)
+            {
+                return Err(Error::Conflict);
+            }
+            let mut next = current.clone();
+            let state = Arc::make_mut(&mut next);
+            state.edit_with(
+                edit,
+                Some(self.s.get(t)?.rows.clone()),
+                self.statement.as_ref(),
+            )?;
+            a["seq"] = json!(current.seq + 1);
+            state.change(&Change::Audit(a.clone()))?;
+            state
+                .validate_procedures()
+                .map_err(|_| Error::DependencyExists)?;
+            if let Some(policy) = &state.policy {
+                policy
+                    .validate(state)
+                    .map_err(|_| Error::DependencyExists)?;
+            }
+            self.base = current;
+            self.s = next;
+            return Ok(());
+        }
         let (t, schema, from, added, audit) = match self.changes.as_mut_slice() {
             [
                 Change::Ddl(Edit::Rules),
@@ -286,15 +320,16 @@ impl Txn {
         if let Some(pin) = &self.pin {
             pin.restore(0);
         }
-        let same_tables = std::cell::LazyCell::new(|| {
-            self.base.tables.len() == current.tables.len()
-                && self.base.tables.iter().all(|(t, old)| {
-                    current
-                        .tables
-                        .get(t)
-                        .is_some_and(|new| Arc::ptr_eq(old, new))
-                })
-        });
+        // Only a touched table and its FK neighbours can invalidate its
+        // generated values or referential checks. Include new inbound edges.
+        let same = |name: &str| {
+            self.base
+                .tables
+                .get(name)
+                .zip(current.tables.get(name))
+                .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+        };
+        let mut verified = BTreeSet::new();
         for change in &mut self.changes {
             if let Some(s) = &self.statement {
                 s.check()?;
@@ -306,17 +341,22 @@ impl Txn {
                 Change::Write(table, k, patch) => {
                     let before = unchanged(&self.base, &current, table, k)?;
                     let tab = next.get(table)?;
-                    // A policy audit can advance the log during a protected
-                    // transaction without changing a single table or clock.
-                    if tab.schema.rules.row_version.is_some() && *same_tables {
+                    if !tab.schema.rules.empty() {
+                        if verified.insert(table.as_str())
+                            && (!same(table)
+                                || tab.schema.foreign.iter().any(|f| !same(&f.parent))
+                                || current.tables.iter().any(|(name, child)| {
+                                    !same(name)
+                                        && child.schema.foreign.iter().any(|f| f.parent == *table)
+                                }))
+                        {
+                            return Err(Error::Conflict);
+                        }
                         if let Some(pin) = &self.pin {
                             pin.charge(change)?;
                         }
                         Arc::make_mut(&mut next).change(change)?;
                         continue;
-                    }
-                    if !tab.schema.rules.empty() {
-                        return Err(Error::Conflict);
                     }
                     if current.extended()
                         && (!tab.schema.partial.is_empty()

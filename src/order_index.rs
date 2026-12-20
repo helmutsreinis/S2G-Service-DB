@@ -30,17 +30,18 @@ impl Txn {
         if offset >= tab.rows.len() || limit == 0 {
             return Ok(Box::new(std::iter::empty()));
         }
+        if let Some(rank) = &tab.rank {
+            let page = rank.page(&tab.rows, offset, limit, desc, || self.check_cancel())?;
+            return Ok(Box::new(page.into_iter().map(move |id| {
+                tab.rows
+                    .get(&id.to_string())?
+                    .ok_or_else(|| invalid("missing primary row"))
+            })));
+        }
         if tab.rows.len() > 65536 {
             // Within one sign and digit width lexical order is numeric
             // (reversed for negatives). Count ranks without retaining keys.
-            let bucket = |s: &str| -> Result<usize> {
-                let negative = s.starts_with('-');
-                let width = s.len() - usize::from(negative);
-                if !(1..=19).contains(&width) {
-                    fail!("invalid integer key")
-                }
-                Ok(if negative { 19 - width } else { 18 + width })
-            };
+            use crate::rank::bucket;
             let mut ranks = [0usize; 38];
             for key in tab.rows.primary_keys() {
                 self.check_cancel()?;
