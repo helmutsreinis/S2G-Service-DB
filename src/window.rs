@@ -12,7 +12,7 @@ const MEMORY: usize = 1 << 20;
 const FRAME: usize = 64 << 20;
 type Entry = (Vec<V>, V);
 
-struct Charge {
+pub(super) struct Charge {
     pool: Arc<Pool>,
     bytes: u64,
 }
@@ -21,12 +21,12 @@ impl Drop for Charge {
         self.pool.temp.release(self.bytes);
     }
 }
-struct Writer {
+pub(super) struct Writer {
     file: BufWriter<File>,
     charge: Charge,
 }
 impl Writer {
-    fn new(tx: &Txn) -> Result<Self> {
+    pub fn new(tx: &Txn) -> Result<Self> {
         Ok(Self {
             file: BufWriter::with_capacity(65536, tempfile::tempfile()?),
             charge: Charge {
@@ -35,7 +35,7 @@ impl Writer {
             },
         })
     }
-    fn put(&mut self, item: &Entry) -> Result<()> {
+    pub fn put(&mut self, item: &Entry) -> Result<()> {
         let data = serde_json::to_vec(item)?;
         if data.len() > FRAME {
             fail!("sort record too large")
@@ -48,7 +48,7 @@ impl Writer {
         self.file.write_all(&data)?;
         Ok(())
     }
-    fn finish(mut self) -> Result<Run> {
+    pub fn finish(mut self) -> Result<Run> {
         self.file.flush()?;
         let mut f = self.file.into_inner().map_err(|e| e.into_error())?;
         f.rewind()?;
@@ -59,12 +59,20 @@ impl Writer {
         ))
     }
 }
-enum Run {
+pub(super) enum Run {
     Memory(std::vec::IntoIter<Entry>),
     Disk(BufReader<File>, Charge, u64),
 }
 impl Run {
-    fn take(&mut self) -> Result<Option<Entry>> {
+    pub fn rewind(&mut self) -> Result<()> {
+        let Self::Disk(f, _, pos) = self else {
+            fail!("expected join partition")
+        };
+        f.rewind()?;
+        *pos = 0;
+        Ok(())
+    }
+    pub fn take(&mut self) -> Result<Option<Entry>> {
         let Self::Disk(f, charge, pos) = self else {
             if let Self::Memory(it) = self {
                 return Ok(it.next());
@@ -93,6 +101,7 @@ impl Run {
 
 #[derive(Default)]
 pub(super) struct Sorter {
+    pub top: Option<usize>,
     directions: Vec<bool>,
     block: Vec<Entry>,
     bytes: usize,
@@ -123,6 +132,21 @@ impl Sorter {
             fail!("sort record too large")
         }
         let n = size.0 as usize + size_of::<Entry>() + entry.0.len() * size_of::<V>();
+        // The global first K cannot contain a record ranked after K
+        // in its own run. Stable ordering keeps earlier ties first.
+        if let Some(k) = self.top
+            && self.block.len() > k
+            && (self.bytes + n > MEMORY || self.block.len() >= 4096)
+        {
+            self.sort();
+            self.block.truncate(k);
+            let mut retained = crate::snapshots::Count::default();
+            for item in &self.block {
+                serde_json::to_writer(&mut retained, item)?;
+                retained.0 += (size_of::<Entry>() + item.0.len() * size_of::<V>()) as u64;
+            }
+            self.bytes = retained.0 as usize;
+        }
         if !self.block.is_empty() && (self.bytes + n > MEMORY || self.block.len() >= 4096) {
             self.flush(tx)?;
         }

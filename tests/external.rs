@@ -58,6 +58,9 @@ fn external_order_and_groups_survive_multiple_runs_and_release_quota() -> Result
     s.checkpoint()?;
     let sql = "select id,n from d.x order by n desc,id";
     let report = s.sql(&format!("explain analyze {sql} limit 5"), V::Null)?;
+    assert_eq!(report["spill_runs"], 0);
+    assert_eq!(s.sql(&format!("{sql} limit 5"), V::Null)?[4]["id"], 199);
+    let report = s.sql(&format!("explain analyze {sql} limit 5000"), V::Null)?;
     assert!(report["spill_runs"].as_u64().unwrap() >= 2);
     let used = || Ok::<_, Error>(db.page_stats()?["temp"]["used_bytes"].as_u64().unwrap());
     let base = used()?;

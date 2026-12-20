@@ -15,6 +15,7 @@ pub(super) struct OrderedIndex {
     pub column: String,
     values: Arc<Vec<V>>,
     pub covering: bool,
+    pub compact: bool,
 }
 impl Txn {
     pub(super) fn ordered_index(
@@ -37,7 +38,7 @@ impl Txn {
         } else {
             return Ok(None);
         };
-        if index.len() != tab.rows.len() || primary && index.len() > KEYS {
+        if index.len() != tab.rows.len() {
             return Ok(None);
         }
         let cached = if let Some(pin) = &self.pin {
@@ -95,18 +96,45 @@ impl Txn {
             }
             values
         };
-        let covering = !primary
+        let compact = values.is_none();
+        let covering = (!primary || compact)
             && needed
                 .is_some_and(|fields| fields.iter().all(|f| f == &column || f == &tab.schema.pk));
-        Ok(values.map(|values| OrderedIndex {
+        Ok(Some(OrderedIndex {
             column,
-            values,
+            values: values.unwrap_or_default(),
             covering,
+            compact,
         }))
     }
 }
 impl OrderedIndex {
+    // Primary and secondary entries both carry a serialized primary key.
+    // Reconstruct just enough of each record to rank it and identify it.
+    fn entries<'a>(self, tab: &'a Table) -> Result<Records<'a>> {
+        let col = self.column;
+        if col == tab.schema.pk {
+            return Ok(Box::new(tab.rows.primary_keys().map(move |pk| {
+                covered_record(tab, &Record::from(Row::new()), &pk?)
+            })));
+        }
+        let index = tab
+            .idx
+            .get(&col)
+            .ok_or_else(|| invalid("missing sort index"))?;
+        Ok(Box::new(index.primary_keys().map(move |entry| {
+            let entry = entry?;
+            let (value, pk) = entry
+                .split_once('\0')
+                .ok_or_else(|| invalid("missing index separator"))?;
+            let template = Record::from(Row::from([(col.clone(), serde_json::from_str(value)?)]));
+            covered_record(tab, &template, pk)
+        })))
+    }
     pub fn open<'a>(self, tab: &'a Table, after: Option<String>) -> Result<Records<'a>> {
+        if self.compact {
+            return self.entries(tab);
+        }
         let col = self.column;
         let primary = col == tab.schema.pk;
         let start = if let Some(pk) = &after {

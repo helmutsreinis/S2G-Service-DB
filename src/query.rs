@@ -3,6 +3,8 @@ use rust_decimal::Decimal;
 use serde_json::{Value as V, json};
 use std::{collections::BTreeMap, sync::Arc};
 
+#[path = "join_graph.rs"]
+mod join_graph;
 #[path = "order_index.rs"]
 mod order_index;
 #[path = "planner.rs"]
@@ -256,8 +258,10 @@ impl Txn {
             .as_str()
             .unwrap_or(t.split('.').next_back().unwrap_or(""));
         let j = &q["join"];
+        let graph = join_graph::Graph::bind(self, q, tab, a, access)?;
+        let has_join = !j.is_null();
         let mut right_access = crate::security::Access::default();
-        let join = if !j.is_null() {
+        let join = if has_join && graph.is_none() {
             let jt = self.target(j)?;
             right_access = self.access(&jt, READ)?;
             Some(self.s.get(&jt)?)
@@ -269,6 +273,9 @@ impl Txn {
             .or_else(|| j["table"].as_str().and_then(|x| x.split('.').next_back()))
             .unwrap_or("");
         let resolve = |field: &str| -> Result<(bool, String)> {
+            if let Some(g) = &graph {
+                return g.resolve(field);
+            }
             let f = field.to_lowercase();
             let (p, c) = f.split_once('.').unwrap_or(("", ""));
             let (right, field) = if p == a {
@@ -433,12 +440,13 @@ impl Txn {
                 pred[2] = V::Array(values);
             }
             if pred[1] == "in" {
-                let schema = if right {
-                    &join.ok_or_else(|| invalid("alias"))?.schema
+                let ty = if right && let Some(g) = &graph {
+                    g.ty(&c)
+                } else if right {
+                    join.ok_or_else(|| invalid("alias"))?.schema.fields.get(&c)
                 } else {
-                    &tab.schema
+                    tab.schema.fields.get(&c)
                 };
-                let ty = schema.fields.get(&c);
                 let values = pred
                     .get_mut(2)
                     .and_then(V::as_array_mut)
@@ -463,6 +471,9 @@ impl Txn {
                 Some("=" | "!=" | "<>" | "<" | ">" | "<=" | ">=" | "is")
             ) {
                 fail!("operator")
+            }
+            if graph.is_some() {
+                continue;
             }
             let (schema, target) = if right {
                 (
@@ -504,9 +515,9 @@ impl Txn {
                 }
             }
         }
-        let coverable = access.scope.is_none() && !wildcard && join.is_none();
+        let coverable = access.scope.is_none() && !wildcard && !has_join;
         let mut plan = planner::Plan::cached(
-            if join.is_some() { None } else { cache },
+            if has_join { None } else { cache },
             self,
             tab,
             &bindings,
@@ -575,15 +586,18 @@ impl Txn {
         if let Some(terms) = ordered
             && terms.len() == 1
             && !grouped
-            && join.is_none()
+            && !has_join
             && plan.scan()
             && access.scope.is_none()
             && access.full().is_ok()
             && self.changes.is_empty()
-            && !wildcard
+            && (!wildcard || cols.len() == 1 && q.get("select").is_none())
         {
             let mut candidates = cols.iter().filter(|c| c["as"] == terms[0][0]);
-            if let Some(c) = candidates.next()
+            if wildcard {
+                let column = terms[0][0].as_str().ok_or_else(|| invalid("order"))?;
+                order_index = self.ordered_index(&t, column.into(), terms[0][1] == true, None)?;
+            } else if let Some(c) = candidates.next()
                 && candidates.next().is_none()
                 && c["fn"] == ""
             {
@@ -591,7 +605,17 @@ impl Txn {
                 order_index = self.ordered_index(&t, column, terms[0][1] == true, Some(&needed))?;
             }
         }
-        let indexed = order_index.is_some();
+        if order_index
+            .as_ref()
+            .is_some_and(|i| i.compact && !i.covering && !filters.is_empty())
+        {
+            order_index = None;
+        }
+        let compact = order_index
+            .as_ref()
+            .filter(|i| i.compact)
+            .map(|i| (i.column.clone(), i.covering));
+        let indexed = order_index.is_some() && compact.is_none();
         let mut report = V::Null;
         if q["op"] == "explain" {
             let mut description = plan.describe(self.user().admin && !self.agent);
@@ -616,7 +640,11 @@ impl Txn {
                 json!(join.map(|_| join_key.as_ref().map_or("scan", |(_, c)| c.as_str())));
             description["group"] = json!(group);
             if let Some(index) = &order_index {
-                description["sort"] = json!("index");
+                description["sort"] = json!(if index.compact {
+                    "index_merge"
+                } else {
+                    "index"
+                });
                 description["order_index"] = json!(index.column);
                 description["covering"] = json!(index.covering);
                 description["method"] = json!("ordered_index");
@@ -625,6 +653,9 @@ impl Txn {
                 description["sort"] = json!("merge");
             }
             description["subquery"] = json!(subquery);
+            if let Some(g) = &graph {
+                g.describe(&mut description, self.user().admin && !self.agent);
+            }
             if !analyze {
                 return Ok(description);
             }
@@ -651,18 +682,18 @@ impl Txn {
         }
         .min(ceiling)
         .min(if stream { 3 << 20 } else { usize::MAX });
-        let restart = stream && !indexed && (grouped || ordered.is_some() || join.is_some());
+        let restart = stream && !indexed && (grouped || ordered.is_some() || has_join);
         let paged = restart
             || (stream && indexed)
             || q.get("page").is_some()
                 && !aggregate
                 && group.is_empty()
-                && join.is_none()
+                && !has_join
                 && q["order"].as_array().is_none_or(Vec::is_empty);
         if stream && (!paged || !self.pinned() || !self.changes.is_empty()) {
             fail!("streaming requires a read-only transaction")
         }
-        let materialize = grouped || ordered.is_some() && !indexed;
+        let materialize = grouped || ordered.is_some() && !indexed || stream && graph.is_some();
         let mut page_size = 0;
         let mut consumed = 0;
         let mut rows: Records<'_> = if paged {
@@ -686,7 +717,7 @@ impl Txn {
                 consumed = cursor["read"]
                     .as_u64()
                     .filter(|n| {
-                        if restart && join.is_some() {
+                        if restart && has_join {
                             *n <= (tab.rows.len() as u64).saturating_add(1_000_000)
                         } else if stream {
                             *n <= tab.rows.len() as u64
@@ -725,6 +756,12 @@ impl Txn {
             vec![]
         };
         let mut sorted = window::Ordered::new(ordered.map_or(&[][..], Vec::as_slice));
+        if ordered.is_some() {
+            sorted.sorter.top = q["limit"]
+                .as_u64()
+                .filter(|n| *n <= 1024)
+                .map(|n| n as usize);
+        }
         let mut output = vec![];
         let mut work = 0;
         let max = if stream {
@@ -794,12 +831,20 @@ impl Txn {
             None
         };
         let mut visited = 0usize;
-        'scan: for r in rows {
+        let pairs: join_graph::Pairs<'_> = if let Some(g) = &graph
+            && cached.is_none()
+        {
+            g.rows(&needed)?
+        } else {
+            Box::new(rows.map(|r| Ok((r?, None))))
+        };
+        'scan: for pair in pairs {
             self.check_cancel()?;
             if unordered && output.len() >= max {
                 break;
             }
-            let r = &*r?;
+            let (base, mut extra) = pair?;
+            let r = base.as_ref();
             visited += 1;
             if !outer_access.visible(r) {
                 continue;
@@ -831,7 +876,9 @@ impl Txn {
             };
             let mut matched = false;
             'outer: loop {
-                let other = if let Some(row) = inner.as_mut().and_then(Iterator::next) {
+                let other = if let Some(record) = extra.take() {
+                    Some(record)
+                } else if let Some(row) = inner.as_mut().and_then(Iterator::next) {
                     work += 1;
                     if work % 64 == 0 {
                         self.check_cancel()?;
@@ -948,6 +995,12 @@ impl Txn {
                         more = true;
                         break 'scan;
                     }
+                    if let Some((col, _)) = &compact {
+                        let pk = tuple(&tab.schema.pk, |c| r.get(c))
+                            .ok_or_else(|| invalid("sort key"))?;
+                        sorted.sorter.push(self, vec![self.field(r, col)?], pk)?;
+                        continue 'outer;
+                    }
                     let mut row = json!({});
                     for c in &cols {
                         let k = text(c, "col")?;
@@ -1016,7 +1069,37 @@ impl Txn {
             while output.len() < max {
                 self.check_cancel()?;
                 let Some(entry) = cursor.next()? else { break };
-                let size = serde_json::to_vec(&entry.1)?.len() + usize::from(!output.is_empty());
+                let projected = if let Some((col, cover)) = &compact {
+                    let pk = key(&entry.1)?;
+                    let record = if *cover {
+                        let value = entry.0.first().ok_or_else(|| invalid("sort entry"))?;
+                        covered_record(
+                            tab,
+                            &Record::from(Row::from([(col.clone(), value.clone())])),
+                            &pk,
+                        )?
+                    } else {
+                        tab.rows
+                            .get(&pk)?
+                            .ok_or_else(|| invalid("missing sorted row"))?
+                    };
+                    if wildcard {
+                        Some(access.project(self, &record, &q["select"])?)
+                    } else {
+                        let mut row = json!({});
+                        for c in &cols {
+                            row[text(c, "as")?] = project_value(
+                                text(c, "fn")?,
+                                field(&record, None, text(c, "col")?)?,
+                            )?;
+                        }
+                        Some(row)
+                    }
+                } else {
+                    None
+                };
+                let size = serde_json::to_vec(projected.as_ref().unwrap_or(&entry.1))?.len()
+                    + usize::from(!output.is_empty());
                 if stream
                     && (output.len() == page_size
                         || result_bytes + size > budget && !output.is_empty())
@@ -1032,7 +1115,7 @@ impl Txn {
                     return Err(overflow(result_bytes + size, output.len() + 1));
                 }
                 result_bytes += size;
-                output.push(entry.1);
+                output.push(projected.unwrap_or(entry.1));
                 cursor.position += 1;
             }
         }
@@ -1058,6 +1141,9 @@ impl Txn {
                 report["visited"] = json!(visited);
                 report["spill_runs"] = json!(spills);
                 report["join_candidates"] = json!(work);
+                if let Some(g) = &graph {
+                    g.actual(&mut report);
+                }
             }
             return Ok(report);
         }

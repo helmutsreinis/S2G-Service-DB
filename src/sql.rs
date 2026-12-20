@@ -970,7 +970,11 @@ impl Parser<'_> {
         let alias = self.alias()?;
         let mut q =
             json!({"op":if explain{"explain"}else{"select"},"table":t,"cols":cols,"alias":alias});
-        if matches!(self.peek(), "inner" | "left" | "join") {
+        let mut joins = Vec::new();
+        while matches!(self.peek(), "inner" | "left" | "join") {
+            if joins.len() >= 7 {
+                fail!("at most eight joined tables")
+            }
             let left = self.eat("left");
             if !left {
                 self.eat("inner");
@@ -982,7 +986,12 @@ impl Parser<'_> {
             let a = self.next()?;
             self.need("=")?;
             let b = self.next()?;
-            q["join"] = json!({"table":join,"alias":alias,"a":a,"b":b,"left":left});
+            joins.push(json!({"table":join,"alias":alias,"a":a,"b":b,"left":left}));
+        }
+        if joins.len() == 1 {
+            q["join"] = joins.remove(0);
+        } else if !joins.is_empty() {
+            q["join"] = V::Array(joins);
         }
         if self.eat("where") {
             let mut predicates = vec![];

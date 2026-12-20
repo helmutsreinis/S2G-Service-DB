@@ -98,17 +98,19 @@ fn windows((lo, hi): (i128, i128)) -> Vec<(String, String)> {
     merged
 }
 
+#[derive(Clone)]
 enum Path {
     Scan,
     Keys(Vec<V>, bool),
     Range(Vec<(String, String)>),
 }
+#[derive(Clone)]
 pub(super) struct Plan {
     columns: String,
     path: Path,
     covering: bool,
-    rows: usize,
-    cost: usize,
+    pub(super) rows: usize,
+    pub(super) cost: usize,
 }
 // One value-free physical access path per prepared statement. Do not retain
 // row pages, parameter values, user records or a transaction snapshot.
