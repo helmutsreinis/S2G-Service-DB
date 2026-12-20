@@ -49,3 +49,16 @@ Both package suites passed on Windows and Ubuntu 24.04 x64 under WSL using 0.1.0
 | EF collection Include | 398.3 / 634.9 | 616.9 / 986.5 |
 
 The no-tracking Include reads two ordered parents with two and zero children respectively through a limited key subquery and a left join. Both EF cases use 20 warmups and 200 measured calls. Tests also cover schema replay, DDL generation, migration targeting and drift rejection, graph insert and delete order, missing parents, joins, reference loading, a one-parent limit preserving both children and rejection of a 10,000-child graph before tracking. These timings use tiny warm datasets. The overflow case is a correctness check.
+
+## Ordered OFFSET and Any
+
+Windows and Ubuntu under WSL passed the two .NET package suites and 26 Rust tests per platform across join planning, ingest, migrations, streams and transactions. The Windows rerun after merge 7600299 used the same engine and driver sources as Linux. Each cell reports milliseconds p50 / p95.
+
+| Operation | Windows rerun | Ubuntu |
+| --- | ---: | ---: |
+| AnyAsync, nonempty | 0.62 / 1.02 | 0.75 / 0.95 |
+| Skip 9,000 and take 20 | 33.04 / 50.34 | 19.09 / 24.94 |
+| Collection Include | 0.39 / 0.65 | 0.56 / 0.86 |
+| SingleAsync | 0.31 / 0.71 | 0.47 / 0.75 |
+
+The first two cases alternate 10 warmups and 50 measured calls each over 10,000 rows. The no-tracking page orders by ascending numeric ID and verifies its size and first key. Any stops at the first qualifying row. The last two cases follow the previous methodology. Run-to-run variance was substantial. Two earlier Windows deep-page medians were 47.11 ms during compilation and 103.00 ms in a separate full run (p95 80.06 and 202.80 ms). The difference remains unexplained. OFFSET avoids transferring skipped rows, but ordered execution can still scan and sort the candidate set. For long sequential reads prefer snapshot streaming.

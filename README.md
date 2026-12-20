@@ -239,6 +239,8 @@ FROM market.orders o JOIN market.customers c ON o.customerid = c.id
 ORDER BY order_id DESC LIMIT 100
 ```
 
+For the next page, append `OFFSET 100` after `LIMIT 100`. Use a unique order for repeatable pages and a snapshot transaction if the data can change. Offset accepts nonnegative integers and is separate from cursor streaming. To check for matches without counting all rows, use `SELECT HAS_ROWS(*) AS found FROM market.orders WHERE id = @id`. A standalone ungrouped HAS_ROWS stops at the first visible matching row.
+
 Expand **JSON** to see parcel tracking and the delivery window. In **Procedures**, select **Prepare call** for one of the three admin-only examples. Replace the parameters in Query with the matching JSON below, then select **Run SQL**.
 
 | Procedure | Parameters | Result |

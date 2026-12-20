@@ -105,6 +105,26 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
         }
         catch (InvalidOperationException e) when (e.Message.Contains("truncated")) { }
         Check(!graph.ChangeTracker.Entries().Any(), "partial tracking");
+        var children = graph.Set<Child>().AsNoTracking();
+        var page = await children.OrderBy(c => c.Id).Skip(9998).Take(2).ToListAsync();
+        Check(page.Count == 2 && page[0].Id == 10098 && page[1].Id == 10099, "deep page");
+        Check((await children.OrderBy(c => c.Id).Skip(10000).Take(2).ToListAsync()).Count == 0, "end page");
+        Check(await children.AnyAsync() && !await children.AnyAsync(c => c.ParentId == 42), "large existence");
+        var existsTimes = new List<double>();
+        var pageTimes = new List<double>();
+        for (int i = -10; i < 50; i++)
+        {
+            var start = Stopwatch.GetTimestamp();
+            var found = await children.AnyAsync();
+            if (i >= 0) existsTimes.Add(Stopwatch.GetElapsedTime(start).TotalMicroseconds);
+            start = Stopwatch.GetTimestamp();
+            var items = await children.OrderBy(c => c.Id).Skip(9000).Take(20).ToListAsync();
+            if (i >= 0) pageTimes.Add(Stopwatch.GetElapsedTime(start).TotalMicroseconds);
+            Check(found && items.Count == 20 && items[0].Id == 9100, "pagination benchmark");
+        }
+        existsTimes.Sort();
+        pageTimes.Sort();
+        Console.WriteLine($"EF Any p50={existsTimes[24]:F1} us p95={existsTimes[47]:F1} us, deep page p50={pageTimes[24]:F1} us p95={pageTimes[47]:F1} us");
     }
     using (var client = await pool.RentAsync())
     {
@@ -151,8 +171,9 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
     Check((await Page(10)).Count == 1, "bounded read");
     try { await Page(10001); throw new Exception("silent truncation"); }
     catch (NotSupportedException) { }
-    try { await products.OrderBy(p => p.Id).Skip(1).Take(1).ToListAsync(); throw new Exception("offset ignored"); }
+    try { await products.Skip(1).Take(1).ToListAsync(); throw new Exception("unordered offset"); }
     catch (NotSupportedException) { }
+    Check(await products.AnyAsync(p => p.Label == label) && !products.Any(p => p.Id == 42), "exists");
     try { await products.ExecuteDeleteAsync(); throw new Exception("set delete"); }
     catch (NotSupportedException) { }
     Check(await products.SingleOrDefaultAsync(p => p.Id == 42) == null, "empty result");
@@ -203,6 +224,8 @@ static async Task TestRelations(Relations db)
     var parents = db.Set<Parent>().AsNoTracking().Include(p => p.Children).OrderBy(p => p.Id);
     Check((await parents.Take(1).ToListAsync()).Single().Children.Count == 2, "parent bound");
     Check((await parents.ToListAsync()).Count == 2, "guarded include");
+    Check((await parents.Skip(1).Take(1).ToListAsync()).Single().Id == 2, "skip parent");
+    Check((await parents.OrderByDescending(p => p.Id).Skip(1).Take(1).ToListAsync()).Single().Children.Count == 2, "skip graph");
     var samples = new List<double>();
     for (int i = -20; i < 200; i++)
     {

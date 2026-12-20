@@ -870,6 +870,7 @@ impl Parser<'_> {
                 | "group"
                 | "order"
                 | "limit"
+                | "offset"
                 | "inner"
                 | "left"
                 | "on"
@@ -1147,6 +1148,9 @@ impl Parser<'_> {
         }
         if self.eat("limit") {
             q["limit"] = self.val()?;
+        }
+        if self.eat("offset") {
+            q["offset"] = self.val()?;
         }
         Ok(q)
     }

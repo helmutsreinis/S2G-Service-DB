@@ -77,23 +77,36 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
 
     protected override Expression VisitSelect(SelectExpression select)
     {
-        if (select.Tables.Count == 0 || select.IsDistinct || select.Offset != null ||
+        if (select.Tables.Count == 0 && select.Projection is [{ Expression: ExistsExpression exists }] &&
+            select.Predicate == null && select.Offset == null && select.Limit == null && select.Tags.Count == 0)
+            return GenerateSelect(exists.Subquery, true);
+        return GenerateSelect(select, false);
+    }
+
+    private Expression GenerateSelect(SelectExpression select, bool any)
+    {
+        if (select.Tables.Count == 0 || select.IsDistinct ||
             select.GroupBy.Count != 0 || select.Having != null || select.Tags.Count != 0)
-            throw new NotSupportedException("Unsupported projection, grouping, Distinct, tags or Skip");
+            throw new NotSupportedException("Unsupported projection, grouping, Distinct or tags");
+        if (any && (select.Limit != null || select.Offset != null || select.Orderings.Count > 0))
+            throw new NotSupportedException("Apply Any directly to a filtered set");
+        if (select.Offset != null && select.Orderings.Count == 0)
+            throw new NotSupportedException("Order results before Skip");
         var root = select.Tables[0] as SelectExpression;
         var source = root == null ? select.Tables[0] : root.Tables.Count == 1 ? root.Tables[0] : null;
         if (source is not TableExpression table)
             throw new NotSupportedException("Expected a table source");
-        if (root != null && (select.Tables.Count < 2 || root.Limit == null || root.Offset != null ||
+        if (root != null && (select.Tables.Count < 2 || root.Limit == null || (root.Offset != null && root.Orderings.Count == 0) ||
             root.IsDistinct || root.GroupBy.Count != 0 || root.Having != null || root.Tags.Count != 0 ||
             root.Projection.Any(p => p.Expression is not ColumnExpression c || c.Name != p.Alias)))
             throw new NotSupportedException("Unsupported derived table");
         bool count = select.Projection is [{ Expression: SqlFunctionExpression { Name: "COUNT", Arguments: [SqlFragmentExpression { Sql: "*" }] } }];
-        if (!count && select.Projection.Count == 0)
+        if (!any && !count && select.Projection.Count == 0)
             throw new NotSupportedException("Expected a column projection");
 
         Sql.Append("SELECT ");
-        for (int i = 0; i < select.Projection.Count; i++)
+        if (any) Sql.Append("HAS_ROWS(*) AS p00000");
+        for (int i = 0; !any && i < select.Projection.Count; i++)
         {
             if (i > 0) Sql.Append(", ");
             if (count) Sql.Append("COUNT(*)");
@@ -133,6 +146,7 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
             if (root.Orderings.Count > 0) Sql.Append(root.Orderings[0].IsAscending ? " ORDER BY rootkey ASC" : " ORDER BY rootkey DESC");
             Sql.Append(" LIMIT ");
             Visit(root.Limit);
+            Offset(root);
             Sql.Append(")");
         }
         if (select.Predicate != null)
@@ -153,12 +167,20 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
             Sql.Append(" LIMIT ");
             Visit(select.Limit);
         }
-        else if (!count)
+        else if (!count && !any)
         {
             Sql.Append(" LIMIT 10000");
             Sql.AddParameter(new ResultGuard());
         }
+        Offset(select);
         return select;
+    }
+
+    private void Offset(SelectExpression select)
+    {
+        if (select.Offset == null) return;
+        Sql.Append(" OFFSET ");
+        Visit(select.Offset);
     }
 
     private void Source(TableExpression table, string? alias = null) => Sql.Append(Identifiers.Table(table.Name, table.Schema))

@@ -251,6 +251,14 @@ impl Txn {
         if analyze && q.get("page").is_some() {
             fail!("EXPLAIN ANALYZE does not accept a page")
         }
+        let offset = match q.get("offset") {
+            None => 0,
+            Some(_) if q.get("page").is_some() || q["stream"] == true => {
+                fail!("OFFSET cannot be combined with a cursor")
+            }
+            Some(v) => usize::try_from(v.as_u64().ok_or_else(|| invalid("offset"))?)
+                .map_err(|_| invalid("offset"))?,
+        };
         let t = self.target(q)?;
         let access = self.access(&t, READ)?;
         let tab = self.s.get(&t)?;
@@ -322,16 +330,20 @@ impl Txn {
             let k = text(c, "col")?;
             let f = text(c, "fn")?;
             text(c, "as")?;
-            if !scalar(f) && !matches!(f, "" | "count" | "sum" | "avg" | "min" | "max") {
+            if !scalar(f) && !matches!(f, "" | "count" | "has_rows" | "sum" | "avg" | "min" | "max")
+            {
                 fail!("aggregate")
             }
             aggregate |= !f.is_empty() && !scalar(f);
+            if f == "has_rows" && k != "*" {
+                fail!("HAS_ROWS expects *")
+            }
             if k != "*" {
                 needed.push(resolve(k)?.1);
             } else if f.is_empty() {
                 access.projection(&q["select"])?;
                 wildcard = true;
-            } else if f != "count" {
+            } else if !matches!(f, "count" | "has_rows") {
                 fail!("unexpected *")
             }
         }
@@ -581,6 +593,7 @@ impl Txn {
             }
         }
         let grouped = aggregate || !group.is_empty();
+        let existence_only = group.is_empty() && cols.len() == 1 && cols[0]["fn"] == "has_rows";
         let ordered = q["order"].as_array().filter(|v| !v.is_empty());
         let mut order_index = None;
         if let Some(terms) = ordered
@@ -759,8 +772,8 @@ impl Txn {
         if ordered.is_some() {
             sorted.sorter.top = q["limit"]
                 .as_u64()
-                .filter(|n| *n <= 1024)
-                .map(|n| n as usize);
+                .and_then(|n| usize::try_from(n).ok()?.checked_add(offset))
+                .filter(|n| *n <= 1024);
         }
         let mut output = vec![];
         let mut work = 0;
@@ -781,7 +794,11 @@ impl Txn {
         };
         let unordered = !materialize;
         let max = max.saturating_sub(consumed);
-        let mut skip = if restart && !materialize { consumed } else { 0 };
+        let mut skip = if restart && !materialize {
+            consumed
+        } else {
+            offset
+        };
         let mut identity = String::new();
         let mut cached = None;
         if stream && materialize {
@@ -983,11 +1000,14 @@ impl Txn {
                     }
                     if group.is_empty() {
                         window::accumulate(&mut global, &cols, V::Array(values))?;
+                        if existence_only {
+                            break 'scan;
+                        }
                     } else {
                         groups.push(self, &cols, serde_json::to_string(&k)?, V::Array(values))?;
                     }
                 } else {
-                    if skip > 0 {
+                    if !materialize && skip > 0 {
                         skip -= 1;
                         continue 'outer;
                     }
@@ -1069,6 +1089,10 @@ impl Txn {
             while output.len() < max {
                 self.check_cancel()?;
                 let Some(entry) = cursor.next()? else { break };
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
                 let projected = if let Some((col, cover)) = &compact {
                     let pk = key(&entry.1)?;
                     let record = if *cover {

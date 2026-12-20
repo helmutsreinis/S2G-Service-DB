@@ -244,3 +244,66 @@ fn partition_quota_fails_closed() -> Result<()> {
     assert_eq!(db.page_stats()?["temp"]["used_bytes"], 0);
     Ok(())
 }
+
+#[test]
+fn offset_after_order_and_filter_and_existence() -> Result<()> {
+    let (_dir, _db, mut s) = store(None)?;
+    for sql in [
+        "insert into d.a(id,k) values(1,4)",
+        "insert into d.a(id,k) values(2,2)",
+        "insert into d.a(id,k) values(3,3)",
+        "insert into d.b(id,k) values(1,2)",
+        "insert into d.b(id,k) values(2,2)",
+        "insert into d.b(id,k) values(3,4)",
+    ] {
+        s.sql(sql, V::Null)?;
+    }
+    for indexed in [false, true] {
+        if indexed {
+            s.sql("create index ix on d.a(k)", V::Null)?;
+        }
+        assert_eq!(
+            s.sql(
+                "select k from d.a order by k limit @n offset @p",
+                json!({"n":1,"p":1})
+            )?,
+            json!([{"k":3}])
+        );
+        assert_eq!(
+            s.sql(
+                "select k from d.a order by k desc limit 1 offset 9",
+                V::Null
+            )?,
+            json!([])
+        );
+    }
+    assert_eq!(
+        s.sql("select id from d.a where id>1 offset 1", V::Null)?,
+        json!([{"id":3}])
+    );
+    assert_eq!(s.sql("select a.id as i,b.id as j from d.a a join d.b b on a.k=b.k order by i,j limit 1 offset 1", V::Null)?, json!([{"i":2,"j":1}]));
+    assert_eq!(
+        s.sql(
+            "select k,count(*) as n from d.b group by k order by k limit 1 offset 1",
+            V::Null
+        )?,
+        json!([{"k":4,"n":1}])
+    );
+    assert_eq!(
+        s.sql("select has_rows(*) as found from d.b where k=3", V::Null)?,
+        json!([{"found":false}])
+    );
+    assert_eq!(
+        s.sql(
+            "select has_rows(*) as found, count(*) as n from d.b where k=2",
+            V::Null
+        )?,
+        json!([{"found":true,"n":2}])
+    );
+    assert!(
+        s.sql("select id from d.a limit 1 offset -1", V::Null)
+            .is_err()
+    );
+    assert!(s.sql("select has_rows(id) from d.a", V::Null).is_err());
+    Ok(())
+}
