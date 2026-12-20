@@ -317,7 +317,61 @@ impl Txn {
             description["group"] = json!(group);
             return Ok(description);
         }
-        let rows = plan.open(tab, &bindings)?;
+        let ceiling = std::env::var("PULSE_RESULT_BYTES")
+            .ok()
+            .map(|s| {
+                s.parse::<usize>()
+                    .ok()
+                    .filter(|v| (1024..=64 << 20).contains(v))
+                    .ok_or_else(|| invalid("PULSE_RESULT_BYTES must be 1024..67108864"))
+            })
+            .transpose()?
+            .unwrap_or(16 << 20);
+        let budget = match q.get("result_bytes") {
+            None => ceiling,
+            Some(n) => n
+                .as_u64()
+                .filter(|n| (1024..=67108864).contains(n))
+                .ok_or_else(|| invalid("result_bytes must be 1024..67108864"))?
+                as usize,
+        }
+        .min(ceiling);
+        let paged = q.get("page").is_some()
+            && !aggregate
+            && group.is_empty()
+            && join.is_none()
+            && q["order"].as_array().is_none_or(Vec::is_empty);
+        let mut page_size = 0;
+        let mut consumed = 0;
+        let rows: Records<'_> = if paged {
+            access.read(&tab.schema.pk)?;
+            let p = &q["page"];
+            page_size = p["size"]
+                .as_u64()
+                .filter(|n| (1..=1000).contains(n))
+                .ok_or_else(|| invalid("Choose a page size from 1 to 1000 rows"))?
+                as usize;
+            if p["cursor"].is_null() {
+                Box::new(tab.rows.values())
+            } else {
+                let cursor = &p["cursor"];
+                consumed = cursor["read"]
+                    .as_u64()
+                    .filter(|n| *n <= 10000)
+                    .ok_or_else(|| invalid("Invalid cursor. Run the query again."))?
+                    as usize;
+                let after = text(cursor, "after")?;
+                if after.len() > 1024
+                    || cursor["table"] != t
+                    || cursor["epoch"] != self.s.schema_epoch()
+                {
+                    fail!("Table changed. Run the query again.")
+                }
+                Box::new(tab.rows.after(after))
+            }
+        } else {
+            plan.open(tab, &bindings)?
+        };
         let mut groups = BTreeMap::<String, Vec<(V, u64)>>::new();
         if aggregate && group.is_empty() {
             groups.insert("[]".into(), vec![(V::Null, 0); cols.len()]);
@@ -334,7 +388,16 @@ impl Txn {
         };
         let unordered =
             !aggregate && group.is_empty() && q["order"].as_array().is_none_or(Vec::is_empty);
-        let mut result_bytes = 0usize;
+        let max = max.saturating_sub(consumed);
+        let mut more = false;
+        let mut last = None;
+        let mut result_bytes = 2usize;
+        let overflow = |bytes: usize, count: usize| {
+            invalid(&format!(
+                "Result exceeds {budget} bytes. Try LIMIT {} or select fewer columns. For a full table use Export NDJSON.",
+                (budget.saturating_mul(count) / bytes.max(1)).max(1)
+            ))
+        };
         'scan: for r in rows {
             self.check_cancel()?;
             if unordered && output.len() >= max {
@@ -432,6 +495,10 @@ impl Txn {
                         }
                     }
                 } else {
+                    if paged && output.len() == page_size {
+                        more = true;
+                        break 'scan;
+                    }
                     let mut row = json!({});
                     for c in &cols {
                         let k = text(c, "col")?;
@@ -441,9 +508,24 @@ impl Txn {
                             row[text(c, "as")?] = field(r, o, k)?
                         }
                     }
-                    result_bytes += serde_json::to_vec(&row)?.len();
-                    if result_bytes > 16 << 20 {
-                        fail!("result byte budget")
+                    let size = serde_json::to_vec(&row)?.len() + usize::from(!output.is_empty());
+                    if result_bytes + size > budget {
+                        if paged && !output.is_empty() {
+                            more = true;
+                            break 'scan;
+                        }
+                        if paged {
+                            fail!(
+                                "One row needs {} bytes. Increase the page budget or select fewer columns.",
+                                size + 2
+                            )
+                        }
+                        return Err(overflow(result_bytes + size, output.len() + 1));
+                    }
+                    result_bytes += size;
+                    if paged {
+                        last = Some(key(&tuple(&tab.schema.pk, |c| r.get(c))
+                            .ok_or_else(|| invalid("missing primary key"))?)?);
                     }
                     output.push(row);
                     if unordered && output.len() >= max {
@@ -454,6 +536,12 @@ impl Txn {
                     fail!("result budget")
                 }
             }
+        }
+        if paged {
+            let next=more.then(||json!({"table":t,"epoch":self.s.schema_epoch(),"after":last,"read":consumed+output.len()}));
+            let mut answer = json!({"next":next,"bytes":result_bytes,"budget":budget});
+            answer["rows"] = V::Array(output);
+            return Ok(answer);
         }
         for acc in groups.values() {
             self.check_cancel()?;
@@ -467,6 +555,10 @@ impl Txn {
                     )?,
                     _ => v.clone(),
                 };
+            }
+            result_bytes += serde_json::to_vec(&row)?.len() + usize::from(!output.is_empty());
+            if result_bytes > budget {
+                return Err(overflow(result_bytes, output.len() + 1));
             }
             output.push(row);
         }

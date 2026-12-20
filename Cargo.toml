@@ -24,6 +24,7 @@ rust_decimal = "1"
 tempfile = "3"
 base64 = "0.22"
 tokio = { version = "1", features = ["full"], optional = true }
+futures-util = {version="0.3",default-features=false,features=["std"],optional=true}
 axum = { version = "0.8", optional = true }
 rmcp = { version = "1", features = ["client", "server", "macros", "transport-io", "transport-child-process", "transport-streamable-http-server", "transport-streamable-http-client-reqwest"], optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"], optional = true }
@@ -39,7 +40,7 @@ pulsedb-winfs = { path = "src/winfs" }
 
 [features]
 default = ["network"]
-network = ["dep:form_urlencoded", "dep:httpdate", "dep:hmac", "dep:tokio", "dep:rmcp", "dep:axum", "dep:reqwest", "dep:tokio-rustls", "dep:rcgen", "dep:tower", "dep:sysinfo"]
+network = ["dep:futures-util", "dep:form_urlencoded", "dep:httpdate", "dep:hmac", "dep:tokio", "dep:rmcp", "dep:axum", "dep:reqwest", "dep:tokio-rustls", "dep:rcgen", "dep:tower", "dep:sysinfo"]
 ui = ["network"]
 
 [[bin]]

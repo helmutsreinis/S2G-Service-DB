@@ -1477,6 +1477,7 @@ dependencies = [
  "crc32fast",
  "criterion",
  "form_urlencoded",
+ "futures-util",
  "hex",
  "hmac",
  "httpdate",

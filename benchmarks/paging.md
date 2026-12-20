@@ -63,3 +63,27 @@ A separate scale check used the same limit and 131,072 rows. Reserve at least 4 
 The limit was 134,217,728 bytes of virtual address space per process, verified through `/proc/self/limits`. Linux reported peak RSS through `VmHWM` in `/proc/self/status`. This demonstrates that the row data can exceed process memory on this workload. The host had additional memory for its filesystem cache. No physical RAM exhaustion or cold-cache condition was simulated. Separate stages reuse the process, so the high-water mark covers ingestion, WAL replay, checkpoint, queries and compaction together. The point-read timer includes building requests and checking the returned strings. The compaction timer includes integrity scans and reopening the new copy. The WAL and scratch files can temporarily coexist with a full generation.
 
 The next limiting factor is metadata. Repeat with high-cardinality secondary indexes, a growing write set and longer retained change history. Compare the cost of paging those structures with the cost of recursively decoding them on every open. Investigate the slower WAL-only restart and checkpoint path before raising defaults.
+
+## Wide rows in the console
+
+On Windows x64, build with the console assets and run the Chrome smoke test from the project root.
+
+```powershell
+npm.cmd run build --prefix ui/management
+cargo build --locked --release --features ui --bin pulsedb
+node ui/management/paging-smoke.mjs target/release/pulsedb.exe
+```
+
+The test creates 12,000 synthetic rows with 3,000 ASCII body characters each, checkpoints the store and reads over loopback HTTP. The unpaged SELECT of 10,000 rows exceeds the default 16 MiB result ceiling. A single release run measured the following.
+
+| Measurement | Result |
+|---|---:|
+| First 250 rows | 10.0 ms |
+| All 10,000 distinct rows in 40 pages | 400.8 ms |
+| Largest encoded page with a 1 MiB budget | 760,699 bytes |
+| Full NDJSON export | 36,493,780 bytes |
+| Export of 12,000 rows including a concurrent insert and client parsing | 234.0 ms |
+
+A second run during workspace testing took 14.0 ms for the first page, 634.7 ms for all 40 pages and 327.8 ms for the export. Peak page size and export bytes were unchanged. Timings include HTTP and decoding, exclude browser rendering and file writes, and represent warm local runs.
+
+The export excludes the late insert. The separate browser checks cover the DOM row bound, scrolling, previous and next navigation and cancellation with a simulated file writer. A later export through Chromium's private file writer included all 12,001 rows. The test read the file back and counted its lines.

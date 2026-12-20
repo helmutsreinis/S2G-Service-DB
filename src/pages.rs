@@ -351,6 +351,19 @@ impl RowRef<'_> {
     }
 }
 impl Rows {
+    pub(crate) fn after(&self, key: &str) -> impl Iterator<Item = Result<Arc<Record>>> + '_ {
+        let start = self
+            .base
+            .as_ref()
+            .map_or(0, |b| b.pages.partition_point(|p| p.last.before(key)));
+        self.range(
+            Excluded(key.to_owned()),
+            Unbounded,
+            start..self.pages(),
+            true,
+        )
+        .map(|item| item?.2.read())
+    }
     pub fn len(&self) -> usize {
         self.len
     }

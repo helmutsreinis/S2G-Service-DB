@@ -261,6 +261,16 @@ section .label {
   letter-spacing: 0;
   font-size: 13px;
 }
+.pager {display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:12px}
+.pager span,.bar label {color:#a7b9cd;font-size:13px}
+.virtual.scroll {max-height:min(55vh,760px)}
+.virtual th {z-index:1;white-space:nowrap}
+.virtual td {height:38px;padding:0 12px;vertical-align:middle}
+.virtual .cell {display:block;border:0;background:transparent;padding:0;text-align:left;max-width:260px;min-width:80px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:inherit;color:inherit;height:36px}
+.virtual .cell:hover {color:var(--green)}
+.detail {padding:16px;border:1px solid var(--line);border-radius:8px}
+.detail button {float:right}
+.detail pre {max-height:300px;overflow:auto}
 .scroll {
   border: 1px solid var(--line);
   border-radius: 8px;

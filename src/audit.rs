@@ -185,7 +185,16 @@ impl Session {
         }
         let q = if q["op"] == "sql" {
             match crate::sql::parse(text(&q, "sql")?, &q["params"]) {
-                Ok(bound) => bound,
+                Ok(mut bound) => {
+                    if bound["op"] == "select" {
+                        for key in ["page", "result_bytes"] {
+                            if let Some(value) = q.get(key) {
+                                bound[key] = value.clone();
+                            }
+                        }
+                    }
+                    bound
+                }
                 Err(e) => {
                     if current.policy.is_some() {
                         self.db.record_access(

@@ -1,6 +1,7 @@
 import React, { useState, useEffect, FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { Webhooks, Deliveries } from "./webhooks";
+import { Paged, VirtualGrid, ExportTable } from "./results";
 import { Security } from "./security";
 type Data = Record<string, any>;
 const pages = [
@@ -410,6 +411,7 @@ function Grid({ value }: { value: any }) {
   if (!rows.length) return <p>No rows returned</p>;
   if (!rows.every((x) => x && typeof x === "object"))
     return <pre>{JSON.stringify(value, null, 2)}</pre>;
+  if(rows.length>60)return <VirtualGrid rows={rows}/>;
   const fields = Array.from(new Set(rows.flatMap((r) => Object.keys(r))));
   return (
     <div className="scroll">
@@ -445,9 +447,9 @@ function Grid({ value }: { value: any }) {
     </div>
   );
 }
-async function request(path: string, body: Data, token = "") {
+async function request(path: string, body: Data, token = "",signal?:AbortSignal) {
   const r = await fetch(path, {
-    method: "POST",
+    method: "POST", signal,
     headers: {
       "Content-Type": "application/json",
       Authorization: "Bearer " + token,
@@ -481,7 +483,14 @@ function App() {
     [stats, metrics] = useState<Data>({}),
     [time, timing] = useState(0),
     [schema, describe] = useState<Data>({});
-  const api = async (q: Data) => (await request("/api", q, token)).ok;
+  const [size,resize]=useState(250),[budget,limit]=useState(1024);
+  const api = async (q: Data,signal?:AbortSignal) => (await request("/api", q, token,signal)).ok;
+  async function execute(text:string,values:Data,statement_id:string){
+    const query={op:"sql",sql:text,params:values,page:{size},result_bytes:budget*1024};
+    const value=await api({...query,statement_id});
+    if(value?.budget&&Array.isArray(value.rows))set({first:value,query,key:statement_id});
+    else set(value);
+  }
   async function work(f: () => Promise<void>) {
     if (busy) return;
     loading(true);
@@ -521,9 +530,9 @@ function App() {
       setRunning(statement_id);
       setCancelStatus("");
       try {
-        const v = await api({ op, sql: text, params: JSON.parse(params), statement_id });
+        if(op==="sql")await execute(text,JSON.parse(params),statement_id);
+        else set(await api({op,sql:text,params:JSON.parse(params),statement_id}));
         timing(performance.now() - start);
-        set(v);
       } finally {
         setRunning("");
       }
@@ -556,7 +565,7 @@ function App() {
     if (busy) return;
     select(t);
     show("Query");
-    const q = "SELECT * FROM " + t + " LIMIT 100";
+    const q = "SELECT * FROM " + t + " LIMIT 10000";
     edit(q);
     bind("{}");
     set(null);
@@ -564,7 +573,7 @@ function App() {
     work(async () => {
       describe(await api({ op: "describe", table: t }));
       const start = performance.now();
-      set(await api({ op: "sql", sql: q }));
+      await execute(q,{},crypto.randomUUID());
       timing(performance.now() - start);
     });
   }
@@ -682,6 +691,7 @@ function App() {
             <div className="bar">
               <h2>{page === "Query" ? table || "SQL workspace" : page}</h2>
               <div className="spacer" />
+              {page==="Query"&&table&&<ExportTable key={table} table={table} token={token} busy={busy}/>}
               {busy ? (
                 <span>Working…</span>
               ) : (
@@ -706,6 +716,8 @@ function App() {
                     onChange={(e) => bind(e.target.value)}
                     title="JSON parameters"
                   />
+                  <label>Rows per page <select value={size} onChange={e=>resize(Number(e.target.value))}>{[25,100,250,500,1000].map(n=><option key={n}>{n}</option>)}</select></label>
+                  <label>Result budget <select value={budget} onChange={e=>limit(Number(e.target.value))}>{[64,256,1024,4096,16384].map(n=><option key={n} value={n}>{n<1024?n+" KiB":n/1024+" MiB"}</option>)}</select></label>
                   <button disabled={busy} onClick={() => run("EXPLAIN " + sql)}>
                     Explain
                   </button>
@@ -733,7 +745,7 @@ function App() {
                 <div className="label">
                   Results{" "}
                   <span>
-                    {Array.isArray(result) ? count(result.length, "row") + " · " : ""}
+                    {result?.first?.rows ? count(result.first.rows.length, "row")+" · first page · " :Array.isArray(result) ? count(result.length, "row") + " · " : ""}
                     {time.toFixed(1)} ms
                   </span>
                 </div>
@@ -868,7 +880,7 @@ function App() {
                   ))
                 )
               ) : (
-                <Grid value={result} />
+                page==="Query"&&result?.first?.rows&&result.query ? <Paged key={result.key} first={result.first} query={result.query} busy={busy} api={api}/> : <Grid value={result} />
               ))}
           </section>
         </article>

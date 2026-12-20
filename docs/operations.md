@@ -144,6 +144,26 @@ Use `SELECT id FROM telemetry.samples WHERE sensor IN (7, @second, 19) ORDER BY 
 
 An indexed IN plan opens one probe at a time for distinct non-null keys. It can use the primary key, a single secondary index or one IN column plus equality on every other column of a composite index. The list column can be anywhere in the key. Additional predicates still run after lookup. No Cartesian expansion of lists is attempted.
 
+### Paging and streaming exports
+
+Opening a table requests up to 10,000 rows, 250 at a time with a 1 MiB page budget. Change Rows per page or Result budget and rerun SQL. Next uses the automatically fetched page. Previous rereads an earlier cursor. Click a truncated cell for its full value. The grid mounts up to 32 data rows per window. Browser numbers use JavaScript precision. Use the export for exact numeric text.
+
+```json
+{"op":"sql","sql":"SELECT * FROM sample.parts LIMIT 10000","page":{"size":250},"result_bytes":1048576}
+```
+
+For SQL or structured SELECT, pass the returned next object as page.cursor on the next request. Keep the query and parameters fixed and use fresh statement IDs. Stop when next is null. The cursor includes the last encoded primary key. Treat it as data. Each page rechecks permissions. Independent requests see current commits. For stable pagination use an explicit transaction on a dedicated session.
+
+- Page sizes range from 1 to 1,000. Pages end early at the byte ceiling. A single oversized row needs a larger budget or fewer columns.
+- Paged single-table reads walk primary keys in storage order, including for filtered queries. Omit page to use ordinary indexed plans. Joins, sorting, grouped results and aggregates retain their ordinary array response and must fit the result budget. Sorting can exceed the budget before LIMIT applies.
+- The default SELECT ceiling is 16 MiB. Configure PULSE_RESULT_BYTES from 1,024 to 67,108,864 bytes. Request result_bytes can lower the ceiling within that range. The budget counts serialized row arrays excluding response envelope and cursor. Native frame limits still apply.
+
+**Export table · NDJSON** streams the explorer table to a file in browsers with the File System Access API such as desktop Chrome or Edge. It exports every readable row and column regardless of SQL filters or LIMIT. Each line is a JSON object. Cancellation and failed downloads abort the file writer.
+
+Clients can POST `{"table":"sample.parts"}` as JSON to `/export` with the normal bearer token. Optional result_bytes sets the batch budget (default 4 MiB subject to the server ceiling). Write to a temporary file until successful EOF. Failures after headers interrupt the stream. Each export holds a private snapshot, rechecks access per batch and queues one batch ahead. Four exports can run concurrently. Reads and stalled queue writes time out after 30 seconds per batch.
+
+See [paging measurements](../benchmarks/paging.md).
+
 ### Access path selection
 
 The planner compares table scans, point and covering lookups, membership probes and ranges on INT and BIGINT primary or single-column secondary keys. For example, try `EXPLAIN SELECT id FROM telemetry.samples WHERE reading >= @start AND reading < @end`. Numeric comparisons retain signed SQL semantics. The PC12 byte ordering can include extra candidates across decimal widths. The engine merges overlapping intervals and checks the original predicates. ORDER BY is still required for sorted results.

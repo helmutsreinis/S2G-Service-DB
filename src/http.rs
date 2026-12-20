@@ -210,6 +210,86 @@ async fn api(State(web): State<Web>, headers: HeaderMap, Json(q): Json<V>) -> Re
     };
     Json(response(dispatch(session, q).await)).into_response()
 }
+// A slow or disconnected download must not hold the caller's session lock,
+// an unbounded queue of pages, or a permanent reference to a snapshot.
+async fn export(State(web): State<Web>, headers: HeaderMap, Json(q): Json<V>) -> Response {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let Some(login) = web.auth(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(slot) = SLOTS.try_acquire() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let Ok(session) = login
+        .session
+        .try_lock()
+        .map(|s| Arc::new(Mutex::new(s.fork_session())))
+    else {
+        return StatusCode::CONFLICT.into_response();
+    };
+    if let Err(e) = dispatch(session.clone(), json!({"op":"begin"})).await {
+        return (StatusCode::FORBIDDEN, Json(response(Err(e)))).into_response();
+    }
+    let mut cmd = json!({"op":"select","table":q["table"],"limit":10000,"page":{"size":256},"result_bytes":q.get("result_bytes").cloned().unwrap_or(json!(4194304)),"statement_timeout_ms":30000});
+    let mut page = match dispatch(session.clone(), cmd.clone()).await {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(response(Err(e)))).into_response(),
+    };
+    let (send, recv) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+    tokio::spawn(async move {
+        let _slot = slot;
+        loop {
+            let Some(rows) = page["rows"].as_array() else {
+                return;
+            };
+            let mut chunk = Vec::new();
+            for row in rows {
+                if serde_json::to_writer(&mut chunk, row).is_err() {
+                    return;
+                }
+                chunk.push(b'\n');
+            }
+            if !matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(30), send.send(chunk)).await,
+                Ok(Ok(()))
+            ) {
+                return;
+            }
+            if page["next"].is_null() {
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(30), send.send(Vec::new()))
+                        .await;
+                return;
+            }
+            if send.is_closed() || web.auth(&headers).is_none() {
+                return;
+            }
+            cmd["page"]["cursor"] = page["next"].take();
+            // The SQL result limit applies to an individual read, not the file.
+            cmd["page"]["cursor"]["read"] = json!(0);
+            page = match dispatch(session.clone(), cmd.clone()).await {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+        }
+    });
+    let stream = futures_util::stream::unfold(Some(recv), |state| async move {
+        let mut recv = state?;
+        match recv.recv().await {
+            Some(bytes) if bytes.is_empty() => None,
+            Some(bytes) => Some((Ok(bytes), Some(recv))),
+            None => Some((Err(std::io::Error::other("Incomplete export")), None)),
+        }
+    });
+    (
+        [
+            ("content-type", "application/x-ndjson"),
+            ("content-disposition", "attachment; filename=table.ndjson"),
+        ],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
 async fn mcp(State(web): State<Web>, req: Request) -> Response {
     let Some(h) = web.auth(req.headers()) else {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -264,6 +344,7 @@ pub fn router(db: Database) -> Router {
             post(signin).layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
         .route("/api", post(api))
+        .route("/export", post(export))
         .route("/mcp", post(mcp))
         .route("/health", get(|| async { "ready" }));
     #[cfg(feature = "ui")]
