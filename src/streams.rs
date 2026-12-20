@@ -39,9 +39,13 @@ impl State {
                     .events
                     .pop_front()
                     .ok_or_else(|| invalid("missing event"))?;
-                self.streams
-                    .trimmed
-                    .insert(first.table.clone(), first.id.clone());
+                if let Some(last) = self.streams.trimmed.get_mut(&first.table) {
+                    last.clone_from(&first.id);
+                } else {
+                    self.streams
+                        .trimmed
+                        .insert(first.table.clone(), first.id.clone());
+                }
             }
         }
         Ok(())

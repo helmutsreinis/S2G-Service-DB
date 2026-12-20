@@ -1,6 +1,6 @@
 use crate::{Result, engine::Txn, fail, model::*};
 use serde_json::{Value as V, json};
-use std::collections::BTreeSet;
+
 pub fn validate_hook(h: &V, tab: &Table) -> Result<()> {
     if h.as_object().is_none_or(|o| {
         o.keys().any(|k| {
@@ -71,7 +71,7 @@ pub fn matches(h: &V, row: &Row) -> bool {
 }
 impl Txn {
     pub fn events(&mut self, policy: &crate::WebhookRegistry) -> Result<()> {
-        let touched: BTreeSet<_> = self
+        let mut touched: Vec<_> = self
             .changes
             .iter()
             .filter_map(|c| match c {
@@ -79,6 +79,8 @@ impl Txn {
                 _ => None,
             })
             .collect();
+        touched.sort_unstable();
+        touched.dedup();
         let mut counts = std::collections::BTreeMap::new();
         for (i, (t, k)) in touched.into_iter().enumerate() {
             self.check_cancel()?;
@@ -124,6 +126,10 @@ impl Txn {
                 *counts
                     .entry((t.clone(), event.tenant.clone(), op))
                     .or_insert(0_u64) += 1;
+            }
+            if self.s.hooks.is_empty() {
+                self.put(Change::Event(event))?;
+                continue;
             }
             self.put(Change::Event(event.clone()))?;
             let hooks = self.s.hooks.clone();

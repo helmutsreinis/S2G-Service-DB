@@ -288,7 +288,7 @@ For comparison, four more runs with `DOTNET_TieredCompilation=0` only in the pro
 
 ### Reproducing the load test
 
-The full [EF harness](../drivers/dotnet/EfTests/Program.cs) defaults to 120 seconds. Set `PULSE_EF_LOAD_SECONDS` to an integer from 15 through 1800 to vary the duration. Pass `--load-bench` after the server path for an isolated load run without the other integration tests. One client updates parents and three update child references in 64-row batches. For the second half all child writers compete for one common row per batch. Only the full suite checks restart recovery. A grouped frame can contain many rows. Preparation includes application and events, so the component times overlap.
+The full [EF harness](../drivers/dotnet/EfTests/Program.cs) defaulted to 120 seconds in preview.13. Set `PULSE_EF_LOAD_SECONDS` to an integer from 15 through 1800 to vary the duration. Pass `--load-bench` after the server path for an isolated load run without the other integration tests. One client updates parents and three update child references in 64-row batches. For the second half all child writers compete for one common row per batch. Only the full suite checks restart recovery. A grouped frame can contain many rows. Preparation includes application and events, so the component times overlap.
 
 ### Ubuntu server comparison
 
@@ -320,3 +320,69 @@ The .NET 10.0.16 suites ran sequentially against local release servers. These st
 | Foreground conflict retries | 0 | 0 |
 
 The Ubuntu first-half p99 and FK install time are higher than in the previous 60-second run. The counters do not isolate a cause. Both operating systems passed 89 Rust library tests, 118 tests in 20 selected integration suites, the separate durable log smoke benchmark and the .NET client, ADO.NET, webhook and EF Core tests including restart recovery.
+
+## Preview.14 durable inserts and 180-second contention
+
+The .NET 10.0.16 packages ran against release builds on Windows and Ubuntu 24.04 under WSL. Run the full suites as described in the [driver guide](../drivers/dotnet/README.md). For an isolated run, use `dotnet run -c Release --project EfTests -- /path/to/pulsedb --load-bench` from `drivers/dotnet` after packing. The default is now 180 seconds. Set `PULSE_EF_LOAD_SECONDS` to 15–1800 and `PULSE_EF_BATCH_ROWS` to 2–64. Four disjoint ranges then fit the online validator's 256-key budget.
+
+### How many syncs does an EF insert need?
+
+Four independent contexts each call SaveChangesAsync 100 times, adding one product with an application-supplied key per call. The same pool runs Always first, then WhenNeeded, so the second pass benefits from warm connections. Timings include tracking and pool overhead in the total and only SaveChangesAsync in the percentiles. The harness checks the row count, explicit rollback and the selected commit path. Actual group size depends on arrival timing.
+
+| Platform and mode | Elapsed ms | Save p99 ms | Direct commits | Group frames | Group flushes |
+|---|---:|---:|---:|---:|---:|
+| Windows Always | 412.4 | 4.86 | 400 | 0 | 0 |
+| Windows WhenNeeded | 192.0 | 2.34 | 0 | 400 | 200 |
+| Ubuntu Always | 991.0 | 13.99 | 400 | 0 | 0 |
+| Ubuntu WhenNeeded | 486.4 | 6.27 | 0 | 400 | 200 |
+
+### Client processing
+
+Approximate process-wide managed bytes per operation from GC.GetTotalAllocatedBytes, 30 warmups then 500 reads. The Windows comparison ran the same instrumented read loops with preview.13 and preview.14. Other process activity affects these counts. Avoid inferring wall-time improvements from them.
+
+| Read | Windows .13 | Windows .14 | Ubuntu .14 |
+|---|---:|---:|---:|
+| Typed get | 2,330 | 2,006 | 2,008 |
+| SQL | 1,984 | 1,656 | 1,656 |
+| Prepared | 2,143 | 1,863 | 1,864 |
+| ADO.NET reader | 4,329 | 4,009 | 4,014 |
+
+### Sustained load
+
+The EF harness installs a foreign key online while four native client writers upsert 64 rows per request. Child writers also contend on one row during the second half. These are batch latencies. The full suites check orphan rejection, sampled writer state and crash recovery. Early Windows work overlapped the preceding Ubuntu trial. The final Ubuntu run was separate.
+
+| Metric | Windows | Ubuntu under WSL |
+|---|---:|---:|
+| Row updates | 8,517,376 | 4,843,264 |
+| Updates/s | 47,319 | 26,906 |
+| Batch p50 / p95 / p99 ms | 5.22 / 7.06 / 10.05 | 9.16 / 12.89 / 15.42 |
+| First / second half p99 ms | 8.32 / 16.94 | 16.08 / 14.97 |
+| Frames / grouped flushes | 133,084 / 33,279 | 75,676 / 18,920 |
+| Group preparation / sync seconds | 127.61 / 34.91 | 111.16 / 50.77 |
+| Preparation / sync samples over 8 ms | 42 / 239 | 2,162 / 16 |
+| Foreign key installation ms | 239.6 | 193.9 |
+| Native FK and CHECK removal p99 ms | 1.977 | 3.987 |
+| Conflict retries | 0 | 0 |
+
+Windows p99 exceeded the previous 120-second run's 7.99 ms and throughput fell from 50,277 updates/s. The histograms count preparation and sync separately. They do not correlate individual requests with slow flushes.
+
+Ubuntu p99 fell from 25.77 ms in the earlier 120-second sample. Preparation exceeded 8 ms more frequently than WAL sync in the 180-second Ubuntu run. The same was true in an earlier, partially overlapping run with an intermediate client (3,176 vs 43). On Windows sync crossed that threshold more often. These counts do not measure scheduling or network delays.
+
+### Matched Linux comparison
+
+Fresh stores, identical preview.14 client, 64 rows per batch and 45 seconds each in the order shown. All four completed with zero conflict retries.
+
+| Engine | Updates/s | Batch p95 / p99 ms | Mean preparation / sync per flush ms |
+|---|---:|---:|---:|
+| f5dacec | 29,082 | 11.57 / 32.42 | 4.52 / 3.42 |
+| Current | 34,704 | 9.57 / 11.10 | 4.06 / 2.53 |
+| Current | 34,385 | 9.75 / 11.77 | 4.09 / 2.55 |
+| f5dacec | 32,481 | 10.53 / 12.35 | 4.44 / 2.60 |
+
+Combined throughput rose 12.2%. The first control had a much slower mean sync, so the apparent gain is sensitive to storage variance. Even against the faster control both new runs had lower p99 and less preparation time per flush. Two trials per engine on WSL cannot establish a production latency bound.
+
+### WAL experiments
+
+On WSL storage, two passes of 500 timed 48 KiB appends per method after 20 warmups produced p99 values of 4.21 / 4.17 ms with fsync, 4.45 / 4.89 with fdatasync and 4.64 / 4.14 with O_DSYNC, reversing method order for the second pass. Reserving 32 MiB with KEEP_SIZE ahead of fsync measured 3.70 / 3.75 ms versus 3.79 / 2.81 without reservation. The engine retains sync_all before publication. Direct commits reuse the same bounded encoding buffer as groups.
+
+The release WAL smoke test (200 commits per size, run during builds) measured small / 100 KiB p99 of 1.674 / 1.748 ms on Windows and 3.792 / 5.288 ms on Ubuntu. Each platform passed 91 library tests, 118 tests in 20 selected integration suites, the separate WAL smoke benchmark and the .NET client, webhook, ADO.NET and EF Core suites.

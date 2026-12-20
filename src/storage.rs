@@ -305,9 +305,16 @@ impl Log {
         Ok(())
     }
     pub fn commit(&mut self, changes: &impl Serialize) -> Result<u64> {
-        let mut frame = Vec::new();
-        Self::encode_into(&mut frame, self.seq + 1, changes)?;
-        let (append, sync) = self.append(&frame, self.seq + 1)?;
+        let mut frame = std::mem::take(&mut self.buffer);
+        frame.clear();
+        let seq = self.seq + 1;
+        let result =
+            Self::encode_into(&mut frame, seq, changes).and_then(|_| self.append(&frame, seq));
+        if frame.capacity() <= 1 << 20 {
+            self.buffer = frame;
+        }
+        let (append, sync) = result?;
+        self.writes.direct_sync_histogram.observe(sync);
         self.writes.direct_commits += 1;
         self.writes.direct_append_ns += append;
         self.writes.direct_sync_ns += sync;
@@ -515,6 +522,21 @@ mod tests {
             assert!(!old.try_exists()?);
             assert_eq!(fs::read_to_string(&name)?, "original");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_frames_reuse_bounded_storage() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let mut log = Log::open(&t.path().join("db"), true)?;
+        log.commit(&"a".repeat(8192))?;
+        let ptr = log.buffer.as_ptr();
+        log.commit(&42)?;
+        assert_eq!(log.buffer.as_ptr(), ptr);
+        assert_eq!(log.buffer.len(), 30);
+        log.commit(&"b".repeat(1 << 20))?;
+        assert_eq!(log.buffer.capacity(), 0);
+        assert_eq!(log.writes.direct_commits, 3);
         Ok(())
     }
 

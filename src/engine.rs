@@ -816,6 +816,8 @@ impl Database {
             stats.encode_ns += timing.encode_ns;
             stats.append_ns += append;
             stats.sync_ns += sync;
+            stats.sync_histogram.observe(sync);
+            stats.prepare_histogram.observe(timing.prepare_ns);
         }
         if buf.capacity() <= 1 << 20 {
             log.buffer = buf;
@@ -2221,7 +2223,9 @@ impl Txn {
         let id = (q["op"] != "insert").then_some(&q["id"]);
         let t = self.target(q)?;
         let returning = self.returning_version(&t, q)?;
-        let mut result = self.write_row(t.clone(), normalize(&q["row"])?, id, None)?;
+        let mut result = self
+            .write_row(t.clone(), normalize(&q["row"])?, id, None)?
+            .reply(false);
         if returning {
             result["version"] = self.stored_version(&t, &result["id"])?;
         }
@@ -2233,7 +2237,7 @@ impl Txn {
         mut patch: Row,
         update: Option<&V>,
         conflict: Option<&load::Conflict>,
-    ) -> Result<V> {
+    ) -> Result<load::Outcome> {
         let insert = update.is_none();
         let fields = if conflict.is_some() {
             patch.keys().cloned().collect::<Vec<_>>()
@@ -2377,7 +2381,7 @@ impl Txn {
                     if !cascade {
                         return Err(Error::ForeignKey);
                     }
-                    return self.rekey(t, k, patch);
+                    return self.rekey(t, k, patch).map(load::Outcome::Rekey);
                 }
                 if pk && tuple(&schema.pk, get) != Some(id.clone()) {
                     fail!("key updates unsupported")
@@ -2425,11 +2429,7 @@ impl Txn {
         if !patch.is_empty() || schema.rules.row_version.is_some() {
             self.put(Change::Write(t, k, Some(patch)))?;
         }
-        Ok(if conflict.is_some() {
-            json!({"id":id,"action":"insert"})
-        } else {
-            json!({"id":id})
-        })
+        Ok(load::Outcome::Applied(id))
     }
 }
 

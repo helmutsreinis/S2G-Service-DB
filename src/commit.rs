@@ -47,6 +47,35 @@ impl CommitOptions {
     }
 }
 
+/// Disjoint buckets with inclusive upper bounds in milliseconds, then overflow.
+#[derive(Default, Debug, Serialize)]
+pub(crate) struct LatencyHistogram([u64; 8]);
+impl LatencyHistogram {
+    pub fn observe(&mut self, ns: u64) {
+        const UPPER: [u64; 7] = [
+            1_000_000, 2_000_000, 4_000_000, 8_000_000, 16_000_000, 32_000_000, 64_000_000,
+        ];
+        self.0[UPPER.partition_point(|&limit| limit < ns)] += 1;
+    }
+}
+
+#[test]
+fn histogram_edges() {
+    let mut h = LatencyHistogram::default();
+    for n in [
+        0,
+        1_000_000,
+        1_000_001,
+        8_000_000,
+        8_000_001,
+        64_000_000,
+        u64::MAX,
+    ] {
+        h.observe(n);
+    }
+    assert_eq!(h.0, [2, 1, 0, 1, 1, 0, 1, 1]);
+}
+
 /// Totals for successful groups since open. Queue and preparation sum per
 /// request. Append, sync and publication are wall time per group.
 #[derive(Default, Debug, Serialize)]
@@ -55,6 +84,9 @@ pub(crate) struct WriteStats {
     pub direct_commits: u64,
     pub direct_append_ns: u64,
     pub direct_sync_ns: u64,
+    pub direct_sync_histogram: LatencyHistogram,
+    pub sync_histogram: LatencyHistogram,
+    pub prepare_histogram: LatencyHistogram,
     /// Physical syncs. A mixed group contributes to both group counters.
     pub flushes: u64,
     pub audit_groups: u64,

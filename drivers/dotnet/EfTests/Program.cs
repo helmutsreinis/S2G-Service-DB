@@ -391,6 +391,45 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert, bool
     }
     samples.Sort();
     Console.WriteLine($"EF SingleAsync: p50={samples[99]:F1} us p95={samples[189]:F1} us");
+
+    await using (var tx = await db.Database.BeginTransactionAsync())
+    {
+        db.Add(new Product { Id = 3, Label = "rollback" });
+        await db.SaveChangesAsync();
+        await tx.RollbackAsync();
+    }
+    db.ChangeTracker.Clear();
+    Check(!await products.AnyAsync(p => p.Id == 3), "single insert escaped transaction");
+    using var parallel = new PulsePool(new PulseOptions(port, "admin", secret, cert), 4);
+    var concurrent = new DbContextOptionsBuilder<Store>().UsePulseDB(parallel).Options;
+    using var observer = await pool.RentAsync();
+    async Task<JsonElement> Writes() => (await observer.CommandAsync(new { op = "write_stats" })).GetProperty("writes");
+    foreach (var mode in new[] { AutoTransactionBehavior.Always, AutoTransactionBehavior.WhenNeeded })
+    {
+        var before = await Writes();
+        var latency = new double[400];
+        var timer = Stopwatch.StartNew();
+        await Task.WhenAll(Enumerable.Range(0, 4).Select(async lane =>
+        {
+            await using var writer = new Store(concurrent);
+            writer.Database.AutoTransactionBehavior = mode;
+            for (int n = lane; n < latency.Length; n += 4)
+            {
+                writer.Add(new Product { Id = (mode == AutoTransactionBehavior.Always ? 1000 : 2000) + n, Label = "parallel" });
+                var begin = Stopwatch.GetTimestamp();
+                Check(await writer.SaveChangesAsync() == 1, "single insert count");
+                latency[n] = Stopwatch.GetElapsedTime(begin).TotalMilliseconds;
+                writer.ChangeTracker.Clear();
+            }
+        }));
+        timer.Stop();
+        var after = await Writes();
+        long Delta(string key) => after.GetProperty(key).GetInt64() - before.GetProperty(key).GetInt64();
+        Array.Sort(latency);
+        Console.WriteLine($"EF insert {mode} {timer.Elapsed.TotalMilliseconds:F1} ms p99={latency[395]:F2} ms direct={Delta("direct_commits")} frames={Delta("frames")} flushes={Delta("flushes")}");
+        Check(Delta(mode == AutoTransactionBehavior.Always ? "direct_commits" : "frames") >= latency.Length, "unexpected insert path");
+    }
+    Check(await products.CountAsync() == 801, "missing concurrent inserts");
 }
 
 static async Task TestWrites(DbContextOptions<Inventory> settings)
@@ -593,17 +632,20 @@ static async Task TestOnlineForeignKey(Relations graph, PulseClient seed, PulseP
     await seed.ExecuteAsync("update graph.links set owner=0 where id=0");
     await seed.CommandAsync(new { op = "retain_changes", max_events = 64, expire_slow = true });
     var clients = await Task.WhenAll(Enumerable.Range(0, 4).Select(async _ => await writers.RentAsync()));
-    const int size = 64;
+    int size = int.Parse(Environment.GetEnvironmentVariable("PULSE_EF_BATCH_ROWS") ?? "64");
+    // Keep four disjoint ranges within the online validator's 256-key budget.
+    if (size is < 2 or > 64) throw new ArgumentOutOfRangeException(nameof(size));
     int conflicts = 0;
     var counts = new int[clients.Length];
     var samples = clients.Select(_ => new List<double>()).ToArray();
     var shared = clients.Select(_ => new List<double>()).ToArray();
-    int seconds = int.Parse(Environment.GetEnvironmentVariable("PULSE_EF_LOAD_SECONDS") ?? "120");
+    int seconds = int.Parse(Environment.GetEnvironmentVariable("PULSE_EF_LOAD_SECONDS") ?? "180");
     if (seconds is < 15 or > 1800) throw new ArgumentOutOfRangeException(nameof(seconds));
     var duration = TimeSpan.FromSeconds(seconds);
     async Task<JsonElement> Counters() =>
         (await seed.CommandAsync(new { op = "write_stats" })).GetProperty("writes");
     var initial = await Counters();
+    var allocated = GC.GetTotalAllocatedBytes(true);
     var clock = Stopwatch.StartNew();
     async Task Write(PulseClient client, int lane)
     {
@@ -661,6 +703,16 @@ static async Task TestOnlineForeignKey(Relations graph, PulseClient seed, PulseP
     var final = await Counters();
     long Delta(string key) => final.GetProperty(key).GetInt64() - initial.GetProperty(key).GetInt64();
     Console.WriteLine($"Grouped writes frames={Delta("frames")} flushes={Delta("flushes")} prep={Delta("prepare_ns") / 1e9:F2}s events={Delta("events_ns") / 1e9:F2}s apply={Delta("apply_ns") / 1e9:F2}s sync={Delta("sync_ns") / 1e9:F2}s");
+    if (final.TryGetProperty("sync_histogram", out _))
+    {
+        long[] Buckets(string name) => final.GetProperty(name).EnumerateArray()
+            .Zip(initial.GetProperty(name).EnumerateArray(), (a, b) => a.GetInt64() - b.GetInt64()).ToArray();
+        var sync = Buckets("sync_histogram");
+        var prep = Buckets("prepare_histogram");
+        Check(sync.Sum() == Delta("flushes") && prep.Sum() == Delta("flushes"), "missing group timings");
+        Console.WriteLine($"WAL rows/batch={size} sync=[{string.Join(",", sync)}] prep=[{string.Join(",", prep)}] " +
+            $"approx {(GC.GetTotalAllocatedBytes(true) - allocated) / Math.Max(1, counts.Sum())} client B/batch");
+    }
     Check(counts.All(n => n > 0), "idle writer");
     Check(shared.All(lane => lane.Count > 0), "idle writer in shared phase");
     var times = samples.Concat(shared).SelectMany(lane => lane).Order().ToArray();

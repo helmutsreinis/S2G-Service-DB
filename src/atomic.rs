@@ -244,7 +244,7 @@ impl Txn {
                 }
                 let written = self.write_row(t.clone(), patch, Some(&id), None)?;
                 if returning {
-                    result["version"] = self.stored_version(&t, &written["id"])?;
+                    result["version"] = self.stored_version(&t, &written.reply(false)["id"])?;
                 }
             }
         }

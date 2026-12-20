@@ -84,21 +84,22 @@ public sealed class PulseClient : IDisposable, IAsyncDisposable
         return (result, probe.Finish());
     }
 
-    private Task<JsonElement> Command(object command, CancellationToken token, ExchangeProbe? probe) => Run(() =>
+    private Task<JsonElement> Command(object command, CancellationToken token, ExchangeProbe? probe) =>
+        Run(() => wire.Send(command, token, probe, ValidateCommand));
+
+    private static void ValidateCommand(JsonElement q)
     {
-        var q = JsonSerializer.SerializeToElement(command);
         if (q.ValueKind != JsonValueKind.Object || !q.TryGetProperty("op", out var op) ||
             op.GetString() is "begin" or "commit" or "rollback" or "use" or "prepare" or "execute_prepared" or "deallocate")
             throw new PulseException("SESSION_CONTROL", "Reserved native command");
         if (op.GetString() == "sql") CheckSql(q.GetProperty("sql").GetString()!);
-        return wire.Send(q, token, probe);
-    });
+    }
 
     public async Task<T[]> QueryAsync<T>(string sql, object? parameters = null, CancellationToken token = default) =>
         (await ExecuteAsync(sql, parameters, token).ConfigureAwait(false)).Deserialize<T[]>(Records)!;
 
     public async Task<T?> GetAsync<T>(string table, object id, CancellationToken token = default) where T : class =>
-        (await CommandAsync(new { op = "get", table, id }, token).ConfigureAwait(false)).Deserialize<T>(Records);
+        (await Run(() => wire.Send(new { op = "get", table, id }, token)).ConfigureAwait(false)).Deserialize<T>(Records);
 
     public Task<JsonElement> UpdateAsync(string table, object id, object patch, CancellationToken token = default, string? operationId = null) =>
         CommandAsync(operationId == null ? new { op = "update", table, id, row = patch } :

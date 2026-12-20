@@ -43,7 +43,9 @@ impl Record {
         };
         // Both inputs are sorted. Merge in linear time, with replacement
         // taking precedence over the existing entry on equal names.
-        let mut fields = Vec::with_capacity(old.0.len() + delta.len());
+        // Most patches replace existing columns. Reserve the exact old width
+        // to avoid shrinking the allocation again when boxing the result.
+        let mut fields = Vec::with_capacity(old.0.len());
         let mut prior = old.0.iter().peekable();
         for (key, value) in delta {
             while prior.peek().is_some_and(|c| c.key.as_ref() < key.as_str()) {

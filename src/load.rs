@@ -2,6 +2,26 @@
 use super::*;
 use std::collections::BTreeSet;
 
+// Bulk requests only need counts. Materialize JSON for individual replies.
+pub(super) enum Outcome {
+    Applied(V),
+    Updated(V),
+    Skipped(Option<V>),
+    Rekey(V),
+}
+impl Outcome {
+    pub(super) fn reply(self, upsert: bool) -> V {
+        match self {
+            Self::Applied(id) if upsert => json!({"id":id,"action":"insert"}),
+            Self::Applied(id) => json!({"id":id}),
+            Self::Updated(id) => json!({"id":id,"action":"update"}),
+            Self::Skipped(Some(id)) => json!({"id":id,"action":"skip"}),
+            Self::Skipped(None) => json!({"action":"skip"}),
+            Self::Rekey(result) => result,
+        }
+    }
+}
+
 fn columns(v: &V) -> Result<Vec<String>> {
     let cols = v
         .as_array()
@@ -118,7 +138,7 @@ impl Txn {
                 normalize(row)?
             };
             let before = self.changes.len();
-            let mut result = self.write_row(t.clone(), patch, None, conflict.as_ref())?;
+            let result = self.write_row(t.clone(), patch, None, conflict.as_ref())?;
             // Charge the expanded writes, including generated values and any
             // cascades. The final WAL check also includes events and receipts.
             if bulk || upsert {
@@ -126,15 +146,17 @@ impl Txn {
                     .map_err(|_| invalid("expanded batch byte limit"))?;
             }
             if single {
-                return Ok(result);
+                return Ok(result.reply(upsert));
             }
-            counts[match result["action"].as_str() {
-                Some("update") => 1,
-                Some("skip") => 2,
-                _ => 0,
-            }] += 1;
+            let (index, id) = match result {
+                Outcome::Applied(id) => (0, id),
+                Outcome::Updated(id) => (1, id),
+                Outcome::Skipped(id) => (2, id.unwrap_or(V::Null)),
+                Outcome::Rekey(mut reply) => (1, reply["id"].take()),
+            };
+            counts[index] += 1;
             if !bulk {
-                ids.push(result["id"].take())
+                ids.push(id)
             }
         }
         if !upsert && !bulk {
@@ -155,7 +177,7 @@ impl Txn {
         k: &str,
         input_id: &V,
         rule: &Conflict,
-    ) -> Result<Option<V>> {
+    ) -> Result<Option<Outcome>> {
         let tab = self.s.get(t)?;
         let access = self.access(t, READ)?;
         let s = &tab.schema;
@@ -182,7 +204,7 @@ impl Txn {
                 if access.scope.is_some() {
                     return Err(Error::Denied);
                 }
-                return Ok(Some(json!({"action":"skip"})));
+                return Ok(Some(Outcome::Skipped(None)));
             }
             return Ok(None);
         };
@@ -192,7 +214,7 @@ impl Txn {
             return Err(Error::Denied);
         }
         if rule.nothing {
-            return Ok(Some(json!({"action":"skip"})));
+            return Ok(Some(Outcome::Skipped(None)));
         }
         let mut updates = Row::new();
         for c in rule.set.as_deref().unwrap_or(fields) {
@@ -211,10 +233,17 @@ impl Txn {
             &parsed
         };
         if updates.is_empty() {
-            return Ok(Some(json!({"action":"skip","id":id})));
+            return Ok(Some(Outcome::Skipped(Some(id.clone()))));
         }
-        let mut result = self.write_row(t.to_owned(), updates, Some(id), None)?;
-        result["action"] = json!("update");
-        Ok(Some(result))
+        Ok(Some(
+            match self.write_row(t.to_owned(), updates, Some(id), None)? {
+                Outcome::Applied(id) => Outcome::Updated(id),
+                Outcome::Rekey(mut result) => {
+                    result["action"] = json!("update");
+                    Outcome::Rekey(result)
+                }
+                other => other,
+            },
+        ))
     }
 }

@@ -121,10 +121,18 @@ try
             var (stats, timing) = await db.TimedCommandAsync(new { op = "write_stats" });
             Check(stats.GetProperty("writes").ValueKind == JsonValueKind.Object &&
                 timing.HeaderWait > TimeSpan.Zero && timing.BodyRead >= TimeSpan.Zero, "timed exchange");
+            var saved = stats.GetRawText();
+            try { await db.ExecuteAsync("select * from demo.products", new { invalid = double.NaN }); throw new Exception("invalid number accepted"); }
+            catch (ArgumentException) { }
+            await Expect("FRAME_LIMIT", () => db.ExecuteAsync(sql: new string('x', 4 << 20)));
+            await Expect("SESSION_CONTROL", () => db.CommandAsync(new { op = "sql", sql = " COMMIT" }));
             await db.ExecuteAsync("create table demo.ids(id bigint primary key,n int)");
             var rows = Enumerable.Range(0, 257).Select(i => new object?[] { 9007199254740993L + i, i }).ToArray();
             for (int i = 0; i < 2; i++)
                 await db.BulkInsertAsync("demo.ids", ["id", "n"], rows, operationId: "repeat-load");
+            var large = await db.ExecuteAsync("select * from demo.ids limit 257");
+            await db.CommandAsync(new { op = "write_stats" });
+            Check(large.GetArrayLength() == 257 && stats.GetRawText() == saved, "reply mutated by frame reuse");
         }
         int count = 0;
         await foreach (var row in pool.StreamAsync<IdRow>("select id,n from demo.ids order by n", pageSize: 31))
@@ -170,6 +178,7 @@ static async Task Bench(string name, Func<Task> run)
 {
     for (int i = 0; i < 30; i++) await run();
     double[] samples = new double[500];
+    var allocated = GC.GetTotalAllocatedBytes(true);
     for (int i = 0; i < samples.Length; i++)
     {
         var start = Stopwatch.GetTimestamp();
@@ -177,7 +186,7 @@ static async Task Bench(string name, Func<Task> run)
         samples[i] = Stopwatch.GetElapsedTime(start).TotalMicroseconds;
     }
     Array.Sort(samples);
-    Console.WriteLine($"{name}: p50={samples[249]:F1} us p95={samples[474]:F1} us");
+    Console.WriteLine($"{name}: p50={samples[249]:F1} us p95={samples[474]:F1} us approx {(GC.GetTotalAllocatedBytes(true) - allocated) / samples.Length} B/op");
 }
 static async Task TestProvider(PulsePool pool, string file, string password)
 {

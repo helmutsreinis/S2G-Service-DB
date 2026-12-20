@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Data.Common;
 using System.Diagnostics;
@@ -60,6 +61,47 @@ internal sealed class Wire : IDisposable
     private readonly TcpClient socket;
     private readonly SslStream tls;
     private readonly TimeSpan timeout;
+    // Each lease permits one exchange at a time. Reserve the length prefix
+    // before encoding so the entire frame can go to TLS in one write.
+    private sealed class Frame : IBufferWriter<byte>
+    {
+        private byte[] bytes = new byte[4096];
+        private int used;
+        internal Memory<byte> Packet => bytes.AsMemory(0, used);
+
+        public void Advance(int count)
+        {
+            if ((uint)count > bytes.Length - used) throw new ArgumentOutOfRangeException(nameof(count));
+            used += count;
+        }
+
+        public Memory<byte> GetMemory(int sizeHint = 0)
+        {
+            int required = checked(used + Math.Max(1, sizeHint));
+            if (required > bytes.Length)
+            {
+                var larger = new byte[Math.Max(required, bytes.Length * 2)];
+                Packet.CopyTo(larger);
+                Array.Clear(bytes);
+                bytes = larger;
+            }
+            return bytes.AsMemory(used);
+        }
+
+        public Span<byte> GetSpan(int sizeHint = 0) => GetMemory(sizeHint).Span;
+
+        internal void Clear(bool incomplete = false)
+        {
+            // A failed converter may have written bytes without calling Advance.
+            if (incomplete) Array.Clear(bytes);
+            else Packet.Span.Clear();
+            used = 0;
+            if (bytes.Length > 65536) bytes = new byte[4096];
+        }
+    }
+
+    private readonly Frame frame = new();
+    private readonly Utf8JsonWriter writer;
     private long next;
     internal long NextStatement;
     internal readonly Dictionary<string, string> Statements = new();
@@ -70,6 +112,7 @@ internal sealed class Wire : IDisposable
     private Wire(TcpClient tcp, PulseOptions options)
     {
         socket = tcp;
+        writer = new Utf8JsonWriter(frame);
         timeout = options.Timeout;
         tls = new SslStream(socket.GetStream(), false, (_, cert, _, errors) =>
             cert is System.Security.Cryptography.X509Certificates.X509Certificate2 leaf &&
@@ -107,27 +150,37 @@ internal sealed class Wire : IDisposable
         }
     }
 
-    internal Task<JsonElement> Send(object command, CancellationToken token, ExchangeProbe? probe = null)
+    internal Task<JsonElement> Send(object command, CancellationToken token, ExchangeProbe? probe = null, Action<JsonElement>? validate = null)
     {
         var request = ++next;
-        return Exchange(new { request, command }, request, token, probe);
+        return Exchange(new { request, command }, request, token, probe, validate);
     }
 
-    private async Task<JsonElement> Exchange(object envelope, long? request, CancellationToken token, ExchangeProbe? probe = null)
+    private async Task<JsonElement> Exchange(object envelope, long? request, CancellationToken token,
+        ExchangeProbe? probe = null, Action<JsonElement>? validate = null)
     {
         token.ThrowIfCancellationRequested();
-        var body = JsonSerializer.SerializeToUtf8Bytes(envelope);
-        if (body.Length > (request == null ? 4096 : 4 << 20))
-            throw new PulseException("FRAME_LIMIT", "Request exceeds frame budget");
-        using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
-        limit.CancelAfter(timeout);
-        var packet = new byte[4 + body.Length];
-        BinaryPrimitives.WriteInt32BigEndian(packet, body.Length);
-        body.CopyTo(packet, 4);
-        var prefix = packet.AsMemory(0, 4);
-        token.ThrowIfCancellationRequested();
+        bool sending = false;
         try
         {
+            frame.Advance(4);
+            JsonSerializer.Serialize(writer, envelope);
+            writer.Flush();
+            var packet = frame.Packet;
+            if (packet.Length - 4 > (request == null ? 4096 : 4 << 20))
+                throw new PulseException("FRAME_LIMIT", "Request exceeds frame budget");
+            if (validate != null)
+            {
+                // Check the exact bytes that will be sent, even for custom converters.
+                using var outgoing = JsonDocument.Parse(packet[4..], new JsonDocumentOptions { AllowDuplicateProperties = false });
+                validate(outgoing.RootElement.GetProperty("command"));
+            }
+            BinaryPrimitives.WriteInt32BigEndian(packet.Span, packet.Length - 4);
+            using var limit = token.CanBeCanceled ? CancellationTokenSource.CreateLinkedTokenSource(token) : new CancellationTokenSource();
+            limit.CancelAfter(timeout);
+            var prefix = packet[..4];
+            token.ThrowIfCancellationRequested();
+            sending = true;
             if (probe != null) probe.Encoded = Stopwatch.GetTimestamp();
             await tls.WriteAsync(packet, limit.Token).ConfigureAwait(false);
             if (probe != null) probe.Written = Stopwatch.GetTimestamp();
@@ -135,7 +188,9 @@ internal sealed class Wire : IDisposable
             if (probe != null) probe.Header = Stopwatch.GetTimestamp();
             int length = BinaryPrimitives.ReadInt32BigEndian(prefix.Span);
             if (length is <= 0 or > (4 << 20)) throw new InvalidDataException("Invalid PulseDB frame");
-            byte[] data = new byte[length];
+            frame.Clear();
+            var data = frame.GetMemory(length)[..length];
+            frame.Advance(length);
             await tls.ReadExactlyAsync(data, limit.Token).ConfigureAwait(false);
             if (probe != null) probe.Body = Stopwatch.GetTimestamp();
             using var doc = JsonDocument.Parse(data, new JsonDocumentOptions { AllowDuplicateProperties = false });
@@ -155,11 +210,16 @@ internal sealed class Wire : IDisposable
             };
         }
         catch (PulseException e) when (!e.OutcomeUnknown) { throw; }
-        catch (Exception e)
+        catch (Exception e) when (sending)
         {
             Dispose();
             if (request == null) throw;
             throw new PulseException("UNKNOWN", "No definitive reply. Reconcile before retrying.", e);
+        }
+        finally
+        {
+            writer.Reset(frame);
+            frame.Clear(incomplete: !sending);
         }
     }
 
