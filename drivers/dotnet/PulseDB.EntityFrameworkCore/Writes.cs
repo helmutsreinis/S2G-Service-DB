@@ -19,13 +19,16 @@ internal sealed class PulseDatabase(DatabaseDependencies dependencies, IRelation
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            // A standalone INSERT with no generated values needs no client-side
-            // work before commit. Let the server group its WAL sync with peers.
-            bool singleInsert = ordered.Length == 1 && ordered[0].EntityState == EntityState.Added &&
+            // A standalone INSERT or UPDATE without generated results can use
+            // native group commit. Token predicates remain part of the UPDATE.
+            bool singleWrite = ordered.Length == 1 &&
+                ordered[0].EntityState is EntityState.Added or EntityState.Modified &&
                 connection.CurrentTransaction == null &&
                 connection.Context.Database.AutoTransactionBehavior == AutoTransactionBehavior.WhenNeeded &&
-                ordered[0].EntityType.GetProperties().All(p => p.ValueGenerated == ValueGenerated.Never && !Schema.RowVersion(p));
-            await using var owned = !singleInsert && connection.CurrentTransaction == null
+                ordered[0].EntityType.GetProperties().All(p => !Schema.RowVersion(p) &&
+                    (p.ValueGenerated == ValueGenerated.Never ||
+                     (ordered[0].EntityState == EntityState.Modified && Schema.Identity(p))));
+            await using var owned = !singleWrite && connection.CurrentTransaction == null
                 ? await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false) : null;
             foreach (var entry in ordered)
             {

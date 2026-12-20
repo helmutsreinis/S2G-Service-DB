@@ -62,7 +62,7 @@ try
                 using var seed = await pool.RentAsync();
                 using var writers = new PulsePool(options, 4);
                 await seed.ExecuteAsync("create database graph");
-                await TestOnlineForeignKey(graph, seed, writers);
+                await TestOnlineForeignKey(graph, seed, writers, options);
                 break;
             }
             if (rankBench)
@@ -312,7 +312,7 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert, bool
         await BenchmarkPage("checkpoint");
         using var writers = new PulsePool(new PulseOptions(port, "admin", secret, cert), 4);
         await TestRankAndBackfill(graph, seed, writers);
-        await TestOnlineForeignKey(graph, seed, writers);
+        await TestOnlineForeignKey(graph, seed, writers, new PulseOptions(port, "admin", secret, cert));
     }
     using (var client = await pool.RentAsync())
     {
@@ -404,6 +404,7 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert, bool
     var concurrent = new DbContextOptionsBuilder<Store>().UsePulseDB(parallel).Options;
     using var observer = await pool.RentAsync();
     async Task<JsonElement> Writes() => (await observer.CommandAsync(new { op = "write_stats" })).GetProperty("writes");
+    foreach (var update in new[] { false, true })
     foreach (var mode in new[] { AutoTransactionBehavior.Always, AutoTransactionBehavior.WhenNeeded })
     {
         var before = await Writes();
@@ -415,9 +416,15 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert, bool
             writer.Database.AutoTransactionBehavior = mode;
             for (int n = lane; n < latency.Length; n += 4)
             {
-                writer.Add(new Product { Id = (mode == AutoTransactionBehavior.Always ? 1000 : 2000) + n, Label = "parallel" });
+                var item = new Product { Id = (mode == AutoTransactionBehavior.Always ? 1000 : 2000) + n, Label = "parallel" };
+                if (update)
+                {
+                    writer.Attach(item);
+                    item.Note = "committed";
+                }
+                else writer.Add(item);
                 var begin = Stopwatch.GetTimestamp();
-                Check(await writer.SaveChangesAsync() == 1, "single insert count");
+                Check(await writer.SaveChangesAsync() == 1, "single write count");
                 latency[n] = Stopwatch.GetElapsedTime(begin).TotalMilliseconds;
                 writer.ChangeTracker.Clear();
             }
@@ -426,10 +433,25 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert, bool
         var after = await Writes();
         long Delta(string key) => after.GetProperty(key).GetInt64() - before.GetProperty(key).GetInt64();
         Array.Sort(latency);
-        Console.WriteLine($"EF insert {mode} {timer.Elapsed.TotalMilliseconds:F1} ms p99={latency[395]:F2} ms direct={Delta("direct_commits")} frames={Delta("frames")} flushes={Delta("flushes")}");
-        Check(Delta(mode == AutoTransactionBehavior.Always ? "direct_commits" : "frames") >= latency.Length, "unexpected insert path");
+        Console.WriteLine($"EF {(update ? "update" : "insert")} {mode} {timer.Elapsed.TotalMilliseconds:F1} ms p99={latency[395]:F2} ms direct={Delta("direct_commits")} frames={Delta("frames")} flushes={Delta("flushes")}");
+        Check(Delta(mode == AutoTransactionBehavior.Always ? "direct_commits" : "frames") >= latency.Length, "unexpected write path");
     }
     Check(await products.CountAsync() == 801, "missing concurrent inserts");
+    Check(await products.CountAsync(p => p.Note == "committed") == 800, "missing concurrent updates");
+    var stale = new Product { Id = 2000, Label = "parallel" };
+    db.Attach(stale);
+    stale.Note = "stale";
+    try { await db.SaveChangesAsync(); throw new Exception("stale grouped update"); }
+    catch (DbUpdateConcurrencyException e) { Check(e.Entries.Count == 1, "stale entry"); }
+    db.ChangeTracker.Clear();
+    await using (var tx = await db.Database.BeginTransactionAsync())
+    {
+        (await products.SingleAsync(p => p.Id == 2000)).Note = "rollback";
+        await db.SaveChangesAsync();
+        await tx.RollbackAsync();
+    }
+    db.ChangeTracker.Clear();
+    Check((await products.SingleAsync(p => p.Id == 2000)).Note == "committed", "update escaped transaction");
 }
 
 static async Task TestWrites(DbContextOptions<Inventory> settings)
@@ -603,7 +625,7 @@ static async Task MeasureRemovals(PulseClient seed)
     }
 }
 
-static async Task TestOnlineForeignKey(Relations graph, PulseClient seed, PulsePool writers)
+static async Task TestOnlineForeignKey(Relations graph, PulseClient seed, PulsePool writers, PulseOptions options)
 {
     var db = graph.Database;
     await seed.ExecuteAsync("create table graph.owners(id int primary key,stamp int)");
@@ -639,7 +661,7 @@ static async Task TestOnlineForeignKey(Relations graph, PulseClient seed, PulseP
     var counts = new int[clients.Length];
     var samples = clients.Select(_ => new List<double>()).ToArray();
     var shared = clients.Select(_ => new List<double>()).ToArray();
-    int seconds = int.Parse(Environment.GetEnvironmentVariable("PULSE_EF_LOAD_SECONDS") ?? "180");
+    int seconds = int.Parse(Environment.GetEnvironmentVariable("PULSE_EF_LOAD_SECONDS") ?? "240");
     if (seconds is < 15 or > 1800) throw new ArgumentOutOfRangeException(nameof(seconds));
     var duration = TimeSpan.FromSeconds(seconds);
     async Task<JsonElement> Counters() =>
@@ -677,7 +699,35 @@ static async Task TestOnlineForeignKey(Relations graph, PulseClient seed, PulseP
             Interlocked.Increment(ref counts[lane]);
         }
     }
-    var writes = Task.WhenAll(clients.Select(Write));
+    int readers = int.Parse(Environment.GetEnvironmentVariable("PULSE_EF_READERS") ?? "2");
+    if (readers is < 0 or > 8) throw new ArgumentOutOfRangeException(nameof(readers));
+    using var readPool = new PulsePool(options, Math.Max(1, readers));
+    var settings = new DbContextOptionsBuilder<ReadModel>().UsePulseDB(readPool).Options;
+    // Fixed-size per-reader histograms in 0.1 ms buckets, saturating at 1 s.
+    var hist = Enumerable.Range(0, readers).Select(_ => new long[10001]).ToArray();
+    async Task Read(int lane)
+    {
+        await using var reader = new ReadModel(settings);
+        await reader.Database.OpenConnectionAsync();
+        int last = 0;
+        while (clock.Elapsed < duration)
+        {
+            var begin = Stopwatch.GetTimestamp();
+            if (lane % 2 == 0)
+            {
+                var parent = await reader.Set<LoadOwner>().AsNoTracking().SingleAsync(p => p.Id == 0);
+                Check(parent.Stamp >= last, "reader saw older committed stamp");
+                last = parent.Stamp;
+            }
+            else
+            {
+                var link = await reader.Set<LoadLink>().AsNoTracking().SingleAsync(p => p.Id == 99999);
+                Check(link.Owner is >= 0 and < 1000, "orphan observed");
+            }
+            hist[lane][Math.Min(10000, (int)Math.Ceiling(Stopwatch.GetElapsedTime(begin).TotalMilliseconds * 10))]++;
+        }
+    }
+    var writes = Task.WhenAll(clients.Select(Write).Concat(Enumerable.Range(0, readers).Select(Read)));
     async Task Measure(bool dry)
     {
         var before = counts.Select((_, i) => Volatile.Read(ref counts[i])).ToArray();
@@ -700,6 +750,19 @@ static async Task TestOnlineForeignKey(Relations graph, PulseClient seed, PulseP
     }
     finally { await writes; }
     clock.Stop();
+    if (readers > 0)
+    {
+        Check(hist.All(h => h.Sum() > 0), "idle reader");
+        long total = hist.Sum(h => h.Sum());
+        double Percentile(int p)
+        {
+            long seen = 0;
+            for (int i = 0; i <= 10000; i++)
+                if ((seen += hist.Sum(h => h[i])) * 100 >= total * p) return i / 10.0;
+            throw new Exception("missing reads");
+        }
+        Console.WriteLine($"EF readers={readers} reads={total} p50={Percentile(50):F1} p95={Percentile(95):F1} p99={Percentile(99):F1} ms");
+    }
     var final = await Counters();
     long Delta(string key) => final.GetProperty(key).GetInt64() - initial.GetProperty(key).GetInt64();
     Console.WriteLine($"Grouped writes frames={Delta("frames")} flushes={Delta("flushes")} prep={Delta("prepare_ns") / 1e9:F2}s events={Delta("events_ns") / 1e9:F2}s apply={Delta("apply_ns") / 1e9:F2}s sync={Delta("sync_ns") / 1e9:F2}s");
@@ -707,11 +770,17 @@ static async Task TestOnlineForeignKey(Relations graph, PulseClient seed, PulseP
     {
         long[] Buckets(string name) => final.GetProperty(name).EnumerateArray()
             .Zip(initial.GetProperty(name).EnumerateArray(), (a, b) => a.GetInt64() - b.GetInt64()).ToArray();
+        if (final.TryGetProperty("append_histogram", out _))
+        {
+            var append = Buckets("append_histogram");
+            Check(append.Sum() == Delta("flushes"), "missing append timings");
+            Console.WriteLine($"WAL append=[{string.Join(",", append)}]");
+        }
         var sync = Buckets("sync_histogram");
         var prep = Buckets("prepare_histogram");
         Check(sync.Sum() == Delta("flushes") && prep.Sum() == Delta("flushes"), "missing group timings");
         Console.WriteLine($"WAL rows/batch={size} sync=[{string.Join(",", sync)}] prep=[{string.Join(",", prep)}] " +
-            $"approx {(GC.GetTotalAllocatedBytes(true) - allocated) / Math.Max(1, counts.Sum())} client B/batch");
+            $"approx {(GC.GetTotalAllocatedBytes(true) - allocated) / Math.Max(1, counts.Sum())} process B/write batch incl reads");
     }
     Check(counts.All(n => n > 0), "idle writer");
     Check(shared.All(lane => lane.Count > 0), "idle writer in shared phase");
@@ -1057,6 +1126,17 @@ sealed class Inventory(DbContextOptions<Inventory> options) : DbContext(options)
     }
 }
 
+sealed class LoadOwner { public int Id { get; set; } public int Stamp { get; set; } }
+sealed class LoadLink { public int Id { get; set; } public int Owner { get; set; } }
+sealed class ReadModel(DbContextOptions<ReadModel> options) : DbContext(options)
+{
+    protected override void OnModelCreating(ModelBuilder model)
+    {
+        model.Entity<LoadOwner>().ToTable("owners", "graph");
+        model.Entity<LoadLink>().ToTable("links", "graph");
+    }
+}
+
 sealed class Parent
 {
     public long Id { get; set; }
@@ -1199,6 +1279,7 @@ sealed class Store(DbContextOptions<Store> options) : DbContext(options)
         product.ToTable("products", "demo");
         product.Property(p => p.Id).ValueGeneratedNever();
         product.Property(p => p.Price).HasPrecision(18, 2);
+        product.Property(p => p.Note).IsConcurrencyToken();
     }
 }
 

@@ -118,7 +118,7 @@ pub fn key(v: &V) -> Result<String> {
     {
         fail!("expected integer or string key")
     }
-    let encoded = v.to_string();
+    let encoded = scalar_encoding(v);
     if encoded.len() > 1024 {
         fail!("expected integer or string key")
     }
@@ -137,10 +137,34 @@ pub(crate) fn tuple<'a>(cols: &str, get: impl Fn(&str) -> Option<&'a V>) -> Opti
 pub(crate) fn includes(cols: &str, c: &str) -> bool {
     cols.split(',').any(|p| p == c)
 }
+// With arbitrary_precision, a Number already owns its JSON spelling.
+fn scalar_encoding(v: &V) -> String {
+    match v {
+        V::Number(n) => n.as_str().to_owned(),
+        _ => v.to_string(),
+    }
+}
+
+#[test]
+fn scalar_encodings_match_json() {
+    for s in [
+        "0",
+        "-1",
+        "18446744073709551615",
+        "1.200",
+        "1.234e+50",
+        "null",
+        r#""a\\b""#,
+    ] {
+        let v: V = serde_json::from_str(s).unwrap();
+        assert_eq!(scalar_encoding(&v), serde_json::to_string(&v).unwrap());
+    }
+}
+
 // Use a JSON tuple for composite keys to keep column boundaries unambiguous.
 pub(crate) fn index_key(r: &Record, columns: &str) -> Option<String> {
     if !columns.contains(',') {
-        return r.get(columns).map(V::to_string);
+        return r.get(columns).map(scalar_encoding);
     }
     let values = columns
         .split(',')
@@ -544,6 +568,17 @@ impl Table {
         pool: &Arc<crate::pool::Pool>,
     ) -> Result<()> {
         let old = self.rows.get(k)?;
+        self.apply_row(k, patch, seq, pool, old)
+    }
+
+    pub(crate) fn apply_row(
+        &mut self,
+        k: &str,
+        patch: &Option<Row>,
+        seq: u64,
+        pool: &Arc<crate::pool::Pool>,
+        old: Option<Arc<Record>>,
+    ) -> Result<()> {
         if self.statistics.is_some() {
             self.stats_writes = self.stats_writes.saturating_add(1);
         }

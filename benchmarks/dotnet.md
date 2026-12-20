@@ -386,3 +386,59 @@ Combined throughput rose 12.2%. The first control had a much slower mean sync, s
 On WSL storage, two passes of 500 timed 48 KiB appends per method after 20 warmups produced p99 values of 4.21 / 4.17 ms with fsync, 4.45 / 4.89 with fdatasync and 4.64 / 4.14 with O_DSYNC, reversing method order for the second pass. Reserving 32 MiB with KEEP_SIZE ahead of fsync measured 3.70 / 3.75 ms versus 3.79 / 2.81 without reservation. The engine retains sync_all before publication. Direct commits reuse the same bounded encoding buffer as groups.
 
 The release WAL smoke test (200 commits per size, run during builds) measured small / 100 KiB p99 of 1.674 / 1.748 ms on Windows and 3.792 / 5.288 ms on Ubuntu. Each platform passed 91 library tests, 118 tests in 20 selected integration suites, the separate WAL smoke benchmark and the .NET client, webhook, ADO.NET and EF Core suites.
+
+## Preview.15 grouped updates and mixed reads
+
+.NET 10.0.16, local release servers, Windows on NVMe and Ubuntu 24.04 via WSL. Both platforms passed 92 Rust library tests, 118 tests in 20 selected integration suites, the separate durable WAL smoke test, the client, ADO.NET, webhook and EF Core suites and crash recovery. The smoke benchmark measured small / 100 KiB WAL commit p99 of 1.617 / 1.778 ms on Windows and 2.536 / 4.592 ms on Ubuntu.
+
+### Tracked updates
+
+Four contexts each changed 100 distinct existing products, one SaveChangesAsync per update, with a nullable original-value token. Both modes used warmed connections and ran in the order shown. Elapsed time includes tracking and clearing. The latency column measures SaveChangesAsync alone.
+
+| Platform | Transaction behavior | Elapsed ms | Save p99 ms | Direct commits | Group frames / syncs |
+|---|---|---:|---:|---:|---:|
+| Windows | Always | 375.1 | 4.19 | 400 | 0 / 0 |
+| Windows | WhenNeeded | 205.3 | 2.45 | 0 | 400 / 200 |
+| Ubuntu | Always | 888.3 | 9.54 | 400 | 0 / 0 |
+| Ubuntu | WhenNeeded | 463.1 | 5.45 | 0 | 400 / 200 |
+
+Each grouped update still waits for durable publication. This sample halved the number of WAL syncs. Sharing varies with arrival timing. The suite also checked stored values, rejection of a stale original value and rollback inside an explicit transaction. Updates needing a generated row version still use the transaction path.
+
+### Four-minute mixed workload
+
+Run the [EF harness](../drivers/dotnet/README.md) with its defaults. Two independent EF contexts continuously read an incrementing parent stamp and a child reference using untracked primary-key queries. Four native writers upsert 64 rows per request while the harness validates and installs a foreign key online. Child writers share one hot key for the second half. Reader checks cover nondecreasing stamps and parent ID bounds. Reader percentiles are upper bounds in 0.1 ms buckets capped at 1 s. The harness also checks rejected orphan writes and sampled final writer values.
+
+| Metric | Windows | Ubuntu under WSL |
+|---|---:|---:|
+| Row updates | 10,409,216 | 6,306,112 |
+| Updates/s | 43,372 | 26,274 |
+| EF reads | 1,749,442 | 1,020,259 |
+| Reads/s | 7,289 | 4,251 |
+| Read p50 / p95 / p99 ms | 0.3 / 0.4 / 0.5 | 0.5 / 0.7 / 1.2 |
+| Write batch p50 / p95 / p99 ms | 5.90 / 7.04 / 7.93 | 9.15 / 13.76 / 20.63 |
+| Frames / flushes | 162,644 / 40,664 | 98,533 / 24,843 |
+| Preparation / application / sync seconds | 181.35 / 97.31 / 40.08 | 140.91 / 69.21 / 75.95 |
+| Groups over 8 ms in preparation / append / sync | 44 / 0 / 3 | 2,369 / 2 / 211 |
+| FK install ms | 248.4 | 215.8 |
+| Write conflict retries | 0 | 0 |
+
+Application time is included in preparation. The two full suites ran sequentially. Windows compilation and a separate disk probe overlapped part of the Ubuntu run. The previous 180-second workload had no EF readers, so its p99 values are not a controlled baseline.
+
+### Windows stalls
+
+The new append histogram separates WAL writes from flushes. One grouped append exceeded 1 ms and none exceeded 2 ms on Windows. The previous run saw 239 syncs over 8 ms. The smaller count here does not establish a fix for intermittent storage stalls. In 500 separate native FK and CHECK removals, p99 was 1.589 ms. The slowest request took 15.110 ms with 13.470 ms in the client decode interval, no observed GC and 1.117 ms in WAL sync. The timer includes any scheduling delays.
+
+A separate Windows FileStream probe wrote 48 KiB and called Flush(true) per sample, with 40 warmups and 2,000 measurements per pass in normal, write-through, write-through, normal order. NVMe temporary-volume p99 values were 1.71, 2.53, 1.70 and 1.93 ms. The SATA HDD workspace during competing build activity measured 241.55, 367.44, 216.46 and 343.43 ms. These are storage probes with different background activity. Write-through showed no consistent advantage. The engine retains sync_all before publication.
+
+### Matched Linux comparison
+
+Four 45-second runs in order, new stores, the same preview.15 harness with two readers and four writers, using `--load-bench`. The updated engine reuses the validated row during application, avoids a boxed iterator for primary-key foreign key checks and uses the existing JSON spelling for numeric keys. Recovery and rebasing still fetch rows in their own snapshot.
+
+| Engine | Updates/s | Read p99 ms | Write p99 ms | Preparation µs/row | Application µs/row | Sync ms/flush |
+|---|---:|---:|---:|---:|---:|---:|
+| c32d15c | 28,063 | 1.0 | 35.89 | 16.33 | 8.06 | 4.08 |
+| Current | 31,039 | 1.0 | 12.30 | 16.17 | 7.96 | 3.25 |
+| Current | 31,962 | 1.1 | 12.08 | 16.40 | 8.12 | 2.96 |
+| c32d15c | 32,820 | 1.0 | 11.54 | 16.24 | 8.10 | 2.83 |
+
+The combined update rate was 3.5% higher on the current engine. Preparation per row was essentially flat and application time per row decreased about 0.5%. Mean sync latency declined across all four runs and the fastest trial used the previous engine. These samples do not demonstrate a repeatable Linux speedup.

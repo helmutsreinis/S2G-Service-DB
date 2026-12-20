@@ -816,6 +816,7 @@ impl Database {
             stats.encode_ns += timing.encode_ns;
             stats.append_ns += append;
             stats.sync_ns += sync;
+            stats.append_histogram.observe(append);
             stats.sync_histogram.observe(sync);
             stats.prepare_histogram.observe(timing.prepare_ns);
         }
@@ -1557,7 +1558,13 @@ impl Txn {
     pub fn user(&self) -> &User {
         &self.base.users[&self.actor]
     }
-    pub fn put(&mut self, mut c: Change) -> Result<()> {
+    pub fn put(&mut self, c: Change) -> Result<()> {
+        self.put_checked(c, None)
+    }
+
+    // Only write_row can supply a prior record, immediately after validation
+    // against this private state. Replay and rebasing must read their own view.
+    fn put_checked(&mut self, mut c: Change, prior: Option<Arc<Record>>) -> Result<()> {
         // Stamp once before WAL encoding, including cascades and key moves.
         // Recovery and checkpoint rebasing apply the stored value verbatim.
         if let Change::Write(t, _, Some(patch)) = &mut c {
@@ -1591,7 +1598,18 @@ impl Txn {
         } else if let Change::Ddl(edit) = &c {
             Arc::make_mut(&mut self.s).edit_with(edit, None, self.statement.as_ref())?;
         } else {
-            Arc::make_mut(&mut self.s).change(&c)?;
+            let state = Arc::make_mut(&mut self.s);
+            if let (Change::Write(table, key, patch), Some(row)) = (&c, prior) {
+                Arc::make_mut(state.tables.get_mut(table).ok_or(Error::TableNotFound)?).apply_row(
+                    key,
+                    patch,
+                    state.seq + 1,
+                    &state.pool,
+                    Some(row),
+                )?;
+            } else {
+                state.change(&c)?;
+            }
         }
         if let Some(start) = start {
             self.apply_ns += nanos(start.elapsed());
@@ -2401,7 +2419,14 @@ impl Txn {
                 self.access(&fk.parent, READ)?;
             }
             let parent = self.s.get(&fk.parent)?;
-            let found = parent.lookup(&fk.target, &v)?.next().transpose()?;
+            let found = if fk.target == parent.schema.pk {
+                match key(&v) {
+                    Ok(k) if parent.rows.contains_key(&k)? => Some(k),
+                    _ => None,
+                }
+            } else {
+                parent.lookup(&fk.target, &v)?.next().transpose()?
+            };
             if let Some(label) = &tenant
                 && let Some(field) = self.s.tenant_column(&fk.parent)
             {
@@ -2423,11 +2448,11 @@ impl Txn {
                 Error::DuplicateKey
             });
         }
-        if let Some(r) = old {
+        if let Some(r) = &old {
             patch.retain(|c, v| r.get(c) != Some(v));
         }
         if !patch.is_empty() || schema.rules.row_version.is_some() {
-            self.put(Change::Write(t, k, Some(patch)))?;
+            self.put_checked(Change::Write(t, k, Some(patch)), old)?;
         }
         Ok(load::Outcome::Applied(id))
     }

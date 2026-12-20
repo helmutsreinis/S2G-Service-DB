@@ -86,6 +86,7 @@ pub(crate) struct WriteStats {
     pub direct_sync_ns: u64,
     pub direct_sync_histogram: LatencyHistogram,
     pub sync_histogram: LatencyHistogram,
+    pub append_histogram: LatencyHistogram,
     pub prepare_histogram: LatencyHistogram,
     /// Physical syncs. A mixed group contributes to both group counters.
     pub flushes: u64,
