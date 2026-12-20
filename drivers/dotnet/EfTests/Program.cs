@@ -42,7 +42,7 @@ try
         Check(init.ExitCode == 0, "init");
     }
     ulong recoveryId = 0;
-    for (int pass = 0; pass < 2; pass++)
+    for (int pass = 0; pass < (rankBench ? 3 : 2); pass++)
     {
         using var server = Start("serve");
         try
@@ -87,7 +87,21 @@ try
                 }
                 else
                 {
-                    await client.ExecuteAsync("update graph.ratings set score=99999 where id=0");
+                    if (pass == 1)
+                    {
+                        var before = await client.CommandAsync(new { op = "write_stats" });
+                        var legacy = before.GetProperty("pages").GetProperty("legacy_composite_ranks").GetInt32();
+                        await client.ExecuteAsync("update graph.ratings set score=99999 where id=0");
+                        var stamp = Stopwatch.GetTimestamp();
+                        await client.CommandAsync(new { op = "checkpoint" });
+                        var elapsed = Stopwatch.GetElapsedTime(stamp).TotalMilliseconds;
+                        var stats = await client.CommandAsync(new { op = "write_stats" });
+                        var pages = stats.GetProperty("checkpoint").GetProperty("pages");
+                        Check(pages.GetProperty("compacted_ranks").GetInt32() == legacy, "conversion count");
+                        Console.WriteLine($"rank checkpoint converted={legacy} elapsed_ms={elapsed:F1} index_bytes={pages.GetProperty("index_bytes")}");
+                    }
+                    var after = await client.CommandAsync(new { op = "write_stats" });
+                    Check(after.GetProperty("pages").GetProperty("legacy_composite_ranks").GetInt32() == 0, "legacy ranks remain");
                     var rows = await graph.Set<Rating>().AsNoTracking().OrderBy(x => x.Segment)
                         .ThenByDescending(x => x.Score).Skip(1).Take(5).ToListAsync();
                     Check(rows.Select(x => x.Id).SequenceEqual(new long[] { 4, 8, 12, 16, 20 }), "legacy checkpoint order");
@@ -151,7 +165,7 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
     {
         Check(await graph.Database.EnsureCreatedAsync() && !graph.Database.EnsureCreated(), "idempotent schema");
         Check(graph.Database.GenerateCreateScript().Contains("FOREIGN KEY"), "relationship DDL");
-        Check((await graph.Database.GetPendingMigrationsAsync()).Count() == 4, "pending migrations");
+        Check((await graph.Database.GetPendingMigrationsAsync()).Count() == 6, "pending migrations");
         await graph.Database.MigrateAsync("Initial");
         Check(graph.Database.GetAppliedMigrations().Count() == 1, "migration target");
         await graph.Database.MigrateAsync("AddNote");
@@ -170,10 +184,9 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
         using (var history = await pool.RentAsync())
             await history.ExecuteAsync("update history.events set note='fixed' where id=11");
         var uniqueStart = Stopwatch.GetTimestamp();
-        await graph.Database.MigrateAsync();
+        await graph.Database.MigrateAsync("UniqueNotes");
         Console.WriteLine($"EF unique migration 10k rows {Stopwatch.GetElapsedTime(uniqueStart).TotalMilliseconds:F1} ms");
-        await graph.Database.MigrateAsync();
-        Check(!(await graph.Database.GetPendingMigrationsAsync()).Any(), "migration replay");
+        await graph.Database.MigrateAsync("UniqueNotes");
         try { await graph.Database.MigrateAsync("Initial"); throw new Exception("downgrade allowed"); }
         catch (NotSupportedException) { }
         await TestRelations(graph);
@@ -191,6 +204,15 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
         Check(inserted.GetProperty("version").GetInt64() == 10002, "migrated clock");
         try { await seed.ExecuteAsync("insert into history.events(id,note) values(2,'fixed')"); throw new Exception("duplicate note"); }
         catch (PulseException e) when (e.Code == "DUPLICATE_KEY") { }
+        await graph.Database.MigrateAsync("InlineKeys");
+        var dropStart = Stopwatch.GetTimestamp();
+        await graph.Database.MigrateAsync();
+        Console.WriteLine($"EF drop unique migration {Stopwatch.GetElapsedTime(dropStart).TotalMilliseconds:F1} ms");
+        await graph.Database.MigrateAsync();
+        Check(!(await graph.Database.GetPendingMigrationsAsync()).Any(), "migration replay");
+        await seed.ExecuteAsync("insert into history.events(id,note) values(2,'fixed')");
+        await seed.ExecuteAsync("insert into history.aliases(id,code) values(1,1),(2,1)");
+        Check((await seed.CommandAsync(new { op = "indexes", table = "history.events" })).GetArrayLength() == 0, "owned indexes removed");
         for (int i = 0; i < 10000; i += 500)
             await seed.BulkInsertAsync("graph.children", ["id", "parentid"],
                 Enumerable.Range(i + 100, 500).Select(id => new object?[] { id, 2 }).ToArray());
@@ -486,6 +508,35 @@ static async Task TestRankAndBackfill(Relations graph, PulseClient seed)
         .Skip(25400).Take(20).ToListAsync();
     Check(reverse.Count == 20 && reverse.Select((x, j) => x.Segment == 2 && x.Id == 1602 + 4 * j).All(x => x), "reverse tuple");
     var db = graph.Database;
+    async Task<PulseSchemaJob> AwaitUnique(ulong jobId)
+    {
+        for (int i = 0; i < 3000; i++)
+        {
+            var job = await db.GetSchemaJobAsync(jobId);
+            if (job.State != "running") return job;
+            await Task.Delay(5);
+        }
+        throw new TimeoutException("Unique validation did not finish");
+    }
+    var validation = Stopwatch.GetTimestamp();
+    var dry = await db.StartUniqueConstraintAsync("graph", "ratings", "uq_rating", ["segment", "score"], validateOnly: true);
+    Check((await AwaitUnique(dry)).State == "completed", "unique validation");
+    Console.WriteLine($"EF validate existing index 100k {Stopwatch.GetElapsedTime(validation).TotalMilliseconds:F1} ms");
+    await seed.ExecuteAsync("update graph.ratings set score=-49996 where id=99999");
+    var bad = await db.StartUniqueConstraintAsync("graph", "ratings", "uq_rating", ["segment", "score"]);
+    Check(await AwaitUnique(bad) is { State: "failed", Error: "DUPLICATE_KEY" }, "duplicate job");
+    await seed.ExecuteAsync("update graph.ratings set score=-50000 where id=99999");
+    var install = Stopwatch.GetTimestamp();
+    var active = await db.StartUniqueConstraintAsync("graph", "ratings", "uq_rating", ["score", "segment"]);
+    for (int n = 0; n < 20; n++)
+        await seed.ExecuteAsync($"update graph.ratings set score={-80001 - n} where id=99999");
+    var status = await AwaitUnique(active);
+    Check(status.State == "completed", $"online unique job {status}");
+    Console.WriteLine($"EF install new unique index 100k + 20 writes {Stopwatch.GetElapsedTime(install).TotalMilliseconds:F1} ms");
+    Check(!await db.CancelSchemaJobAsync(active), "completed job cancellation");
+    try { await seed.ExecuteAsync("update graph.ratings set score=-49996 where id=99999"); throw new Exception("constraint absent"); }
+    catch (PulseException e) when (e.Code == "DUPLICATE_KEY") { }
+    await seed.ExecuteAsync("alter table graph.ratings drop constraint uq_rating");
     var startJob = Stopwatch.GetTimestamp();
     var id = await db.StartVersionBackfillAsync("graph", "ratings", "version", 512, maxBatches: 1);
     async Task<PulseSchemaJob> Wait()
@@ -744,6 +795,31 @@ public sealed class UniqueNotes : Migration
     {
         migration.CreateIndex("ix_event_pair", "events", new[] { "note", "id" }, schema: "history", unique: true);
         migration.AddUniqueConstraint("uq_event_note", "events", "note", schema: "history");
+    }
+}
+
+[DbContext(typeof(Relations)), Migration("20261220000005_InlineKeys")]
+public sealed class InlineKeys : Migration
+{
+    protected override void Up(MigrationBuilder migration)
+    {
+        migration.CreateTable("aliases", t => new { id = t.Column<int>(nullable: false), code = t.Column<int>(nullable: false) },
+            schema: "history", constraints: t =>
+            {
+                t.PrimaryKey("pk_aliases", e => e.id);
+                t.UniqueConstraint("uq_alias_code", e => e.code);
+            });
+    }
+}
+
+[DbContext(typeof(Relations)), Migration("20261220000006_RemoveKeys")]
+public sealed class RemoveKeys : Migration
+{
+    protected override void Up(MigrationBuilder migration)
+    {
+        migration.DropIndex("ix_event_pair", "events", "history");
+        migration.DropUniqueConstraint("uq_event_note", "events", "history");
+        migration.DropUniqueConstraint("uq_alias_code", "aliases", "history");
     }
 }
 

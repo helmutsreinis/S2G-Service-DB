@@ -95,7 +95,117 @@ impl Txn {
     pub(super) fn rewrites_rows(&self) -> bool {
         self.changes.iter().any(|change|matches!(change, Change::Ddl(crate::ddl::Edit::AddVersion(..))) || matches!(change,Change::Ddl(crate::ddl::Edit::Column(_,schema,from,to)) if from.is_some() || to.as_ref().is_some_and(|c|schema.defaults.contains_key(c))))
     }
+    // Only a standalone unique declaration or a one-statement migration
+    // may move its validation snapshot. Explicit transactions remain pinned.
+    pub(super) fn unique_target(&self) -> Option<(&str, &str, bool)> {
+        use crate::ddl::Edit;
+        if self.pinned() {
+            return None;
+        }
+        let (index, tail) = match self.changes.as_slice() {
+            [Change::Index(t, c), tail @ ..] => (Some((t, c)), tail),
+            other => (None, other),
+        };
+        let [
+            Change::Ddl(Edit::DeclareUnique(t, c, b)),
+            Change::Audit(a),
+            rest @ ..,
+        ] = tail
+        else {
+            return None;
+        };
+        if a["action"] != "add_unique" || index != b.owns_index.then_some((t, c)) {
+            return None;
+        }
+        match rest {
+            [] => {}
+            [Change::Ddl(Edit::Migration(_)), Change::Audit(m)] if m["action"] == "migrate" => {}
+            _ => return None,
+        }
+        Some((t, c, b.owns_index))
+    }
+
+    pub(super) fn catch_up_unique(&mut self, current: Arc<State>, wide: bool) -> Result<()> {
+        self.compatible(&current)?;
+        let (t, c, build) = self.unique_target().ok_or(Error::Conflict)?;
+        let keys = changed_keys(&current, t, self.base.seq, wide)?;
+        let live = current.get(t)?;
+        let mut next = current.clone();
+        let state = Arc::make_mut(&mut next);
+        if build {
+            if live.idx.contains_key(c) {
+                return Err(Error::Conflict);
+            }
+            // Keep the private run and its directories. Patch both endpoints
+            // of each modified membership before testing the final tuples.
+            let mut work = self.s.get(t)?.clone();
+            work.idx.retain(|cols, _| cols == c);
+            let base = self.base.get(t)?;
+            for k in &keys {
+                self.check_cancel()?;
+                work.update_indexes(
+                    k,
+                    base.rows.get(k)?.as_deref(),
+                    live.rows.get(k)?.as_deref(),
+                    None,
+                    current.seq + 1,
+                    &current.pool,
+                )?;
+            }
+            let tab = Arc::make_mut(state.tables.get_mut(t).ok_or(Error::Conflict)?);
+            tab.statistics = None;
+            tab.idx.append(&mut work.idx);
+            if let Some(rank) = work.secondary_ranks.remove(c) {
+                tab.secondary_ranks.insert(c.into(), rank);
+            }
+            if let Some(rank) = work.composites.remove(c) {
+                tab.composites.insert(c.into(), rank);
+            }
+        }
+        let tab = state.get(t)?;
+        for k in keys {
+            self.check_cancel()?;
+            if let Some(row) = tab.rows.get(&k)?
+                && let Some(value) = tuple(c, |f| row.get(f))
+            {
+                for other in tab.lookup(c, &value)? {
+                    if other? != k {
+                        return Err(Error::DuplicateKey);
+                    }
+                }
+            }
+        }
+        for change in &mut self.changes {
+            match change {
+                Change::Index(..) => continue,
+                Change::Audit(a) => a["seq"] = json!(current.seq + 1),
+                Change::Ddl(crate::ddl::Edit::Migration(m)) => {
+                    m["commit_seq"] = json!(current.seq + 1)
+                }
+                _ => {}
+            }
+            state.change(change)?;
+        }
+        if let Some(policy) = &state.policy {
+            policy
+                .validate(state)
+                .map_err(|_| Error::DependencyExists)?;
+        }
+        state
+            .validate_procedures()
+            .map_err(|_| Error::DependencyExists)?;
+        self.s = next;
+        self.base = current;
+        Ok(())
+    }
     pub(super) fn prepare_schema(&mut self, db: &Database) -> Result<()> {
+        if self.unique_target().is_some() {
+            let current = db.snapshot();
+            if current.seq != self.base.seq {
+                self.catch_up_unique(current, true)?;
+            }
+            return Ok(());
+        }
         if self.pinned() || !matches!(self.changes.first(), Some(Change::Ddl(_))) {
             return Ok(());
         }
@@ -308,6 +418,9 @@ impl Txn {
             self.s = current;
             Arc::make_mut(&mut self.s).change(change)?;
             return Ok(());
+        }
+        if self.unique_target().is_some() {
+            return self.catch_up_unique(current, false);
         }
         if !self.pinned() && matches!(self.changes.first(), Some(Change::Index(..))) {
             return self.catch_up_index(current);

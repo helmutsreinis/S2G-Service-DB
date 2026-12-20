@@ -16,6 +16,17 @@ pub(crate) struct Catalog {
     sequences: BTreeMap<String, i64>,
     ledger: imbl::Vector<Arc<V>>,
     names: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    constraints: BTreeMap<String, BTreeMap<String, UniqueBinding>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct UniqueBinding {
+    pub label: Option<String>,
+    pub owns_index: bool,
+    // A previous release could record only the index label. Keep it
+    // reusable when an administrator re-adds uniqueness to those columns.
+    shared_label: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum Edit {
@@ -31,6 +42,8 @@ pub(crate) enum Edit {
     Name(String, String, String),
     Unindex(String, String),
     Unique(String, String),
+    DeclareUnique(String, String, UniqueBinding),
+    DropUnique(String, String),
     Drop(String),
     Rename(String, String),
     Truncate(String),
@@ -211,7 +224,56 @@ impl State {
                     .insert(n.clone(), c.clone());
                 return Ok(());
             }
-            Edit::Unique(t, c) => {
+            Edit::DropUnique(t, c) => {
+                let tab = Arc::make_mut(self.tables.get_mut(t).ok_or_else(bad)?);
+                if !tab.schema.unique.remove(c) {
+                    return Err(bad());
+                }
+                let binding = cat.constraints.get_mut(t).and_then(|b| b.remove(c));
+                let names = cat.names.entry(t.clone()).or_default();
+                let owned = binding
+                    .as_ref()
+                    .map_or_else(|| !names.values().any(|cols| cols == c), |b| b.owns_index);
+                if let Some(label) = binding.filter(|b| !b.shared_label).and_then(|b| b.label) {
+                    names.remove(&label);
+                }
+                if owned
+                    && !tab.schema.foreign.iter().any(|f| f.col == *c)
+                    && !tab.schema.partial.iter().any(|p| p.columns == *c)
+                {
+                    tab.idx.remove(c).ok_or_else(bad)?;
+                    tab.secondary_ranks.remove(c);
+                    tab.composites.remove(c);
+                    tab.statistics = None;
+                }
+            }
+            Edit::Unique(t, c) | Edit::DeclareUnique(t, c, _) => {
+                if let Edit::DeclareUnique(_, _, binding) = e {
+                    if binding.shared_label {
+                        if binding
+                            .label
+                            .as_ref()
+                            .and_then(|n| cat.names.get(t)?.get(n))
+                            != Some(c)
+                        {
+                            return Err(Error::Conflict);
+                        }
+                    } else if let Some(label) = &binding.label {
+                        if cat
+                            .names
+                            .entry(t.clone())
+                            .or_default()
+                            .insert(label.clone(), c.clone())
+                            .is_some()
+                        {
+                            return Err(Error::IndexExists);
+                        }
+                    }
+                    cat.constraints
+                        .entry(t.clone())
+                        .or_default()
+                        .insert(c.clone(), binding.clone());
+                }
                 let tab = Arc::make_mut(self.tables.get_mut(t).ok_or_else(bad)?);
                 if !tab.idx.contains_key(c)
                     || !tab.schema.valid_cols(c)
@@ -240,12 +302,16 @@ impl State {
             Edit::Drop(t) => {
                 self.tables.remove(t).ok_or_else(bad)?;
                 cat.names.remove(t);
+                cat.constraints.remove(t);
                 self.events.retain(|v| v.table != *t);
                 self.streams.trimmed.remove(t);
             }
             Edit::Rename(t, to) => {
                 let tab = self.tables.remove(t).ok_or_else(bad)?;
                 self.tables.insert(to.clone(), tab);
+                if let Some(bindings) = cat.constraints.remove(t) {
+                    cat.constraints.insert(to.clone(), bindings);
+                }
                 if let Some(names) = cat.names.remove(t) {
                     cat.names.insert(to.clone(), names);
                 }
@@ -443,6 +509,7 @@ impl Txn {
                     | "alter_column"
                     | "add_check"
                     | "add_unique"
+                    | "drop_unique"
                     | "drop_column"
                     | "rename_column"
                     | "rename_table"
@@ -539,7 +606,10 @@ impl Txn {
         }
         let metadata = matches!(op, "alter_column" | "add_check");
         if !metadata
-            && !matches!(op, "add_column" | "drop_index" | "add_unique")
+            && !matches!(
+                op,
+                "add_column" | "drop_index" | "add_unique" | "drop_unique"
+            )
             && self.s.hooks.values().any(|h| h["table"] == t)
         {
             return Err(Error::DependencyExists);
@@ -657,6 +727,40 @@ impl Txn {
                 }
                 Edit::Rename(t.clone(), to)
             }
+            "drop_unique" => {
+                let cols = if let Some(label) = q.get("index") {
+                    let label = name(label.as_str().ok_or_else(|| invalid("constraint name"))?)?;
+                    self.s
+                        .named(&t)
+                        .and_then(|m| m.get(&label))
+                        .filter(|c| {
+                            self.s
+                                .ddl
+                                .as_ref()
+                                .and_then(|d| d.constraints.get(&t)?.get(*c))
+                                .is_none_or(|b| b.label.as_ref() == Some(&label))
+                        })
+                        .cloned()
+                } else {
+                    Some(text(q, "column")?.to_ascii_lowercase())
+                };
+                let Some(cols) = cols.filter(|c| schema.unique.contains(c)) else {
+                    if guard {
+                        return Ok(json!(false));
+                    }
+                    return Err(Error::IndexNotFound);
+                };
+                if self.s.tables.values().any(|child| {
+                    child
+                        .schema
+                        .foreign
+                        .iter()
+                        .any(|f| f.parent == t && f.target == cols)
+                }) {
+                    return Err(Error::DependencyExists);
+                }
+                Edit::DropUnique(t.clone(), cols)
+            }
             "add_unique" => {
                 let cols = text(q, "column")?.to_ascii_lowercase();
                 if schema.collection || !schema.valid_cols(&cols) {
@@ -666,15 +770,16 @@ impl Txn {
                     .get("index")
                     .map(|_| name(text(q, "index")?))
                     .transpose()?;
+                let existing = label.as_ref().and_then(|n| self.s.named(&t)?.get(n));
+                let shared_label = existing.is_some();
                 if schema.unique.contains(&cols)
                     || cols == schema.pk
-                    || label
-                        .as_ref()
-                        .is_some_and(|n| self.s.named(&t).is_some_and(|m| m.contains_key(n)))
+                    || existing.is_some_and(|c| c != &cols)
                 {
                     return Err(Error::IndexExists);
                 }
-                if !tab.idx.contains_key(&cols) {
+                let owns_index = !tab.idx.contains_key(&cols);
+                if owns_index {
                     self.put(Change::Index(t.clone(), cols.clone()))?;
                 }
                 // Posting lists are value-ordered. Only equal adjacent keys
@@ -692,10 +797,15 @@ impl Txn {
                     }
                     previous = Some(key);
                 }
-                if let Some(label) = label {
-                    self.put(Change::Ddl(Edit::Name(t.clone(), label, cols.clone())))?;
-                }
-                Edit::Unique(t.clone(), cols)
+                Edit::DeclareUnique(
+                    t.clone(),
+                    cols,
+                    UniqueBinding {
+                        label,
+                        owns_index,
+                        shared_label,
+                    },
+                )
             }
             "drop_index" => {
                 let label = text(q, "index")?;

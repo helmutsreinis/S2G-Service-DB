@@ -83,8 +83,21 @@ internal static class Schema
             " ON DELETE " + delete + (fk.OnUpdate == ReferentialAction.Cascade ? " ON UPDATE CASCADE" : "");
     }
 
-    internal static string[] Translate(IReadOnlyList<MigrationOperation> operations, bool ensure = false)
+    internal static string[] Translate(IReadOnlyList<MigrationOperation> operations, bool ensure = false,
+        Dictionary<(string Table, string Label), string?>? unique = null)
     {
+        // Older migrations emitted anonymous inline UNIQUE clauses. Retain
+        // their columns across the ordered Up plans without changing checksums.
+        unique ??= new();
+        string RemoveUnique(string table, string label, bool index)
+        {
+            if (unique.Remove((table, label), out var columns))
+            {
+                if (columns != null) return $"ALTER TABLE {table} DROP UNIQUE{columns}";
+            }
+            else if (index) return $"DROP INDEX {label} ON {table}";
+            return $"ALTER TABLE {table} DROP CONSTRAINT {label}";
+        }
         var sql = new List<string>();
         var guard = ensure ? "IF NOT EXISTS " : "";
         // Preserve the original migration checksum for inline constraints. Only fold
@@ -94,11 +107,25 @@ internal static class Schema
         {
             if (op is CreateTableOperation create)
             {
+                var tableName = Table(create.Name, create.Schema);
+                foreach (var constraint in create.UniqueConstraints)
+                    if (!string.IsNullOrEmpty(constraint.Name))
+                        unique[(tableName, Name(constraint.Name))] = Fields(constraint.Columns);
                 foreach (var index in operations.OfType<CreateIndexOperation>().Where(i => i.IsUnique &&
                     i.Filter == null && i.IsDescending == null && i.Table == create.Name && i.Schema == create.Schema))
+                {
                     inline.Add(index);
+                    unique[(tableName, Name(index.Name))] = Fields(index.Columns);
+                }
             }
             if (op is CreateIndexOperation folded && inline.Contains(folded)) continue;
+            if (op is AddUniqueConstraintOperation add)
+                unique[(Table(add.Table, add.Schema), Name(add.Name))] = null;
+            if (op is CreateIndexOperation { IsUnique: true } added)
+                unique[(Table(added.Table, added.Schema), Name(added.Name))] = null;
+            if (op is DropTableOperation drop)
+                foreach (var key in unique.Keys.Where(k => k.Table == Table(drop.Name, drop.Schema)).ToArray())
+                    unique.Remove(key);
             sql.Add(op switch
             {
                 EnsureSchemaOperation db => "CREATE DATABASE IF NOT EXISTS " + Name(db.Name),
@@ -119,7 +146,8 @@ internal static class Schema
                 AddColumnOperation c => $"ALTER TABLE {Table(c.Table, c.Schema)} ADD COLUMN {Column(c)}",
                 RenameColumnOperation c => $"ALTER TABLE {Table(c.Table, c.Schema)} RENAME COLUMN {Name(c.Name)} TO {Name(c.NewName)}",
                 DropColumnOperation c => $"ALTER TABLE {Table(c.Table, c.Schema)} DROP COLUMN {Name(c.Name)}",
-                DropIndexOperation i => $"DROP INDEX {Name(i.Name)} ON {Table(i.Table!, i.Schema)}",
+                DropUniqueConstraintOperation u => RemoveUnique(Table(u.Table, u.Schema), Name(u.Name), false),
+                DropIndexOperation i => RemoveUnique(Table(i.Table!, i.Schema), Name(i.Name), true),
                 DropTableOperation t => $"DROP TABLE {Table(t.Name, t.Schema)}",
                 _ => throw new NotSupportedException($"Unsupported PulseDB migration operation {op.GetType().Name}")
             });

@@ -18,6 +18,27 @@ public static class SchemaJobs
         return await session.CommandAsync(command, token).ConfigureAwait(false);
     }
 
+    /// <summary>Check a unique tuple on a snapshot, or install it after checking concurrent writes.</summary>
+    public static async Task<ulong> StartUniqueConstraintAsync(this DatabaseFacade database,
+        string schema, string table, string name, IReadOnlyList<string> columns, bool validateOnly = false,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(columns);
+        if (columns.Count is < 1 or > 32) throw new ArgumentOutOfRangeException(nameof(columns));
+        var fields = columns.Select(Identifiers.Name).ToArray();
+        if (fields.Distinct().Count() != fields.Length) throw new ArgumentException("Repeated column", nameof(columns));
+        var sql = $"ALTER TABLE {Identifiers.Table(table, schema)} ADD CONSTRAINT {Identifiers.Name(name)} UNIQUE({string.Join(",", fields)})";
+        var job = await Send(database, new { op = validateOnly ? "start_validation" : "start_alter", sql }, cancellationToken)
+            .ConfigureAwait(false);
+        return job.GetProperty("job").GetUInt64();
+    }
+
+    /// <summary>Request cancellation. A job that has already committed remains applied.</summary>
+    public static async Task<bool> CancelSchemaJobAsync(this DatabaseFacade database, ulong id,
+        CancellationToken cancellationToken = default)
+        => (await Send(database, new { op = "cancel_schema", job = id }, cancellationToken)
+            .ConfigureAwait(false)).GetProperty("cancelled").GetBoolean();
+
     /// <summary>Install a version column and return its durable job ID. Old rows read as zero until stamped.</summary>
     public static async Task<ulong> StartVersionBackfillAsync(this DatabaseFacade database,
         string schema, string table, string column, int batchSize = 128, int? maxBatches = null,

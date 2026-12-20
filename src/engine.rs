@@ -477,7 +477,8 @@ impl Database {
             if tx.s.seq != log.seq
                 && rounds < 64
                 && !tx.pinned()
-                && matches!(tx.changes.first(), Some(Change::Ddl(_)))
+                && (matches!(tx.changes.first(), Some(Change::Ddl(_)))
+                    || tx.unique_target().is_some())
             {
                 let live = self.snapshot();
                 if live.events.len() > 256 && live.events[live.events.len() - 257].seq > tx.base.seq
@@ -498,7 +499,9 @@ impl Database {
             // A checkpoint can replace the physical base without advancing seq.
             // Keep the new layout even for an already open explicit transaction.
             let mut current = self.snapshot();
-            if !Arc::ptr_eq(&tx.base, &current) {
+            if !Arc::ptr_eq(&tx.base, &current) && tx.unique_target().is_some() {
+                tx.catch_up_unique(current, false)?;
+            } else if !Arc::ptr_eq(&tx.base, &current) {
                 if tx.rewrites_rows() {
                     return Err(Error::Conflict);
                 }
@@ -1499,7 +1502,7 @@ impl Session {
                 let open = self.tx.is_some();
                 let mut tx = self.tx.take().unwrap_or_else(make);
                 tx.statement = statement.cloned();
-                let result = if op == "select"
+                let mut result = if op == "select"
                     && let Some(entry) = prepared.and_then(|id| self.prepared.get_mut(&id))
                 {
                     tx.check_cancel()?;
@@ -1511,7 +1514,10 @@ impl Session {
                     tx.statement = None;
                     self.tx = Some(tx)
                 } else {
-                    self.db.publish_worker(tx, self.worker)?;
+                    let committed = self.db.publish_worker(tx, self.worker)?;
+                    if op == "migrate" && result["applied"] == true {
+                        result["migration"]["commit_seq"] = json!(committed);
+                    }
                 }
                 Ok(result)
             }
@@ -1802,7 +1808,8 @@ impl Txn {
             "bind_foreign_keys" => self.bind_keys(q)?,
             "migrate" => return self.migrate(q),
             "drop_table" | "truncate" | "drop_index" | "rename_column" | "drop_column"
-            | "add_column" | "alter_column" | "add_check" | "add_unique" | "rename_table" => {
+            | "add_column" | "alter_column" | "add_check" | "add_unique" | "drop_unique"
+            | "rename_table" => {
                 return self.alter(q);
             }
             "retain_audit" => {

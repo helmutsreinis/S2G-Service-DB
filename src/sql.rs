@@ -212,6 +212,17 @@ impl Parser<'_> {
                         json!({"op":"rename_table","table":table,"to":self.next()?})
                     }
                 } else if self.eat("drop") {
+                    if self.eat("constraint") {
+                        return Ok(
+                            json!({"op":"drop_unique","table":table,"if_exists":self.guard(false)?,"index":self.next()?}),
+                        );
+                    }
+                    if self.eat("unique") {
+                        self.need("(")?;
+                        let cols = self.list()?.join(",");
+                        self.need(")")?;
+                        return Ok(json!({"op":"drop_unique","table":table,"column":cols}));
+                    }
                     self.need("column")?;
                     json!({"op":"drop_column","table":table,"if_exists":self.guard(false)?,"column":self.next()?})
                 } else {

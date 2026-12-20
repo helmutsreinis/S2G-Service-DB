@@ -183,3 +183,27 @@ Each page query reads 20 rows from 100,000 after five warmups. The table reports
 The migration adds a two-column unique index and a single-column unique constraint to 10,000 rows. The harness first checks rollback on duplicate data and repairs one row. The subsequent successful migration took 26.9 ms on Windows and 20.1 ms on Ubuntu, including ledger replay. Unique validation is synchronous.
 
 Both platforms passed 84 library tests, 103 tests across 19 selected Rust integration suites, the separately invoked durable log benchmark and the client, ADO.NET and EF Core suites. To test upgrades, append the new executable path after `--rank-bench` when running the previous server. The harness opens the older checkpoint with the new binary, replays the indexed updates, writes a new score and checks mixed ordering.
+
+## Preview 9 • rank conversion and unique constraint jobs
+
+Release builds ran sequentially over loopback on Windows and Ubuntu 24.04 under WSL on one host. The EF harness used .NET 10.0.16 and local preview 9 NuGet packages. These are elapsed milliseconds for individual operations. They include requests and job polling. Repeat on deployment hardware before using them to plan maintenance.
+
+| Workload | Windows ms | Ubuntu ms |
+|---|---:|---:|
+| Checkpoint converting one legacy composite rank | 144.9 | 156.4 |
+| Checkpoint with an already compact rank | 123.6 | 100.4 |
+| Validate an existing composite index, 100k rows | 35.4 | 29.1 |
+| Install a new unique index, 100k rows and 20 foreground updates | 235.9 | 197.8 |
+| Forward migration removing three unique constraints | 3.7 | 5.3 |
+
+### Checkpoint workload
+
+Run `dotnet EfTests/bin/Release/net10.0/EfTests.dll <previous-server> --rank-bench <new-server>` from the built driver directory. The old server at b54138c loads 100,000 rows, checkpoints and changes 20,000 scores. The new server replays the WAL, updates one more score and checkpoints. The test checks the conversion counter and mixed-order page before and after another restart. For the control, use the new server for both paths.
+
+The converting checkpoint wrote 2,710,632 index bytes and the compact control wrote 1,134,815. These figures count newly written index pages across the store. A converting checkpoint rewrites the full legacy directory once. The control can reuse clean pages. Old files remain until readers and recovery retention permit reclamation.
+
+### Constraint workload
+
+The [EF harness](../drivers/dotnet/EfTests/Program.cs) checks a composite index without enforcing it, introduces a duplicate, confirms the failed installation, repairs the row and starts a fresh installation with reversed columns to require a new index. A second connection issues 20 updates before polling for completion. The install timing includes those writes and the final poll. It does not measure individual write latency. The removal timing includes migration history replay and removes a unique index, a named UNIQUE and an inline UNIQUE. Subsequent duplicate inserts and index inspection verify removal.
+
+Each platform passed 86 Rust library tests, 104 tests across 19 selected Rust integration suites, the separate durable log smoke benchmark and the .NET client, ADO.NET and EF Core suites. The Rust tests include deterministic writes on both sides of a checkpoint cut, duplicate detection during publication, foreign-key dependencies and backing-index ownership.

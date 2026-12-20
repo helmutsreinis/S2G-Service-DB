@@ -480,6 +480,57 @@ impl Table {
         self.statistics = None;
         Ok(())
     }
+    pub(crate) fn update_indexes(
+        &mut self,
+        k: &str,
+        old: Option<&Record>,
+        new: Option<&Record>,
+        patch: Option<&Row>,
+        seq: u64,
+        pool: &Arc<crate::pool::Pool>,
+    ) -> Result<()> {
+        for (c, i) in &mut self.idx {
+            // Skip unrelated indexes before formatting any keys.
+            if let (Some(_), Some(delta)) = (old, patch)
+                && !c.split(',').any(|col| delta.contains_key(col))
+            {
+                continue;
+            }
+            let previous = old.and_then(|r| index_key(r, c));
+            let next = new.and_then(|r| index_key(r, c));
+            if previous != next {
+                if c != &self.schema.pk
+                    && let Some(rank) = self.composites.get_mut(c)
+                    && !rank.change(previous.as_deref(), next.as_deref(), k, seq, pool)?
+                {
+                    self.composites.remove(c);
+                }
+                if let Some(v) = previous {
+                    i.member(&v, k, false, seq, pool)?;
+                    if let Some(rank) = self.secondary_ranks.get_mut(c)
+                        && !rank.update(i, &format!("{v}\0{k}"), false, &pool.metadata)?
+                    {
+                        self.secondary_ranks.remove(c);
+                    }
+                }
+                if let Some(v) = next {
+                    i.member(&v, k, true, seq, pool)?;
+                    if let Some(rank) = self.secondary_ranks.get_mut(c) {
+                        if !rank.update(i, &format!("{v}\0{k}"), true, &pool.metadata)? {
+                            self.secondary_ranks.remove(c);
+                        }
+                    } else if patch.is_some()
+                        && i.len() == crate::rank::START
+                        && crate::rank::Rank::eligible(&self.schema, c, i)
+                    {
+                        self.secondary_ranks
+                            .insert(c.clone(), crate::rank::Rank::build(i, &pool.metadata)?);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn apply(
         &mut self,
         k: &str,
@@ -519,45 +570,7 @@ impl Table {
         let new = patch
             .as_ref()
             .map(|p| Arc::new(Record::patch(old.as_deref(), p)));
-        for (c, i) in &mut self.idx {
-            // Skip unrelated indexes before formatting any keys.
-            if let (Some(_), Some(delta)) = (&old, patch)
-                && !c.split(',').any(|col| delta.contains_key(col))
-            {
-                continue;
-            }
-            let previous = old.as_ref().and_then(|r| index_key(r, c));
-            let next = new.as_ref().and_then(|r| index_key(r, c));
-            if previous != next {
-                if c != &self.schema.pk
-                    && let Some(rank) = self.composites.get_mut(c)
-                    && !rank.change(previous.as_deref(), next.as_deref(), k, seq, pool)?
-                {
-                    self.composites.remove(c);
-                }
-                if let Some(v) = previous {
-                    i.member(&v, k, false, seq, pool)?;
-                    if let Some(rank) = self.secondary_ranks.get_mut(c)
-                        && !rank.update(i, &format!("{v}\0{k}"), false, &pool.metadata)?
-                    {
-                        self.secondary_ranks.remove(c);
-                    }
-                }
-                if let Some(v) = next {
-                    i.member(&v, k, true, seq, pool)?;
-                    if let Some(rank) = self.secondary_ranks.get_mut(c) {
-                        if !rank.update(i, &format!("{v}\0{k}"), true, &pool.metadata)? {
-                            self.secondary_ranks.remove(c);
-                        }
-                    } else if i.len() == crate::rank::START
-                        && crate::rank::Rank::eligible(&self.schema, c, i)
-                    {
-                        self.secondary_ranks
-                            .insert(c.clone(), crate::rank::Rank::build(i, &pool.metadata)?);
-                    }
-                }
-            }
-        }
+        self.update_indexes(k, old.as_deref(), new.as_deref(), patch.as_ref(), seq, pool)?;
         let add = new.is_some();
         self.rows.put(k, old.is_some(), new, seq, pool)?;
         if old.is_some() != add {

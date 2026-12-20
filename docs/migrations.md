@@ -47,6 +47,28 @@ The optional `CONSTRAINT name` labels the supporting index. Use `ALTER TABLE dem
 
 Validation compares adjacent values in the sorted index. Multiple rows can have NULL in any component. A repeated non-null tuple returns `DUPLICATE_KEY`. The new index, enforcement and ledger entry commit together. A concurrent change can cause `CONFLICT` and require retrying the migration. Replaying a committed ledger version with identical SQL is safe. A standalone repeat returns `INDEX_EXISTS`. Dropping an index that backs a constraint is blocked. Upgrade all readers before using this WAL edit.
 
+## Online uniqueness and removal
+
+Administrators can submit either command outside a transaction. The first only validates a snapshot. The second runs the validation again and installs enforcement if it succeeds.
+
+```json
+{"op":"start_validation","sql":"ALTER TABLE demo.parent ADD CONSTRAINT uq_slug UNIQUE (slug)"}
+{"op":"start_alter","sql":"ALTER TABLE demo.parent ADD CONSTRAINT uq_slug UNIQUE (slug)"}
+```
+
+Poll the returned ID using `schema_job`. These jobs run outside the migration ledger and share its store's two schema worker slots. An eligible interrupted request restarts the scan on server startup. A dry run reserves no values. While installation scans, writers can commit values that cause the job to fail with `DUPLICATE_KEY`. Check terminal status before depending on enforcement.
+
+A standalone unique addition and a single-step unique migration validate a private snapshot. The engine applies all changed memberships before checking new tuples, so a deleted or moved key can be reused. It processes up to 16,384 changed keys from 65,536 retained events per pass outside the writer gate. Final reconciliation allows up to 256 keys within 8,192 events. Missing history, concurrent schema changes and excessive churn can require a fresh attempt. Explicit transactions and multi-step migrations keep conservative conflict behavior.
+
+Use the name or the exact ordered columns to remove uniqueness.
+
+```sql
+ALTER TABLE demo.parent DROP CONSTRAINT IF EXISTS uq_slug
+ALTER TABLE demo.parent DROP UNIQUE (tenant,slug)
+```
+
+Only UNIQUE constraints are removable this way. An inbound foreign key targeting the tuple blocks removal. The engine removes a dedicated backing index and retains reused indexes and indexes needed by another rule. Older named indexes without ownership metadata are retained. The same label can be reused on the same ordered columns. A missing named constraint reports `INDEX_NOT_FOUND` unless guarded. `DROP INDEX` still refuses to bypass uniqueness. Take a backup and upgrade every server before using the new WAL edits.
+
 ## Cyclic imports
 
 For cyclic imports, load tables with their primary and unique keys first. In a separate administrator command, bind all outgoing keys for each previously unbound child. The operation validates existing rows, builds supporting indexes and publishes that table's bindings together. Use a private, unscoped staging database until every table succeeds.
@@ -127,7 +149,7 @@ A human administrator outside a transaction can submit one SQL statement through
 {"op":"cancel_schema","job":2}
 ```
 
-Validation runs on a private snapshot and discards the result. A successful dry run leaves no constraint in effect. Apply reruns the checks and publishes through normal audited DDL. Supported statements include ALTER COLUMN, ADD CHECK, ADD COLUMN with or without a default, RENAME COLUMN and DROP COLUMN. The same dependency and type restrictions apply as in direct SQL. Use optional `args` for bound values. A successful DROP COLUMN discards the field on every row.
+Validation runs on a private snapshot and discards the result. A successful dry run leaves no constraint in effect. Apply reruns the checks and publishes through normal audited DDL. Supported statements include ALTER COLUMN, ADD CHECK, ADD UNIQUE, ADD COLUMN with or without a default, RENAME COLUMN and DROP COLUMN. The same dependency and type restrictions apply as in direct SQL. Use optional `args` for bound values. A successful DROP COLUMN discards the field on every row.
 
 ## Resuming a job after restart
 

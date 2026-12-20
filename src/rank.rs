@@ -41,6 +41,11 @@ struct Block {
     #[serde(skip)]
     charge: Option<Arc<Lease>>,
 }
+impl PartialEq for Block {
+    fn eq(&self, other: &Self) -> bool {
+        self.counts == other.counts
+    }
+}
 impl Block {
     fn adjust(&mut self, key: &str, add: bool) -> Result<()> {
         let b = bucket(key)? as u8;

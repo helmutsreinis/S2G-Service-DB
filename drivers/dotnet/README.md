@@ -22,14 +22,14 @@ On Linux, `bash test-linux.sh ../../target/release/pulsedb` runs the whole seque
 From a consuming .NET 10 project, replace the path with the absolute artifacts directory containing the packages.
 
 ```sh
-dotnet add package PulseDB.Data --version 0.1.0-preview.8 --source /path/to/drivers/dotnet/artifacts
+dotnet add package PulseDB.Data --version 0.1.0-preview.9 --source /path/to/drivers/dotnet/artifacts
 ```
 
 For the typed API alone, substitute `PulseDB.Client`. Configure the local feed for subsequent restores. This preview is built locally.
 
 ## EF Core 10
 
-For EF, enable the local artifacts feed alongside a source for Microsoft packages in the consuming project. Run `dotnet add package PulseDB.EntityFrameworkCore --version 0.1.0-preview.8`. Reuse an application-owned pool per identity. Each context gets its own connection and borrows a session as needed.
+For EF, enable the local artifacts feed alongside a source for Microsoft packages in the consuming project. Run `dotnet add package PulseDB.EntityFrameworkCore --version 0.1.0-preview.9`. Reuse an application-owned pool per identity. Each context gets its own connection and borrows a session as needed.
 
 ```csharp
 using Microsoft.EntityFrameworkCore;
@@ -76,7 +76,7 @@ Use `EnsureCreatedAsync()` for an application with a stable model. It creates mi
 
 For evolving schemas, start a separate store with EF Migration classes and call `await db.Database.MigrateAsync()`. Use `EnsureSchema("demo")` and schema-qualified tables in the initial migration. The [example](EfTests/Program.cs) shows a targeted migration, pending and applied history, and replay. Each migration runs atomically through the native store-wide ledger, which verifies the ordered ID and DDL checksum on replay. Use one migration series per store and run it with a schema administrator and closed context connection. Keep migrations separate from EnsureCreated on the same tables.
 
-Supported operations include creating databases and tables with inline constraints, adding, renaming and dropping columns, ordinary index creation and removal, adding unique constraints to populated tables, and dropping tables. Use supported CLR scalar types and specify precision and scale for decimal columns (default 18,2). Downgrades, arbitrary SQL steps, separate foreign key additions, computed columns, script export and snapshot comparisons are unsupported. Unsupported operation types fail during planning.
+Supported operations include creating databases and tables with inline constraints, adding, renaming and dropping columns, ordinary index creation and removal, adding and removing unique constraints on populated tables, and dropping tables. Use supported CLR scalar types and specify precision and scale for decimal columns (default 18,2). Downgrades, arbitrary SQL steps, separate foreign key additions, computed columns, script export and snapshot comparisons are unsupported. Unsupported operation types fail during planning.
 
 For example, add a unique pair to an existing table in a migration's `Up` method.
 
@@ -87,6 +87,29 @@ migration.AddUniqueConstraint(
 ```
 
 A duplicate produces `DUPLICATE_KEY` and rolls back that migration, including any earlier operations in the same migration. Resolve the duplicate and retry the unchanged migration. See [migration behavior](../../docs/migrations.md#adding-unique-constraints).
+
+For a forward removal, use the matching EF operation in a later migration.
+
+```csharp
+migration.DropUniqueConstraint("uq_group_code", "badges", schema: "inv");
+```
+
+A migration consisting of one unique addition can reconcile concurrent changes. Multi-step migrations remain atomic and can require a retry under contention. For work managed outside the migration ledger, use a closed administrator context and a durable job.
+
+```csharp
+var id = await db.Database.StartUniqueConstraintAsync(
+    "inv", "badges", "uq_group_code", ["GroupId", "Code"], validateOnly: true);
+var job = await db.Database.GetSchemaJobAsync(id);
+while (job.State == "running")
+{
+    await Task.Delay(100);
+    job = await db.Database.GetSchemaJobAsync(id);
+}
+if (job.State != "completed")
+    throw new InvalidOperationException(job.Error ?? job.State);
+```
+
+The example checks one snapshot. Omit `validateOnly` to validate again and install the constraint as a single operation. Choose either a migration or a background installation for the same constraint. Use `CancelSchemaJobAsync(id)` for a cancellation request and poll again for the actual outcome. The engine can restart an eligible interrupted unique job from a fresh scan. See [online validation and removal](../../docs/migrations.md#online-uniqueness-and-removal).
 
 ### Querying relationships
 
@@ -110,13 +133,13 @@ var page = await ratings.Where(x => x.Segment == 2 && x.Score >= -40000 && x.Sco
 
 Look for `composite_rank` and `rank_filtered` in EXPLAIN. An equality filter can fix a leading sort component. Each projected component can use its own direction. For example, `ratings.OrderBy(x => x.Segment).ThenByDescending(x => x.Score).ThenBy(x => x.Id).Skip(42000).Take(20)` uses the same rank directory. Non-unique index declarations may include `.IsDescending(false, true)`. The query determines traversal direction. See [operations](../../docs/operations.md) for storage costs and fallback conditions.
 
-On a new table, an ordinary unfiltered `HasIndex(x => new { x.GroupId, x.Code }).IsUnique()` becomes a table UNIQUE constraint. For a populated table use a forward migration with either `AddUniqueConstraint` or `CreateIndex` with `unique: true`. Both install a server-enforced table constraint. Filtered or direction-specific unique indexes and dropping these constraints remain unsupported. Concurrent updates of distinct rows can change unique values independently. If both transactions claim the same value, the later commit can return CONFLICT. Discard the failed context and reload before deciding whether to retry.
+On a new table, an ordinary unfiltered `HasIndex(x => new { x.GroupId, x.Code }).IsUnique()` becomes a table UNIQUE constraint. For a populated table use a forward migration with either `AddUniqueConstraint` or `CreateIndex` with `unique: true`. Both install a server-enforced table constraint. Use `DropUniqueConstraint` for a named constraint or `DropIndex` for a unique index declared earlier in the same migration series. The provider tracks inline declarations by column list so the original migration SQL and checksums stay unchanged. Filtered or direction-specific unique indexes remain unsupported. Concurrent updates of distinct rows can change unique values independently. If both transactions claim the same value, the later commit can return CONFLICT. Discard the failed context and reload before deciding whether to retry.
 
 Tracked inserts, modified columns and deletes use parameterized commands in one snapshot transaction per SaveChanges, or join the context's explicit transaction. On failure roll back any explicit transaction and discard the context. Inspect the inner PulseException on DbUpdateException and reconcile uncertain commits before retrying. The [EF integration harness](EfTests/Program.cs) includes a complete disposable server example.
 
 ### Identities and concurrency
 
-Use the matching server for preview.8. Single int and long primary keys generated on add become native identity columns with EnsureCreated. Leave the key at its CLR default to obtain a generated value. SaveChanges propagates the returned key before inserting dependent rows. Use `ValueGeneratedNever()` for application-assigned keys. In a hand-written migration use `t.Column<long>(nullable: false).Annotation("PulseDB:Identity", true)`. Existing tables need matching DDL.
+Use the matching server for preview.9. Single int and long primary keys generated on add become native identity columns with EnsureCreated. Leave the key at its CLR default to obtain a generated value. SaveChanges propagates the returned key before inserting dependent rows. Use `ValueGeneratedNever()` for application-assigned keys. In a hand-written migration use `t.Column<long>(nullable: false).Annotation("PulseDB:Identity", true)`. Existing tables need matching DDL.
 
 Configure an application-managed version with `model.Entity<Stock>().Property(p => p.Version).IsConcurrencyToken()`. On tracked updates and deletes the provider matches the original values and the primary key. Increment the token in every writer that changes the row. A stale match raises DbUpdateConcurrencyException. Use a fresh context to reload and resolve conflicts. Both single and composite keys support original-value checks, including nullable tokens.
 

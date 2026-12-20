@@ -221,6 +221,7 @@ pub(crate) fn attach(
 
 #[derive(Default, Serialize, Clone)]
 pub(crate) struct PageStats {
+    pub compacted_ranks: u64,
     pub written_pages: u64,
     pub reused_pages: u64,
     pub reused_bytes: u64,
@@ -410,7 +411,20 @@ pub(crate) fn write_pages(s: &State, out: &mut impl Write, incremental: bool) ->
         }
         w.plan.layout.indexes.insert(name.clone(), indexes);
         for (c, index) in &tab.composites {
-            let pages = w.build(&index.rows, true)?;
+            let pages = if index.compact {
+                w.build(&index.rows, true)?
+            } else {
+                // A legacy directory must not reuse fixed-width pages, even
+                // in an incremental checkpoint. Stream the already sorted keys.
+                let mut pages = Vec::new();
+                let entries = index.rows.entries().map(|entry| {
+                    let (key, seq, row) = entry?;
+                    Ok((crate::rank::Composite::compact_key(&key)?, seq, row))
+                });
+                w.write_range(&mut pages, entries, true)?;
+                w.plan.stats.compacted_ranks += 1;
+                pages
+            };
             w.plan
                 .layout
                 .composites

@@ -13,7 +13,7 @@ pub(crate) struct Composite {
     #[serde(skip)]
     pub(crate) generation: std::sync::Arc<()>,
     #[serde(default)]
-    compact: bool,
+    pub(crate) compact: bool,
     pub(crate) rank: Rank,
     #[serde(skip)]
     pub(crate) rows: Rows,
@@ -24,8 +24,8 @@ const END: i128 = i64::MAX as i128 + 1;
 type Range = (i128, i128);
 
 // A length byte followed by big-endian six-bit digits. Reverse both
-// length and digits for negatives. Old fixed-width checkpoints keep
-// their encoding until the companion is rebuilt.
+// length and digits for negatives. Existing readers keep their encoding
+// until the next checkpoint publishes compact pages.
 fn encode(value: &str, pk: &str, compact: bool) -> Result<String> {
     let tuple = value
         .strip_prefix('[')
@@ -39,17 +39,21 @@ fn encode(value: &str, pk: &str, compact: bool) -> Result<String> {
             write!(out, "{:016x}", (n as u64) ^ (1 << 63)).map_err(|_| invalid("rank tuple"))?;
             continue;
         }
-        let mag = n.unsigned_abs();
-        let width = (64 - mag.leading_zeros()).div_ceil(6) as u8;
-        out.push((if n < 0 { 75 - width } else { 75 + width }) as char);
-        let bits = if n < 0 { !mag } else { mag };
-        for i in (0..width).rev() {
-            out.push((48 + ((bits >> (i * 6)) & 63) as u8) as char);
-        }
+        push_integer(&mut out, n);
     }
     out.push('\0');
     out.push_str(pk);
     Ok(out)
+}
+
+fn push_integer(out: &mut String, n: i64) {
+    let mag = n.unsigned_abs();
+    let width = (64 - mag.leading_zeros()).div_ceil(6) as u8;
+    out.push((if n < 0 { 75 - width } else { 75 + width }) as char);
+    let bits = if n < 0 { !mag } else { mag };
+    for i in (0..width).rev() {
+        out.push((48 + ((bits >> (i * 6)) & 63) as u8) as char);
+    }
 }
 
 fn prefix(key: &str, count: usize, compact: bool) -> Result<&str> {
@@ -94,6 +98,68 @@ fn component(key: &str, i: usize, compact: bool) -> Result<i128> {
 }
 
 impl Composite {
+    // Both representations sort by the same numeric tuple, including the
+    // tie breaker. This also converts fences whose original key was deleted.
+    pub(crate) fn compact_key(key: &str) -> Result<String> {
+        if key.is_empty() {
+            return Ok(String::new());
+        }
+        let (digits, pk) = key
+            .split_once('\0')
+            .ok_or_else(|| invalid("missing ranked membership"))?;
+        if !digits.starts_with('~')
+            || !(33..=81).contains(&digits.len())
+            || (digits.len() - 1) % 16 != 0
+        {
+            fail!("invalid legacy rank")
+        }
+        let mut out = String::with_capacity(key.len());
+        out.push('~');
+        for i in 0..(digits.len() - 1) / 16 {
+            push_integer(&mut out, component(digits, i, false)? as i64);
+        }
+        out.push('\0');
+        out.push_str(pk);
+        Ok(out)
+    }
+
+    pub(crate) fn compact_fences(&mut self) -> Result<()> {
+        if !self.compact {
+            let mut fences = OrdMap::new();
+            for (k, v) in &self.rank.0 {
+                let mut block = v.clone();
+                block.charge = None;
+                fences.insert(Self::compact_key(k)?, block);
+            }
+            self.rank = Rank(fences);
+            self.compact = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn carry_fences(
+        &mut self,
+        old: &Self,
+        new: &Self,
+        budget: &Arc<Budget>,
+    ) -> Result<()> {
+        use imbl::ordmap::DiffItem;
+        for diff in old.rank.0.diff(&new.rank.0) {
+            match diff {
+                DiffItem::Add(k, b) | DiffItem::Update { new: (k, b), .. } => {
+                    let mut block = b.clone();
+                    block.charge = None;
+                    block.reserve(budget)?;
+                    self.rank.0.insert(Self::compact_key(k)?, block);
+                }
+                DiffItem::Remove(k, _) => {
+                    self.rank.0.remove(&Self::compact_key(k)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn eligible(schema: &Schema, cols: &str) -> bool {
         let integer = |c: &str| {
             schema.required.contains(c)
@@ -107,6 +173,20 @@ impl Composite {
             && cols.split(',').all(integer)
             && (cols == schema.pk || integer(&schema.pk))
     }
+    #[cfg(test)]
+    pub(crate) fn make_legacy(&mut self, source: &Rows, seq: u64, pool: &Pool) -> Result<()> {
+        self.rows = Rows::default();
+        for entry in source.primary_keys() {
+            let key = entry?;
+            let (value, pk) = key.split_once('\0').unwrap_or((&key, &key));
+            self.rows
+                .member_key(encode(value, pk, false)?, true, seq, pool)?;
+        }
+        self.rank = Rank::build(&self.rows, &pool.metadata)?;
+        self.compact = false;
+        Ok(())
+    }
+
     fn build(
         source: &Rows,
         seq: u64,

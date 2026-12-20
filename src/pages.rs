@@ -328,6 +328,13 @@ impl State {
         stats["index_overlay_keys"] =
             serde_json::json!(indexes().map(Rows::pending).sum::<usize>());
         stats["index_memberships"] = serde_json::json!(indexes().map(Rows::len).sum::<usize>());
+        stats["legacy_composite_ranks"] = serde_json::json!(
+            self.tables
+                .values()
+                .flat_map(|t| t.composites.values())
+                .filter(|i| !i.compact)
+                .count()
+        );
         stats["incremental_depth"] = serde_json::json!(self.generation);
         Ok(stats)
     }
@@ -705,13 +712,18 @@ impl Rows {
 
     // Only committed snapshots are compared. A commit sequence identifies
     // the final version for a key even if a later commit restored its value.
-    fn carry(&mut self, old: &Self, new: &Self) -> Result<()> {
+    fn carry(&mut self, old: &Self, new: &Self, convert: bool) -> Result<()> {
         for change in old.delta.diff(&new.delta) {
             let (k, v) = match change {
                 DiffItem::Add(k, v) | DiffItem::Update { new: (k, v), .. } => (k, v),
                 DiffItem::Remove(..) => fail!("unexpected removed overlay"),
             };
-            self.delta.insert(k.clone(), v.clone());
+            let key = if convert {
+                crate::rank::Composite::compact_key(k)?
+            } else {
+                k.clone()
+            };
+            self.delta.insert(key, v.clone());
         }
         self.pending_version = new.pending_version.clone();
         self.len = new.len;
@@ -734,7 +746,7 @@ pub(crate) fn advance(staged: &mut State, old: &State, new: &State) -> Result<()
     for (name, table) in &mut next.tables {
         if let Some(prev) = old.tables.get(name) {
             let mut rows = staged.get(name)?.rows.clone();
-            rows.carry(&prev.rows, &table.rows)?;
+            rows.carry(&prev.rows, &table.rows, false)?;
             let table = Arc::make_mut(table);
             table.rows = rows;
             for (c, index) in &mut table.composites {
@@ -742,15 +754,21 @@ pub(crate) fn advance(staged: &mut State, old: &State, new: &State) -> Result<()
                     if !Arc::ptr_eq(&old.generation, &index.generation) {
                         continue;
                     }
-                    let mut merged = staged
+                    let disk = staged
                         .get(name)?
                         .composites
                         .get(c)
-                        .ok_or_else(|| invalid("missing staged rank"))?
-                        .rows
-                        .clone();
-                    merged.carry(&old.rows, &index.rows)?;
-                    index.rows = merged;
+                        .ok_or_else(|| invalid("missing staged rank"))?;
+                    if disk.compact && !old.compact {
+                        let mut merged = disk.clone();
+                        merged.rows.carry(&old.rows, &index.rows, true)?;
+                        merged.carry_fences(old, index, &new.pool.metadata)?;
+                        *index = merged;
+                    } else {
+                        let mut rows = disk.rows.clone();
+                        rows.carry(&old.rows, &index.rows, false)?;
+                        index.rows = rows;
+                    }
                 }
             }
             for (columns, idx) in &mut table.idx {
@@ -761,7 +779,7 @@ pub(crate) fn advance(staged: &mut State, old: &State, new: &State) -> Result<()
                         .get(columns)
                         .ok_or_else(|| invalid("missing staged index"))?
                         .clone();
-                    merged.carry(old_idx, idx)?;
+                    merged.carry(old_idx, idx, false)?;
                     *idx = merged;
                 }
             }

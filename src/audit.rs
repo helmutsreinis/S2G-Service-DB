@@ -29,6 +29,7 @@ fn action(op: &str) -> &str {
         | "alter_column"
         | "add_check"
         | "add_unique"
+        | "drop_unique"
         | "drop_index"
         | "rename_table"
         | "drop_table"

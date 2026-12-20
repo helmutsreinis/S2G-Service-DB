@@ -196,3 +196,66 @@ fn compound_keys_residuals_and_nullable_pushdown() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn validate_unique_publish_and_remove_with_dependencies() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let db = Database::create(root.path().join("store"), PW)?;
+    let mut s = db.login("admin", PW)?;
+    for sql in [
+        "create database d",
+        "create table d.x(id int primary key,n int,code text)",
+        "insert into d.x(id,n,code) values(1,1,'a'),(2,2,'a'),(3,3,null),(4,3,null)",
+        "create index ix on d.x(n,code)",
+    ] {
+        s.sql(sql, V::Null)?;
+    }
+    let sql = "alter table d.x add constraint uq unique(n,code)";
+    let validate = json!({"op":"start_validation","sql":sql});
+    let apply = json!({"op":"start_alter","sql":sql});
+    let job = s.run(validate)?["job"].clone();
+    assert_eq!(finish(&mut s, job)?["state"], "completed");
+    s.sql("update d.x set n=1 where id=2", V::Null)?;
+    let job = s.run(apply.clone())?["job"].clone();
+    assert_eq!(finish(&mut s, job)?["error"], "DUPLICATE_KEY");
+    s.sql("update d.x set n=2 where id=2", V::Null)?;
+    let job = s.run(apply)?["job"].clone();
+    assert_eq!(finish(&mut s, job)?["state"], "completed");
+    assert!(matches!(
+        s.sql("update d.x set n=1 where id=2", V::Null),
+        Err(Error::DuplicateKey)
+    ));
+    assert!(
+        s.sql("alter table d.x drop constraint ix", V::Null)
+            .is_err()
+    );
+    s.sql("create table d.child(id int primary key,n int,code text,foreign key(n,code) references d.x(n,code))",V::Null)?;
+    assert!(matches!(
+        s.sql("alter table d.x drop constraint uq", V::Null),
+        Err(Error::DependencyExists)
+    ));
+    s.sql("drop table d.child", V::Null)?;
+    s.checkpoint()?;
+    drop((s, db));
+    let db = Database::open(root.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    s.sql("alter table d.x drop constraint uq", V::Null)?;
+    assert_eq!(
+        s.sql("alter table d.x drop constraint if exists uq", V::Null)?,
+        false
+    );
+    s.sql("alter table d.x add constraint ix unique(n,code)", V::Null)?;
+    s.sql("alter table d.x drop constraint ix", V::Null)?;
+    s.sql("update d.x set n=1 where id=2", V::Null)?;
+    s.sql("drop index ix on d.x", V::Null)?;
+    s.sql(
+        "alter table d.x add constraint uq unique(code,n,id)",
+        V::Null,
+    )?;
+    s.sql("alter table d.x drop unique(code,n,id)", V::Null)?;
+    assert_eq!(s.run(json!({"op":"indexes","table":"d.x"}))?, json!([]));
+    drop((s, db));
+    let db = Database::open(root.path().join("store"))?;
+    db.login("admin", PW)?.integrity()?;
+    Ok(())
+}

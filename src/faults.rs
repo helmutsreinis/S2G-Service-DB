@@ -1521,3 +1521,104 @@ fn startup_recovers_durable_cursor_once_and_skips_revoked_jobs() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn legacy_ranks_compact_with_writes_at_both_checkpoint_boundaries() -> Result<()> {
+    let (dir, db, mut s) = store(Default::default())?;
+    s.sql(
+        "create table test.r(id bigint primary key,site int not null,score bigint not null)",
+        V::Null,
+    )?;
+    s.sql("create index ix on test.r(site,score)", V::Null)?;
+    for batch in 0..5 {
+        s.sql(
+            "bulk insert into test.r(id,site,score) values @rows",
+            json!({"rows":(0..1000).map(|i|{
+            let id=batch*1000+i;json!([id,id%3,id-2500])
+        }).collect::<Vec<_>>()}),
+        )?;
+    }
+    {
+        let mut current = db.0.current.write().unwrap();
+        let state = Arc::make_mut(&mut current);
+        let tab = Arc::make_mut(state.tables.get_mut("test.r").unwrap());
+        for (c, i) in &mut tab.composites {
+            i.make_legacy(&tab.idx[c], state.seq, &state.pool)?;
+        }
+    }
+    let prior = db.snapshot();
+    assert_eq!(prior.page_stats()?["legacy_composite_ranks"], 1);
+    let mut writer = db.login("admin", PW)?;
+    let mut late = db.login("admin", PW)?;
+    s.checkpoint_inner(
+        || {
+            writer.sql("update test.r set score=-9999 where id=300", V::Null)?;
+            writer.sql("delete from test.r where id=3", V::Null)?;
+            Ok(())
+        },
+        || {
+            late.sql("update test.r set score=-9998 where id=300", V::Null)?;
+            late.sql(
+                "insert into test.r(id,site,score) values(9000,0,-9999)",
+                V::Null,
+            )?;
+            Ok(())
+        },
+    )?;
+    assert_eq!(
+        db.write_stats()?["checkpoint"]["pages"]["compacted_ranks"],
+        1
+    );
+    assert_eq!(db.page_stats()?["legacy_composite_ranks"], 0);
+    prior.get("test.r")?.verify_indexes()?;
+    let sql = "select score,id from test.r where site=0 order by score,id limit 2 offset 1";
+    assert_eq!(
+        s.sql(sql, V::Null)?,
+        json!([{"id":300,"score":-9998},{"id":0,"score":-2500}])
+    );
+    s.integrity()?;
+    drop((prior, db, s, writer, late));
+    let db = Database::open(dir.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    assert_eq!(db.page_stats()?["legacy_composite_ranks"], 0);
+    assert_eq!(s.sql(sql, V::Null)?[0]["id"], 300);
+    s.integrity()?;
+    Ok(())
+}
+
+#[test]
+fn unique_install_reconciles_writers_and_rejects_late_duplicates() -> Result<()> {
+    let (dir, db, mut s) = store(Default::default())?;
+    s.sql(
+        "insert into test.items(id,label,body) values(1,'one','a'),(2,'two','b')",
+        V::Null,
+    )?;
+    let sql = "alter table test.items add constraint uq unique(body)";
+    let mut tx = db.begin("admin".into(), String::new(), false);
+    tx.execute(&crate::sql::parse(sql, &V::Null)?)?;
+    s.sql("update test.items set body='a' where id=2", V::Null)?;
+    assert!(matches!(db.publish(tx), Err(Error::DuplicateKey)));
+    s.sql("update test.items set body='b' where id=2", V::Null)?;
+    let mut tx = db.begin("admin".into(), String::new(), false);
+    let q = json!({"op":"migrate","version":1,"name":"make_unique","statements":[sql]});
+    tx.execute(&q)?;
+    s.sql(
+        "bulk insert into test.items(id,label,body) values @rows",
+        json!({"rows":(3..603).map(|i|json!([i,i.to_string(),i.to_string()])).collect::<Vec<_>>()}),
+    )?;
+    tx.prepare_schema(&db)?;
+    s.sql("delete from test.items where id=1", V::Null)?;
+    s.sql("update test.items set body='a' where id=2", V::Null)?;
+    let seq = db.publish(tx)?;
+    assert_eq!(s.sql("show migrations", V::Null)?[0]["commit_seq"], seq);
+    assert_eq!(s.run(q)?["applied"], false);
+    drop((s, db));
+    let db = Database::open(dir.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    assert!(matches!(
+        s.sql("update test.items set body='a' where id=3", V::Null),
+        Err(Error::DuplicateKey)
+    ));
+    s.integrity()?;
+    Ok(())
+}

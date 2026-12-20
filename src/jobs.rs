@@ -100,14 +100,19 @@ impl Session {
             let cmd = crate::sql::parse(text(q, "sql")?, &q["args"])?;
             if !matches!(
                 text(&cmd, "op")?,
-                "alter_column" | "add_check" | "add_column" | "rename_column" | "drop_column"
+                "alter_column"
+                    | "add_check"
+                    | "add_unique"
+                    | "add_column"
+                    | "rename_column"
+                    | "drop_column"
             ) {
                 fail!("expected supported ALTER TABLE")
             }
             cmd
         };
         cmd["table"] = json!(table(&self.selected, text(&cmd, "table")?)?);
-        if q["online"] == true {
+        if q["online"] == true && cmd["op"] != "add_unique" {
             if q["op"] != "start_alter"
                 || cmd["op"] != "add_column"
                 || !cmd["schema"]["rules"]["row_version"].is_string()

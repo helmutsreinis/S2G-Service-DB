@@ -272,6 +272,11 @@ impl Checkpoint {
         let offset = plan.offset;
         // Upgrade existing stores off the writer path at their next checkpoint.
         for table in view.tables.values_mut() {
+            if table.composites.values().any(|i| !i.compact) {
+                for index in Arc::make_mut(table).composites.values_mut() {
+                    index.compact_fences()?;
+                }
+            }
             if table.rows.len() >= crate::rank::START
                 && table.secondary_ranks.len() < table.idx.len()
             {
