@@ -22,25 +22,35 @@ internal sealed class PulseDatabase(DatabaseDependencies dependencies, IRelation
             bool native = ordered.Length is >= 1 and <= 64 && connection.CurrentTransaction == null &&
                 connection.Context.Database.AutoTransactionBehavior == AutoTransactionBehavior.WhenNeeded &&
                 ordered.All(CanGroup);
-            if (native && ordered.Length > 1)
+            if (native && (ordered.Length > 1 || ordered[0].EntityState == EntityState.Deleted || GeneratedKey(ordered[0]) != null))
             {
-                var commands = ordered.Select(BatchCommand).ToArray();
-                try
+                var keys = ordered.Select(GeneratedKey).ToArray();
+                var commands = BuildBatch(ordered, keys);
+                if (commands == null) native = false;
+                else
                 {
-                    var result = await ((PulseConnection)connection.DbConnection)
-                        .ExecuteVersionedBatchAsync(commands, cancellationToken).ConfigureAwait(false);
-                    var versions = result.GetProperty("versions");
-                    if (versions.GetArrayLength() != ordered.Length || result.GetProperty("applied").GetInt32() != ordered.Length)
-                        throw new DbUpdateException("Unexpected committed batch reply");
-                    for (int i = 0; i < ordered.Length; i++)
-                        if (ordered[i].EntityType.GetProperties().SingleOrDefault(Schema.RowVersion) is { } property)
-                            SetVersion(ordered[i], property, versions[i].GetInt64());
-                    return ordered.Length;
-                }
-                catch (PulseDB.Client.PulseException e) when (e.RejectedBeforeSend && e.Code == "FRAME_LIMIT")
-                {
-                    // Nothing reached the server. Keep one transaction for the entire save.
-                    native = false;
+                    try
+                    {
+                        var result = await ((PulseConnection)connection.DbConnection)
+                            .ExecuteVersionedBatchAsync(commands, cancellationToken).ConfigureAwait(false);
+                        var versions = result.GetProperty("versions");
+                        if (versions.GetArrayLength() != ordered.Length || result.GetProperty("applied").GetInt32() != ordered.Length)
+                            throw new DbUpdateException("Unexpected committed batch reply");
+                        for (int i = 0; i < ordered.Length; i++)
+                        {
+                            if (keys[i] is { } key)
+                                SetIdentity(ordered[i], key, result.GetProperty("identities")[i]);
+                            if (ordered[i].EntityState != EntityState.Deleted &&
+                                ordered[i].EntityType.GetProperties().SingleOrDefault(Schema.RowVersion) is { } property)
+                                SetVersion(ordered[i], property, versions[i].GetInt64());
+                        }
+                        return ordered.Length;
+                    }
+                    catch (PulseDB.Client.PulseException e) when (e.RejectedBeforeSend && e.Code == "FRAME_LIMIT")
+                    {
+                        // Nothing reached the server. Keep one transaction for the entire save.
+                        native = false;
+                    }
                 }
             }
             await using var owned = !native && connection.CurrentTransaction == null
@@ -93,12 +103,12 @@ internal sealed class PulseDatabase(DatabaseDependencies dependencies, IRelation
 
     private static bool CanGroup(IUpdateEntry entry)
     {
-        if (entry.EntityState is not (EntityState.Added or EntityState.Modified)) return false;
+        if (entry.EntityState is not (EntityState.Added or EntityState.Modified or EntityState.Deleted)) return false;
         var properties = entry.EntityType.GetProperties();
         return properties.Count(p => p.IsConcurrencyToken) <= 32 &&
             properties.All(p => p.ValueGenerated == ValueGenerated.Never ||
                 (Schema.RowVersion(p) && p.GetValueConverter() == null) ||
-                (entry.EntityState == EntityState.Modified && Schema.Identity(p)));
+                Schema.Identity(p));
     }
 
     private static void SetVersion(IUpdateEntry entry, IProperty property, long value) =>
@@ -119,23 +129,67 @@ internal sealed class PulseDatabase(DatabaseDependencies dependencies, IRelation
         return props;
     }
 
-    private static object BatchCommand(IUpdateEntry entry)
+    private static IProperty? GeneratedKey(IUpdateEntry entry) => entry.EntityState == EntityState.Added
+        ? entry.EntityType.GetProperties().SingleOrDefault(p => Schema.Identity(p) &&
+            (entry.HasTemporaryValue(p) || entry.IsStoreGenerated(p))) : null;
+
+    private object[]? BuildBatch(IUpdateEntry[] entries, IProperty?[] keys)
+    {
+        var adapter = adapters.Create();
+        var commands = new object[entries.Length];
+        var generated = new Dictionary<IUpdateEntry, int>();
+        for (int i = 0; i < entries.Length; i++)
+        {
+            var entry = entries[i];
+            var references = new Dictionary<string, int>();
+            if (entry.EntityState != EntityState.Deleted)
+            {
+                foreach (var fk in entry.EntityType.GetForeignKeys())
+                {
+                    if (adapter.FindPrincipal(entry, fk) is not { } parent ||
+                        !generated.TryGetValue(parent, out int source) ||
+                        !fk.PrincipalKey.Properties.Contains(keys[source]!)) continue;
+                    if (fk.Properties.Count != 1 || fk.Properties[0].GetTypeMapping().Converter != null ||
+                        !references.TryAdd(Identifiers.Name(fk.Properties[0].GetColumnName()), source)) return null;
+                }
+                if (references.Count > 32 || entry.EntityType.GetProperties().Any(p =>
+                    p != keys[i] && entry.HasTemporaryValue(p) &&
+                    !references.ContainsKey(Identifiers.Name(p.GetColumnName())))) return null;
+            }
+            commands[i] = BatchCommand(entry, keys[i], references);
+            if (keys[i] != null) generated.Add(entry, i);
+        }
+        return commands;
+    }
+
+    private static object BatchCommand(IUpdateEntry entry, IProperty? identity, Dictionary<string, int> references)
     {
         var type = entry.EntityType;
         var properties = Properties(type);
         var key = type.FindPrimaryKey()!.Properties;
         var insert = entry.EntityState == EntityState.Added;
         static string Column(IProperty p) => Identifiers.Name(p.GetColumnName());
-        var row = properties.Where(p => !Schema.RowVersion(p) && (insert || (!key.Contains(p) && entry.IsModified(p))))
-            .ToDictionary(Column, p => ProviderValue(entry, p, false));
-        if (!insert && row.Count == 0) throw new NotSupportedException("Expected modified scalar properties");
+        var delete = entry.EntityState == EntityState.Deleted;
         var cmd = new Dictionary<string, object?>
         {
-            ["op"] = insert ? "insert" : "update",
-            ["table"] = Identifiers.Table(type.GetTableName()!, type.GetSchema()),
-            ["row"] = row
+            ["op"] = insert ? "insert" : delete ? "delete" : "update",
+            ["table"] = Identifiers.Table(type.GetTableName()!, type.GetSchema())
         };
-        if (properties.SingleOrDefault(Schema.RowVersion) is { } version) cmd["returning"] = Column(version);
+        if (!delete)
+        {
+            var row = properties.Where(p => p != identity && !Schema.RowVersion(p) && !references.ContainsKey(Column(p)) &&
+                (insert || (!key.Contains(p) && entry.IsModified(p))))
+                .ToDictionary(Column, p => ProviderValue(entry, p, false));
+            if (!insert && row.Count == 0 && references.Count == 0) throw new NotSupportedException("Expected modified scalar properties");
+            cmd["row"] = row;
+            if (identity != null)
+            {
+                cmd["identity"] = Column(identity);
+                cmd["identity_type"] = identity.ClrType == typeof(int) ? "int" : "bigint";
+            }
+            if (references.Count > 0) cmd["references"] = references;
+            if (properties.SingleOrDefault(Schema.RowVersion) is { } version) cmd["returning"] = Column(version);
+        }
         if (!insert)
         {
             var id = key.Select(p => ProviderValue(entry, p, true)).ToArray();
@@ -212,7 +266,7 @@ internal sealed class PulseDatabase(DatabaseDependencies dependencies, IRelation
 
         if (entry.EntityState == EntityState.Added)
         {
-            var identity = props.SingleOrDefault(p => Schema.Identity(p) && (entry.HasTemporaryValue(p) || entry.IsStoreGenerated(p)));
+            var identity = GeneratedKey(entry);
             props = props.Where(p => p != identity && !Schema.RowVersion(p)).ToArray();
             command.CommandText = props.Length == 0 ? $"INSERT INTO {table} DEFAULT VALUES" : $"INSERT INTO {table} ({string.Join(",", props.Select(Column))}) VALUES ({string.Join(",", props.Select(p => BindValue(p)))})";
             return identity;

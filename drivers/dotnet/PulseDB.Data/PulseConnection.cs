@@ -72,7 +72,7 @@ public sealed class PulseConnection : DbConnection
         OnStateChange(new(ConnectionState.Closed, ConnectionState.Open));
     }
 
-    /// <summary>Execute a single atomic set of bound inserts and guarded updates.</summary>
+    /// <summary>Execute a single atomic set of bound inserts, guarded updates and guarded deletes.</summary>
     public Task<System.Text.Json.JsonElement> ExecuteVersionedBatchAsync(object[] commands, CancellationToken token = default)
     {
         if (Transaction != null) throw new InvalidOperationException("Atomic batches require autocommit");

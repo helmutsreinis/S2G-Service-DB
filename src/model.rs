@@ -161,6 +161,18 @@ fn scalar_encodings_match_json() {
     }
 }
 
+// Numeric scalar index values can borrow their canonical JSON spelling
+// until the membership key is assembled.
+fn mutation_key<'a>(r: &'a Record, columns: &str) -> Option<std::borrow::Cow<'a, str>> {
+    if !columns.contains(',') {
+        return r.get(columns).map(|v| match v {
+            V::Number(n) => std::borrow::Cow::Borrowed(n.as_str()),
+            _ => std::borrow::Cow::Owned(v.to_string()),
+        });
+    }
+    index_key(r, columns).map(std::borrow::Cow::Owned)
+}
+
 // Use a JSON tuple for composite keys to keep column boundaries unambiguous.
 pub(crate) fn index_key(r: &Record, columns: &str) -> Option<String> {
     if !columns.contains(',') {
@@ -525,8 +537,8 @@ impl Table {
             {
                 continue;
             }
-            let previous = old.and_then(|r| index_key(r, c));
-            let next = new.and_then(|r| index_key(r, c));
+            let previous = old.and_then(|r| mutation_key(r, c));
+            let next = new.and_then(|r| mutation_key(r, c));
             if previous != next {
                 if c != &self.schema.pk
                     && let Some(rank) = self.composites.get_mut(c)

@@ -75,6 +75,7 @@ impl Txn {
             _ => fail!("versions must be boolean"),
         };
         let mut results = Vec::new();
+        let mut identities: Vec<Option<(String, String, i64)>> = Vec::new();
         let commands = q["commands"]
             .as_array()
             .filter(|v| (1..=64).contains(&v.len()))
@@ -96,23 +97,40 @@ impl Txn {
             // Versioned saves accept only bound single-row mutations. Check
             // the declared key order before using a positional composite ID.
             if versions {
+                let t = self.target(cmd)?;
+                let delete = op == "delete";
                 match op {
-                    "insert" => fields(cmd, &["op", "table", "row", "returning"])?,
-                    "update" => {
-                        fields(
-                            cmd,
-                            &[
-                                "op",
-                                "table",
-                                "row",
-                                "id",
-                                "key_columns",
-                                "equals",
-                                "returning",
-                            ],
-                        )?;
-                        let t = self.target(cmd)?;
-                        let a = self.access(&t, READ | UPDATE)?;
+                    "insert" => fields(
+                        cmd,
+                        &[
+                            "op",
+                            "table",
+                            "row",
+                            "returning",
+                            "identity",
+                            "identity_type",
+                            "references",
+                        ],
+                    )?,
+                    "update" | "delete" => {
+                        if delete {
+                            fields(cmd, &["op", "table", "id", "key_columns", "equals"])?;
+                        } else {
+                            fields(
+                                cmd,
+                                &[
+                                    "op",
+                                    "table",
+                                    "row",
+                                    "id",
+                                    "key_columns",
+                                    "equals",
+                                    "returning",
+                                    "references",
+                                ],
+                            )?;
+                        }
+                        let a = self.access(&t, READ | if delete { DELETE } else { UPDATE })?;
                         let pk = &self.s.get(&t)?.schema.pk;
                         if cmd["key_columns"].as_str() != Some(pk.as_str()) {
                             fail!("expected primary key columns")
@@ -120,17 +138,86 @@ impl Txn {
                         for col in pk.split(',') {
                             a.read(col)?;
                         }
-                        for col in normalize(&cmd["row"])?.keys() {
-                            a.write(col)?;
-                            if includes(pk, col) {
-                                fail!("cannot change batch key")
+                        if delete {
+                            a.full()?;
+                        } else {
+                            for col in normalize(&cmd["row"])?.keys() {
+                                a.write(col)?;
+                                if includes(pk, col) {
+                                    fail!("cannot change batch key")
+                                }
                             }
                         }
                         self.guard_row(cmd, step)?;
                     }
-                    _ => fail!("versioned batch requires inserts or updates"),
+                    _ => fail!("expected versioned save mutation"),
                 }
-                let result = self.execute(cmd)?;
+                let identity =
+                    if cmd.get("identity").is_some() || cmd.get("identity_type").is_some() {
+                        let col = name(text(cmd, "identity")?)?;
+                        self.access(&t, INSERT)?;
+                        let s = &self.s.get(&t)?.schema;
+                        if s.pk != col
+                            || (cmd.get("identity_type").is_some()
+                                && s.fields.get(&col).map(String::as_str)
+                                    != Some(text(cmd, "identity_type")?))
+                            || s.rules.generate.get(&col).map(String::as_str) != Some("identity")
+                            || normalize(&cmd["row"])?.contains_key(&col)
+                        {
+                            fail!("expected an omitted identity primary key")
+                        }
+                        Some(col)
+                    } else {
+                        None
+                    };
+                // Bind only declared foreign keys to earlier generated integer
+                // identities. Literal row values never act as placeholders.
+                let mut bound;
+                let command = if let Some(refs) = cmd.get("references") {
+                    let refs = normalize(refs)?;
+                    if refs.is_empty() || refs.len() > 32 {
+                        fail!("invalid reference count")
+                    }
+                    let a = self.access(&t, if op == "insert" { INSERT } else { UPDATE })?;
+                    let schema = &self.s.get(&t)?.schema;
+                    let mut row = normalize(&cmd["row"])?;
+                    for (col, source) in refs {
+                        a.write(&col)?;
+                        let (parent, pk, id) = source
+                            .as_u64()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .and_then(|i| identities.get(i))
+                            .and_then(Option::as_ref)
+                            .ok_or_else(|| invalid("expected earlier generated identity"))?;
+                        if (op == "update" && includes(&schema.pk, &col))
+                            || identity.as_ref() == Some(&col)
+                            || !schema
+                                .foreign
+                                .iter()
+                                .any(|fk| fk.col == col && &fk.parent == parent && &fk.target == pk)
+                            || row.insert(col, json!(id)).is_some()
+                        {
+                            fail!("expected omitted foreign key")
+                        }
+                    }
+                    bound = cmd.clone();
+                    bound["row"] = V::Object(row.into_iter().collect());
+                    &bound
+                } else {
+                    cmd
+                };
+                let result = self.execute(command)?;
+                identities.push(if let Some(col) = identity {
+                    Some((
+                        t,
+                        col,
+                        result["id"]
+                            .as_i64()
+                            .ok_or_else(|| invalid("invalid generated identity"))?,
+                    ))
+                } else {
+                    None
+                });
                 results.push(result.get("version").cloned().unwrap_or(V::Null));
                 writes += 1;
                 continue;
@@ -171,7 +258,16 @@ impl Txn {
             fail!("atomic batch needs a mutation")
         }
         if versions {
-            return Ok(json!({"applied":commands.len(),"versions":results}));
+            let mut response = json!({"applied":commands.len(),"versions":results});
+            if identities.iter().any(Option::is_some) {
+                response["identities"] = V::Array(
+                    identities
+                        .into_iter()
+                        .map(|entry| entry.map_or(V::Null, |(_, _, id)| json!(id)))
+                        .collect(),
+                );
+            }
+            return Ok(response);
         }
         Ok(json!({"applied":commands.len()}))
     }
@@ -325,7 +421,7 @@ impl Txn {
         let access = self.access(&t, READ)?;
         let tab = self.s.get(&t)?;
         let mut equals = normalize(&q["equals"])?;
-        if (equals.is_empty() && q["op"] != "update") || equals.len() > 32 {
+        if (equals.is_empty() && q["op"] == "guard") || equals.len() > 32 {
             fail!("guard requires 1..32 fields")
         }
         for (c, v) in &mut equals {
@@ -339,7 +435,7 @@ impl Txn {
         let id = if q.get("by").is_some() {
             self.resolve_index(q, READ)?.ok_or_else(|| failed(true))?
         } else {
-            if q["op"] != "update" {
+            if q["op"] == "guard" {
                 access.read(&tab.schema.pk)?;
             }
             q["id"].clone()

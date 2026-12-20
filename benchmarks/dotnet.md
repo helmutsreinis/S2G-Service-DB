@@ -504,3 +504,48 @@ Two further rounds repeated the same engine order for the index benchmark alone 
 | 3 | 1148.1 / 268.9 | 1093.5 / 270.5 | 1098.0 / 271.7 | 1113.0 / 273.1 |
 
 Across six trials per engine, median indexed load fell from 1189.15 to 1122.05 ms and median indexed update rose from 278.70 to 281.15 ms. All segment sizes were 18,418,236 bytes. Combined mixed throughput fell 1.5% and row application time rose 0.5%. These samples show no consistent row application or index update speedup.
+
+## Preview.17 generated keys, guarded deletes and automatic rotation
+
+Windows and Ubuntu 24.04 under WSL used the .NET 10.0.16 runtime with local Rust release servers. Both passed 93 library tests, 120 tests in 20 selected integration suites, the separate WAL smoke benchmark, the native .NET client, ADO.NET, webhook and EF Core tests including crash recovery. Small / 100 KiB direct WAL p99 samples were 1.714 / 1.817 ms on Windows and 4.682 / 5.472 ms on Ubuntu during concurrent builds.
+
+### Related inserts and deletes
+
+The [EF harness](../drivers/dotnet/EfTests/Program.cs) saves two new parents and 62 children with generated keys in one call. Children alternate between the two parents. Each mode runs ten times, Always first, using a fresh graph for each save. The checks cover returned keys, in-memory relationships, a database aggregate after clearing tracking and a single committed frame per save. The comparison includes connection and runtime warmup effects. Ubuntu timings come from a separate migration benchmark repeat after the rotation run.
+
+| Median SaveChangesAsync | Windows | Ubuntu |
+|---|---:|---:|
+| Always, separate statements in one transaction | 22.75 ms | 32.28 ms |
+| WhenNeeded, one atomic command | 7.54 ms | 7.17 ms |
+
+The suite also attempts a 64-row composite-key delete with a stale final version. It checks the failing entry and verifies all 64 rows remain. A subsequent save with refreshed tokens removes all 64 in one frame. Native tests exercise invalid references, type mismatch, rollback and identity receipt replay after reopen.
+
+### Four-minute mixed workload with rotation
+
+After packing, run `dotnet run -c Release --project EfTests -- /path/to/pulsedb --rotation-bench` from `drivers/dotnet`. Each disposable server uses a 64 MiB automatic WAL threshold with generation reclamation. Two EF readers and four native 64-row upsert writers run during online FK installation. The child writers contend on one common key in the second half. Each server shuts down without a final manual checkpoint. On reopen the harness compares a parent stamp and shared child reference with the pre-shutdown samples and checks FK enforcement. This is a sampled clean restart check. The separate integration suite used a 30-second load interval and tested a forced interruption during version backfill.
+
+| Metric | Windows | Ubuntu |
+|---|---:|---:|
+| Updated rows / EF reads | 14,109,056 / 1,822,849 | 9,280,960 / 1,034,532 |
+| Updated rows/s | 58,785 | 38,669 |
+| Write batch p50 / p95 / p99 ms | 4.24 / 5.14 / 6.00 | 6.40 / 8.57 / 10.26 |
+| EF read p99 ms | 0.5 | 1.0 |
+| Automatic rotations / retired generations | 30 / 28 | 20 / 18 |
+| Reported bytes removed | 1,755,810,520 | 1,156,815,114 |
+| Rotation errors / reclamation errors / conflict retries | 0 / 0 / 0 | 0 / 0 / 0 |
+
+The isolated rotation workload starts on an empty store. Earlier full-suite workloads included prior test data and different checkpoint histories. The Windows build overlapped part of the Ubuntu run. In the separate 30-second integration runs batch p99 was 7.60 ms on Windows and 42.89 ms on Ubuntu during competing build activity. Windows migration response decoding reached 4.104 ms, including 4.088 ms in the parse interval.
+
+### Numeric secondary index mutation
+
+The engine borrows numeric key text while preparing index changes. Run `--index-bench` to load 100,000 rows, checkpoint, update 20,000 scores and check the new and old index lookups. The apply counter measures server row application during updates. No allocator counters were collected. Windows recorded 993.1 ms for load and 319.4 ms for updates, including 70.2 ms of application time.
+
+Ubuntu used the same preview.17 harness for both servers. Each cell gives load / update / application time in ms. Each trial used a fresh store.
+
+| Round | 5a849d5 | Current | Current | 5a849d5 |
+|---|---|---|---|---|
+| 1 | 1213.5 / 289.1 / 46.8 | 1181.2 / 291.0 / 47.7 | 1247.1 / 274.9 / 46.2 | 1256.3 / 259.9 / 44.0 |
+| 2 | 1159.4 / 261.0 / 45.4 | 1176.6 / 262.3 / 43.8 | 1194.0 / 270.3 / 45.2 | 1283.6 / 271.0 / 46.3 |
+| 3 | 1247.6 / 261.2 / 45.3 | 1220.9 / 264.2 / 44.5 | 1165.0 / 262.2 / 44.6 | 1151.8 / 269.0 / 45.6 |
+
+Median load fell from 1230.55 to 1187.60 ms. Median application fell from 45.5 to 44.9 ms, while overall update time increased from 265.10 to 267.25 ms. The measured changes are small relative to run-to-run variation.

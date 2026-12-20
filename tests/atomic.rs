@@ -994,3 +994,43 @@ fn versioned_atomic_rolls_back_stale_steps_and_recovers_receipts() -> Result<()>
     );
     Ok(())
 }
+
+#[test]
+fn generated_batch_dependencies_and_guarded_deletes() -> Result<()> {
+    let (tmp, db, mut s) = fixture()?;
+    s.sql("create table d.p(id bigserial primary key,n int)", V::Null)?;
+    s.sql("create table d.c(id bigserial primary key,pid bigint,n int,foreign key(pid) references d.p(id))",V::Null)?;
+    let q = json!({"op":"atomic","versions":true,"operation_id":"graph-1","commands":[
+        {"op":"insert","table":"d.p","identity":"id","row":{"n":3}},
+        {"op":"insert","table":"d.c","identity":"id","row":{"n":4},"references":{"pid":0}}
+    ]});
+    for (col, val) in [
+        ("references", json!({"pid":1})),
+        ("references", json!({"n":0})),
+        ("row", json!({"pid":1})),
+        ("identity_type", json!("int")),
+    ] {
+        let mut bad = q.clone();
+        bad["commands"][1][col] = val;
+        assert!(s.run(bad).is_err());
+    }
+    let out = s.run(q.clone())?;
+    assert_eq!(out["identities"], json!([1, 1]));
+    drop((s, db));
+    let db = Database::open(tmp.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    assert_eq!(s.run(q)?, out);
+    let mut delete = json!({"op":"atomic","versions":true,"commands":[
+        {"op":"delete","table":"d.c","key_columns":"id","id":1,"equals":{"pid":1}},
+        {"op":"delete","table":"d.p","key_columns":"id","id":1,"equals":{"n":1}}
+    ]});
+    assert!(matches!(
+        s.run(delete.clone()),
+        Err(Error::GuardFailed { step: Some(1), .. })
+    ));
+    assert_eq!(s.sql("select pid from d.c", V::Null)?, json!([{"pid":1}]));
+    delete["commands"][1]["equals"] = json!({});
+    assert_eq!(s.run(delete)?["applied"], 2);
+    assert_eq!(s.sql("select id from d.c", V::Null)?, json!([]));
+    Ok(())
+}

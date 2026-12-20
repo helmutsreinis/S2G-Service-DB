@@ -7,10 +7,13 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using PulseDB.Client;
 
-bool rankBench = args.Length is 2 or 3 && args[1] == "--rank-bench";
+bool indexBench = args.Length == 2 && args[1] == "--index-bench";
+bool rankBench = indexBench || (args.Length is 2 or 3 && args[1] == "--rank-bench");
 bool migrationBench = args.Length == 2 && args[1] == "--migration-bench";
-bool loadBench = args.Length == 2 && args[1] == "--load-bench";
-if (args.Length != 1 && !rankBench && !migrationBench && !loadBench) throw new ArgumentException("Pass the release pulsedb executable [--load-bench | --migration-bench | --rank-bench [upgrade-server]]");
+bool rotationBench = args.Length == 2 && args[1] == "--rotation-bench";
+bool loadBench = rotationBench || args.Length == 2 && args[1] == "--load-bench";
+string? snapshot = null;
+if (args.Length != 1 && !rankBench && !migrationBench && !loadBench) throw new ArgumentException("Pass the release pulsedb executable [--load-bench | --rotation-bench | --migration-bench | --index-bench | --rank-bench [upgrade-server]]");
 var exe = Path.GetFullPath(args[0]);
 var secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
 var temp = Directory.CreateTempSubdirectory("pulsedb-client-");
@@ -31,6 +34,11 @@ Process Start(string verb)
     else
     {
         info.Environment["PULSE_SHUTDOWN_STDIN"] = "1";
+        if (rotationBench)
+        {
+            info.Environment["PULSE_AUTO_CHECKPOINT_BYTES"] = "67108864";
+            info.Environment["PULSE_AUTO_RECLAIM"] = "generations";
+        }
     }
     return Process.Start(info)!;
 }
@@ -61,8 +69,23 @@ try
             {
                 using var seed = await pool.RentAsync();
                 using var writers = new PulsePool(options, 4);
+                async Task<string> Sample() =>
+                    (await seed.ExecuteAsync("select stamp from graph.owners where id=0")).GetRawText() +
+                    (await seed.ExecuteAsync("select owner from graph.links where id=99999")).GetRawText();
+                if (pass == 1)
+                {
+                    Check(await Sample() == snapshot, "rotation lost updates");
+                    await RejectOrphan(seed);
+                    Console.WriteLine("Automatic rotation restart passed");
+                    break;
+                }
                 await seed.ExecuteAsync("create database graph");
-                await TestOnlineForeignKey(graph, seed, writers, options);
+                await TestOnlineForeignKey(graph, seed, writers, options, rotationBench);
+                if (rotationBench)
+                {
+                    snapshot = await Sample();
+                    continue;
+                }
                 break;
             }
             if (rankBench)
@@ -72,7 +95,7 @@ try
                 {
                     await client.ExecuteAsync("create database graph");
                     await client.ExecuteAsync("create table graph.ratings(id bigint primary key,segment int not null,score bigint not null)");
-                    await client.ExecuteAsync("create index ix on graph.ratings(segment,score)");
+                    await client.ExecuteAsync(indexBench ? "create index ix on graph.ratings(score)" : "create index ix on graph.ratings(segment,score)");
                     var batches = Enumerable.Range(0, 100).Select(batch => Enumerable.Range(batch * 1000, 1000)
                         .Select(id => new object?[] { id, id % 4, 49999 - id }).ToArray()).ToArray();
                     var start = Stopwatch.GetTimestamp();
@@ -85,10 +108,20 @@ try
                     var updates = batches.Skip(80).ToArray();
                     foreach (var row in updates.SelectMany(batch => batch))
                         row[2] = (int)row[2]! - 100000;
+                    async Task<long> ApplyTime() => (await client.CommandAsync(new { op = "write_stats" }))
+                        .GetProperty("writes").GetProperty("apply_ns").GetInt64();
+                    var apply = indexBench ? await ApplyTime() : 0;
                     start = Stopwatch.GetTimestamp();
                     foreach (var rows in updates)
                         await client.BulkInsertAsync("graph.ratings", ["id", "segment", "score"], rows, upsert: true);
                     var change = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                    if (indexBench)
+                    {
+                        var elapsed = (await ApplyTime() - apply) / 1e6;
+                        Check((await client.ExecuteAsync("select id from graph.ratings where score=-150000"))[0].GetProperty("id").GetInt32() == 99999 &&
+                            (await client.ExecuteAsync("select id from graph.ratings where score=-50000")).GetArrayLength() == 0, "stale numeric index");
+                        Console.WriteLine($"Numeric index 100k load_ms={load:F1} update20k_ms={change:F1} apply_ms={elapsed:F1}");
+                    }
                     var changed = await client.ExecuteAsync("select score from graph.ratings where id=99999");
                     Check(changed[0].GetProperty("score").GetInt32() == -150000, "indexed update");
                     Console.WriteLine($"rank bench 100k load_ms={load:F1} segment_bytes={bytes} update20k_ms={change:F1}");
@@ -639,7 +672,7 @@ static async Task MeasureRemovals(PulseClient seed)
     }
 }
 
-static async Task TestOnlineForeignKey(Relations graph, PulseClient seed, PulsePool writers, PulseOptions options)
+static async Task TestOnlineForeignKey(Relations graph, PulseClient seed, PulsePool writers, PulseOptions options, bool rotating = false)
 {
     var db = graph.Database;
     await seed.ExecuteAsync("create table graph.owners(id int primary key,stamp int)");
@@ -680,6 +713,9 @@ static async Task TestOnlineForeignKey(Relations graph, PulseClient seed, PulseP
     var duration = TimeSpan.FromSeconds(seconds);
     async Task<JsonElement> Counters() =>
         (await seed.CommandAsync(new { op = "write_stats" })).GetProperty("writes");
+    async Task<JsonElement> Maintenance() =>
+        (await seed.CommandAsync(new { op = "write_stats" })).GetProperty("automatic");
+    var startMaintenance = await Maintenance();
     var initial = await Counters();
     var allocated = GC.GetTotalAllocatedBytes(true);
     var clock = Stopwatch.StartNew();
@@ -813,7 +849,14 @@ static async Task TestOnlineForeignKey(Relations graph, PulseClient seed, PulseP
             (i == 0 ? counts[i] : (counts[i] + k) % 1000), "lost writer update");
     }
     await RejectOrphan(seed);
-    await seed.CommandAsync(new { op = "checkpoint" });
+    if (rotating)
+    {
+        var end = await Maintenance();
+        long Change(string name) => end.GetProperty(name).GetInt64() - startMaintenance.GetProperty(name).GetInt64();
+        Console.WriteLine($"Auto rotations={Change("rotations")} retired={Change("retired")} removed_bytes={Change("removed_bytes")} rotation_errors={end.GetProperty("rotation").GetProperty("errors")} reclaim_errors={end.GetProperty("reclamation").GetProperty("errors")}");
+        Check(Change("rotations") > 0, "automatic checkpoint did not run");
+    }
+    else await seed.CommandAsync(new { op = "checkpoint" });
 }
 
 static async Task RejectOrphan(PulseClient client)
@@ -1011,6 +1054,32 @@ static async Task TestBatches(DbContextOptions<Inventory> settings, PulseClient 
 {
     async Task<JsonElement> Counters() => (await observer.CommandAsync(new { op = "write_stats" })).GetProperty("writes");
     await using var db = new Inventory(settings);
+    foreach (var mode in new[] { AutoTransactionBehavior.Always, AutoTransactionBehavior.WhenNeeded })
+    {
+        db.Database.AutoTransactionBehavior = mode;
+        var beforeGraph = await Counters();
+        var times = new List<double>();
+        for (int n = 0; n < 10; n++)
+        {
+            var parents = new[] { new Bin(), new Bin() };
+            var children = Enumerable.Range(0, 62).Select(i => new Stock { Bin = parents[i % 2], Qty = i }).ToArray();
+            db.AddRange(children);
+            var begin = Stopwatch.GetTimestamp();
+            Check(await db.SaveChangesAsync() == 64, "graph count");
+            times.Add(Stopwatch.GetElapsedTime(begin).TotalMilliseconds);
+            Check(parents.All(p => p.Id > 0) && parents[0].Id != parents[1].Id &&
+                children.Select(c => c.Id).Distinct().Count() == 62 &&
+                children.Select((c, i) => c.Id > 0 && c.BinId == parents[i % 2].Id).All(ok => ok), "generated graph");
+            db.ChangeTracker.Clear();
+            var bin = parents[0].Id;
+            Check(await db.Set<Stock>().Where(s => s.BinId == bin).SumAsync(s => s.Qty) == 930, "stored parent mapping");
+        }
+        var afterGraph = await Counters();
+        var path = mode == AutoTransactionBehavior.Always ? "direct_commits" : "frames";
+        Check(afterGraph.GetProperty(path).GetInt64() - beforeGraph.GetProperty(path).GetInt64() == 10, "identity batch path");
+        times.Sort();
+        Console.WriteLine($"EF identity graph {mode} median={(times[4]+times[5])/2:F2} ms");
+    }
     var rows = Enumerable.Range(100, 64).Select(k => new StockLine { Site = k, Code = "batch" }).ToArray();
     db.AddRange(rows);
     Check(await db.SaveChangesAsync() == rows.Length && rows.All(r => r.Version > 0) &&
@@ -1065,6 +1134,19 @@ static async Task TestBatches(DbContextOptions<Inventory> settings, PulseClient 
     long Delta(string key) => afterGroup.GetProperty(key).GetInt64() - beforeGroup.GetProperty(key).GetInt64();
     Check(Delta("frames") == 200 && Delta("direct_commits") == 0, "generated updates bypassed groups");
     Console.WriteLine($"EF single versioned updates frames={Delta("frames")} flushes={Delta("flushes")}");
+    var deleting = await db.Set<StockLine>().Where(r => r.Site >= 100).OrderBy(r => r.Site).Take(64).ToListAsync();
+    Check(deleting.Count == 64, "delete fixture");
+    victim.Qty++;
+    await other.SaveChangesAsync();
+    db.RemoveRange(deleting);
+    try { await db.SaveChangesAsync(); throw new Exception("accepted stale delete"); }
+    catch (DbUpdateConcurrencyException ex) { Check(ex.Entries.Single().Entity == deleting[^1], "stale delete entry"); }
+    Check(await lines.CountAsync(r => r.Site >= 100) == 64, "partial batch delete");
+    db.ChangeTracker.Clear();
+    db.RemoveRange(await db.Set<StockLine>().Where(r => r.Site >= 100).Take(64).ToListAsync());
+    var beforeDelete = await Counters();
+    Check(await db.SaveChangesAsync() == 64 && await lines.CountAsync(r => r.Site >= 100) == 0, "guarded batch delete");
+    Check((await Counters()).GetProperty("frames").GetInt64() == beforeDelete.GetProperty("frames").GetInt64()+1, "delete frame");
     db.AddRange(Enumerable.Range(200, 65).Select(k => new StockLine { Site = k, Code = "fallback" }));
     Check(await db.SaveChangesAsync() == 65, "oversize fallback");
 }

@@ -335,7 +335,7 @@ Under saturation a waiting mandatory audit decision reserves the next free queue
 
 ### Atomic batches
 
-For tracked saves, `{"op":"atomic","versions":true,"commands":[...]}` selects a restricted form of the same single-frame operation. Provide 1–64 single-row inserts or updates. Updates specify the primary key columns in schema order, the scalar or composite ID, and original values to match in `equals`. An empty object checks existence only. A stale or missing row fails the entire batch with `GUARD_FAILED` and a zero-based step. The optional `returning` field names a readable generated version column. The response includes `applied` and an ordered `versions` array with nulls for steps without a requested version. For example, given a table with a composite key and generated version column, a guarded update can use the following command.
+For tracked saves, `{"op":"atomic","versions":true,"commands":[...]}` selects a restricted form of the same single-frame operation. Provide 1–64 single-row inserts, updates or deletes. Updates and deletes specify the primary key columns in schema order, the scalar or composite ID, and original values to match in `equals`. An empty object checks existence only. A stale or missing row fails the entire batch with `GUARD_FAILED` and a zero-based step. For inserts and updates the optional `returning` field names a readable generated version column. The response includes `applied` and an ordered `versions` array with nulls for steps without a requested version. For example, given a table with a composite key and generated version column, a guarded update can use the following command.
 
 ```json
 {
@@ -346,6 +346,21 @@ For tracked saves, `{"op":"atomic","versions":true,"commands":[...]}` selects a 
   ]
 }
 ```
+
+To insert related rows, set `identity` to an omitted integer identity primary key. The optional `identity_type` asserts its database type. A subsequent insert or update can bind an omitted foreign key using `references`. Each number is the zero-based position of an earlier insert that requested an identity. The engine verifies the declared relationship and applies normal column, tenant and constraint checks. A literal row value never acts as a reference. If at least one key is requested, the response includes `identities` in command order, with null for each step without a requested key.
+
+```json
+{
+  "op": "atomic",
+  "versions": true,
+  "commands": [
+    {"op":"insert","table":"inv.bins","identity":"id","identity_type":"bigint","row":{}},
+    {"op":"insert","table":"inv.stock","identity":"id","identity_type":"int","references":{"binid":0},"row":{"qty":2,"version":0,"price":1.25}}
+  ]
+}
+```
+
+A guarded delete uses `op` set to `delete`, `table`, `key_columns`, `id` and `equals`. Put dependent deletes before their parents. Deletes follow the usual cascade and authorization rules. A failed step rolls back all earlier mutations.
 
 The standard form also supports guards and other operations.
 
