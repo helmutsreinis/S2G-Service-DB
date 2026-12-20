@@ -10,6 +10,8 @@ use std::{
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Rules {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row_version: Option<String>,
     pub generate: Map<String, String>,
     pub enums: Map<String, Set<String>>,
     pub checks: Vec<Expr>,
@@ -245,18 +247,35 @@ impl Expr {
 }
 impl Rules {
     pub fn empty(&self) -> bool {
-        self.generate.is_empty()
+        self.row_version.is_none()
+            && self.generate.is_empty()
             && self.checks.is_empty()
             && self.enums.is_empty()
             && self.literals.is_empty()
     }
     pub fn references(&self, c: &str) -> bool {
-        self.generate.contains_key(c)
+        self.row_version.as_deref() == Some(c)
+            || self.generate.contains_key(c)
             || self.enums.contains_key(c)
             || self.literals.contains_key(c)
             || self.checks.iter().any(|e| e.references(c))
     }
     pub fn validate(&self, s: &Schema, state: &State) -> Result<()> {
+        if let Some(c) = &self.row_version
+            && (s.fields.get(c).is_none_or(|ty| ty != "bigint")
+                || !s.required.contains(c)
+                || includes(&s.pk, c)
+                || self.generate.contains_key(c)
+                || s.defaults.contains_key(c)
+                || self.checks.iter().any(|e| e.references(c))
+                || s.unique.iter().any(|cols| includes(cols, c))
+                || s.partial
+                    .iter()
+                    .any(|p| includes(&p.columns, c) || p.field == *c)
+                || s.foreign.iter().any(|f| includes(&f.col, c)))
+        {
+            fail!("rowversion requires a dedicated non-null bigint column")
+        }
         if self.checks.len() > 128
             || self.generate.values().filter(|v| *v == "identity").count() > 1
         {
@@ -416,6 +435,9 @@ impl Txn {
             fail!("expected table without rules")
         }
         s.rules = serde_json::from_value(q["rules"].clone())?;
+        if s.rules.row_version.is_some() {
+            fail!("declare rowversion at table creation")
+        }
         if let Some(values) = q.get("defaults") {
             for (c, v) in normalize(values)? {
                 if s.defaults.insert(c, v).is_some() {

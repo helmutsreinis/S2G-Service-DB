@@ -140,6 +140,18 @@ Use qualified database.table names or select a database with USE. Identifiers ar
 
 The default ordinary read limit is 1,000 rows and the maximum is 10,000. The join budget is one million candidate pairs. The planner costs equality probes, composite membership, integer ranges and scans. It estimates one row per fully bound unique key. [Prepared SELECTs](ingest.md#prepared-statements) can reuse an access path within a session. See [compound filters and indexed EXISTS](optimizer.md) for supported disjunctions and correlation. Unions and MySQL protocol compatibility remain unavailable.
 
+### Database-generated versions
+
+```sql
+CREATE TABLE inv.lines(site int, code text, qty int, v bigint GENERATED ALWAYS AS ROWVERSION, PRIMARY KEY(site,code));
+INSERT INTO inv.lines(site,code,qty) VALUES(1,'A',5) RETURNING v;
+UPDATE inv.lines AS l SET qty=4 WHERE site=1 AND code='A' AND v=@expected RETURNING v;
+```
+
+Declare one dedicated non-null version at table creation. The table counter survives checkpoints and WAL recovery. Each inserted or updated row receives the next value, even on an unchanged assignment. Rollback can reuse a value. Dropping and recreating the table resets the counter. Never supply the generated value as an assignment. Upgrade every reader and writer before using this schema.
+
+Single inserts and aliased updates can return the generated column with read permission. The response includes `version` and an insert also returns `id`. An update matching no rows returns only `affected: 0`. Multiple matches with RETURNING abort the statement. Use every key column and the original token to guard an update or delete. A transaction can still receive CONFLICT at commit, including when another table changed.
+
 ### Bounded set writes
 
 Use a table alias to opt into multirow UPDATE or DELETE. This example assumes a stock table with a single primary key, a bin column, a quantity and an application-managed version number.
@@ -152,7 +164,7 @@ DELETE FROM inv.stock AS s WHERE s.binid=@retired_bin AND s.qty=0;
 
 Supply a WHERE predicate or explicitly append ALL to affect all visible rows. The engine selects up to 1,025 qualifying keys on one snapshot before writing. It refuses more than 1,024 matches and limits repeated assignment data to 16 MiB. The result field `affected` counts matching roots, including unchanged values. A zero count can indicate a missing row or a stale version. Assign a scalar value or add a signed integer to the same integer column. Null arithmetic, overflow, key edits, subqueries and joins are unsupported. Table read and mutation grants, column rights, tenant restrictions and normal delete protections still apply. Failed statements abort the transaction. Existing single-key SQL retains its previous semantics.
 
-For tables with at most 65,536 integer primary keys, eligible unfiltered OFFSET queries use the `integer_page` plan. This reads the key directory into up to 512 KiB of integers, partitions around the page boundaries, sorts the selected slice and fetches only the requested records. The engine uses the general ordering path for other shapes. SUM_ZERO returns zero for empty or all-null inputs, preserving LINQ Sum semantics without changing SQL SUM.
+For tables with at most 65,536 integer primary keys, eligible unfiltered OFFSET queries use the `integer_page` plan. This reads the key directory into up to 512 KiB of integers, partitions around the page boundaries, sorts the selected slice and fetches only the requested records. Above that size, `integer_rank_page` counts primary keys by sign and decimal width, then scans the directory again until the requested ranks are filled. Page storage scales with the requested limit and work remains linear in the key count. Both orders support signed keys. Other shapes use the general planner. SUM_ZERO returns zero for empty or all-null inputs, preserving LINQ Sum semantics without changing SQL SUM.
 
 ### Filters and execution measurements
 

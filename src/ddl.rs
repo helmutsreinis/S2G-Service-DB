@@ -77,7 +77,12 @@ impl Schema {
             && seen.len() <= 32
     }
     pub(crate) fn check_reference(&self, f: &Foreign, parent: &Schema) -> Result<()> {
-        if !self.valid_cols(&f.col)
+        if self
+            .rules
+            .row_version
+            .as_ref()
+            .is_some_and(|c| includes(&f.col, c))
+            || !self.valid_cols(&f.col)
             || !(parent.pk == f.target || parent.unique.contains(&f.target))
             || !matches!(f.action.as_str(), "cascade" | "restrict" | "set null")
             || f.action == "set null" && f.col.split(',').any(|c| self.required.contains(c))

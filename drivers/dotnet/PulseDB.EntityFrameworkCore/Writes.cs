@@ -27,11 +27,24 @@ internal sealed class PulseDatabase(DatabaseDependencies dependencies, IRelation
                 using var command = (PulseCommand)connection.DbConnection.CreateCommand();
                 var generated = Bind(command, entry);
                 command.Transaction = connection.CurrentTransaction!.GetDbTransaction();
-                if (generated != null)
+                var version = entry.EntityState == EntityState.Deleted ? null :
+                    entry.EntityType.GetProperties().SingleOrDefault(Schema.RowVersion);
+                if (version != null)
+                {
+                    command.CommandText += " RETURNING " + Identifiers.Name(version.GetColumnName());
+                    var result = await command.ExecuteReturningAsync(cancellationToken).ConfigureAwait(false);
+                    if (result.Affected == 0)
+                        throw new DbUpdateConcurrencyException("The row was removed or its version changed", new[] { entry });
+                    if (result.Affected != 1 || result.Version is not long value)
+                        throw new DbUpdateException("Expected a single generated version");
+                    if (generated != null) SetIdentity(entry, generated, result.Id);
+                    var mapped = version.GetTypeMapping().Converter?.ConvertFromProvider(value) ?? value;
+                    entry.SetStoreGeneratedValue(version, mapped);
+                }
+                else if (generated != null)
                 {
                     var id = await command.ExecuteInsertAsync(cancellationToken).ConfigureAwait(false);
-                    object value = generated.ClrType == typeof(int) ? (object)id.GetInt32() : id.GetInt64();
-                    entry.SetStoreGeneratedValue(generated, value);
+                    SetIdentity(entry, generated, id);
                 }
                 else if (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) < 1)
                     throw new DbUpdateConcurrencyException("The row was removed or its original concurrency token changed", new[] { entry });
@@ -48,6 +61,12 @@ internal sealed class PulseDatabase(DatabaseDependencies dependencies, IRelation
             throw new DbUpdateException("PulseDB write failed", error, ordered);
         }
         finally { await connection.CloseAsync().ConfigureAwait(false); }
+    }
+
+    private static void SetIdentity(IUpdateEntry entry, IProperty generated, System.Text.Json.JsonElement id)
+    {
+        object value = generated.ClrType == typeof(int) ? (object)id.GetInt32() : id.GetInt64();
+        entry.SetStoreGeneratedValue(generated, value);
     }
 
     // Constraints are immediate. Parents precede inserts and follow deletes.
@@ -98,7 +117,7 @@ internal sealed class PulseDatabase(DatabaseDependencies dependencies, IRelation
         var table = Identifiers.Table(type.GetTableName()!, type.GetSchema());
         var props = type.GetProperties().ToArray();
         if (type.BaseType != null || type.IsOwned() || type.GetComplexProperties().Any() ||
-            props.Any(p => p.ValueGenerated != ValueGenerated.Never && !Schema.Identity(p)))
+            props.Any(p => p.ValueGenerated != ValueGenerated.Never && !Schema.Identity(p) && !Schema.RowVersion(p)))
             throw new NotSupportedException("Use flat entities with explicit values or generated integer primary keys");
         var key = type.FindPrimaryKey()!.Properties;
         string Column(IProperty p) => Identifiers.Name(p.GetColumnName());
@@ -114,15 +133,14 @@ internal sealed class PulseDatabase(DatabaseDependencies dependencies, IRelation
         if (entry.EntityState == EntityState.Added)
         {
             var identity = props.SingleOrDefault(p => Schema.Identity(p) && (entry.HasTemporaryValue(p) || entry.IsStoreGenerated(p)));
-            props = props.Where(p => p != identity).ToArray();
+            props = props.Where(p => p != identity && !Schema.RowVersion(p)).ToArray();
             command.CommandText = props.Length == 0 ? $"INSERT INTO {table} DEFAULT VALUES" : $"INSERT INTO {table} ({string.Join(",", props.Select(Column))}) VALUES ({string.Join(",", props.Select(p => BindValue(p)))})";
             return identity;
         }
         var where = string.Join(" AND ", key.Select(p => Column(p) + "=" + BindValue(p, true)));
         var tokens = props.Where(p => p.IsConcurrencyToken && !key.Contains(p)).ToArray();
-        if (tokens.Length > 0)
+        if (tokens.Length > 0 || key.Count > 1)
         {
-            if (key.Count != 1) throw new NotSupportedException("Concurrency tokens require one primary key");
             table += " AS target";
             foreach (var token in tokens)
                 where += " AND " + Column(token) + (entry.GetOriginalValue(token) == null ? " IS NULL" : "=" + BindValue(token, true));
@@ -131,7 +149,7 @@ internal sealed class PulseDatabase(DatabaseDependencies dependencies, IRelation
             command.CommandText = $"DELETE FROM {table} WHERE {where}";
         else
         {
-            var modified = props.Where(p => !key.Contains(p) && entry.IsModified(p));
+            var modified = props.Where(p => !key.Contains(p) && !Schema.RowVersion(p) && entry.IsModified(p));
             var assignments = string.Join(",", modified.Select(p => Column(p) + "=" + BindValue(p)));
             if (assignments.Length == 0) throw new NotSupportedException("Expected modified scalar properties");
             command.CommandText = $"UPDATE {table} SET {assignments} WHERE {where}";

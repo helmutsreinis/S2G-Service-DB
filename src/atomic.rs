@@ -132,24 +132,29 @@ impl Txn {
                 "add",
                 "operation_id",
                 "operation_seq",
+                "returning",
                 "statement_id",
                 "statement_timeout_ms",
             ],
         )?;
         let t = self.target(q)?;
         let delete = q["op"] == "delete_set";
-        if delete && (q.get("row").is_some() || q.get("add").is_some()) {
+        let returning = self.returning_version(&t, q)?;
+        if delete && (returning || q.get("row").is_some() || q.get("add").is_some()) {
             fail!("unexpected delete assignment")
         }
         let access = self.access(&t, READ | if delete { DELETE } else { UPDATE })?;
         let tab = self.s.get(&t)?;
         let pk = tab.schema.pk.clone();
-        if tab.schema.collection || pk.contains(',') {
-            fail!("set mutations require one primary key")
+        if tab.schema.collection {
+            fail!("set mutations require a table")
         }
         access.read(&pk)?;
-        let mut select =
-            json!({"op":"select","table":t,"cols":[{"col":pk,"fn":"","as":"k"}],"limit":1025});
+        let columns = pk
+            .split(',')
+            .map(|c| json!({"col":c,"fn":"","as":c}))
+            .collect::<Vec<_>>();
+        let mut select = json!({"op":"select","table":t,"cols":columns,"limit":1025});
         if let Some(alias) = q.get("alias") {
             select["alias"] = json!(name(alias.as_str().ok_or_else(|| invalid("alias"))?)?);
         }
@@ -184,7 +189,10 @@ impl Txn {
             }
             for c in row.keys().chain(add.keys()) {
                 access.write(c)?;
-                if c == &pk || !tab.schema.fields.contains_key(c) {
+                if includes(&pk, c)
+                    || tab.schema.rules.row_version.as_ref() == Some(c)
+                    || !tab.schema.fields.contains_key(c)
+                {
                     fail!("expected non-key column")
                 }
             }
@@ -199,11 +207,14 @@ impl Txn {
                 select["cols"]
                     .as_array_mut()
                     .ok_or_else(|| invalid("projection"))?
-                    .push(json!({"col":c,"fn":"","as":format!("v_{c}")}));
+                    .push(json!({"col":c,"fn":"","as":c}));
             }
         }
         let keys = self.query(&select)?;
         let keys = keys.as_array().ok_or_else(|| invalid("key selection"))?;
+        if returning && keys.len() > 1 {
+            fail!("RETURNING requires a single matching row")
+        }
         if keys.len() > 1024 {
             fail!("set mutation exceeds 1024 matches")
         }
@@ -215,21 +226,26 @@ impl Txn {
             )
             .map_err(|_| invalid("set assignments exceed the transaction budget"))?;
         }
+        let mut result = json!({"affected":keys.len()});
         for item in keys {
             self.check_cancel()?;
+            let id = tuple(&pk, |c| item.get(c)).ok_or_else(|| invalid("missing set key"))?;
             if delete {
-                self.cascade(&json!({"op":"delete","table":t,"id":item["k"]}))?;
+                self.cascade(&json!({"op":"delete","table":t,"id":id}))?;
             } else {
                 let mut patch = row.clone();
                 for (col, amount) in &add {
                     let delta = amount.as_i64().ok_or_else(|| invalid("amount"))?;
-                    let next = item[format!("v_{col}")]
+                    let next = item[col]
                         .as_i64()
                         .and_then(|n| n.checked_add(delta))
                         .ok_or_else(|| invalid("null or overflowing integer"))?;
                     patch.insert(col.clone(), json!(next));
                 }
-                self.write_row(t.clone(), patch, Some(&item["k"]), None)?;
+                let written = self.write_row(t.clone(), patch, Some(&id), None)?;
+                if returning {
+                    result["version"] = self.stored_version(&t, &written["id"])?;
+                }
             }
         }
         if self.base.policy.is_some() && self.pin.is_none() {
@@ -237,7 +253,7 @@ impl Txn {
                 json!({"action":q["op"],"table":t,"affected":keys.len()}),
             ))?;
         }
-        Ok(json!({"affected":keys.len()}))
+        Ok(result)
     }
 
     fn guard_row(&mut self, q: &V, step: usize) -> Result<()> {

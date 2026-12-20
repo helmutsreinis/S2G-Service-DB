@@ -30,6 +30,63 @@ impl Txn {
         if offset >= tab.rows.len() || limit == 0 {
             return Ok(Box::new(std::iter::empty()));
         }
+        if tab.rows.len() > 65536 {
+            // Within one sign and digit width lexical order is numeric
+            // (reversed for negatives). Count ranks without retaining keys.
+            let bucket = |s: &str| -> Result<usize> {
+                let negative = s.starts_with('-');
+                let width = s.len() - usize::from(negative);
+                if !(1..=19).contains(&width) {
+                    fail!("invalid integer key")
+                }
+                Ok(if negative { 19 - width } else { 18 + width })
+            };
+            let mut ranks = [0usize; 38];
+            for key in tab.rows.primary_keys() {
+                self.check_cancel()?;
+                ranks[bucket(&key?)?] += 1;
+            }
+            let mut base = 0;
+            for (i, cursor) in ranks.iter_mut().enumerate() {
+                let count = *cursor;
+                *cursor = if i < 19 { base + count } else { base };
+                base += count;
+            }
+            if base != tab.rows.len() {
+                fail!("primary key count mismatch")
+            }
+            let count = limit.min(base - offset);
+            let mut page = vec![0i64; count];
+            let mut remaining = count;
+            for entry in tab.rows.primary_keys() {
+                self.check_cancel()?;
+                let key = entry?;
+                let i = bucket(&key)?;
+                let rank = if i < 19 {
+                    ranks[i] -= 1;
+                    ranks[i]
+                } else {
+                    ranks[i] += 1;
+                    ranks[i] - 1
+                };
+                let rank = if desc { base - 1 - rank } else { rank };
+                if (offset..offset + count).contains(&rank) {
+                    page[rank - offset] = key.parse().map_err(|_| invalid("integer key"))?;
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+            if remaining != 0 {
+                fail!("incomplete integer page")
+            }
+            return Ok(Box::new(page.into_iter().map(move |id| {
+                tab.rows
+                    .get(&id.to_string())?
+                    .ok_or_else(|| invalid("missing primary row"))
+            })));
+        }
         let mut keys = Vec::with_capacity(tab.rows.len());
         for entry in tab.rows.primary_keys() {
             self.check_cancel()?;

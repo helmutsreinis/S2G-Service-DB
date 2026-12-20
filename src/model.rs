@@ -304,6 +304,8 @@ pub struct Table {
     pub(crate) stats_writes: usize,
     #[serde(default)]
     pub identity: i64,
+    #[serde(default)]
+    pub version_clock: i64,
     pub schema: Schema,
     // Only the two legacy JSON formats carried rows inside the catalog.
     #[serde(rename = "rows", skip_serializing)]
@@ -453,6 +455,16 @@ impl Table {
             self.stats_writes = self.stats_writes.saturating_add(1);
         }
         if let Some(delta) = patch {
+            if let Some(c) = &self.schema.rules.row_version {
+                let version = delta
+                    .get(c)
+                    .and_then(V::as_i64)
+                    .ok_or_else(|| invalid("missing row version"))?;
+                if self.version_clock.checked_add(1) != Some(version) {
+                    fail!("invalid row version")
+                }
+                self.version_clock = version;
+            }
             for (col, kind) in &self.schema.rules.generate {
                 if kind == "identity"
                     && let Some(n) = delta.get(col).and_then(V::as_i64)

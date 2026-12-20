@@ -11,6 +11,8 @@ using PulseDB.Client;
 using PulseDB.Data;
 using System.Data;
 using System.Data.Common;
+using System.Buffers.Binary;
+using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 
 namespace PulseDB.EntityFrameworkCore;
 
@@ -80,9 +82,21 @@ internal sealed class Batches : IModificationCommandBatchFactory
 internal sealed class Mappings(TypeMappingSourceDependencies dependencies, RelationalTypeMappingSourceDependencies relational)
     : RelationalTypeMappingSource(dependencies, relational)
 {
+    private static long Decode(byte[] value) => value.Length == sizeof(long)
+        ? BinaryPrimitives.ReadInt64BigEndian(value) : throw new ArgumentException("Expected an eight-byte version");
+    private static byte[] Encode(long value)
+    {
+        var bytes = new byte[sizeof(long)];
+        BinaryPrimitives.WriteInt64BigEndian(bytes, value);
+        return bytes;
+    }
+    private static readonly RelationalTypeMapping VersionMapping = (RelationalTypeMapping)
+        new LongTypeMapping("bigint").WithComposedConverter(new ValueConverter<byte[], long>(v => Decode(v), v => Encode(v)));
+
     protected override RelationalTypeMapping? FindMapping(in RelationalTypeMappingInfo info)
         => info.ClrType switch
         {
+            Type t when t == typeof(byte[]) && info.IsRowVersion == true => VersionMapping,
             Type t when t == typeof(int) => new IntTypeMapping("int"),
             Type t when t == typeof(long) => new LongTypeMapping("bigint"),
             Type t when t == typeof(bool) => new BoolTypeMapping("bool"),

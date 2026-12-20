@@ -295,7 +295,7 @@ impl Parser<'_> {
                 let t = self.next()?;
                 if op == "insert" && self.eat("default") {
                     self.need("values")?;
-                    return Ok(json!({"op":"insert","table":t,"row":{}}));
+                    return self.returning(json!({"op":"insert","table":t,"row":{}}));
                 }
                 self.need("(")?;
                 let cols = self.list()?;
@@ -379,6 +379,7 @@ impl Parser<'_> {
                 let mut q = json!({"op":"insert","table":t});
                 if rows.len() == 1 {
                     q["row"] = rows.pop().unwrap();
+                    return self.returning(q);
                 } else {
                     q["op"] = json!("insert_many");
                     q["rows"] = V::Array(rows);
@@ -673,6 +674,15 @@ impl Parser<'_> {
             } else if self.eat("check") {
                 self.check_clause(s)?;
             } else if self.eat("generated") {
+                if self.eat("always") {
+                    self.need("as")?;
+                    self.need("rowversion")?;
+                    if s.rules.row_version.replace(c.clone()).is_some() {
+                        fail!("duplicate rowversion")
+                    }
+                    s.required.insert(c.clone());
+                    continue;
+                }
                 self.need("by")?;
                 self.need("default")?;
                 self.need("as")?;
@@ -1018,6 +1028,12 @@ impl Parser<'_> {
         self.filter(&mut q, nested)?;
         self.select_tail(q)
     }
+    fn returning(&mut self, mut q: V) -> Result<V> {
+        if self.eat("returning") {
+            q["returning"] = json!(name(&self.next()?)?);
+        }
+        Ok(q)
+    }
     fn set_mutation(&mut self, table: String, delete: bool) -> Result<V> {
         let alias = name(&self.next()?)?;
         let mut q =
@@ -1059,7 +1075,7 @@ impl Parser<'_> {
                 fail!("set mutation requires WHERE or ALL")
             }
         }
-        Ok(q)
+        if delete { Ok(q) } else { self.returning(q) }
     }
     fn filter(&mut self, q: &mut V, nested: bool) -> Result<()> {
         if self.eat("where") {

@@ -333,3 +333,104 @@ fn guarded_sets_revalidate_and_replay() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn large_integer_pages_match_signed_order_on_disk() -> Result<()> {
+    let (_tmp, _db, mut s) = fixture()?;
+    s.sql("create table d.large(id bigint primary key,n int)", V::Null)?;
+    let mut ids = vec![i64::MIN, i64::MAX];
+    ids.extend(-35000i64..35000);
+    for chunk in ids.chunks(4000) {
+        let rows = chunk.iter().map(|id| json!([id, 3])).collect::<Vec<_>>();
+        s.sql(
+            "bulk insert into d.large(id,n) values @rows",
+            json!({"rows":rows}),
+        )?;
+    }
+    s.checkpoint()?;
+    s.sql("delete from d.large where id=5", V::Null)?;
+    ids.retain(|id| *id != 5);
+    s.sql("insert into d.large(id,n) values(-123456789,3)", V::Null)?;
+    ids.push(-123456789);
+    ids.sort_unstable();
+    for dir in ["asc", "desc"] {
+        let sql = format!("select id,n from d.large order by id {dir} limit 19 offset @offset");
+        assert_eq!(
+            s.sql(&format!("explain {sql}"), json!({"offset":66000}))?["sort"],
+            "integer_rank_page"
+        );
+        for offset in [1, 24997, 34995, 65536, 69995, 70002] {
+            let expected = ids
+                .iter()
+                .skip(offset)
+                .take(19)
+                .map(|id| json!({"id":id,"n":3}))
+                .collect::<Vec<_>>();
+            assert_eq!(s.sql(&sql, json!({"offset":offset}))?, V::Array(expected));
+        }
+        ids.reverse();
+    }
+    Ok(())
+}
+
+#[test]
+fn composite_versions_recover_and_guard_exact_rows() -> Result<()> {
+    let (tmp, db, mut s) = fixture()?;
+    s.sql("create table d.items(site int,code text,n int,v bigint generated always as rowversion,primary key(site,code))",V::Null)?;
+    let insert = "insert into d.items(site,code,n) values(@site,'same',4) returning v";
+    assert_eq!(s.sql(insert, json!({"site":1}))?["version"], 1);
+    assert_eq!(s.sql(insert, json!({"site":2}))?["version"], 2);
+    assert!(s.sql("update d.items as x set v=42 all", V::Null).is_err());
+    assert!(
+        s.sql(
+            "insert into d.items(site,code,v) values(3,'bad',99)",
+            V::Null
+        )
+        .is_err()
+    );
+    assert!(
+        s.sql("update d.items as x set n=9 all returning v", V::Null)
+            .is_err()
+    );
+    let update = "update d.items as x set n=8 where site=1 and code='same' and v=@v returning v";
+    s.sql("begin", V::Null)?;
+    assert_eq!(s.sql(update, json!({"v":1}))?["version"], 3);
+    s.sql("rollback", V::Null)?;
+    s.checkpoint()?;
+    assert_eq!(s.sql(update, json!({"v":1}))?["version"], 3);
+    assert_eq!(s.sql(update, json!({"v":1}))?, json!({"affected":0}));
+    drop((s, db));
+    let db = Database::open(tmp.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    assert_eq!(
+        s.sql("select n,v from d.items order by v", V::Null)?,
+        json!([{"n":4,"v":2},{"n":8,"v":3}])
+    );
+    assert_eq!(s.sql(update, json!({"v":3}))?["version"], 4);
+    s.sql("delete from d.items as x where x.site=1", V::Null)?;
+    assert_eq!(s.sql(insert, json!({"site":1}))?["version"], 5);
+    assert_eq!(s.sql(update, json!({"v":4}))?, json!({"affected":0}));
+    assert!(
+        s.sql(
+            "alter table d.items add column v2 bigint generated always as rowversion",
+            V::Null
+        )
+        .is_err()
+    );
+    s.run(json!({"op":"user","user":"worker","password":PW}))?;
+    s.sql("grant rw on d.items to worker", V::Null)?;
+    s.run(json!({"op":"set_columns","table":"d.items","user":"worker","read":["site","code","n"],"write":["n"]}))?;
+    let mut limited = db.login("worker", PW)?;
+    assert!(matches!(
+        limited.sql(
+            "update d.items as x set n=3 where site=2 returning v",
+            V::Null
+        ),
+        Err(Error::Denied)
+    ));
+    s.sql("begin", V::Null)?;
+    assert_eq!(s.sql(update, json!({"v":5}))?["version"], 6);
+    s.sql("commit", V::Null)?;
+    s.integrity()?;
+    Ok(())
+}

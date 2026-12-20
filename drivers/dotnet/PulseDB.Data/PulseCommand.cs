@@ -69,6 +69,14 @@ public sealed class PulseCommand : DbCommand
         return result.GetProperty("id");
     }
 
+    /// <summary>Execute a single write with RETURNING and retrieve its generated values.</summary>
+    public async Task<(int Affected, JsonElement Id, long? Version)> ExecuteReturningAsync(CancellationToken cancellationToken = default)
+    {
+        var result = await Execute(false, cancellationToken).ConfigureAwait(false);
+        result.TryGetProperty("id", out var id);
+        return (Affected(result), id, result.TryGetProperty("version", out var v) ? v.GetInt64() : null);
+    }
+
     public override int ExecuteNonQuery() => ExecuteNonQueryAsync().GetAwaiter().GetResult();
     public override async Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken) =>
         Affected(await Execute(false, cancellationToken).ConfigureAwait(false));

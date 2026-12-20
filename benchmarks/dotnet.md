@@ -80,3 +80,17 @@ The deep page and other reads follow the workloads above. The previous recorded 
 The update benchmark uses one autocommitted statement per call, increments 100 rows by foreign key and checks each affected count and the final total. It uses five warmups and 30 measured calls. Earlier runs during build activity measured 3.17 / 4.30 ms on Windows and 4.73 / 6.18 ms on Ubuntu.
 
 Both platforms passed the .NET package suites and 43 Rust release tests across atomic, rules, join_planning, transactions, planner, migrations, ingest, streams and index_access. The tests cover identity propagation and rollback, stale updates and deletes from separate contexts, grouped and empty aggregates, checked integer arithmetic, scope and column restrictions, overlapping transactions, operation replay and rejection of oversized sets. Run the [driver harness](../drivers/dotnet/README.md) with a matching Rust binary.
+
+## Preview 4 • large integer pages and generated versions
+
+Release builds of the .NET 10 packages and native Rust server, local disposable stores, runtime 10.0.16. Timings are end-to-end milliseconds per call after native compilation finished. Ubuntu 24.04 ran under WSL on the same host. Each row uses five warmups and 30 measured calls.
+
+| EF operation | Windows p50 | Windows p95 | Ubuntu p50 | Ubuntu p95 |
+|---|---:|---:|---:|---:|
+| Skip 90,000 and take 20 of 100,000 | 27.99 | 28.92 | 32.01 | 33.88 |
+| Save one composite-key row with two concurrency tokens | 1.50 | 2.13 | 3.65 | 4.43 |
+| Update 100 rows in one statement | 2.19 | 2.54 | 3.76 | 4.64 |
+
+The page test projects two integer columns with no tracking and checks all returned keys. The large-table plan scans the key directory up to twice and retains 38 counters plus the requested key window. Latency still scales with key count. The guarded save increments a tracked quantity and checks the returned version after each commit. It uses two key fields, a nullable application token and a database-generated long. Conflict cases run outside the timed section. During the Windows build the Ubuntu page and save medians were 31.47 and 4.57 ms respectively.
+
+Both platforms passed the client, ADO.NET, webhook and EF integration checks plus 45 Rust tests across the same nine suites as preview 3. The Rust page regression uses 70,002 signed keys with a checkpoint and subsequent changes. Recovery tests cover rollback, WAL replay and delete followed by reinsertion. See the [EF harness](../drivers/dotnet/EfTests/Program.cs) and [engine tests](../tests/atomic.rs).

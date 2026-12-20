@@ -624,7 +624,6 @@ impl Txn {
                     && filters.is_empty()
                     && column == tab.schema.pk
                     && !tab.schema.collection
-                    && tab.rows.len() <= 65536
                     && matches!(
                         domain(tab.schema.fields.get(&column)),
                         Some(Domain::Integer)
@@ -682,7 +681,11 @@ impl Txn {
                 description["method"] = json!("ordered_index");
                 description["access"] = json!(index.column);
             } else if integer_page.is_some() {
-                description["sort"] = json!("integer_page");
+                description["sort"] = json!(if tab.rows.len() > 65536 {
+                    "integer_rank_page"
+                } else {
+                    "integer_page"
+                });
                 description["access"] = json!(tab.schema.pk);
             } else if ordered.is_some() {
                 description["sort"] = json!("merge");

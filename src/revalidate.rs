@@ -286,6 +286,15 @@ impl Txn {
         if let Some(pin) = &self.pin {
             pin.restore(0);
         }
+        let same_tables = std::cell::LazyCell::new(|| {
+            self.base.tables.len() == current.tables.len()
+                && self.base.tables.iter().all(|(t, old)| {
+                    current
+                        .tables
+                        .get(t)
+                        .is_some_and(|new| Arc::ptr_eq(old, new))
+                })
+        });
         for change in &mut self.changes {
             if let Some(s) = &self.statement {
                 s.check()?;
@@ -297,6 +306,15 @@ impl Txn {
                 Change::Write(table, k, patch) => {
                     let before = unchanged(&self.base, &current, table, k)?;
                     let tab = next.get(table)?;
+                    // A policy audit can advance the log during a protected
+                    // transaction without changing a single table or clock.
+                    if tab.schema.rules.row_version.is_some() && *same_tables {
+                        if let Some(pin) = &self.pin {
+                            pin.charge(change)?;
+                        }
+                        Arc::make_mut(&mut next).change(change)?;
+                        continue;
+                    }
                     if !tab.schema.rules.empty() {
                         return Err(Error::Conflict);
                     }

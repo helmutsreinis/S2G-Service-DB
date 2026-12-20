@@ -26,10 +26,21 @@ internal static class Schema
         p.DeclaringType is IEntityType t && t.FindPrimaryKey()!.Properties.Count == 1 &&
         (p.ClrType == typeof(int) || p.ClrType == typeof(long)) && p.GetTypeMapping().Converter == null;
 
+    internal static bool RowVersion(IProperty p) =>
+        p.ValueGenerated == ValueGenerated.OnAddOrUpdate && p.IsConcurrencyToken && !p.IsPrimaryKey() &&
+        !p.IsNullable && (p.ClrType == typeof(long) || p.ClrType == typeof(byte[]));
+
     private static string Column(ColumnOperation c)
     {
-        if (c.ComputedColumnSql != null || c.DefaultValueSql != null || c.Collation != null || c.IsRowVersion)
+        if (c.ComputedColumnSql != null || c.DefaultValueSql != null || c.Collation != null)
             throw new NotSupportedException($"Unsupported column options on {c.Name}");
+        if (c.IsRowVersion)
+        {
+            if (c.IsNullable || c.DefaultValue != null || c["PulseDB:Identity"] is true ||
+                (c.ClrType != typeof(long) && c.ClrType != typeof(byte[])))
+                throw new NotSupportedException("Use a non-null long or byte[] version");
+            return Name(c.Name) + " bigint GENERATED ALWAYS AS ROWVERSION";
+        }
         var type = c.ClrType switch
         {
             Type t when t == typeof(int) => "int",
@@ -111,9 +122,12 @@ internal sealed class Creator(RelationalDatabaseCreatorDependencies dependencies
         {
             foreach (var p in t.GetDeclaredProperties().Where(p => p.ValueGenerated != ValueGenerated.Never))
             {
-                if (!Schema.Identity(p)) throw new NotSupportedException("Only integer primary key identities are supported");
+                if (!Schema.Identity(p) && !Schema.RowVersion(p))
+                    throw new NotSupportedException("Only integer identities and row versions can be generated");
                 var table = operations.OfType<CreateTableOperation>().Single(o => o.Name == t.GetTableName() && o.Schema == t.GetSchema());
-                table.Columns.Single(c => c.Name == p.GetColumnName())["PulseDB:Identity"] = true;
+                var column = table.Columns.Single(c => c.Name == p.GetColumnName());
+                if (Schema.RowVersion(p)) column.IsRowVersion = true;
+                else column["PulseDB:Identity"] = true;
             }
         }
         return Schema.Translate(operations, true);

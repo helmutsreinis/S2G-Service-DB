@@ -126,6 +126,21 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert)
         existsTimes.Sort();
         pageTimes.Sort();
         Console.WriteLine($"EF Any p50={existsTimes[24]:F1} us p95={existsTimes[47]:F1} us, deep page p50={pageTimes[24]:F1} us p95={pageTimes[47]:F1} us");
+        for (int i = 10000; i < 100000; i += 1000)
+            await seed.BulkInsertAsync("graph.children", ["id", "parentid"],
+                Enumerable.Range(i + 100, 1000).Select(id => new object?[] { id, 2 }).ToArray());
+        var tail = await children.OrderByDescending(c => c.Id).Skip(99998).Take(10).ToListAsync();
+        Check(tail.Select(c => c.Id).SequenceEqual(new long[] { 101, 100 }), "descending tail");
+        pageTimes.Clear();
+        for (int i = -5; i < 30; i++)
+        {
+            var start = Stopwatch.GetTimestamp();
+            var items = await children.OrderBy(c => c.Id).Skip(90000).Take(20).ToListAsync();
+            if (i >= 0) pageTimes.Add(Stopwatch.GetElapsedTime(start).TotalMicroseconds);
+            Check(items.Select(c => c.Id).SequenceEqual(Enumerable.Range(90100, 20).Select(id => (long)id)), "large page");
+        }
+        pageTimes.Sort();
+        Console.WriteLine($"EF 100k page p50={pageTimes[14]:F1} us p95={pageTimes[28]:F1} us");
     }
     using (var client = await pool.RentAsync())
     {
@@ -210,6 +225,7 @@ static async Task TestWrites(DbContextOptions<Inventory> settings)
 {
     await using var db = new Inventory(settings);
     Check(await db.Database.EnsureCreatedAsync() && !db.Database.EnsureCreated(), "identity schema");
+    await TestVersions(settings);
     var items = db.Set<Stock>();
     var parent = new Bin();
     var a = new Stock { Bin = parent, Qty = 2, Price = 1.25m };
@@ -313,6 +329,79 @@ static async Task TestRelations(Relations db)
     db.ChangeTracker.Clear();
 }
 
+static async Task TestVersions(DbContextOptions<Inventory> settings)
+{
+    await using var db = new Inventory(settings);
+    await using var other = new Inventory(settings);
+    var a = new StockLine { Site = 1, Code = "x" };
+    var b = new StockLine { Site = 2, Code = "x" };
+    var stamp = new Stamp();
+    db.AddRange(a, b, stamp);
+    await db.SaveChangesAsync();
+    Check(a.Version > 0 && b.Version > 0 && a.Version != b.Version, "generated versions");
+    Check(stamp.Id > 0 && stamp.Time.Length == 8, "identity plus binary version");
+    var old = stamp.Time;
+    stamp.Qty++;
+    await db.SaveChangesAsync();
+    Check(!stamp.Time.SequenceEqual(old) && (await other.Set<Stamp>().SingleAsync()).Time.SequenceEqual(stamp.Time), "binary version roundtrip");
+    var stale = await other.Set<StockLine>().SingleAsync(p => p.Site == 1);
+    // A correct generated version cannot compensate for a wrong manual token.
+    other.Entry(stale).Property(x => x.Manual).OriginalValue = 99;
+    stale.Qty++;
+    await ExpectConflict(other);
+    other.Entry(stale).Property(x => x.Manual).OriginalValue = null;
+    a.Manual = 1;
+    var times = new List<double>();
+    for (int i = -5; i < 30; i++)
+    {
+        var before = a.Version;
+        a.Qty++;
+        var start = Stopwatch.GetTimestamp();
+        await db.SaveChangesAsync();
+        if (i >= 0) times.Add(Stopwatch.GetElapsedTime(start).TotalMicroseconds);
+        Check(a.Version > before, "version refresh");
+    }
+    times.Sort();
+    Console.WriteLine($"EF guarded composite save p50={times[14]:F1} us p95={times[28]:F1} us");
+    async Task ExpectConflict(Inventory context)
+    {
+        try { await context.SaveChangesAsync(); throw new Exception("accepted stale version"); }
+        catch (DbUpdateConcurrencyException e) { Check(e.Entries.Count == 1, "conflict entry"); }
+    }
+    stale.Qty++;
+    await ExpectConflict(other);
+    // Now the manual token matches and only the generated version is stale.
+    other.Entry(stale).Property(x => x.Manual).OriginalValue = a.Manual;
+    other.Remove(stale);
+    await ExpectConflict(other);
+    var lines = db.Set<StockLine>().AsNoTracking();
+    Check(await lines.Where(p => p.Site == 1).ExecuteUpdateAsync(s => s.SetProperty(p => p.Qty, p => p.Qty + 1)) == 1, "set version");
+    var current = await lines.SingleAsync(p => p.Site == 1);
+    Check(current.Version > a.Version && current.Qty == a.Qty + 1 &&
+          (await lines.SingleAsync(p => p.Site == 2)).Version == b.Version, "composite isolation");
+    db.Remove(a);
+    await ExpectConflict(db);
+    db.ChangeTracker.Clear();
+    db.Remove(current);
+    Check(await db.SaveChangesAsync() == 1 && (await lines.SingleAsync()).Site == 2, "guarded delete");
+}
+
+sealed class Stamp
+{
+    public int Id { get; set; }
+    public int Qty { get; set; }
+    public byte[] Time { get; set; } = null!;
+}
+
+sealed class StockLine
+{
+    public int Site { get; set; }
+    public required string Code { get; set; }
+    public int? Manual { get; set; }
+    public int Qty { get; set; }
+    public long Version { get; set; }
+}
+
 sealed class Bin { public long Id { get; set; } }
 sealed class Stock
 {
@@ -328,6 +417,10 @@ sealed class Inventory(DbContextOptions<Inventory> options) : DbContext(options)
 {
     protected override void OnModelCreating(ModelBuilder model)
     {
+        model.Entity<Stamp>().ToTable("stamps", "inv").Property(p => p.Time).IsRowVersion().IsRequired();
+        model.Entity<StockLine>().ToTable("lines", "inv").HasKey(p => new { p.Site, p.Code });
+        model.Entity<StockLine>().Property(p => p.Version).IsRowVersion();
+        model.Entity<StockLine>().Property(p => p.Manual).IsConcurrencyToken();
         model.Entity<Bin>().ToTable("bins", "inv");
         model.Entity<Stock>().ToTable("stock", "inv");
         model.Entity<Stock>().Property(p => p.Version).IsConcurrencyToken();
