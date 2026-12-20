@@ -1,5 +1,7 @@
 # PulseDB
 
+See [query statistics, compound filters and background index builds](docs/optimizer.md) and [snapshot streaming and parallel TLS reads](docs/streaming.md).
+
 PulseDB is a single-node Rust database prototype for relational records and JSON documents. It includes an embedded library, a TLS client and server, a terminal client, a browser console, an MCP server and a transactional webhook queue. It stores data in a directory you choose. It does not need .NET or a separate database service.
 
 **Use synthetic data on an isolated development machine.** The console and MCP HTTP transport use unencrypted loopback HTTP. Files contain plaintext records and password hashes. There is no network deployment profile. The storage format is experimental. See [implementation status](IMPLEMENTATION_STATUS.md) and [operating limits](docs/architecture.md).

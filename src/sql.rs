@@ -230,6 +230,8 @@ impl Parser<'_> {
                 }
             }
             "show" if self.eat("databases") => json!({"op":"databases"}),
+            "analyze" => json!({"op":"analyze","table":self.next()?}),
+            "show" if self.eat("statistics") => json!({"op":"statistics","table":self.next()?}),
             "show" if self.eat("migrations") => json!({"op":"migrations"}),
             "describe" if self.eat("table") => json!({"op":"describe","table":self.next()?}),
             "drop" => {
@@ -984,56 +986,122 @@ impl Parser<'_> {
         }
         if self.eat("where") {
             let mut predicates = vec![];
+            // Postfix bytecode. Zero consumes a predicate, 1 means OR, 2 means AND.
+            let mut logic = Vec::<u8>::new();
+            let mut operators = Vec::<u8>::new();
             loop {
-                let c = self.next()?;
-                let mut op = self.next()?;
-                if op == "in_select" {
-                    fail!("expected operator")
-                }
-                let v = if op == "between" {
-                    predicates.push(json!([c, ">=", self.val()?]));
-                    self.need("and")?;
-                    op = "<=".into();
-                    self.val()?
-                } else if op == "not" {
-                    self.need("like")?;
-                    op = "not like".into();
-                    self.val()?
-                } else if op == "in" {
-                    self.need("(")?;
-                    if self.eat("select") {
-                        if nested {
-                            fail!("nested subquery")
-                        }
-                        let inner = self.select(false, true)?;
-                        self.need(")")?;
-                        op = "in_select".into();
-                        inner
-                    } else {
-                        let mut values = Vec::new();
-                        loop {
-                            if values.len() == 128 {
-                                fail!("IN accepts up to 128 values")
-                            }
-                            values.push(self.val()?);
-                            if !self.eat(",") {
-                                break;
-                            }
-                        }
-                        self.need(")")?;
-                        V::Array(values)
+                while self.eat("(") {
+                    if operators.len() >= 32 {
+                        fail!("predicate depth")
                     }
-                } else if op == "is" {
-                    let n = self.eat("not");
-                    self.need("null")?;
-                    json!(n)
-                } else {
-                    self.val()?
-                };
-                predicates.push(json!([c, op, v]));
-                if !self.eat("and") {
-                    break;
+                    operators.push(0);
                 }
+                let before = predicates.len();
+                if matches!(self.peek(), "exists" | "not") {
+                    let invert = self.eat("not");
+                    self.need("exists")?;
+                    self.need("(")?;
+                    self.need("select")?;
+                    self.need("1")?;
+                    self.need("from")?;
+                    let table = self.next()?;
+                    let alias = self
+                        .alias()?
+                        .unwrap_or_else(|| table.rsplit('.').next().unwrap_or("").into());
+                    self.need("where")?;
+                    let inner = self.next()?;
+                    self.need("=")?;
+                    let outer = self.next()?;
+                    self.need(")")?;
+                    let col = name(
+                        inner
+                            .strip_prefix(&format!("{alias}."))
+                            .ok_or_else(|| invalid("qualify the inner key"))?,
+                    )?;
+                    if !outer.contains('.') || outer.starts_with(&format!("{alias}.")) {
+                        fail!("qualify the outer key")
+                    }
+                    predicates
+                        .push(json!([outer,"exists",{"table":table,"column":col,"not":invert}]));
+                } else {
+                    let c = self.next()?;
+                    let mut op = self.next()?;
+                    if matches!(op.as_str(), "in_select" | "exists") {
+                        fail!("expected operator")
+                    }
+                    let v = if op == "between" {
+                        predicates.push(json!([c, ">=", self.val()?]));
+                        self.need("and")?;
+                        op = "<=".into();
+                        self.val()?
+                    } else if op == "not" {
+                        self.need("like")?;
+                        op = "not like".into();
+                        self.val()?
+                    } else if op == "in" {
+                        self.need("(")?;
+                        if self.eat("select") {
+                            if nested {
+                                fail!("nested subquery")
+                            }
+                            let inner = self.select(false, true)?;
+                            self.need(")")?;
+                            op = "in_select".into();
+                            inner
+                        } else {
+                            let mut values = Vec::new();
+                            loop {
+                                if values.len() == 128 {
+                                    fail!("IN accepts up to 128 values")
+                                }
+                                values.push(self.val()?);
+                                if !self.eat(",") {
+                                    break;
+                                }
+                            }
+                            self.need(")")?;
+                            V::Array(values)
+                        }
+                    } else if op == "is" {
+                        let n = self.eat("not");
+                        self.need("null")?;
+                        json!(n)
+                    } else {
+                        self.val()?
+                    };
+                    predicates.push(json!([c, op, v]));
+                }
+                logic.push(0);
+                if predicates.len() - before == 2 {
+                    logic.extend([0, 2]);
+                }
+                while self.peek() == ")" && operators.contains(&0) {
+                    self.need(")")?;
+                    while let Some(op) = operators.pop() {
+                        if op == 0 {
+                            break;
+                        }
+                        logic.push(op);
+                    }
+                }
+                let op = if self.eat("and") {
+                    2
+                } else if self.eat("or") {
+                    1
+                } else {
+                    break;
+                };
+                while operators.last().is_some_and(|p| *p >= op) {
+                    logic.push(operators.pop().ok_or_else(|| invalid("predicate"))?)
+                }
+                operators.push(op);
+            }
+            if operators.contains(&0) {
+                fail!("unclosed predicate")
+            }
+            logic.extend(operators.into_iter().rev());
+            if logic.contains(&1) {
+                q["logic"] = json!(logic);
             }
             q["where"] = json!(predicates);
         }

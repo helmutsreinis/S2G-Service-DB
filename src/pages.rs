@@ -537,6 +537,16 @@ impl Rows {
         })
     }
 
+    pub(crate) fn index_values(&self) -> impl Iterator<Item = Result<String>> + '_ {
+        self.entries().map(|e| {
+            let (mut k, _, _) = e?;
+            let end = k
+                .find('\0')
+                .ok_or_else(|| invalid("missing membership separator"))?;
+            k.truncate(end);
+            Ok(k)
+        })
+    }
     pub fn verify_members(&self) -> Result<usize> {
         let mut count = 0;
         for entry in self.entries() {

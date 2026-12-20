@@ -109,6 +109,24 @@ async fn stable_native_identity_survives_restart_and_rejects_mismatched_keys() -
         client
             .sql("upsert into pages.x(id) values(1),(2),(3)", V::Null)
             .await?;
+        let mut reads = pulsedb::net::ReadChannel::connect(
+            ready["native"].as_str().unwrap().parse()?,
+            pinned.clone(),
+            "admin",
+            PW,
+        )
+        .await?;
+        let replies = reads
+            .run(vec![
+                json!({"op":"select","table":"pages.x"}),
+                json!({"op":"delete","table":"pages.x"}),
+                json!({"op":"describe","table":"pages.x"}),
+            ])
+            .await?;
+        assert_eq!(replies[0]["ok"].as_array().unwrap().len(), 3);
+        assert!(replies[1]["error"].is_string());
+        assert!(replies[2].get("ok").is_some());
+        drop(reads);
         let pool = pulsedb::net::Pool::new(
             ready["native"].as_str().unwrap().parse()?,
             pinned.clone(),

@@ -1,7 +1,10 @@
 #[path = "client_pool.rs"]
 mod client_pool;
+#[path = "read_channel.rs"]
+mod read_channel;
 use crate::{Database, Error, Result, Session, fail, model::*};
 pub use client_pool::{PageStream, Pool};
+pub use read_channel::ReadChannel;
 use serde_json::{Value as V, json};
 use std::{
     net::SocketAddr,
@@ -202,6 +205,7 @@ async fn connection(db: Database, socket: TcpStream, acceptor: TlsAcceptor) {
         if auth["version"] != 1 {
             return Err(Error::Denied);
         }
+        let reads = auth["mode"] == read_channel::MODE;
         let h = match login(db.clone(), auth).await {
             Ok(h) => h,
             Err(Error::LoginBusy) => {
@@ -213,10 +217,14 @@ async fn connection(db: Database, socket: TcpStream, acceptor: TlsAcceptor) {
                 return Err(Error::Denied);
             }
         };
-        send(&mut io, &json!({"ok":1})).await?;
-        Ok((io, h))
+        let mut ack = json!({"ok":1});
+        if reads {
+            ack["mode"] = json!(read_channel::MODE);
+        }
+        send(&mut io, &ack).await?;
+        Ok((io, h, reads))
     };
-    let (mut io, h) = tokio::select! {
+    let (mut io, h, reads) = tokio::select! {
         _=db.stopping()=>return,
         ready=timeout(TIMEOUT,handshake)=>match ready {
             Ok(Ok(pair))=>pair,
@@ -233,6 +241,12 @@ async fn connection(db: Database, socket: TcpStream, acceptor: TlsAcceptor) {
             }
         };
         // Shutdown interrupts idle reads, never execution or the final reply.
+        if reads {
+            if read_channel::serve(&mut io, &h, request).await.is_err() {
+                break;
+            }
+            continue;
+        }
         let mut value = response(dispatch(h.clone(), request["command"].clone()).await);
         value["request"] = request["request"].clone();
         if !matches!(timeout(TIMEOUT, send(&mut io, &value)).await, Ok(Ok(()))) {
@@ -251,6 +265,15 @@ impl Client {
         certificate: Vec<u8>,
         user: &str,
         password: &str,
+    ) -> Result<Self> {
+        Self::open(addr, certificate, user, password, false).await
+    }
+    async fn open(
+        addr: SocketAddr,
+        certificate: Vec<u8>,
+        user: &str,
+        password: &str,
+        reads: bool,
     ) -> Result<Self> {
         provider();
         let mut roots = rustls::RootCertStore::empty();
@@ -271,16 +294,16 @@ impl Client {
                     tcp,
                 )
                 .await?;
-            send(
-                &mut io,
-                &json!({"version":1,"user":user,"password":password}),
-            )
-            .await?;
+            let mut hello = json!({"version":1,"user":user,"password":password});
+            if reads {
+                hello["mode"] = json!(read_channel::MODE);
+            }
+            send(&mut io, &hello).await?;
             let auth = read(&mut io).await?;
             if auth["error"] == "LOGIN_BUSY" {
                 return Err(Error::LoginBusy);
             }
-            if auth["ok"] != 1 {
+            if auth["ok"] != 1 || reads && auth["mode"] != read_channel::MODE {
                 return Err(Error::Denied);
             }
             Ok(Client {

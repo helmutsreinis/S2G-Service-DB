@@ -94,7 +94,7 @@ impl State {
             .as_ref()
             .map_or_else(|| json!([]), |c| json!(c.ledger))
     }
-    fn named(&self, t: &str) -> Option<&BTreeMap<String, String>> {
+    pub(crate) fn named(&self, t: &str) -> Option<&BTreeMap<String, String>> {
         self.ddl.as_ref()?.names.get(t)
     }
     pub(crate) fn index_list(&self, t: &str) -> Result<V> {
@@ -162,6 +162,7 @@ impl State {
                 return Ok(());
             }
             Edit::Unindex(t, c) => {
+                Arc::make_mut(self.tables.get_mut(t).ok_or_else(bad)?).statistics = None;
                 if let Some(names) = cat.names.get_mut(t) {
                     names.retain(|_, v| v != c);
                 }
@@ -193,6 +194,7 @@ impl State {
             }
             Edit::Truncate(t) => {
                 let tab = Arc::make_mut(self.tables.get_mut(t).ok_or_else(bad)?);
+                tab.statistics = None;
                 tab.rows = Default::default();
                 for index in tab.idx.values_mut() {
                     *index = Default::default();

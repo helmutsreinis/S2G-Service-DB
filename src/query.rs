@@ -5,9 +5,53 @@ use std::{collections::BTreeMap, sync::Arc};
 
 #[path = "planner.rs"]
 mod planner;
+#[path = "window.rs"]
+mod window;
 pub(crate) use planner::PlanCache;
 
 type Records<'a> = Box<dyn Iterator<Item = Result<Arc<Record>>> + 'a>;
+
+fn scalar(fun: &str) -> bool {
+    matches!(fun, "lower" | "upper" | "length" | "octet_length")
+}
+
+fn project_value(fun: &str, value: V) -> Result<V> {
+    if fun.is_empty() || value.is_null() {
+        return Ok(value);
+    }
+    let text = value
+        .as_str()
+        .ok_or_else(|| invalid("expected text argument"))?;
+    Ok(match fun {
+        "lower" => V::String(text.to_lowercase()),
+        "upper" => V::String(text.to_uppercase()),
+        "length" => json!(text.chars().count()),
+        "octet_length" => json!(text.len()),
+        _ => fail!("unknown scalar function"),
+    })
+}
+
+fn logic_program(q: &V, n: usize) -> Result<Vec<u8>> {
+    let Some(raw) = q.get("logic") else {
+        return Ok(vec![]);
+    };
+    let program: Vec<u8> = serde_json::from_value(raw.clone())?;
+    let (mut depth, mut count) = (0, 0);
+    for op in &program {
+        match op {
+            0 if depth < 64 => {
+                depth += 1;
+                count += 1;
+            }
+            1 | 2 if depth >= 2 => depth -= 1,
+            _ => fail!("invalid predicate logic"),
+        }
+    }
+    if depth != 1 || count != n {
+        fail!("predicate count")
+    }
+    Ok(program)
+}
 
 fn like(pattern: &str) -> Result<regex::Regex> {
     if pattern.len() > 1024 {
@@ -240,10 +284,10 @@ impl Txn {
             let k = text(c, "col")?;
             let f = text(c, "fn")?;
             text(c, "as")?;
-            if !matches!(f, "" | "count" | "sum" | "avg" | "min" | "max") {
+            if !scalar(f) && !matches!(f, "" | "count" | "sum" | "avg" | "min" | "max") {
                 fail!("aggregate")
             }
-            aggregate |= !f.is_empty();
+            aggregate |= !f.is_empty() && !scalar(f);
             if k != "*" {
                 needed.push(resolve(k)?.1);
             } else if f.is_empty() {
@@ -262,6 +306,9 @@ impl Txn {
             }
         }
         let mut filters = q["where"].as_array().cloned().unwrap_or_default();
+        let logic = logic_program(q, filters.len())?;
+        let mut stack = Vec::new();
+        let mut correlated = None;
         let mut patterns = BTreeMap::new();
         let mut subquery = false;
         let mut bindings = planner::Bindings::default();
@@ -269,6 +316,27 @@ impl Txn {
             let f = pred[0].as_str().ok_or_else(|| invalid("filter"))?;
             let (right, c) = resolve(f)?;
             needed.push(c.clone());
+            if pred[1] == "exists" {
+                if subquery || right || !f.starts_with(&format!("{a}.")) {
+                    fail!("expected one outer correlation")
+                }
+                subquery = true;
+                let inner = &pred[2];
+                let table = self.target(inner)?;
+                let column = name(text(inner, "column")?)?;
+                let permission = self.access(&table, READ)?;
+                permission.read(&column)?;
+                let other = self.s.get(&table)?;
+                let ty = tab.schema.fields.get(&c);
+                if domain(ty).is_none()
+                    || domain(ty) != domain(other.schema.fields.get(&column))
+                    || (other.schema.pk != column && !other.idx.contains_key(&column))
+                {
+                    fail!("EXISTS requires compatible indexed columns")
+                }
+                correlated = Some((other, column, permission, ty, inner["not"] == true));
+                continue;
+            }
             if matches!(pred[1].as_str(), Some("like" | "not like")) {
                 if patterns.len() >= 8 {
                     fail!("too many LIKE patterns")
@@ -293,9 +361,9 @@ impl Txn {
                     || inner["cols"].as_array().map(Vec::len) != Some(1)
                     || inner["cols"][0]["col"] == "*"
                     || inner.get("page").is_some()
-                    || inner["where"]
-                        .as_array()
-                        .is_some_and(|ps| ps.iter().any(|p| p[1] == "in_select"))
+                    || inner["where"].as_array().is_some_and(|ps| {
+                        ps.iter().any(|p| p[1] == "in_select" || p[1] == "exists")
+                    })
                 {
                     fail!("expected a single projected subquery field")
                 }
@@ -376,12 +444,19 @@ impl Txn {
                 bindings.bound(c, pred[1].as_str().unwrap_or_default(), n);
             }
         }
+        // A probe that covers only one disjunct can lose valid rows.
+        if !logic.is_empty() {
+            bindings = planner::Bindings::default();
+        }
         let group = q["group"].as_array().cloned().unwrap_or_default();
         for g in &group {
             needed.push(resolve(g.as_str().ok_or_else(|| invalid("group"))?)?.1);
         }
         if aggregate || !group.is_empty() {
             for c in &cols {
+                if scalar(text(c, "fn")?) {
+                    fail!("scalar functions require an ungrouped projection")
+                }
                 if c["fn"] == "" && !group.contains(&c["col"]) {
                     fail!("ungrouped column")
                 }
@@ -395,7 +470,7 @@ impl Txn {
             &bindings,
             &filters,
             coverable.then_some(needed.as_slice()),
-            access.scope.is_some(),
+            access.scope.is_some() || access.full().is_err(),
         );
         // Resolve aliases in either ON operand order. Only use an index
         // when both sides compare in the same exact scalar domain.
@@ -419,6 +494,9 @@ impl Txn {
         let mut report = V::Null;
         if q["op"] == "explain" {
             let mut description = plan.describe(self.user().admin && !self.agent);
+            if self.user().admin && !self.agent {
+                description["statistics_available"] = json!(tab.stats().is_some());
+            }
             description["join"] = json!(join.is_some());
             description["join_access"] =
                 json!(join.map(|_| join_key.as_ref().map_or("scan", |(_, c)| c.as_str())));
@@ -450,13 +528,20 @@ impl Txn {
         }
         .min(ceiling)
         .min(if stream { 3 << 20 } else { usize::MAX });
-        let paged = q.get("page").is_some()
-            && !aggregate
-            && group.is_empty()
-            && join.is_none()
-            && q["order"].as_array().is_none_or(Vec::is_empty);
+        let grouped = aggregate || !group.is_empty();
+        let ordered = q["order"].as_array().filter(|v| !v.is_empty());
+        let restart = stream && (grouped || ordered.is_some() || join.is_some());
+        let paged = restart
+            || q.get("page").is_some()
+                && !aggregate
+                && group.is_empty()
+                && join.is_none()
+                && q["order"].as_array().is_none_or(Vec::is_empty);
         if stream && (!paged || !self.pinned() || !self.changes.is_empty()) {
-            fail!("streaming requires a read-only transaction and an unordered single-table SELECT")
+            fail!("streaming requires a read-only transaction")
+        }
+        if stream && grouped && (ordered.is_some() || cols.len() > 64) {
+            fail!("group streaming supports up to 64 fields without ORDER BY")
         }
         let mut page_size = 0;
         let mut consumed = 0;
@@ -475,7 +560,9 @@ impl Txn {
                 consumed = cursor["read"]
                     .as_u64()
                     .filter(|n| {
-                        if stream {
+                        if restart && join.is_some() {
+                            *n <= (tab.rows.len() as u64).saturating_add(1_000_000)
+                        } else if stream {
                             *n <= tab.rows.len() as u64
                         } else {
                             *n <= 10000
@@ -492,7 +579,11 @@ impl Txn {
                 {
                     fail!("Table changed. Run the query again.")
                 }
-                Box::new(tab.rows.after(after))
+                if restart {
+                    Box::new(tab.rows.values())
+                } else {
+                    Box::new(tab.rows.after(after))
+                }
             }
         } else {
             plan.open(tab, &bindings)?
@@ -521,6 +612,22 @@ impl Txn {
         let unordered =
             !aggregate && group.is_empty() && q["order"].as_array().is_none_or(Vec::is_empty);
         let max = max.saturating_sub(consumed);
+        let after = q["page"]["cursor"]["after"].as_str().unwrap_or("");
+        let mut window = if stream {
+            ordered.map(|o| window::Window::new(o, after)).transpose()?
+        } else {
+            None
+        };
+        let mut skip = if restart && !grouped && window.is_none() {
+            consumed
+        } else {
+            0
+        };
+        let capacity = if grouped {
+            page_size.min(max).min(1024 / cols.len().max(1))
+        } else {
+            page_size.min(max)
+        };
         let mut more = false;
         let mut last = None;
         let mut result_bytes = 2usize;
@@ -585,22 +692,57 @@ impl Txn {
                 };
                 matched = true;
                 let o = other.as_deref();
-                for (i, p) in filters.iter().enumerate() {
+                let mut evaluate = |i: usize| -> Result<bool> {
+                    let p = &filters[i];
+                    let value = field(r, o, p[0].as_str().unwrap_or(""))?;
+                    if p[1] == "exists" {
+                        let (other, col, perm, ty, invert) =
+                            correlated.as_ref().ok_or_else(|| invalid("correlation"))?;
+                        if value.is_null() {
+                            return Ok(*invert);
+                        }
+                        if !exact(*ty, &value) {
+                            fail!("correlation key too large")
+                        }
+                        for item in probe(other, col, &value)? {
+                            self.check_cancel()?;
+                            work += 1;
+                            if work > 1000000 {
+                                fail!("join budget")
+                            }
+                            if perm.visible(item?.as_ref()) {
+                                return Ok(!*invert);
+                            }
+                        }
+                        return Ok(*invert);
+                    }
                     if let Some(pattern) = patterns.get(&i) {
-                        let value = field(r, o, p[0].as_str().unwrap_or(""))?;
-                        if !value
+                        return Ok(value
                             .as_str()
-                            .is_some_and(|v| pattern.is_match(v) == (p[1] == "like"))
-                        {
+                            .is_some_and(|v| pattern.is_match(v) == (p[1] == "like")));
+                    }
+                    test(&value, p[1].as_str().unwrap_or(""), &p[2])
+                };
+                if logic.is_empty() {
+                    for i in 0..filters.len() {
+                        if !evaluate(i)? {
                             continue 'outer;
                         }
-                        continue;
                     }
-                    if !test(
-                        &field(r, o, p[0].as_str().unwrap_or(""))?,
-                        p[1].as_str().unwrap_or(""),
-                        &p[2],
-                    )? {
+                } else {
+                    stack.clear();
+                    let mut i = 0;
+                    for op in &logic {
+                        if *op == 0 {
+                            stack.push(evaluate(i)?);
+                            i += 1;
+                        } else {
+                            let b = stack.pop().ok_or_else(|| invalid("predicate"))?;
+                            let a = stack.last_mut().ok_or_else(|| invalid("predicate"))?;
+                            *a = if *op == 1 { *a || b } else { *a && b };
+                        }
+                    }
+                    if stack.first() != Some(&true) {
                         continue 'outer;
                     }
                 }
@@ -609,8 +751,24 @@ impl Txn {
                         .iter()
                         .map(|g| field(r, o, g.as_str().unwrap_or("")))
                         .collect::<Result<Vec<_>>>()?;
+                    let key = serde_json::to_string(&k)?;
+                    if stream {
+                        if key.len() > 1024 {
+                            fail!("stream group key too large")
+                        }
+                        if key.as_str() <= after || capacity == 0 {
+                            continue 'outer;
+                        }
+                        if groups.len() >= capacity && !groups.contains_key(&key) {
+                            more = true;
+                            if groups.last_key_value().is_some_and(|(last, _)| last < &key) {
+                                continue 'outer;
+                            }
+                            groups.pop_last();
+                        }
+                    }
                     let acc = groups
-                        .entry(serde_json::to_string(&k)?)
+                        .entry(key)
                         .or_insert_with(|| vec![(V::Null, 0); cols.len()]);
                     for (i, c) in cols.iter().enumerate() {
                         let key = text(c, "col")?;
@@ -637,8 +795,17 @@ impl Txn {
                             "max" if !cur.is_null() && cmp(cur, &v).is_ge() => {}
                             _ => *cur = v,
                         }
+                        if stream
+                            && serde_json::to_writer(crate::commit::JsonBudget(4096), &cur).is_err()
+                        {
+                            fail!("stream aggregate value too large")
+                        }
                     }
                 } else {
+                    if skip > 0 {
+                        skip -= 1;
+                        continue 'outer;
+                    }
                     if paged && output.len() == page_size {
                         more = true;
                         break 'scan;
@@ -649,10 +816,14 @@ impl Txn {
                         if k == "*" {
                             row = access.project(self, r, &q["select"])?
                         } else {
-                            row[text(c, "as")?] = field(r, o, k)?
+                            row[text(c, "as")?] = project_value(text(c, "fn")?, field(r, o, k)?)?
                         }
                     }
                     let size = serde_json::to_vec(&row)?.len() + usize::from(!output.is_empty());
+                    if let Some(window) = &mut window {
+                        more |= window.push(row, size, capacity, budget)?;
+                        continue 'outer;
+                    }
                     if result_bytes + size > budget {
                         if paged && !output.is_empty() {
                             more = true;
@@ -667,7 +838,9 @@ impl Txn {
                         return Err(overflow(result_bytes + size, output.len() + 1));
                     }
                     result_bytes += size;
-                    if paged {
+                    if restart {
+                        last = Some(String::new())
+                    } else if paged {
                         last = Some(key(&tuple(&tab.schema.pk, |c| r.get(c))
                             .ok_or_else(|| invalid("missing primary key"))?)?);
                     }
@@ -681,21 +854,14 @@ impl Txn {
                 }
             }
         }
-        if paged {
-            let next = more.then(|| {
-                let mut next = json!({"table":t,"epoch":self.s.schema_epoch(),"after":last,"read":consumed+output.len()});
-                if stream {
-                    next["snapshot"] = json!(self.base.seq);
-                    next["query"] = q["stream_query"].clone();
-                }
-                next
-            });
-            let mut answer = json!({"next":next,"bytes":result_bytes,"budget":budget});
-            answer["rows"] = V::Array(output);
-            return Ok(answer);
+        if let Some(window) = window {
+            (output, result_bytes, last) = window.finish()?;
         }
-        for acc in groups.values() {
+        for (key, acc) in &groups {
             self.check_cancel()?;
+            if stream && output.len() >= capacity {
+                break;
+            }
             let mut row = json!({});
             for (i, c) in cols.iter().enumerate() {
                 let (v, n) = &acc[i];
@@ -707,11 +873,33 @@ impl Txn {
                     _ => v.clone(),
                 };
             }
-            result_bytes += serde_json::to_vec(&row)?.len() + usize::from(!output.is_empty());
-            if result_bytes > budget {
-                return Err(overflow(result_bytes, output.len() + 1));
+            let size = serde_json::to_vec(&row)?.len() + usize::from(!output.is_empty());
+            if result_bytes + size > budget {
+                if stream && !output.is_empty() {
+                    more = true;
+                    break;
+                }
+                return Err(overflow(result_bytes + size, output.len() + 1));
+            }
+            result_bytes += size;
+            if stream {
+                last = Some(key.clone());
             }
             output.push(row);
+        }
+        if paged {
+            more &= output.len() < max;
+            let next = more.then(|| {
+                let mut next = json!({"table":t,"epoch":self.s.schema_epoch(),"after":last,"read":consumed+output.len()});
+                if stream {
+                    next["snapshot"] = json!(self.base.seq);
+                    next["query"] = q["stream_query"].clone();
+                }
+                next
+            });
+            let mut answer = json!({"next":next,"bytes":result_bytes,"budget":budget});
+            answer["rows"] = V::Array(output);
+            return Ok(answer);
         }
         if let Some(order) = q["order"].as_array() {
             for col in order.iter().rev() {

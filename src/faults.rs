@@ -3,6 +3,55 @@ use std::thread;
 
 const PW: &str = "isolated fixture only";
 
+#[cfg(feature = "network")]
+#[test]
+fn index_catch_up_rejects_gaps_and_name_collisions() -> Result<()> {
+    let (_dir, db, mut s) = store(Default::default())?;
+    s.run(json!({"op":"retain_changes","max_events":1,"expire_slow":true}))?;
+    let stage = || -> Result<Txn> {
+        let mut tx = db.begin("admin".into(), String::new(), false);
+        tx.execute(&json!({"op":"index","table":"test.items","index":"ix","column":"body"}))?;
+        Ok(tx)
+    };
+    let tx = stage()?;
+    s.sql(
+        "insert into test.items(id,label,body) values(1,'a','first'),(2,'b','second')",
+        V::Null,
+    )?;
+    assert!(matches!(db.publish(tx), Err(Error::Conflict)));
+    let tx = stage()?;
+    s.sql("create index ix on test.items(id,label)", V::Null)?;
+    assert!(matches!(db.publish(tx), Err(Error::Conflict)));
+    let snapshot = db.snapshot();
+    assert!(!snapshot.get("test.items")?.idx.contains_key("body"));
+    assert_eq!(snapshot.named("test.items").unwrap()["ix"], "id,label");
+    Ok(())
+}
+
+#[cfg(feature = "network")]
+#[test]
+fn index_catches_up_and_replays() -> Result<()> {
+    let (dir, db, mut s) = store(Default::default())?;
+    s.sql(
+        "insert into test.items(id,label,body) values(1,'a','old'),(2,'b','gone')",
+        V::Null,
+    )?;
+    let mut tx = db.begin("admin".into(), String::new(), false);
+    tx.execute(&json!({"op":"index","table":"test.items","index":"ix","column":"body"}))?;
+    s.sql("update test.items set body='new' where id=1", V::Null)?;
+    s.sql("delete from test.items where id=2", V::Null)?;
+    s.sql(
+        "insert into test.items(id,label,body) values(3,'c','new')",
+        V::Null,
+    )?;
+    db.publish(tx)?;
+    db.snapshot().get("test.items")?.verify_indexes()?;
+    drop((s, db));
+    let db = Database::open(dir.path().join("store"))?;
+    db.snapshot().get("test.items")?.verify_indexes()?;
+    Ok(())
+}
+
 #[test]
 fn adaptive_cleanup_crashes_on_both_sides_of_the_final_sync() -> Result<()> {
     const CHILD: &str = "PULSE_TEST_EXIT_BLOB_CLEANUP_SYNC";

@@ -119,6 +119,7 @@ pub(crate) struct PlanCache {
     entry: Option<Cached>,
 }
 struct Cached {
+    analyzed: bool,
     epoch: u64,
     revision: u64,
     users: std::sync::Weak<BTreeMap<String, User>>,
@@ -146,7 +147,9 @@ impl Cached {
         needed: Option<&[String]>,
         scoped: bool,
     ) -> Option<Plan> {
-        if self.epoch != tx.s.schema_epoch()
+        if self.analyzed
+            || tab.stats().is_some()
+            || self.epoch != tx.s.schema_epoch()
             || self.revision != tx.base.revision()
             || !self.users.ptr_eq(&Arc::downgrade(&tx.base.users))
             || self.primary != tab.schema.pk
@@ -211,6 +214,7 @@ impl Plan {
         let plan = Self::choose(tab, b, filters, needed, scoped);
         cache.misses += 1;
         cache.entry = Some(Cached {
+            analyzed: tab.stats().is_some(),
             epoch: tx.s.schema_epoch(),
             revision: tx.base.revision(),
             users: Arc::downgrade(&tx.base.users),
@@ -264,6 +268,9 @@ impl Plan {
                     } else {
                         keys.iter()
                             .map(|v| {
+                                if let Some(stats) = tab.distribution(columns) {
+                                    return stats.equality(v);
+                                }
                                 let mut none = 0;
                                 let refine = !list
                                     && !covering
@@ -283,6 +290,10 @@ impl Plan {
                     let spans = windows(*bounds);
                     let rows = if scoped {
                         n / 4
+                    } else if let Some(estimate) =
+                        tab.distribution(columns).and_then(|d| d.range(*bounds))
+                    {
+                        estimate.min(n)
                     } else {
                         spans
                             .iter()

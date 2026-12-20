@@ -16,6 +16,8 @@ pub(crate) mod export;
 #[cfg(test)]
 #[path = "faults.rs"]
 mod faults;
+#[path = "jobs.rs"]
+mod jobs;
 #[path = "revalidate.rs"]
 mod revalidate;
 #[path = "statement.rs"]
@@ -123,6 +125,7 @@ impl Drop for Handoff<'_> {
 struct Inner {
     drain: drain::Drain,
     statements: statement::Registry,
+    jobs: Mutex<jobs::Jobs>,
     webhooks: Arc<crate::WebhookRegistry>,
     logins: crate::login::Logins,
     checkpoint: Mutex<()>,
@@ -280,6 +283,7 @@ impl Database {
         Self(Arc::new(Inner {
             drain: Default::default(),
             statements: Default::default(),
+            jobs: Default::default(),
             webhooks: Default::default(),
             logins: Default::default(),
             checkpoint: Mutex::new(()),
@@ -861,7 +865,6 @@ impl Session {
     pub(crate) fn fork_agent(&self) -> Self {
         self.fork_session().as_agent()
     }
-    #[cfg(feature = "network")]
     pub(crate) fn fork_session(&self) -> Self {
         Self {
             prepared: Default::default(),
@@ -1284,6 +1287,7 @@ impl Session {
                     | "procedures"
                     | "describe_procedure"
                     | "databases"
+                    | "statistics"
                     | "migrations"
                     | "indexes"
             )
@@ -1406,6 +1410,12 @@ impl Session {
                     tx.db = d;
                 }
                 Ok(json!(true))
+            }
+            "start_index" | "cancel_index" | "index_job" => {
+                if let Some(s) = statement {
+                    s.seal()?;
+                }
+                self.index_job(&q)
             }
             "stats" if u.admin => self.db.stats(),
             "operation_window" if !self.agent => Ok(current.window()),
@@ -1714,6 +1724,8 @@ impl Txn {
         };
         match op {
             "databases" => return Ok(json!(self.s.dbs)),
+            "analyze" => return self.analyze(q),
+            "statistics" => return Ok(self.s.get(&self.target(q)?)?.stats_report()),
             "migrations" => return Ok(self.s.migrations()),
             "indexes" => return self.s.index_list(&self.target(q)?),
             "create_sequence" => {

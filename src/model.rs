@@ -298,6 +298,10 @@ type LegacyIndex = OrdMap<String, OrdSet<String>>;
 type Index = crate::pages::Rows;
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Table {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) statistics: Option<Arc<crate::statistics::Statistics>>,
+    #[serde(default)]
+    pub(crate) stats_writes: usize,
     #[serde(default)]
     pub identity: i64,
     pub schema: Schema,
@@ -434,6 +438,7 @@ impl Table {
             None => self.rows.build_index(seq, pool, c, statement)?,
         };
         self.idx.insert(c.into(), idx);
+        self.statistics = None;
         Ok(())
     }
     pub fn apply(
@@ -444,6 +449,9 @@ impl Table {
         pool: &Arc<crate::pool::Pool>,
     ) -> Result<()> {
         let old = self.rows.get(k)?;
+        if self.statistics.is_some() {
+            self.stats_writes = self.stats_writes.saturating_add(1);
+        }
         if let Some(delta) = patch {
             for (col, kind) in &self.schema.rules.generate {
                 if kind == "identity"
@@ -604,6 +612,7 @@ pub struct State {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Change {
+    Statistics(String, Arc<crate::statistics::Statistics>),
     Ddl(crate::ddl::Edit),
     Receipt(String, V),
     Database(String),
@@ -695,6 +704,11 @@ impl State {
                 self.record_receipt(k)?;
             }
             Ddl(edit) => self.edit_schema(edit)?,
+            Statistics(t, s) => {
+                let tab = Arc::make_mut(self.tables.get_mut(t).ok_or(Error::TableNotFound)?);
+                tab.statistics = Some(s.clone());
+                tab.stats_writes = 0;
+            }
             Database(d) => {
                 self.dbs.insert(d.clone());
             }

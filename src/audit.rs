@@ -10,8 +10,13 @@ fn action(op: &str) -> &str {
         | "bind_foreign_keys"
         | "migrate"
         | "migrations"
+        | "start_index"
+        | "cancel_index"
+        | "index_job"
         | "indexes"
         | "databases"
+        | "statistics"
+        | "analyze"
         | "rename_column"
         | "drop_column"
         | "add_column"
@@ -247,6 +252,7 @@ impl Session {
             || matches!(
                 op.as_str(),
                 "get"
+                    | "statistics"
                     | "get_many"
                     | "read_batch"
                     | "monitor"

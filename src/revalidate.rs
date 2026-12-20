@@ -60,6 +60,84 @@ fn check_inbound(current: &State, since: u64, table: &str, k: &str) -> Result<()
 }
 
 impl Txn {
+    // Only standalone, autocommit builds can advance to a new snapshot.
+    // Membership changes use the two endpoints, even for repeated updates.
+    fn catch_up_index(&mut self, current: Arc<State>) -> Result<()> {
+        let [Change::Index(t, c), Change::Audit(a), tail @ ..] = self.changes.as_mut_slice() else {
+            return Err(Error::Conflict);
+        };
+        match tail {
+            [] => (),
+            [Change::Ddl(crate::ddl::Edit::Name(table, n, col))]
+                if table == t
+                    && col == c
+                    && current.named(t).is_none_or(|names| !names.contains_key(n)) => {}
+            _ => return Err(Error::Conflict),
+        }
+        let tab = current.get(t)?;
+        if a["action"] != "index"
+            || tab.idx.contains_key(c)
+            || current
+                .streams
+                .trimmed
+                .get(t)
+                .map(|id| crate::streams::position(id))
+                .transpose()?
+                .is_some_and(|p| p.0 > self.base.seq)
+        {
+            return Err(Error::Conflict);
+        }
+        let mut keys = BTreeSet::new();
+        for (i, e) in current
+            .events
+            .iter()
+            .rev()
+            .take_while(|e| e.seq > self.base.seq)
+            .enumerate()
+        {
+            if i >= 8192 {
+                return Err(Error::Conflict);
+            }
+            if e.table == *t {
+                keys.insert(key(&e.key)?);
+                if keys.len() > 256 {
+                    return Err(Error::Conflict);
+                }
+            }
+        }
+        let mut idx = self.s.get(t)?.idx.get(c).ok_or(Error::Conflict)?.clone();
+        let base = self.base.get(t)?;
+        for k in keys {
+            if let Some(s) = &self.statement {
+                s.check()?;
+            }
+            let old = base.rows.get(&k)?.and_then(|r| index_key(&r, c));
+            let new = tab.rows.get(&k)?.and_then(|r| index_key(&r, c));
+            if old != new {
+                if let Some(v) = old {
+                    idx.member(&v, &k, false, current.seq + 1, &current.pool)?;
+                }
+                if let Some(v) = new {
+                    idx.member(&v, &k, true, current.seq + 1, &current.pool)?;
+                }
+            }
+        }
+        a["seq"] = json!(current.seq + 1);
+        // The original immutable run predates this WAL position. Recovery
+        // must rebuild from the authoritative rows, including the suffix.
+        a["build"]["run"] = V::Null;
+        a["build"]["entries"] = json!(idx.len());
+        let mut next = current.clone();
+        let state = Arc::make_mut(&mut next);
+        state.create_index(t, c, Some(idx))?;
+        for change in &self.changes[1..] {
+            state.change(change)?;
+        }
+        self.base = current;
+        self.s = next;
+        Ok(())
+    }
+
     pub(super) fn rebase(&mut self, current: Arc<State>) -> Result<()> {
         if self.conflict_read
             || self.base.schema_epoch() != current.schema_epoch()
@@ -67,6 +145,9 @@ impl Txn {
             || !Arc::ptr_eq(&self.base.users, &current.users)
         {
             return Err(Error::Conflict);
+        }
+        if !self.pinned() && matches!(self.changes.first(), Some(Change::Index(..))) {
+            return self.catch_up_index(current);
         }
         let mut next = current.clone();
         let mut inserted = BTreeSet::new();

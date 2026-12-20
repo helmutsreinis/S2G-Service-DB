@@ -23,6 +23,7 @@ pub use pool::PageOptions;
 mod relations;
 mod security;
 mod snapshots;
+mod statistics;
 mod storage;
 pub use storage::ReclaimOptions;
 mod streams;
