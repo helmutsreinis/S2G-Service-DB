@@ -191,6 +191,38 @@ impl Cached {
     }
 }
 impl Plan {
+    pub fn hash_join(&self, inner: &Table, column: &str) -> bool {
+        inner.schema.pk != column
+            && !inner.idx.contains_key(column)
+            && (8..=8192).contains(&inner.rows.len())
+            && self.rows >= 8
+    }
+    pub fn scan(&self) -> bool {
+        matches!(self.path, Path::Scan)
+    }
+    // Include the outer access path and charge each inner probe for
+    // navigation plus expected matches. Keep the written order on a tie.
+    pub fn join_cost(&self, inner: &Table, column: &str) -> usize {
+        if self.hash_join(inner, column) {
+            return self
+                .cost
+                .saturating_add(inner.rows.len() * 3)
+                .saturating_add(self.rows.saturating_mul(2));
+        }
+        let probe = if inner.schema.pk == column {
+            2
+        } else if inner.idx.contains_key(column) {
+            2usize.saturating_add(
+                inner
+                    .distribution(column)
+                    .map_or(1, |d| d.fanout())
+                    .saturating_mul(2),
+            )
+        } else {
+            inner.rows.len().saturating_add(1)
+        };
+        self.cost.saturating_add(self.rows.saturating_mul(probe))
+    }
     pub fn cached(
         cache: Option<&mut PlanCache>,
         tx: &Txn,

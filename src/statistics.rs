@@ -12,6 +12,9 @@ pub(crate) struct Distribution {
     integers: Vec<i64>,
 }
 impl Distribution {
+    pub fn fanout(&self) -> usize {
+        self.entries.div_ceil(self.distinct.max(1)).max(1)
+    }
     pub fn equality(&self, value: &V) -> usize {
         if let Some(n) = self.frequent.get(&digest(value.to_string().as_bytes())) {
             return *n;

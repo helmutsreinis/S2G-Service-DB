@@ -1,112 +1,370 @@
-//! Bound an ordered pull to the next K rows. Ordinals disambiguate ties
-//! within a pinned snapshot scanned in deterministic storage order.
+//! Stable external merge. Equal keys retain input order across run boundaries.
+//! Temporary files belong to the query or the pinned transaction, never the WAL.
 use super::*;
-use std::cmp::Ordering;
+use crate::{Error, pool::Pool};
+use std::{
+    cmp::Ordering,
+    fs::File,
+    io::{BufReader, BufWriter, Read, Seek, Write},
+};
 
-struct Rank(V, u64, bool);
-impl Ord for Rank {
-    fn cmp(&self, b: &Self) -> Ordering {
-        let order = cmp(&self.0, &b.0);
-        (if self.2 { order.reverse() } else { order }).then(self.1.cmp(&b.1))
-    }
-}
-impl PartialOrd for Rank {
-    fn partial_cmp(&self, b: &Self) -> Option<Ordering> {
-        Some(self.cmp(b))
-    }
-}
-impl PartialEq for Rank {
-    fn eq(&self, b: &Self) -> bool {
-        self.cmp(b).is_eq()
-    }
-}
-impl Eq for Rank {}
+const MEMORY: usize = 1 << 20;
+const FRAME: usize = 64 << 20;
+type Entry = (Vec<V>, V);
 
-pub(super) struct Window {
-    column: String,
-    desc: bool,
-    after: Option<Rank>,
-    data: BTreeMap<Rank, (V, usize)>,
-    bytes: usize,
-    ordinal: u64,
-    kind: Option<u8>,
+struct Charge {
+    pool: Arc<Pool>,
+    bytes: u64,
 }
-impl Window {
-    pub fn new(order: &[V], after: &str) -> Result<Self> {
-        if order.len() != 1 {
-            fail!("stream one sort key at a time")
-        }
-        let column = order[0][0]
-            .as_str()
-            .ok_or_else(|| invalid("order field"))?
-            .into();
-        let desc = order[0][1] == true;
-        let after = if after.is_empty() {
-            None
-        } else {
-            let (k, i): (V, u64) = serde_json::from_str(after)?;
-            Some(Rank(k, i, desc))
-        };
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.pool.temp.release(self.bytes);
+    }
+}
+struct Writer {
+    file: BufWriter<File>,
+    charge: Charge,
+}
+impl Writer {
+    fn new(tx: &Txn) -> Result<Self> {
         Ok(Self {
-            column,
-            desc,
-            after,
-            data: BTreeMap::new(),
-            bytes: 2,
-            ordinal: 0,
-            kind: None,
+            file: BufWriter::with_capacity(65536, tempfile::tempfile()?),
+            charge: Charge {
+                pool: tx.s.pool.clone(),
+                bytes: 0,
+            },
         })
     }
-    pub fn push(&mut self, row: V, size: usize, limit: usize, budget: usize) -> Result<bool> {
-        let k = row
-            .get(&self.column)
-            .ok_or_else(|| invalid("project the sort field"))?;
-        if !k.is_null() {
-            let ty = match k {
-                V::Bool(_) => 1,
-                V::String(_) => 2,
-                V::Number(_) => 3,
-                _ => fail!("expected scalar sort field"),
+    fn put(&mut self, item: &Entry) -> Result<()> {
+        let data = serde_json::to_vec(item)?;
+        if data.len() > FRAME {
+            fail!("sort record too large")
+        }
+        let bytes = data.len() as u64 + 8;
+        self.charge.pool.temp.take_disk(bytes)?;
+        self.charge.bytes += bytes;
+        self.file.write_all(&(data.len() as u32).to_le_bytes())?;
+        self.file.write_all(&crc32fast::hash(&data).to_le_bytes())?;
+        self.file.write_all(&data)?;
+        Ok(())
+    }
+    fn finish(mut self) -> Result<Run> {
+        self.file.flush()?;
+        let mut f = self.file.into_inner().map_err(|e| e.into_error())?;
+        f.rewind()?;
+        Ok(Run::Disk(
+            BufReader::with_capacity(65536, f),
+            self.charge,
+            0,
+        ))
+    }
+}
+enum Run {
+    Memory(std::vec::IntoIter<Entry>),
+    Disk(BufReader<File>, Charge, u64),
+}
+impl Run {
+    fn take(&mut self) -> Result<Option<Entry>> {
+        let Self::Disk(f, charge, pos) = self else {
+            if let Self::Memory(it) = self {
+                return Ok(it.next());
+            }
+            return Err(Error::Unknown);
+        };
+        if *pos == charge.bytes {
+            return Ok(None);
+        }
+        let mut word = [0; 4];
+        f.read_exact(&mut word)?;
+        let n = u32::from_le_bytes(word) as usize;
+        if n > FRAME || *pos + 8 + n as u64 > charge.bytes {
+            fail!("invalid temporary frame")
+        }
+        f.read_exact(&mut word)?;
+        let mut bytes = vec![0; n];
+        f.read_exact(&mut bytes)?;
+        if crc32fast::hash(&bytes) != u32::from_le_bytes(word) {
+            fail!("temporary checksum mismatch")
+        }
+        *pos += 8 + n as u64;
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Sorter {
+    directions: Vec<bool>,
+    block: Vec<Entry>,
+    bytes: usize,
+    levels: Vec<Option<Run>>,
+    pub spills: usize,
+}
+fn compare(a: &Entry, b: &Entry, dirs: &[bool]) -> Ordering {
+    for ((x, y), desc) in a.0.iter().zip(&b.0).zip(dirs) {
+        let order = cmp(x, y);
+        if !order.is_eq() {
+            return if *desc { order.reverse() } else { order };
+        }
+    }
+    Ordering::Equal
+}
+impl Sorter {
+    pub fn new(directions: Vec<bool>) -> Self {
+        Self {
+            directions,
+            ..Default::default()
+        }
+    }
+    pub fn push(&mut self, tx: &Txn, keys: Vec<V>, row: V) -> Result<()> {
+        let entry = (keys, row);
+        let mut size = crate::snapshots::Count::default();
+        serde_json::to_writer(&mut size, &entry)?;
+        if size.0 > FRAME as u64 {
+            fail!("sort record too large")
+        }
+        let n = size.0 as usize + size_of::<Entry>() + entry.0.len() * size_of::<V>();
+        if !self.block.is_empty() && (self.bytes + n > MEMORY || self.block.len() >= 4096) {
+            self.flush(tx)?;
+        }
+        self.bytes += n;
+        self.block.push(entry);
+        Ok(())
+    }
+    fn sort(&mut self) {
+        if !self.directions.is_empty() {
+            self.block.sort_by(|a, b| compare(a, b, &self.directions));
+        }
+    }
+    fn merge(&self, tx: &Txn, mut left: Run, mut right: Run) -> Result<Run> {
+        let mut w = Writer::new(tx)?;
+        let mut a = left.take()?;
+        let mut b = right.take()?;
+        while a.is_some() || b.is_some() {
+            tx.check_cancel()?;
+            let first = match (&a, &b) {
+                (Some(x), Some(y)) => !compare(x, y, &self.directions).is_gt(),
+                _ => a.is_some(),
             };
-            if self.kind.replace(ty).is_some_and(|prev| prev != ty) {
-                fail!("mixed sort types")
+            let (item, run) = if first {
+                (&mut a, &mut left)
+            } else {
+                (&mut b, &mut right)
+            };
+            w.put(item.as_ref().ok_or(Error::Unknown)?)?;
+            *item = run.take()?;
+        }
+        w.finish()
+    }
+    fn flush(&mut self, tx: &Txn) -> Result<()> {
+        self.sort();
+        let mut w = Writer::new(tx)?;
+        for entry in self.block.drain(..) {
+            tx.check_cancel()?;
+            w.put(&entry)?;
+        }
+        self.bytes = 0;
+        self.spills += 1;
+        let mut run = w.finish()?;
+        for i in 0..self.levels.len() {
+            let Some(left) = self.levels[i].take() else {
+                self.levels[i] = Some(run);
+                return Ok(());
+            };
+            run = self.merge(tx, left, run)?;
+        }
+        self.levels.push(Some(run));
+        Ok(())
+    }
+    pub fn finish(mut self, tx: &Txn) -> Result<Cursor> {
+        self.sort();
+        let mut run = Run::Memory(std::mem::take(&mut self.block).into_iter());
+        for older in std::mem::take(&mut self.levels).into_iter().flatten() {
+            run = self.merge(tx, older, run)?;
+        }
+        Ok(Cursor {
+            run,
+            pending: None,
+            position: 0,
+            identity: String::new(),
+        })
+    }
+}
+pub(crate) struct Cursor {
+    run: Run,
+    pending: Option<Entry>,
+    pub position: usize,
+    pub identity: String,
+}
+impl Cursor {
+    pub fn next(&mut self) -> Result<Option<Entry>> {
+        if self.pending.is_some() {
+            return Ok(self.pending.take());
+        }
+        self.run.take()
+    }
+    pub fn put_back(&mut self, entry: Entry) {
+        self.pending = Some(entry);
+    }
+}
+
+// Preserve input order within a group, including for checked decimal
+// addition. Only the current group's accumulator is needed during merge.
+pub(super) fn accumulate(acc: &mut [(V, u64)], cols: &[V], values: V) -> Result<()> {
+    let V::Array(values) = values else {
+        fail!("invalid group record")
+    };
+    if values.len() != cols.len() {
+        fail!("invalid group width")
+    }
+    for ((c, (cur, n)), v) in cols.iter().zip(acc).zip(values) {
+        if v.is_null() {
+            continue;
+        }
+        *n += 1;
+        match text(c, "fn")? {
+            "count" => (),
+            "sum" | "avg" => {
+                let sum = dec(cur)
+                    .unwrap_or_default()
+                    .checked_add(dec(&v).ok_or_else(|| invalid("numeric input"))?)
+                    .ok_or_else(|| invalid("overflow"))?;
+                *cur = serde_json::from_str(&sum.to_string())?;
+            }
+            "min" if !cur.is_null() && cmp(cur, &v).is_le() => (),
+            "max" if !cur.is_null() && cmp(cur, &v).is_ge() => (),
+            _ => *cur = v,
+        }
+    }
+    Ok(())
+}
+pub(super) fn grouped_row(cols: &[V], acc: &[(V, u64)]) -> Result<V> {
+    let mut row = json!({});
+    for (c, (v, n)) in cols.iter().zip(acc) {
+        row[text(c, "as")?] = match text(c, "fn")? {
+            "count" => json!(n),
+            "avg" if *n > 0 => serde_json::from_str(
+                &(dec(v).ok_or_else(|| invalid("number"))? / Decimal::from(*n)).to_string(),
+            )?,
+            _ => v.clone(),
+        };
+    }
+    Ok(row)
+}
+
+pub(super) struct Ordered<'a> {
+    order: &'a [V],
+    kinds: Vec<Option<u8>>,
+    pub sorter: Sorter,
+}
+impl<'a> Ordered<'a> {
+    pub fn new(order: &'a [V]) -> Self {
+        Self {
+            order,
+            kinds: vec![None; order.len()],
+            sorter: Sorter::new(order.iter().map(|term| term[1] == true).collect()),
+        }
+    }
+    pub fn push(&mut self, tx: &Txn, row: V) -> Result<()> {
+        let mut keys = Vec::with_capacity(self.order.len());
+        for (term, kind) in self.order.iter().zip(&mut self.kinds) {
+            let name = term[0].as_str().ok_or_else(|| invalid("order"))?;
+            let k = row
+                .get(name)
+                .ok_or_else(|| invalid("order by projected field"))?;
+            if !k.is_null() {
+                let ty = match k {
+                    V::Bool(_) => 1,
+                    V::String(_) => 2,
+                    V::Number(_) => 3,
+                    _ => fail!("expected scalar sort field"),
+                };
+                if kind.replace(ty).is_some_and(|prev| prev != ty) {
+                    fail!("mixed sort types")
+                }
+            }
+            keys.push(k.clone());
+        }
+        self.sorter.push(tx, keys, row)
+    }
+    fn fold(&mut self, tx: &Txn, mut groups: Cursor, cols: &[V]) -> Result<()> {
+        let mut current = None;
+        let mut acc = vec![(V::Null, 0); cols.len()];
+        while let Some((key, values)) = groups.next()? {
+            tx.check_cancel()?;
+            if current.as_ref().is_some_and(|prev| prev != &key) {
+                self.push(tx, grouped_row(cols, &acc)?)?;
+                acc.fill((V::Null, 0));
+            }
+            current = Some(key);
+            if let V::Object(mut saved) = values {
+                acc = serde_json::from_value(
+                    saved
+                        .remove("state")
+                        .ok_or_else(|| invalid("group state"))?,
+                )?;
+                if acc.len() != cols.len() {
+                    fail!("group state width")
+                }
+            } else {
+                accumulate(&mut acc, cols, values)?;
             }
         }
-        self.ordinal += 1;
-        if serde_json::to_vec(&(k, self.ordinal))?.len() > 1024 {
-            fail!("stream sort key too large")
+        if current.is_some() {
+            self.push(tx, grouped_row(cols, &acc)?)?;
         }
-        let rank = Rank(k.clone(), self.ordinal, self.desc);
-        if self.after.as_ref().is_some_and(|r| &rank <= r) {
-            return Ok(false);
-        }
-        if size + 2 > budget {
-            fail!("stream row exceeds budget")
-        }
-        self.bytes += size + 1;
-        self.data.insert(rank, (row, size + 1));
-        let mut more = false;
-        while self.data.len() > limit || self.bytes > budget + 1 {
-            let (_, (_, n)) = self
-                .data
-                .pop_last()
-                .ok_or_else(|| invalid("stream window"))?;
-            self.bytes -= n;
-            more = true;
-        }
-        Ok(more)
+        Ok(())
     }
-    pub fn finish(self) -> Result<(Vec<V>, usize, Option<String>)> {
-        let last = self
-            .data
-            .last_key_value()
-            .map(|(r, _)| serde_json::to_string(&(&r.0, r.1)))
-            .transpose()?;
-        let bytes = self.bytes - usize::from(!self.data.is_empty());
-        Ok((
-            self.data.into_values().map(|(v, _)| v).collect(),
-            bytes,
-            last,
-        ))
+}
+
+// While the aggregate table fits, retain just one state per group. On
+// pressure, seed a stable sort with those states before all later inputs.
+#[derive(Default)]
+pub(super) struct Groups {
+    states: BTreeMap<String, Vec<(V, u64)>>,
+    bytes: usize,
+    tail: Option<Sorter>,
+}
+impl Groups {
+    pub fn push(&mut self, tx: &Txn, cols: &[V], key: String, values: V) -> Result<()> {
+        if let Some(tail) = &mut self.tail {
+            return tail.push(tx, vec![V::String(key)], values);
+        }
+        let acc = self.states.entry(key.clone()).or_insert_with(|| {
+            self.bytes += key.len() + 96 + cols.len() * size_of::<(V, u64)>();
+            vec![(V::Null, 0); cols.len()]
+        });
+        let payload = |cells: &[(V, u64)]| -> Result<usize> {
+            let mut size = crate::snapshots::Count::default();
+            for (v, _) in cells {
+                if !v.is_null() {
+                    serde_json::to_writer(&mut size, v)?;
+                }
+            }
+            Ok(size.0 as usize)
+        };
+        self.bytes -= payload(acc)?;
+        accumulate(acc, cols, values)?;
+        self.bytes += payload(acc)?;
+        if self.states.len() > 1024 || self.bytes > MEMORY {
+            let mut sorted = Sorter::new(vec![false]);
+            for (k, state) in std::mem::take(&mut self.states) {
+                tx.check_cancel()?;
+                sorted.push(tx, vec![V::String(k)], json!({"state":state}))?;
+            }
+            self.tail = Some(sorted);
+        }
+        Ok(())
+    }
+    pub fn finish(self, tx: &Txn, cols: &[V], out: &mut Ordered<'_>) -> Result<usize> {
+        if let Some(sorter) = self.tail {
+            let spills = sorter.spills;
+            out.fold(tx, sorter.finish(tx)?, cols)?;
+            return Ok(spills);
+        }
+        for state in self.states.into_values() {
+            tx.check_cancel()?;
+            out.push(tx, grouped_row(cols, &state)?)?;
+        }
+        Ok(0)
     }
 }

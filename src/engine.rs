@@ -183,7 +183,7 @@ pub(crate) struct Txn {
     statement: Option<Statement>,
     expires: Option<u64>,
     blob_writer: Option<BlobWriter>,
-    pin: Option<crate::snapshots::Pin>,
+    pub(crate) pin: Option<crate::snapshots::Pin>,
     apply_ns: u64,
     pub base: Arc<State>,
     pub s: Arc<State>,

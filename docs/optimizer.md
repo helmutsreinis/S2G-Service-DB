@@ -25,6 +25,31 @@ Ungrouped SELECT projections support LOWER, UPPER, LENGTH and OCTET_LENGTH on a 
 
 AND binds more tightly than OR. Disjunctions use a scan and can evaluate both sides. One EXISTS or NOT EXISTS probe can correlate a qualified outer column to a compatible indexed inner column by equality. Use the inner column first. The inner query must have the form shown. Both sides enforce permissions and row visibility, and a null outer value has no match. The probe shares the million-candidate join budget. Nested subqueries and multiple subqueries are unsupported.
 
+## Join planning
+
+For an inner equality join over compatible indexed or scalar columns, the planner compares both outer inputs. It prices each input's filters, estimated rows, and work to probe the other side. The estimate uses uniqueness and average secondary-index fanout when available. Equal costs preserve the written order. Prepared joins are costed again on execution. LEFT JOIN preserves the left input. Restricted column or tenant access disables reordering and hash construction.
+
+- An indexed lookup can use a primary or secondary equality key. A checked nested loop handles unsupported keys.
+- An unindexed inner input with 8–8,192 rows and at least eight estimated outer candidates can build a hash table containing join values and primary keys. It falls back to a scan on external values or when its estimated footprint exceeds 2 MiB. Matching rows still pass visibility, ON and WHERE checks.
+- EXPLAIN reports `join_outer`, `join_method` and `join_access`. EXPLAIN ANALYZE reflects hash fallback. Administrators can see the chosen `join_cost` for reordered or compared plans and actual `join_candidates` for the execution. Estimates are relative work units. Candidate counts exclude hash construction.
+
+## Ordering and grouping
+
+For example, compare the following with EXPLAIN ANALYZE.
+
+```sql
+SELECT category, id FROM demo.events ORDER BY category DESC LIMIT 50
+SELECT category, COUNT(*) AS hits FROM demo.events GROUP BY category ORDER BY hits DESC, category
+```
+
+For a single explicitly projected scalar field on an unrestricted scan, PulseDB can walk a complete secondary index or small primary index. It sorts a directory of up to 2,048 distinct typed values totaling at most 256 KiB of serialized keys. Each secondary value leads to an ordered list of primary keys. LIMIT can stop those probes early. The initial directory pass can still visit the entire index, even for EXPLAIN. The `visited` metric counts outer records separately from that work. A covering projection can read the key and membership suffix directly. The snapshot caches one directory or fallback decision. Missing memberships, unsupported types, externalized values, high cardinality and multiple sort keys use the merge path.
+
+The general sorter builds stable runs of up to 4,096 entries with a 1 MiB estimated block target. Each temporary file uses length and CRC checks. Pairwise merges preserve input order among ties. Use a unique final ORDER BY term for repeatable order across plans. A single intermediate entry can exceed the target and must fit 64 MiB serialized. The target excludes allocator overhead, individual large values, merge buffers and final response storage.
+
+GROUP BY retains up to 1,024 group states with a 1 MiB estimated target. On overflow, the existing states enter the sort ahead of later rows, so checked SUM and AVG continue in encounter order within each group. The merge then needs one active accumulator. Global aggregates use one accumulator directly. An explicit ORDER BY can sort the grouped output separately.
+
+EXPLAIN reports `sort` as `index` or `merge` for ordered results. Administrators see `spill_runs` in EXPLAIN ANALYZE, counting initial flushed blocks across grouping and sorting. A merge plan can execute entirely in memory. Temporary files share the store's `PULSE_TEMP_BYTES` limit. Input and output runs coexist during merges. A quota error aborts the query. Files use the system temporary directory and can contain plaintext values. Protect that directory along with the store. [Stream behavior](streaming.md) and [measurements](../benchmarks/external.md) cover resource lifetime and tradeoffs.
+
 ## Build while writes continue
 
 Standalone autocommit CREATE INDEX can reconcile up to 256 distinct changed keys while inspecting at most 8,192 intervening row events. It uses old and current row values. A gap in retained history, changed authorization, conflicting schema or excessive backlog can require a retry. Recovery rebuilds a reconciled index from authoritative rows. The last reconciliation runs under the writer lock and can require disk reads.

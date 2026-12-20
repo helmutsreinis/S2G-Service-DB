@@ -456,14 +456,31 @@ impl Rows {
         Ok(())
     }
     pub fn members(&self, value: String) -> impl Iterator<Item = Result<String>> + '_ {
+        self.members_after(value, None)
+    }
+    pub(crate) fn members_after<'a>(
+        &'a self,
+        value: String,
+        after: Option<&str>,
+    ) -> impl Iterator<Item = Result<String>> + use<'a> {
         let low = format!("{value}\0");
+        let skip = low.len();
+        let low = if let Some(pk) = after {
+            format!("{low}{pk}")
+        } else {
+            low
+        };
         let high = format!("{value}\x01");
         let disk = self
             .base
             .as_ref()
             .map_or(0..0, |b| HighKey::range(&b.pages, &low, &high));
-        let skip = low.len();
-        self.range(Included(low), Excluded(high), disk, false)
+        let start = if after.is_some() {
+            Excluded(low)
+        } else {
+            Included(low)
+        };
+        self.range(start, Excluded(high), disk, false)
             .map(move |entry| {
                 let (k, _, _) = entry?;
                 Ok(k[skip..].to_owned())
@@ -537,6 +554,9 @@ impl Rows {
         })
     }
 
+    pub(crate) fn primary_keys(&self) -> impl Iterator<Item = Result<String>> + '_ {
+        self.entries().map(|e| Ok(e?.0))
+    }
     pub(crate) fn index_values(&self) -> impl Iterator<Item = Result<String>> + '_ {
         self.entries().map(|e| {
             let (mut k, _, _) = e?;

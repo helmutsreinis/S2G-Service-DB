@@ -3,11 +3,15 @@ use rust_decimal::Decimal;
 use serde_json::{Value as V, json};
 use std::{collections::BTreeMap, sync::Arc};
 
+#[path = "order_index.rs"]
+mod order_index;
 #[path = "planner.rs"]
 mod planner;
+pub(crate) use order_index::Directory;
 #[path = "window.rs"]
 mod window;
 pub(crate) use planner::PlanCache;
+pub(crate) use window::Cursor;
 
 type Records<'a> = Box<dyn Iterator<Item = Result<Arc<Record>>> + 'a>;
 
@@ -108,6 +112,30 @@ pub(crate) fn exact(ty: Option<&String>, value: &V) -> bool {
     }
 }
 
+// Store only primary keys. Never retain all of the inner row bodies.
+// Overlarge or externalized keys fall back to the checked nested loop.
+type HashJoin = std::collections::HashMap<String, Vec<String>>;
+fn hash_join(tx: &Txn, tab: &Table, col: &str) -> Result<Option<HashJoin>> {
+    let mut keys = HashJoin::new();
+    let mut bytes = 0;
+    for entry in tab.rows.iter() {
+        tx.check_cancel()?;
+        let (pk, _, row) = entry?;
+        let Some(v) = row.get(col).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        if !exact(tab.schema.fields.get(col), v) {
+            return Ok(None);
+        }
+        let value = v.to_string();
+        bytes += pk.len() + value.len() + 128;
+        if bytes > 2 << 20 {
+            return Ok(None);
+        }
+        keys.entry(value).or_default().push(pk);
+    }
+    Ok(Some(keys))
+}
 fn probe<'a>(tab: &'a Table, column: &str, value: &V) -> Result<Records<'a>> {
     if column == tab.schema.pk {
         let hit = match key(value) {
@@ -141,20 +169,23 @@ fn covered<'a>(
         bound.insert(col.into(), v.clone());
     }
     let template = Record::from(bound);
-    Ok(Box::new(keys.map(move |key| {
-        let id: V = serde_json::from_str(&key?)?;
-        let delta = if let V::Array(parts) = id {
-            tab.schema
-                .pk
-                .split(',')
-                .map(String::from)
-                .zip(parts)
-                .collect()
-        } else {
-            Row::from([(tab.schema.pk.clone(), id)])
-        };
-        Ok(Arc::new(Record::patch(Some(&template), &delta)))
-    })))
+    Ok(Box::new(
+        keys.map(move |key| covered_record(tab, &template, &key?)),
+    ))
+}
+fn covered_record(tab: &Table, template: &Record, pk: &str) -> Result<Arc<Record>> {
+    let id: V = serde_json::from_str(pk)?;
+    let delta = if let V::Array(parts) = id {
+        tab.schema
+            .pk
+            .split(',')
+            .map(String::from)
+            .zip(parts)
+            .collect()
+    } else {
+        Row::from([(tab.schema.pk.clone(), id)])
+    };
+    Ok(Arc::new(Record::patch(Some(template), &delta)))
 }
 
 fn cmp(a: &V, b: &V) -> std::cmp::Ordering {
@@ -312,6 +343,7 @@ impl Txn {
         let mut patterns = BTreeMap::new();
         let mut subquery = false;
         let mut bindings = planner::Bindings::default();
+        let mut right_bindings = planner::Bindings::default();
         for (position, pred) in filters.iter_mut().enumerate() {
             let f = pred[0].as_str().ok_or_else(|| invalid("filter"))?;
             let (right, c) = resolve(f)?;
@@ -419,7 +451,9 @@ impl Txn {
                 }
                 values.sort_unstable_by(cmp);
                 values.dedup();
-                if !right {
+                if right {
+                    right_bindings.lists.insert(c, position);
+                } else {
                     bindings.lists.insert(c, position);
                 }
                 continue;
@@ -430,23 +464,31 @@ impl Txn {
             ) {
                 fail!("operator")
             }
-            if !right && pred[1] == "=" {
+            let (schema, target) = if right {
+                (
+                    &join.ok_or_else(|| invalid("alias"))?.schema,
+                    &mut right_bindings,
+                )
+            } else {
+                (&tab.schema, &mut bindings)
+            };
+            if pred[1] == "=" {
                 let v = &pred[2];
                 // Probe only when serialized equality agrees with SQL comparison.
-                if exact(tab.schema.fields.get(&c), v) {
-                    bindings.equal.insert(c, v.clone());
+                if exact(schema.fields.get(&c), v) {
+                    target.equal.insert(c, v.clone());
                 }
-            } else if !right
-                && matches!(domain(tab.schema.fields.get(&c)), Some(Domain::Integer))
+            } else if matches!(domain(schema.fields.get(&c)), Some(Domain::Integer))
                 && matches!(pred[1].as_str(), Some(">" | ">=" | "<" | "<="))
                 && let Some(n) = pred[2].as_i64()
             {
-                bindings.bound(c, pred[1].as_str().unwrap_or_default(), n);
+                target.bound(c, pred[1].as_str().unwrap_or_default(), n);
             }
         }
         // A probe that covers only one disjunct can lose valid rows.
         if !logic.is_empty() {
             bindings = planner::Bindings::default();
+            right_bindings = planner::Bindings::default();
         }
         let group = q["group"].as_array().cloned().unwrap_or_default();
         for g in &group {
@@ -463,8 +505,8 @@ impl Txn {
             }
         }
         let coverable = access.scope.is_none() && !wildcard && join.is_none();
-        let plan = planner::Plan::cached(
-            cache,
+        let mut plan = planner::Plan::cached(
+            if join.is_some() { None } else { cache },
             self,
             tab,
             &bindings,
@@ -475,6 +517,13 @@ impl Txn {
         // Resolve aliases in either ON operand order. Only use an index
         // when both sides compare in the same exact scalar domain.
         let mut join_key = None;
+        let mut use_hash = false;
+        let mut reversed = false;
+        let mut join_cost = None;
+        let mut outer_table = tab;
+        let mut inner_table = join;
+        let mut outer_access = access;
+        let mut inner_access = right_access;
         if let Some(other) = join {
             let mut first = resolve(text(j, "a")?)?;
             let mut second = resolve(text(j, "b")?)?;
@@ -486,21 +535,95 @@ impl Txn {
                 && second.0
                 && left.is_some()
                 && left == domain(other.schema.fields.get(&second.1))
-                && (other.schema.pk == second.1 || other.idx.contains_key(&second.1))
             {
-                join_key = Some((first.1, second.1));
+                if j["left"] != true
+                    && access.scope.is_none()
+                    && right_access.scope.is_none()
+                    && access.full().is_ok()
+                    && right_access.full().is_ok()
+                {
+                    let reverse =
+                        planner::Plan::choose(other, &right_bindings, &filters, None, false);
+                    let forward_cost = plan.join_cost(other, &second.1);
+                    let reverse_cost = reverse.join_cost(tab, &first.1);
+                    join_cost = Some(forward_cost.min(reverse_cost));
+                    if reverse_cost < forward_cost {
+                        reversed = true;
+                        outer_table = other;
+                        inner_table = Some(tab);
+                        outer_access = right_access;
+                        inner_access = access;
+                        std::mem::swap(&mut first, &mut second);
+                        plan = reverse;
+                        bindings = right_bindings;
+                    }
+                }
+                let inner = inner_table.ok_or_else(|| invalid("join"))?;
+                use_hash = access.scope.is_none()
+                    && right_access.scope.is_none()
+                    && access.full().is_ok()
+                    && right_access.full().is_ok()
+                    && plan.hash_join(inner, &second.1);
+                if use_hash || inner.schema.pk == second.1 || inner.idx.contains_key(&second.1) {
+                    join_key = Some((first.1, second.1));
+                }
             }
         }
+        let grouped = aggregate || !group.is_empty();
+        let ordered = q["order"].as_array().filter(|v| !v.is_empty());
+        let mut order_index = None;
+        if let Some(terms) = ordered
+            && terms.len() == 1
+            && !grouped
+            && join.is_none()
+            && plan.scan()
+            && access.scope.is_none()
+            && access.full().is_ok()
+            && self.changes.is_empty()
+            && !wildcard
+        {
+            let mut candidates = cols.iter().filter(|c| c["as"] == terms[0][0]);
+            if let Some(c) = candidates.next()
+                && candidates.next().is_none()
+                && c["fn"] == ""
+            {
+                let column = resolve(text(c, "col")?)?.1;
+                order_index = self.ordered_index(&t, column, terms[0][1] == true, Some(&needed))?;
+            }
+        }
+        let indexed = order_index.is_some();
         let mut report = V::Null;
         if q["op"] == "explain" {
             let mut description = plan.describe(self.user().admin && !self.agent);
             if self.user().admin && !self.agent {
-                description["statistics_available"] = json!(tab.stats().is_some());
+                description["statistics_available"] = json!(outer_table.stats().is_some());
+                if let Some(cost) = join_cost {
+                    description["join_cost"] = json!(cost);
+                }
             }
             description["join"] = json!(join.is_some());
+            if join.is_some() {
+                description["join_outer"] = json!(if reversed { b } else { a });
+                description["join_method"] = json!(if use_hash {
+                    "hash"
+                } else if join_key.is_some() {
+                    "indexed"
+                } else {
+                    "nested"
+                });
+            }
             description["join_access"] =
                 json!(join.map(|_| join_key.as_ref().map_or("scan", |(_, c)| c.as_str())));
             description["group"] = json!(group);
+            if let Some(index) = &order_index {
+                description["sort"] = json!("index");
+                description["order_index"] = json!(index.column);
+                description["covering"] = json!(index.covering);
+                description["method"] = json!("ordered_index");
+                description["access"] = json!(index.column);
+            } else if ordered.is_some() {
+                description["sort"] = json!("merge");
+            }
             description["subquery"] = json!(subquery);
             if !analyze {
                 return Ok(description);
@@ -528,10 +651,9 @@ impl Txn {
         }
         .min(ceiling)
         .min(if stream { 3 << 20 } else { usize::MAX });
-        let grouped = aggregate || !group.is_empty();
-        let ordered = q["order"].as_array().filter(|v| !v.is_empty());
-        let restart = stream && (grouped || ordered.is_some() || join.is_some());
+        let restart = stream && !indexed && (grouped || ordered.is_some() || join.is_some());
         let paged = restart
+            || (stream && indexed)
             || q.get("page").is_some()
                 && !aggregate
                 && group.is_empty()
@@ -540,12 +662,10 @@ impl Txn {
         if stream && (!paged || !self.pinned() || !self.changes.is_empty()) {
             fail!("streaming requires a read-only transaction")
         }
-        if stream && grouped && (ordered.is_some() || cols.len() > 64) {
-            fail!("group streaming supports up to 64 fields without ORDER BY")
-        }
+        let materialize = grouped || ordered.is_some() && !indexed;
         let mut page_size = 0;
         let mut consumed = 0;
-        let rows: Records<'_> = if paged {
+        let mut rows: Records<'_> = if paged {
             access.read(&tab.schema.pk)?;
             let p = &q["page"];
             page_size = p["size"]
@@ -554,7 +674,13 @@ impl Txn {
                 .ok_or_else(|| invalid("Choose a page size from 1 to 1000 rows"))?
                 as usize;
             if p["cursor"].is_null() {
-                Box::new(tab.rows.values())
+                if let Some(index) = order_index {
+                    index.open(tab, None)?
+                } else if restart {
+                    plan.open(outer_table, &bindings)?
+                } else {
+                    Box::new(tab.rows.values())
+                }
             } else {
                 let cursor = &p["cursor"];
                 consumed = cursor["read"]
@@ -579,19 +705,26 @@ impl Txn {
                 {
                     fail!("Table changed. Run the query again.")
                 }
-                if restart {
-                    Box::new(tab.rows.values())
+                if let Some(index) = order_index {
+                    index.open(tab, Some(after.into()))?
+                } else if restart {
+                    plan.open(outer_table, &bindings)?
                 } else {
                     Box::new(tab.rows.after(after))
                 }
             }
+        } else if let Some(index) = order_index {
+            index.open(tab, None)?
         } else {
-            plan.open(tab, &bindings)?
+            plan.open(outer_table, &bindings)?
         };
-        let mut groups = BTreeMap::<String, Vec<(V, u64)>>::new();
-        if aggregate && group.is_empty() {
-            groups.insert("[]".into(), vec![(V::Null, 0); cols.len()]);
-        }
+        let mut groups = window::Groups::default();
+        let mut global = if grouped && group.is_empty() {
+            vec![(V::Null, 0); cols.len()]
+        } else {
+            vec![]
+        };
+        let mut sorted = window::Ordered::new(ordered.map_or(&[][..], Vec::as_slice));
         let mut output = vec![];
         let mut work = 0;
         let max = if stream {
@@ -609,25 +742,34 @@ impl Txn {
                 .ok_or_else(|| invalid("limit"))?
                 .min(10000) as usize
         };
-        let unordered =
-            !aggregate && group.is_empty() && q["order"].as_array().is_none_or(Vec::is_empty);
+        let unordered = !materialize;
         let max = max.saturating_sub(consumed);
-        let after = q["page"]["cursor"]["after"].as_str().unwrap_or("");
-        let mut window = if stream {
-            ordered.map(|o| window::Window::new(o, after)).transpose()?
-        } else {
-            None
-        };
-        let mut skip = if restart && !grouped && window.is_none() {
-            consumed
-        } else {
-            0
-        };
-        let capacity = if grouped {
-            page_size.min(max).min(1024 / cols.len().max(1))
-        } else {
-            page_size.min(max)
-        };
+        let mut skip = if restart && !materialize { consumed } else { 0 };
+        let mut identity = String::new();
+        let mut cached = None;
+        if stream && materialize {
+            let mut bound = q.clone();
+            bound
+                .as_object_mut()
+                .ok_or_else(|| invalid("query"))?
+                .remove("page");
+            identity = crate::storage::digest(&serde_json::to_vec(&(&self.db, &bound))?);
+            let pin = self.pin.as_ref().ok_or_else(|| invalid("snapshot"))?;
+            let mut slot = pin.sorted.lock().map_err(|_| crate::Error::Unknown)?;
+            if consumed > 0 {
+                if q["page"]["cursor"]["after"] != identity {
+                    fail!("invalid sorted cursor")
+                }
+                cached = slot
+                    .take()
+                    .filter(|c| c.position == consumed && c.identity == identity);
+                if cached.is_some() {
+                    rows = Box::new(std::iter::empty());
+                }
+            } else {
+                slot.take();
+            }
+        }
         let mut more = false;
         let mut last = None;
         let mut result_bytes = 2usize;
@@ -637,6 +779,20 @@ impl Txn {
                 (budget.saturating_mul(count) / bytes.max(1)).max(1)
             ))
         };
+        let hash = if use_hash && cached.is_none() {
+            let (_, col) = join_key.as_ref().ok_or_else(|| invalid("hash key"))?;
+            let hash = hash_join(self, inner_table.ok_or_else(|| invalid("hash table"))?, col)?;
+            if hash.is_none() {
+                join_key = None;
+                if analyze {
+                    report["join_method"] = json!("nested");
+                    report["join_access"] = json!("scan");
+                }
+            }
+            hash
+        } else {
+            None
+        };
         let mut visited = 0usize;
         'scan: for r in rows {
             self.check_cancel()?;
@@ -645,17 +801,27 @@ impl Txn {
             }
             let r = &*r?;
             visited += 1;
-            if !access.visible(r) {
+            if !outer_access.visible(r) {
                 continue;
             }
             // Stream the inner side. A broad join cannot pin all matching pages.
-            let mut inner: Option<Records<'_>> = match (join, &join_key) {
+            let mut inner: Option<Records<'_>> = match (inner_table, &join_key) {
                 (Some(other), Some((outer, col))) => {
                     let v = self.field(r, outer)?;
                     Some(if v.is_null() {
                         Box::new(std::iter::empty())
                     } else if exact(other.schema.fields.get(col), &v) {
-                        probe(other, col, &v)?
+                        if let Some(keys) = &hash {
+                            let matches = keys.get(&v.to_string()).into_iter().flatten();
+                            Box::new(matches.map(move |pk| {
+                                other
+                                    .rows
+                                    .get(pk)?
+                                    .ok_or_else(|| invalid("missing hash match"))
+                            })) as Records<'_>
+                        } else {
+                            probe(other, col, &v)?
+                        }
                     } else {
                         Box::new(other.rows.values())
                     })
@@ -674,13 +840,14 @@ impl Txn {
                         fail!("join budget")
                     }
                     let row = row?;
-                    if !right_access.visible(&row) {
+                    if !inner_access.visible(&row) {
                         continue;
                     }
+                    let (l, rhs): (&Record, &Record) = if reversed { (&row, r) } else { (r, &row) };
                     if !test(
-                        &field(r, Some(&row), text(j, "a")?)?,
+                        &field(l, Some(rhs), text(j, "a")?)?,
                         "=",
-                        &field(r, Some(&row), text(j, "b")?)?,
+                        &field(l, Some(rhs), text(j, "b")?)?,
                     )? {
                         continue;
                     }
@@ -691,7 +858,14 @@ impl Txn {
                     break;
                 };
                 matched = true;
-                let o = other.as_deref();
+                let (r, o) = if reversed {
+                    (
+                        other.as_deref().ok_or_else(|| invalid("join row"))?,
+                        Some(r),
+                    )
+                } else {
+                    (r, other.as_deref())
+                };
                 let mut evaluate = |i: usize| -> Result<bool> {
                     let p = &filters[i];
                     let value = field(r, o, p[0].as_str().unwrap_or(""))?;
@@ -751,55 +925,19 @@ impl Txn {
                         .iter()
                         .map(|g| field(r, o, g.as_str().unwrap_or("")))
                         .collect::<Result<Vec<_>>>()?;
-                    let key = serde_json::to_string(&k)?;
-                    if stream {
-                        if key.len() > 1024 {
-                            fail!("stream group key too large")
-                        }
-                        if key.as_str() <= after || capacity == 0 {
-                            continue 'outer;
-                        }
-                        if groups.len() >= capacity && !groups.contains_key(&key) {
-                            more = true;
-                            if groups.last_key_value().is_some_and(|(last, _)| last < &key) {
-                                continue 'outer;
-                            }
-                            groups.pop_last();
-                        }
-                    }
-                    let acc = groups
-                        .entry(key)
-                        .or_insert_with(|| vec![(V::Null, 0); cols.len()]);
-                    for (i, c) in cols.iter().enumerate() {
+                    let mut values = Vec::with_capacity(cols.len());
+                    for c in &cols {
                         let key = text(c, "col")?;
-                        let v = if key == "*" {
+                        values.push(if key == "*" {
                             json!(1)
                         } else {
                             field(r, o, key)?
-                        };
-                        if v.is_null() {
-                            continue;
-                        }
-                        let (cur, n) = &mut acc[i];
-                        *n += 1;
-                        match text(c, "fn")? {
-                            "count" => *cur = json!(*n),
-                            "sum" | "avg" => {
-                                let sum = dec(cur)
-                                    .unwrap_or_default()
-                                    .checked_add(dec(&v).ok_or_else(|| invalid("numeric input"))?)
-                                    .ok_or_else(|| invalid("overflow"))?;
-                                *cur = serde_json::from_str(&sum.to_string())?
-                            }
-                            "min" if !cur.is_null() && cmp(cur, &v).is_le() => {}
-                            "max" if !cur.is_null() && cmp(cur, &v).is_ge() => {}
-                            _ => *cur = v,
-                        }
-                        if stream
-                            && serde_json::to_writer(crate::commit::JsonBudget(4096), &cur).is_err()
-                        {
-                            fail!("stream aggregate value too large")
-                        }
+                        });
+                    }
+                    if group.is_empty() {
+                        window::accumulate(&mut global, &cols, V::Array(values))?;
+                    } else {
+                        groups.push(self, &cols, serde_json::to_string(&k)?, V::Array(values))?;
                     }
                 } else {
                     if skip > 0 {
@@ -819,11 +957,11 @@ impl Txn {
                             row[text(c, "as")?] = project_value(text(c, "fn")?, field(r, o, k)?)?
                         }
                     }
-                    let size = serde_json::to_vec(&row)?.len() + usize::from(!output.is_empty());
-                    if let Some(window) = &mut window {
-                        more |= window.push(row, size, capacity, budget)?;
+                    if materialize {
+                        sorted.push(self, row)?;
                         continue 'outer;
                     }
+                    let size = serde_json::to_vec(&row)?.len() + usize::from(!output.is_empty());
                     if result_bytes + size > budget {
                         if paged && !output.is_empty() {
                             more = true;
@@ -849,43 +987,54 @@ impl Txn {
                         break 'scan;
                     }
                 }
-                if output.len() + groups.len() > 100000 {
-                    fail!("result budget")
+            }
+        }
+        let mut spills = 0;
+        if materialize {
+            let mut cursor = if let Some(cursor) = cached {
+                cursor
+            } else {
+                if grouped {
+                    if group.is_empty() {
+                        sorted.push(self, window::grouped_row(&cols, &global)?)?;
+                    } else {
+                        spills += groups.finish(self, &cols, &mut sorted)?;
+                    }
                 }
-            }
-        }
-        if let Some(window) = window {
-            (output, result_bytes, last) = window.finish()?;
-        }
-        for (key, acc) in &groups {
-            self.check_cancel()?;
-            if stream && output.len() >= capacity {
-                break;
-            }
-            let mut row = json!({});
-            for (i, c) in cols.iter().enumerate() {
-                let (v, n) = &acc[i];
-                row[text(c, "as")?] = match text(c, "fn")? {
-                    "count" => json!(n),
-                    "avg" if *n > 0 => serde_json::from_str(
-                        &(dec(v).ok_or_else(|| invalid("number"))? / Decimal::from(*n)).to_string(),
-                    )?,
-                    _ => v.clone(),
-                };
-            }
-            let size = serde_json::to_vec(&row)?.len() + usize::from(!output.is_empty());
-            if result_bytes + size > budget {
-                if stream && !output.is_empty() {
+                spills += sorted.sorter.spills;
+                let mut cursor = sorted.sorter.finish(self)?;
+                cursor.identity = identity.clone();
+                while cursor.position < consumed {
+                    self.check_cancel()?;
+                    cursor
+                        .next()?
+                        .ok_or_else(|| invalid("sorted cursor position"))?;
+                    cursor.position += 1;
+                }
+                cursor
+            };
+            while output.len() < max {
+                self.check_cancel()?;
+                let Some(entry) = cursor.next()? else { break };
+                let size = serde_json::to_vec(&entry.1)?.len() + usize::from(!output.is_empty());
+                if stream
+                    && (output.len() == page_size
+                        || result_bytes + size > budget && !output.is_empty())
+                {
+                    cursor.put_back(entry);
                     more = true;
+                    last = Some(identity);
+                    let pin = self.pin.as_ref().ok_or_else(|| invalid("snapshot"))?;
+                    *pin.sorted.lock().map_err(|_| crate::Error::Unknown)? = Some(cursor);
                     break;
                 }
-                return Err(overflow(result_bytes + size, output.len() + 1));
+                if result_bytes + size > budget {
+                    return Err(overflow(result_bytes + size, output.len() + 1));
+                }
+                result_bytes += size;
+                output.push(entry.1);
+                cursor.position += 1;
             }
-            result_bytes += size;
-            if stream {
-                last = Some(key.clone());
-            }
-            output.push(row);
         }
         if paged {
             more &= output.len() < max;
@@ -901,25 +1050,13 @@ impl Txn {
             answer["rows"] = V::Array(output);
             return Ok(answer);
         }
-        if let Some(order) = q["order"].as_array() {
-            for col in order.iter().rev() {
-                self.check_cancel()?;
-                let k = col[0].as_str().ok_or_else(|| invalid("order"))?;
-                if output.first().is_some_and(|r| r.get(k).is_none()) {
-                    fail!("order by projected field")
-                }
-                output.sort_by(|x, y| {
-                    let v = cmp(&x[k], &y[k]);
-                    if col[1] == true { v.reverse() } else { v }
-                });
-            }
-        }
         output.truncate(max);
         if let Some(start) = started {
             report["actual_rows"] = json!(output.len());
             if self.user().admin && !self.agent {
                 report["elapsed_us"] = json!(start.elapsed().as_micros());
                 report["visited"] = json!(visited);
+                report["spill_runs"] = json!(spills);
                 report["join_candidates"] = json!(work);
             }
             return Ok(report);

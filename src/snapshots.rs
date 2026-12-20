@@ -12,6 +12,8 @@ use std::{
 };
 
 pub(crate) struct Snapshot {
+    pub(crate) order: Mutex<Option<crate::query::Directory>>,
+    pub(crate) sorted: Mutex<Option<crate::query::Cursor>>,
     state: Arc<State>,
     started: Instant,
     checkpoint: bool,
@@ -58,6 +60,8 @@ impl Write for Count {
 impl Registry {
     pub fn pin(&self, state: &Arc<State>, checkpoint: bool) -> Pin {
         let pin = Arc::new(Snapshot {
+            sorted: Default::default(),
+            order: Default::default(),
             state: state.clone(),
             started: Instant::now(),
             checkpoint,
