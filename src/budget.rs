@@ -119,6 +119,7 @@ impl Drop for Lease {
 /// the space needed to publish a checkpoint directory.
 #[derive(Clone)]
 pub struct MemoryGroup {
+    pub(crate) query: Arc<Budget>,
     pub(crate) peers: Arc<crate::pool::Peers>,
     pub(crate) cache: Arc<Budget>,
     pub(crate) dirty: Arc<Budget>,
@@ -129,13 +130,46 @@ impl MemoryGroup {
         let cap = |n| Arc::new(Budget::new(Some(n)));
         Self {
             peers: Default::default(),
+            query: Arc::default(),
             cache: cap(cache_bytes),
             dirty: cap(dirty_bytes),
             metadata: cap(metadata_bytes),
         }
     }
+    /// Configure before cloning the group into participating store profiles.
+    pub fn with_query_bytes(mut self, bytes: u64) -> Self {
+        self.query = Arc::new(Budget::new(Some(bytes)));
+        self
+    }
     pub fn stats(&self) -> Value {
-        json!({"redistributed_bytes":self.peers.moved(),"cache":self.cache.stats(),"dirty":self.dirty.stats(),"metadata":self.metadata.stats()})
+        json!({"query":self.query.stats(),"redistributed_bytes":self.peers.moved(),"cache":self.cache.stats(),"dirty":self.dirty.stats(),"metadata":self.metadata.stats()})
+    }
+}
+
+/// Retained operator state follows the owner, including suspended cursors.
+#[derive(Default)]
+pub(crate) struct QueryCharge(Option<Lease>);
+impl QueryCharge {
+    pub fn resize(&mut self, pool: &crate::pool::Pool, bytes: usize) -> Result<()> {
+        let Some(group) = &pool.memory else {
+            return Ok(());
+        };
+        let lease = self.0.get_or_insert_with(|| Lease {
+            budget: group.query.clone(),
+            bytes: 0,
+        });
+        let n = bytes as u64;
+        if n > lease.bytes {
+            lease.budget.reserve(n - lease.bytes, Error::QueryLimit)?;
+            lease.bytes = n;
+        } else if n < lease.bytes {
+            lease.shrink_to(bytes);
+        }
+        Ok(())
+    }
+    pub fn add(&mut self, pool: &crate::pool::Pool, bytes: usize) -> Result<()> {
+        let prior = self.0.as_ref().map_or(0, |l| l.bytes as usize);
+        self.resize(pool, prior.checked_add(bytes).ok_or(Error::QueryLimit)?)
     }
 }
 /// Checkpoint target for newly written row pages. Index pages are independent.

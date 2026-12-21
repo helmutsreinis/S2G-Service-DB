@@ -141,7 +141,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pages,
         limits,
         layout,
-        memory: None,
+        memory: quota("PULSE_QUERY_BYTES")?.map(|n| {
+            pulsedb::MemoryGroup::new(
+                pages.cache_bytes as u64,
+                pages.dirty_bytes as u64,
+                limits.metadata_bytes.unwrap_or(u64::MAX),
+            )
+            .with_query_bytes(n)
+        }),
     };
     if command == "init" {
         Database::create_with_profile(&dir, &password()?, profile)?;

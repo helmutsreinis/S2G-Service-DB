@@ -266,6 +266,8 @@ pub(crate) struct PageStats {
     pub written_pages: u64,
     pub row_bytes: u64,
     pub split_fields: u64,
+    pub staged_payloads: u64,
+    pub sampled_inline: u64,
     pub split_bytes: u64,
     pub carried_fields: u64,
     pub metadata_vetoes: u64,
@@ -513,7 +515,7 @@ pub(crate) fn write_pages(s: &State, out: &mut impl Write, incremental: bool) ->
         if tab.rows.split && w.plan.layout.depth != 0 {
             w.plan.split = true;
         }
-        w.fields.select(&tab.rows, incremental, s.pool.layout);
+        w.fields.select(name, &tab.rows, incremental, s.pool.layout);
         if shape.small != tab.rows.shape.small {
             w.plan.stats.layout_switches += 1;
         }
@@ -552,7 +554,7 @@ pub(crate) fn write_pages(s: &State, out: &mut impl Write, incremental: bool) ->
                 .insert(c.clone(), pages);
         }
     }
-    w.fields.sync(&s.pool)?;
+    w.fields.sync(&s.pool, &mut w.plan.stats)?;
     if w.plan.files.is_empty() {
         w.plan.layout.depth = 0;
     }

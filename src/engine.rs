@@ -1827,9 +1827,29 @@ impl Txn {
                 let access = self.access(&t, READ)?;
                 access.projection(&q["select"])?;
                 let tab = self.s.get(&t)?;
-                let lookup = |id: &V| match tab.rows.point(&key(id)?, access.scope.is_none())? {
-                    Some(row) if access.visible(&row) => access.project(self, &row, &q["select"]),
-                    _ => Ok(V::Null),
+                let mut charge = crate::budget::QueryCharge::default();
+                charge.resize(&self.s.pool, 1024)?;
+                let mut lookup = |id: &V| {
+                    let k = key(id)?;
+                    let answer = match tab.rows.point(&k, access.scope.is_none())? {
+                        Some(row) if access.visible(&row) => {
+                            let result = access.project(self, &row, &q["select"])?;
+                            if self.s.pool.layout == crate::RowLayout::Adaptive {
+                                self.s
+                                    .pool
+                                    .samples
+                                    .observe(&t, &k, &row, |name| result.get(name).is_some());
+                            }
+                            result
+                        }
+                        _ => V::Null,
+                    };
+                    if self.s.pool.memory.is_some() {
+                        let mut size = crate::snapshots::Count::default();
+                        serde_json::to_writer(&mut size, &answer)?;
+                        charge.add(&self.s.pool, size.0 as usize + size_of::<V>())?;
+                    }
+                    Ok::<_, Error>(answer)
                 };
                 if op == "get" {
                     return lookup(&q["id"]);

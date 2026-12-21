@@ -97,6 +97,8 @@ pub enum Error {
     TempLimit,
     #[error("metadata quota exceeded")]
     MetadataLimit,
+    #[error("shared query memory quota exceeded")]
+    QueryLimit,
     #[error("{0}")]
     Invalid(String),
     #[error("denied")]
@@ -146,6 +148,7 @@ impl Error {
             Self::MaintenanceBusy => "MAINTENANCE_BUSY",
             Self::TempLimit => "TEMP_LIMIT",
             Self::MetadataLimit => "METADATA_LIMIT",
+            Self::QueryLimit => "QUERY_LIMIT",
             Self::Denied => "DENIED",
             Self::Unknown => "UNKNOWN",
             Self::Conflict => "CONFLICT",

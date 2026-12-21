@@ -194,7 +194,8 @@ pub(crate) struct Pool {
     pub temp: crate::budget::Budget,
     pub options: PageOptions,
     pub layout: crate::RowLayout,
-    memory: Option<crate::MemoryGroup>,
+    pub(crate) memory: Option<crate::MemoryGroup>,
+    pub samples: crate::pages::Samples,
     cache: Mutex<Cache>,
     next_file: AtomicU64,
     dirty: AtomicUsize,
@@ -451,6 +452,7 @@ impl Pool {
         let g = b.gate.lock().map_err(|_| Error::Unknown)?;
         Ok(
             json!({"options": self.options,"layout":self.layout,"memory_group":self.memory.as_ref().map(crate::MemoryGroup::stats), "cached_bytes":r.bytes+i.bytes, "blocks":r.blocks.len()+i.blocks.len(),
+          "field_sample_entries":self.samples.entries(),
           "hits":r.hits+i.hits,"misses":r.misses+i.misses,"evictions":r.evictions+i.evictions,
           "row_cache":r.stats(),"index_cache":i.stats(),
           "temp":self.temp.stats(),"metadata":self.metadata.stats(),

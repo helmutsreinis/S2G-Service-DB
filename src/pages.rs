@@ -847,6 +847,7 @@ mod index_build;
 pub(crate) use index_build::Batch;
 #[path = "field_layout.rs"]
 mod field_layout;
+pub(crate) use field_layout::Samples;
 #[path = "index_run.rs"]
 mod index_run;
 #[path = "layout.rs"]

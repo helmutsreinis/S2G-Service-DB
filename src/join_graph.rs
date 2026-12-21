@@ -462,7 +462,7 @@ impl<'a> Graph<'a> {
         Ok(true)
     }
     fn build(&self, s: &Step) -> Result<Option<HashJoin>> {
-        let mut map = HashJoin::new();
+        let mut map = HashJoin::default();
         let mut bytes = 0;
         for entry in self.rel[s.to].table.rows.iter() {
             self.tx.check_cancel()?;
@@ -479,7 +479,8 @@ impl<'a> Graph<'a> {
             if bytes > 2 << 20 {
                 return Ok(None);
             }
-            map.entry(k).or_default().push(id);
+            map.charge.resize(&self.tx.s.pool, bytes)?;
+            map.keys.entry(k).or_default().push(id);
         }
         Ok(Some(map))
     }
@@ -520,10 +521,10 @@ impl<'a> Graph<'a> {
                     Box::new(tab.rows.values())
                 } else if let Some(keys) = hash.clone() {
                     let k = value.to_string();
-                    let count = keys.get(&k).map_or(0, Vec::len);
+                    let count = keys.keys.get(&k).map_or(0, Vec::len);
                     Box::new((0..count).map(move |i| {
                         tab.rows
-                            .get(&keys[&k][i])?
+                            .get(&keys.keys[&k][i])?
                             .ok_or_else(|| invalid("missing joined record"))
                     }))
                 } else {

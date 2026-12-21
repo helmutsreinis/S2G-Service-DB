@@ -376,6 +376,7 @@ impl Client {
             Some("OUTBOX_FULL") => Err(Error::OutboxFull),
             Some("AUDIT_FULL") => Err(Error::AuditFull),
             Some("METADATA_LIMIT") => Err(Error::MetadataLimit),
+            Some("QUERY_LIMIT") => Err(Error::QueryLimit),
             Some("DENIED") => Err(Error::Denied),
             Some("CONFLICT") => Err(Error::Conflict),
             Some("DATABASE_EXISTS") => Err(Error::DatabaseExists),

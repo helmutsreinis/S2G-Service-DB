@@ -263,6 +263,10 @@ A PC16 layout records a separate `catalog` tag (PC04 through PC15), checked agai
 
 The [field codec](../src/field_layout.rs) restores logical values for indexing, updates, tenant checks and SQL. Point projections without tenant scope can defer expansion to field access. Integrity checks count and validate split files. Backup and offline compaction write ordinary rows into the destination so it has no dependency on the source's medium-value files.
 
+During a checkpoint the writer gathers up to 128 new placements (4 MiB of serialized payloads), groups them by digest and stages distinct files on up to four threads including the caller. A single directory sync follows successful staging. The existing per-file syncs remain mandatory. A failed stage leaves the previous checkpoint and WAL authoritative. Unreferenced files can be reclaimed later.
+
+The store keeps at most 4,096 hashed projection counters. Counters halve at 32 observations. Sampling skips a busy lock. Collisions, eviction, schema changes and restart can affect placement advice only. The physical page directory remains ordered by primary key. The 16 hash partitions influence field decisions without changing the catalog or key order.
+
 ### Online rewrites and PC15
 
 A standalone column rewrite builds a private row overlay. Catch-up replaces only keys in the retained change suffix with transformed versions of the current committed rows. The engine rejects incomplete evidence and a switched checkpoint base. Publishing the catalog advances the schema epoch, invalidating transactions that rely on the previous definition. WAL replay uses the same row transformation without serializing an entire rewritten table into one frame.

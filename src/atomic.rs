@@ -23,6 +23,7 @@ impl Txn {
             .ok_or_else(|| invalid("read_batch requires 1..16 reads"))?;
         let mut input = crate::commit::JsonBudget(4 << 20);
         let mut output = crate::commit::JsonBudget((4 << 20) - 1024);
+        let mut charge = crate::budget::QueryCharge::default();
         let mut results = Vec::with_capacity(commands.len());
         for command in commands {
             self.check_cancel()?;
@@ -51,6 +52,10 @@ impl Txn {
             let result = self.execute(&query)?;
             serde_json::to_writer(&mut output, &result)
                 .map_err(|_| invalid("read_batch result too large"))?;
+            charge.resize(
+                &self.s.pool,
+                (4 << 20) - 1024 - output.0 + (results.len() + 1) * size_of::<V>(),
+            )?;
             results.push(result);
         }
         Ok(V::Array(results))

@@ -14,6 +14,7 @@ type Entry = (Vec<V>, V);
 
 pub(super) struct Charge {
     pool: Arc<Pool>,
+    _buffer: crate::budget::QueryCharge,
     bytes: u64,
 }
 impl Drop for Charge {
@@ -27,10 +28,13 @@ pub(super) struct Writer {
 }
 impl Writer {
     pub fn new(tx: &Txn) -> Result<Self> {
+        let mut buffer = crate::budget::QueryCharge::default();
+        buffer.resize(&tx.s.pool, 65536)?;
         Ok(Self {
             file: BufWriter::with_capacity(65536, tempfile::tempfile()?),
             charge: Charge {
                 pool: tx.s.pool.clone(),
+                _buffer: buffer,
                 bytes: 0,
             },
         })
@@ -60,7 +64,7 @@ impl Writer {
     }
 }
 pub(super) enum Run {
-    Memory(std::vec::IntoIter<Entry>),
+    Memory(std::vec::IntoIter<Entry>, crate::budget::QueryCharge),
     Disk(BufReader<File>, Charge, u64),
 }
 impl Run {
@@ -74,7 +78,7 @@ impl Run {
     }
     pub fn take(&mut self) -> Result<Option<Entry>> {
         let Self::Disk(f, charge, pos) = self else {
-            if let Self::Memory(it) = self {
+            if let Self::Memory(it, _charge) = self {
                 return Ok(it.next());
             }
             return Err(Error::Unknown);
@@ -101,6 +105,7 @@ impl Run {
 
 #[derive(Default)]
 pub(super) struct Sorter {
+    charge: crate::budget::QueryCharge,
     pub top: Option<usize>,
     directions: Vec<bool>,
     block: Vec<Entry>,
@@ -150,6 +155,13 @@ impl Sorter {
         if !self.block.is_empty() && (self.bytes + n > MEMORY || self.block.len() >= 4096) {
             self.flush(tx)?;
         }
+        if let Err(e) = self.charge.resize(&tx.s.pool, self.bytes + n) {
+            if self.block.is_empty() {
+                return Err(e);
+            }
+            self.flush(tx)?;
+            self.charge.resize(&tx.s.pool, n)?;
+        }
         self.bytes += n;
         self.block.push(entry);
         Ok(())
@@ -187,6 +199,7 @@ impl Sorter {
             w.put(&entry)?;
         }
         self.bytes = 0;
+        self.charge = Default::default();
         self.spills += 1;
         let mut run = w.finish()?;
         for i in 0..self.levels.len() {
@@ -201,7 +214,10 @@ impl Sorter {
     }
     pub fn finish(mut self, tx: &Txn) -> Result<Cursor> {
         self.sort();
-        let mut run = Run::Memory(std::mem::take(&mut self.block).into_iter());
+        let mut run = Run::Memory(
+            std::mem::take(&mut self.block).into_iter(),
+            std::mem::take(&mut self.charge),
+        );
         for older in std::mem::take(&mut self.levels).into_iter().flatten() {
             run = self.merge(tx, older, run)?;
         }
@@ -396,6 +412,7 @@ impl<'a> Ordered<'a> {
 // pressure, seed a stable sort with those states before all later inputs.
 #[derive(Default)]
 pub(super) struct Groups {
+    charge: crate::budget::QueryCharge,
     states: BTreeMap<String, Vec<(V, u64)>>,
     bytes: usize,
     tail: Option<Sorter>,
@@ -421,6 +438,7 @@ impl Groups {
         self.bytes -= payload(acc)?;
         accumulate(acc, cols, values)?;
         self.bytes += payload(acc)?;
+        self.charge.resize(&tx.s.pool, self.bytes)?;
         if self.states.len() > 1024 || self.bytes > MEMORY {
             let mut sorted = Sorter::new(vec![false]);
             for (k, state) in std::mem::take(&mut self.states) {
@@ -428,6 +446,7 @@ impl Groups {
                 sorted.push(tx, vec![V::String(k)], json!({"state":state}))?;
             }
             self.tail = Some(sorted);
+            self.charge = Default::default();
         }
         Ok(())
     }

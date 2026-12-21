@@ -116,9 +116,13 @@ pub(crate) fn exact(ty: Option<&String>, value: &V) -> bool {
 
 // Store only primary keys. Never retain all of the inner row bodies.
 // Overlarge or externalized keys fall back to the checked nested loop.
-type HashJoin = std::collections::HashMap<String, Vec<String>>;
+#[derive(Default)]
+struct HashJoin {
+    keys: std::collections::HashMap<String, Vec<String>>,
+    charge: crate::budget::QueryCharge,
+}
 fn hash_join(tx: &Txn, tab: &Table, col: &str) -> Result<Option<HashJoin>> {
-    let mut keys = HashJoin::new();
+    let mut keys = HashJoin::default();
     let mut bytes = 0;
     for entry in tab.rows.iter() {
         tx.check_cancel()?;
@@ -134,7 +138,8 @@ fn hash_join(tx: &Txn, tab: &Table, col: &str) -> Result<Option<HashJoin>> {
         if bytes > 2 << 20 {
             return Ok(None);
         }
-        keys.entry(value).or_default().push(pk);
+        keys.charge.resize(&tx.s.pool, bytes)?;
+        keys.keys.entry(value).or_default().push(pk);
     }
     Ok(Some(keys))
 }
@@ -255,6 +260,8 @@ impl Txn {
         depth: u8,
         mut sink: Option<&mut dyn FnMut(V) -> Result<()>>,
     ) -> Result<V> {
+        let mut charge = crate::budget::QueryCharge::default();
+        charge.resize(&self.s.pool, 1024)?;
         let count = q
             .get("set_count")
             .map(|v| v.as_str().ok_or_else(|| invalid("count alias")))
@@ -518,6 +525,14 @@ impl Txn {
                 }
                 values.sort_unstable_by(cmp);
                 values.dedup();
+                if self.s.pool.memory.is_some() {
+                    let mut size = crate::snapshots::Count::default();
+                    serde_json::to_writer(&mut size, &values)?;
+                    charge.add(
+                        &self.s.pool,
+                        size.0 as usize + values.len() * size_of::<V>(),
+                    )?;
+                }
                 if right {
                     right_bindings.lists.insert(c, position);
                 } else {
@@ -1093,7 +1108,7 @@ impl Txn {
                         Box::new(std::iter::empty())
                     } else if exact(other.schema.fields.get(col), &v) {
                         if let Some(keys) = &hash {
-                            let matches = keys.get(&v.to_string()).into_iter().flatten();
+                            let matches = keys.keys.get(&v.to_string()).into_iter().flatten();
                             Box::new(matches.map(move |pk| {
                                 other
                                     .rows
@@ -1258,6 +1273,22 @@ impl Txn {
                             row[text(c, "as")?] = project_value(text(c, "fn")?, field(r, o, k)?)?
                         }
                     }
+                    if !has_join
+                        && self.s.pool.layout == crate::RowLayout::Adaptive
+                        && let Some(pk) = tuple(&tab.schema.pk, |c| r.get(c))
+                        && let Ok(id) = key(&pk)
+                    {
+                        self.s.pool.samples.observe(&t, &id, r, |name| {
+                            cols.iter().any(|c| {
+                                let col = c["col"].as_str().unwrap_or_default();
+                                if col == "*" {
+                                    row.get(name).is_some()
+                                } else {
+                                    col.rsplit('.').next() == Some(name)
+                                }
+                            })
+                        });
+                    }
                     if materialize {
                         sorted.push(self, row)?;
                         continue 'outer;
@@ -1287,6 +1318,7 @@ impl Txn {
                         last = Some(key(&tuple(&tab.schema.pk, |c| r.get(c))
                             .ok_or_else(|| invalid("missing primary key"))?)?);
                     }
+                    charge.add(&self.s.pool, size + size_of::<V>())?;
                     output.push(row);
                     if unordered && output.len() >= max {
                         break 'scan;
@@ -1408,6 +1440,7 @@ impl Txn {
                     return Err(overflow(result_bytes + size, output.len() + 1));
                 }
                 result_bytes += size;
+                charge.add(&self.s.pool, size + size_of::<V>())?;
                 output.push(projected.unwrap_or(entry.1));
                 cursor.position += 1;
             }
@@ -1471,6 +1504,8 @@ fn result_budget(q: &V, stream: bool) -> Result<usize> {
 
 impl Txn {
     fn union_rows(&self, q: &V) -> Result<V> {
+        let mut charge = crate::budget::QueryCharge::default();
+        charge.resize(&self.s.pool, 1024)?;
         let mut left = q.clone();
         let right = left["union"].take();
         let object = left.as_object_mut().ok_or_else(|| invalid("union"))?;
@@ -1650,6 +1685,10 @@ impl Txn {
                     .checked_sub(1)
                     .ok_or_else(|| invalid("union result byte budget"))?;
             }
+            charge.resize(
+                &self.s.pool,
+                1024 + budget - remaining.0 + (result.len() + 1) * size_of::<V>(),
+            )?;
             result.push(row);
         }
         Ok(V::Array(result))
