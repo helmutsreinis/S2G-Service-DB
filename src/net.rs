@@ -268,6 +268,9 @@ async fn connection(db: Database, socket: TcpStream, acceptor: TlsAcceptor) {
             )
             .await,
         );
+        if value.get("error").is_some() && h.try_lock().is_ok_and(|s| s.needs_rollback()) {
+            value["rollback_required"] = json!(true);
+        }
         value["request"] = request["request"].clone();
         if !matches!(timeout(TIMEOUT, send(&mut io, &value)).await, Ok(Ok(()))) {
             break;

@@ -22,14 +22,14 @@ On Linux, `bash test-linux.sh ../../target/release/pulsedb` runs the whole seque
 From a consuming .NET 10 project, replace the path with the absolute artifacts directory containing the packages.
 
 ```sh
-dotnet add package PulseDB.Data --version 0.1.0-preview.18 --source /path/to/drivers/dotnet/artifacts
+dotnet add package PulseDB.Data --version 0.1.0-preview.19 --source /path/to/drivers/dotnet/artifacts
 ```
 
 For the typed API alone, substitute `PulseDB.Client`. Configure the local feed for subsequent restores. This preview is built locally.
 
 ## EF Core 10
 
-For EF, enable the local artifacts feed alongside a source for Microsoft packages in the consuming project. Run `dotnet add package PulseDB.EntityFrameworkCore --version 0.1.0-preview.18`. Reuse an application-owned pool per identity. Each context gets its own connection and borrows a session as needed.
+For EF, enable the local artifacts feed alongside a source for Microsoft packages in the consuming project. Run `dotnet add package PulseDB.EntityFrameworkCore --version 0.1.0-preview.19`. Reuse an application-owned pool per identity. Each context gets its own connection and borrows a session as needed.
 
 ```csharp
 using Microsoft.EntityFrameworkCore;
@@ -135,7 +135,7 @@ With the default `AutoTransactionBehavior.WhenNeeded`, eligible saves of up to 6
 
 The provider orders parents before dependent inserts and children before parent deletes. The server binds generated integer keys to declared foreign keys, including through an intermediate composite primary key. After success, EF receives the generated keys and long or binary versions in command order. Updates and deletes check the original key and concurrency tokens. A failed guard rolls back the batch and identifies the stale entry in `DbUpdateConcurrencyException`.
 
-Use the matching server for versioned batches. Larger saves use one transaction and consecutive groups of at most 64 commands. Each group can use identities from earlier groups. An existing transaction stays under caller control. Returned keys and versions remain provisional until commit. Discard or reload affected entities after a caller rollback. A failed guard in any group aborts the transaction. Reconcile UNKNOWN before retrying.
+Use the matching server for versioned batches. Larger saves use one transaction and consecutive groups of at most 64 commands. Each group can use identities from earlier groups. An existing transaction stays under caller control. Returned keys and versions remain provisional until commit. Discard or reload affected entities after a caller rollback. A failed guard in any group rolls back the save. Reconcile UNKNOWN before retrying.
 
 `Always`, custom row-version converters, more than 32 concurrency tokens and unsupported dependencies use individual statements in a transaction. Cyclic graphs remain unsupported. A group that exceeds the local frame budget before transmission can fall back to individual statements. Each statement must fit a frame and the entire save must fit server transaction limits. The provider never retries a group after transmission.
 
@@ -151,6 +151,28 @@ await db.BulkUpdateAsync(items, cancellationToken);
 ```
 
 Each call tracks the input in memory, performs one SaveChanges and clears the tracker. Calls reject a nonempty tracker. Generated identities and versions flow back to the objects. Updates write all mutable scalar fields and use supplied concurrency tokens as the original values. Keep those tokens unchanged from the read. These helpers require explicit properties and do not stream rows. For a single expression applied to a set, use ExecuteUpdate instead.
+
+### Streaming writes and partial rollback
+
+Preview.19 requires the matching server. `BulkInsertStreamAsync` consumes an `IAsyncEnumerable<T>`. `BulkUpdateNativeAsync` accepts either an asynchronous or synchronous sequence. Both bypass the EF change tracker and SaveChanges interceptors. Use an empty context, distinct flat entities, scalar foreign keys and writable generated properties. Native updates send all mutable scalar fields and compare supplied tokens. Supply a complete primary key. A stale input raises DbUpdateConcurrencyException with its zero-based position.
+
+```csharp
+// Each batch commits independently.
+long imported = await db.BulkInsertStreamAsync(source, batchSize: 64, cancellationToken: token);
+
+// Use an explicit transaction for all-or-nothing updates.
+await using var tx = await db.Database.BeginTransactionAsync(token);
+await tx.CreateSavepointAsync("before_prices", token);
+await db.BulkUpdateNativeAsync(prices, cancellationToken: token);
+if (!acceptPrices)
+    await tx.RollbackToSavepointAsync("before_prices", token);
+await tx.ReleaseSavepointAsync("before_prices", token);
+await tx.CommitAsync(token);
+```
+
+The provider buffers 1–64 rows per request (default 64) with a 4 MiB encoded command budget less 1 KiB for framing, plus the current input row and serialization scratch space. A single oversized row fails. Do not retain all source objects or share this context with the producer. Without BEGIN, previously acknowledged batches remain committed if enumeration, cancellation or another batch fails. Reconcile uncertain outcomes before replaying. An explicit transaction retains server-side changes up to the normal transaction limits. Generated values are populated after each reply. Reload or discard those objects after any rollback.
+
+Inside a caller transaction, EF uses an automatic savepoint per SaveChanges or native streaming call unless `Database.AutoSavepointsEnabled` is false. On a recoverable failure, earlier work survives and the transaction may continue. Clear or correct failed entries before saving again. ADO.NET exposes Save, Rollback(name) and Release with async variants. See [savepoint semantics](../../docs/operations.md#savepoints) for limits and error handling.
 
 The full EF test suite now includes a four-minute mixed workload with four native upsert writers and two EF readers. Set `PULSE_EF_LOAD_SECONDS` (15–1800), `PULSE_EF_BATCH_ROWS` (2–64) and `PULSE_EF_READERS` (0–8) to vary the load. Zero readers gives a write-only comparison. After packing, use `dotnet run -c Release --project EfTests -- /path/to/pulsedb --load-bench` from this directory for just the load test. Use `--rotation-bench` for the same workload with a 64 MiB automatic WAL threshold, generation reclamation and a restart check. Allow enough writes to trigger at least one rotation. Use `--index-bench` to load 100,000 rows and change 20,000 numeric secondary index keys.
 
@@ -176,11 +198,11 @@ Look for `composite_rank` and `rank_filtered` in EXPLAIN. An equality filter can
 
 On a new table, an ordinary unfiltered `HasIndex(x => new { x.GroupId, x.Code }).IsUnique()` becomes a table UNIQUE constraint. For a populated table use a forward migration with either `AddUniqueConstraint` or `CreateIndex` with `unique: true`. Both install a server-enforced table constraint. Use `DropUniqueConstraint` for a named constraint or `DropIndex` for a unique index declared earlier in the same migration series. The provider tracks inline declarations by column list so the original migration SQL and checksums stay unchanged. Filtered or direction-specific unique indexes remain unsupported. Concurrent updates of distinct rows can change unique values independently. If both transactions claim the same value, the later commit can return CONFLICT. Discard the failed context and reload before deciding whether to retry.
 
-Tracked inserts, modified columns and deletes use parameterized commands in one snapshot transaction per SaveChanges, or join the context's explicit transaction. On failure roll back any explicit transaction and discard the context. Inspect the inner PulseException on DbUpdateException and reconcile uncertain commits before retrying. The [EF integration harness](EfTests/Program.cs) includes a complete disposable server example.
+Tracked inserts, modified columns and deletes use parameterized commands in one snapshot transaction per SaveChanges, or join the context's explicit transaction. If automatic recovery is unavailable, roll back any explicit transaction and discard the context. Inspect the inner PulseException on DbUpdateException and reconcile uncertain commits before retrying. The [EF integration harness](EfTests/Program.cs) includes a complete disposable server example.
 
 ### Identities and concurrency
 
-Use the matching server for preview.18. Single int and long primary keys generated on add become native identity columns with EnsureCreated. Leave the key at its CLR default to obtain a generated value. SaveChanges propagates the returned key before inserting dependent rows. Use `ValueGeneratedNever()` for application-assigned keys. In a hand-written migration use `t.Column<long>(nullable: false).Annotation("PulseDB:Identity", true)`. Existing tables need matching DDL.
+Use the matching server for preview.19. Single int and long primary keys generated on add become native identity columns with EnsureCreated. Leave the key at its CLR default to obtain a generated value. SaveChanges propagates the returned key before inserting dependent rows. Use `ValueGeneratedNever()` for application-assigned keys. In a hand-written migration use `t.Column<long>(nullable: false).Annotation("PulseDB:Identity", true)`. Existing tables need matching DDL.
 
 Configure an application-managed version with `model.Entity<Stock>().Property(p => p.Version).IsConcurrencyToken()`. On tracked updates and deletes the provider matches the original values and the primary key. Increment the token in every writer that changes the row. A stale match raises DbUpdateConcurrencyException. Use a fresh context to reload and resolve conflicts. Both single and composite keys support original-value checks, including nullable tokens.
 
@@ -281,7 +303,7 @@ For a timed command, `PulseExchangeTiming.Decode` covers the interval from recei
 
 The client encodes each request directly into a session buffer, checks reserved commands before sending and clears the frame after use. Buffers above 64 KiB are discarded. Returned JSON values remain valid after the next exchange.
 
-Use `BeginAsync`, `CommitAsync` and `RollbackAsync` on the same lease. Use qualified table names. SQL transaction control and USE are reserved. A transaction error closes the session to prevent accidental autocommit. Disposing an unfinished transaction discards its socket. `ExecutePreparedAsync` maintains up to 16 prepared statements per physical session. `CommandAsync` accepts structured native commands and returns a JsonElement. `BulkInsertAsync` accepts ordered column names and row arrays. Supply a stable operation ID for supported autocommit writes such as UpdateAsync or BulkInsertAsync when you need receipt-based reconciliation.
+Use `BeginAsync`, `CommitAsync` and `RollbackAsync` on the same lease. Use qualified table names. SQL transaction control and USE are reserved. A transaction error normally closes the session to prevent accidental autocommit. A locally rejected oversized frame leaves it usable. When PulseException.RollbackRequired is true, use the native rollback_to command or roll back the whole transaction. Disposing an unfinished transaction discards its socket. `ExecutePreparedAsync` maintains up to 16 prepared statements per physical session. `CommandAsync` accepts structured native commands and returns a JsonElement. `BulkInsertAsync` accepts ordered column names and row arrays. Supply a stable operation ID for supported autocommit writes such as UpdateAsync or BulkInsertAsync when you need receipt-based reconciliation.
 
 ### Measuring native commands
 

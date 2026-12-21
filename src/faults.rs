@@ -1177,6 +1177,8 @@ fn history_retains_pending_and_bounds_terminal_bytes_on_replay() -> Result<()> {
     let put = |id: &str, status: &str, n: usize| -> Result<()> {
         let mut tx = Txn {
             conflict_read: false,
+            savepoints: Vec::new(),
+            needs_rollback: false,
             correlation: None,
             statement: None,
             expires: None,

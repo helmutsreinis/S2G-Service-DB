@@ -505,6 +505,9 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert, bool
     }
     db.ChangeTracker.Clear();
     Check(await products.CountAsync(p => p.Id >= 3010) == 0, "wide group escaped rollback");
+    var wideRows = Enumerable.Range(3010, 3).Select(i => new Product { Id = i, Label = wide });
+    Check(await db.BulkInsertStreamAsync(wideRows.ToAsyncEnumerable()) == 3 &&
+        await products.CountAsync(p => p.Id >= 3010) == 3, "encoded byte budget");
 }
 
 static async Task TestWrites(DbContextOptions<Inventory> settings)
@@ -1171,6 +1174,7 @@ static async Task TestBatches(DbContextOptions<Inventory> settings, PulseClient 
             "stored composite references");
     }
     await TestBulk(settings);
+    await TestStreaming(settings);
 }
 
 static async Task TestBulk(DbContextOptions<Inventory> settings)
@@ -1233,6 +1237,125 @@ static async Task TestBulk(DbContextOptions<Inventory> settings)
         }
         Console.WriteLine($"EF bulk 192 {mode} median insert={insert.Order().ElementAt(3):F2} update={update.Order().ElementAt(3):F2} ms");
     }
+}
+
+static async Task TestStreaming(DbContextOptions<Inventory> settings)
+{
+    await using var db = new Inventory(settings);
+    await using var reader = new Inventory(settings);
+    var lines = reader.Set<StockLine>().AsNoTracking();
+    var tracked = 0;
+    db.ChangeTracker.Tracked += (_, _) => tracked++;
+    async IAsyncEnumerable<Stamp> Source(int count)
+    {
+        Stamp? previous = null;
+        for (int i = 0; i < count; i++)
+        {
+            if (i % 64 == 0)
+            {
+                if (previous != null) Check(previous.Id > 0 && previous.Time.Length == 8, "read past batch boundary");
+                await Task.Yield();
+            }
+            previous = new Stamp { Qty = i };
+            yield return previous;
+        }
+    }
+    var start = Stopwatch.GetTimestamp();
+    Check(await db.BulkInsertStreamAsync(Source(4097)) == 4097, "stream final partial group");
+    Console.WriteLine($"EF stream 4097 rows {Stopwatch.GetElapsedTime(start).TotalMilliseconds:F2} ms");
+    // Sample one row per completed request. A materialized stream would
+    // retain all 16 samples while enumerating the final batch.
+    var samples = new List<WeakReference<Stamp>>();
+    async IAsyncEnumerable<Stamp> RetentionProbe()
+    {
+        await foreach (var row in Source(1089))
+        {
+            if (row.Qty % 64 == 0 && row.Qty < 1024) samples.Add(new(row));
+            if (row.Qty == 1088)
+            {
+                GC.Collect(2, GCCollectionMode.Forced, blocking: true);
+                var live = samples.Count(w => w.TryGetTarget(out _));
+                Console.WriteLine($"EF stream retained {live}/{samples.Count} sampled older rows");
+                Check(live <= 1, "provider retained completed batches");
+            }
+            yield return row;
+        }
+    }
+    Check(await db.BulkInsertStreamAsync(RetentionProbe()) == 1089, "retention probe");
+    var rows = Enumerable.Range(5000, 130).Select(i => new StockLine { Site = i, Code = "stream" }).ToArray();
+    Check(await db.BulkInsertStreamAsync(rows.ToAsyncEnumerable(), 17) == 130, "custom batch");
+    foreach (var row in rows) row.Qty = 10;
+    var before = rows[0].Version;
+    Check(await db.BulkUpdateNativeAsync(rows) == 130 && rows[0].Version > before && tracked == 0, "native composite update");
+    Check(await lines.Where(p => p.Site >= 5000).SumAsync(p => p.Qty) == 1300, "stored native updates");
+    var rest = Enumerable.Range(6000, 65).Select(i => new StockLine { Site = i, Code = "stream" }).ToArray();
+    rest[^1] = new StockLine { Site = 5000, Code = "stream" };
+    try { await db.BulkInsertStreamAsync(rest.ToAsyncEnumerable()); throw new Exception("accepted duplicate"); }
+    catch (DbUpdateException) { }
+    Check(await lines.CountAsync(p => p.Site >= 6000) == 64, "autocommit prefix");
+    await using (var tx = await db.Database.BeginTransactionAsync())
+    {
+        Check(tx.SupportsSavepoints, "EF savepoints unavailable");
+        await db.BulkInsertStreamAsync(new[] { new StockLine { Site = 7000, Code = "keep" } }.ToAsyncEnumerable());
+        tx.CreateSavepoint("manual");
+        await db.BulkInsertStreamAsync(new[] { new StockLine { Site = 7001, Code = "undo" } }.ToAsyncEnumerable());
+        await tx.RollbackToSavepointAsync("manual");
+        tx.ReleaseSavepoint("manual");
+        foreach (var row in rows) row.Qty = 11;
+        rows[^1].Version++;
+        try { await db.BulkUpdateNativeAsync(rows.ToAsyncEnumerable()); throw new Exception("stale stream"); }
+        catch (DbUpdateConcurrencyException e) { Check(e.Message.Contains("129"), "global stale index"); }
+        Check(tracked == 0, "stream used change tracker");
+        using var cancel = new CancellationTokenSource();
+        async IAsyncEnumerable<StockLine> StopEarly()
+        {
+            for (int i = 0; i < 65; i++)
+            {
+                if (i == 64) cancel.Cancel();
+                await Task.Yield();
+                yield return new StockLine { Site = i + 9000, Code = "cancel" };
+            }
+        }
+        try { await db.BulkInsertStreamAsync(StopEarly(), cancellationToken: cancel.Token); throw new Exception("ignored cancellation"); }
+        catch (OperationCanceledException) { }
+        db.AddRange(Enumerable.Range(8000, 66).Select(i => new StockLine { Site = i, Code = "undo" }));
+        db.Add(new StockLine { Site = 5000, Code = "stream" });
+        try { await db.SaveChangesAsync(); throw new Exception("duplicate save"); }
+        catch (DbUpdateException) { }
+        db.ChangeTracker.Clear();
+        db.Add(new StockLine { Site = 7002, Code = "after" });
+        await db.SaveChangesAsync();
+        Check(await lines.CountAsync(p => p.Site >= 7000) == 0, "transaction leaked");
+        await tx.CommitAsync();
+    }
+    Check(await lines.CountAsync(p => p.Site >= 7000) == 2 && await lines.CountAsync(p => p.Site == 7001) == 0 &&
+          await lines.Where(p => p.Site >= 5000 && p.Site < 6000).SumAsync(p => p.Qty) == 1300, "savepoint rollback");
+    db.ChangeTracker.Clear();
+    var sample = Enumerable.Range(0, 192).Select(i => new Stamp { Qty = i }).ToArray();
+    await db.BulkInsertStreamAsync(sample.ToAsyncEnumerable());
+    var times = new[] { new List<double>(), new List<double>() };
+    var bytes = new long[2];
+    for (int n = 0; n < 16; n++)
+    {
+        int mode = n % 2;
+        foreach (var row in sample) row.Qty++;
+        long allocated = GC.GetTotalAllocatedBytes(true);
+        start = Stopwatch.GetTimestamp();
+        await using (var tx = await db.Database.BeginTransactionAsync())
+        {
+            if (mode == 0) await db.BulkUpdateAsync(sample);
+            else await db.BulkUpdateNativeAsync(sample);
+            await tx.CommitAsync();
+        }
+        times[mode].Add(Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+        bytes[mode] += GC.GetTotalAllocatedBytes(true) - allocated;
+    }
+    for (int i = 0; i < 2; i++)
+    {
+        times[i].Sort();
+        Console.WriteLine($"EF native={i == 1} 192 updates median={(times[i][3]+times[i][4])/2:F2} ms approx {bytes[i]/8/192} B/row");
+    }
+    Check((await reader.Set<Stamp>().AsNoTracking().SingleAsync(s => s.Id == sample[0].Id)).Qty == 16, "native version roundtrip");
 }
 
 static async Task TestVersions(DbContextOptions<Inventory> settings)

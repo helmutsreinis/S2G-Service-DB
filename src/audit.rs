@@ -131,6 +131,9 @@ fn action(op: &str) -> &str {
         | "deallocate"
         | "prepared_stats"
         | "sql"
+        | "savepoint"
+        | "rollback_to"
+        | "release_savepoint"
         | "begin"
         | "rollback" => op,
         _ => "command",

@@ -14,6 +14,29 @@ internal sealed class PulseDatabase(DatabaseDependencies dependencies, IRelation
 
     public override async Task<int> SaveChangesAsync(IList<IUpdateEntry> entries, CancellationToken cancellationToken = default)
     {
+        if (connection.CurrentTransaction is { } tx && connection.Context.Database.AutoSavepointsEnabled)
+        {
+            var name = "ef_" + Guid.NewGuid().ToString("N");
+            await tx.CreateSavepointAsync(name, cancellationToken).ConfigureAwait(false);
+            int saved;
+            try { saved = await SaveCore(entries, cancellationToken).ConfigureAwait(false); }
+            catch
+            {
+                if (connection.DbConnection.State == System.Data.ConnectionState.Open)
+                {
+                    await tx.RollbackToSavepointAsync(name, CancellationToken.None).ConfigureAwait(false);
+                    await tx.ReleaseSavepointAsync(name, CancellationToken.None).ConfigureAwait(false);
+                }
+                throw;
+            }
+            await tx.ReleaseSavepointAsync(name, CancellationToken.None).ConfigureAwait(false);
+            return saved;
+        }
+        return await SaveCore(entries, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<int> SaveCore(IList<IUpdateEntry> entries, CancellationToken cancellationToken)
+    {
         var ordered = Ordered(entries).ToArray();
         bool guarded = ordered.Any(e => e.EntityState != EntityState.Added && e.EntityType.GetProperties().Any(p => p.IsConcurrencyToken));
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);

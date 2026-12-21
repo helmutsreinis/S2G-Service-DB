@@ -117,6 +117,25 @@ public sealed class PulseTransaction : DbTransaction
         if (owner != null) owner.Transaction = null;
         owner = null;
     }
+    public override bool SupportsSavepoints => true;
+    public override void Save(string savepointName) => SaveAsync(savepointName).GetAwaiter().GetResult();
+    public override void Rollback(string savepointName) => RollbackAsync(savepointName).GetAwaiter().GetResult();
+    public override void Release(string savepointName) => ReleaseAsync(savepointName).GetAwaiter().GetResult();
+    public override Task SaveAsync(string savepointName, CancellationToken cancellationToken = default) =>
+        Point("savepoint", savepointName, cancellationToken);
+    public override Task RollbackAsync(string savepointName, CancellationToken cancellationToken = default) =>
+        Point("rollback_to", savepointName, cancellationToken);
+    public override Task ReleaseAsync(string savepointName, CancellationToken cancellationToken = default) =>
+        Point("release_savepoint", savepointName, cancellationToken);
+
+    private Task Point(string op, string name, CancellationToken token)
+    {
+        if (string.IsNullOrEmpty(name) || name.Length > 100 || name.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '_'))
+            throw new ArgumentException("Expected a simple savepoint name", nameof(name));
+        var connection = owner ?? throw new InvalidOperationException("Transaction finished");
+        return connection.Client.CommandAsync(new { op, name }, token);
+    }
+
     public override void Commit() => CommitAsync().GetAwaiter().GetResult();
     public override void Rollback() => RollbackAsync().GetAwaiter().GetResult();
     public override Task CommitAsync(CancellationToken token = default) => Finish(true, token);

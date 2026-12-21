@@ -53,6 +53,7 @@ internal sealed class PulseExtension : RelationalOptionsExtension
             .TryAdd<IRelationalDatabaseCreator, Creator>()
             .TryAdd<IDatabaseProvider, DatabaseProvider<PulseExtension>>()
             .TryAdd<IRelationalConnection, Connection>()
+            .TryAdd<IRelationalTransactionFactory, TransactionFactory>()
             .TryAdd<IRelationalTypeMappingSource, Mappings>()
             .TryAdd<IQuerySqlGeneratorFactory, GeneratorFactory>()
             .TryAdd<IRelationalParameterBasedSqlProcessorFactory, ProcessorFactory>()
@@ -67,6 +68,28 @@ internal sealed class Connection(RelationalConnectionDependencies dependencies) 
 {
     protected override DbConnection CreateDbConnection() =>
         new PulseConnection(Dependencies.ContextOptions.FindExtension<PulseExtension>()!.Pool);
+}
+
+internal sealed class TransactionFactory(RelationalTransactionFactoryDependencies dependencies)
+    : RelationalTransactionFactory(dependencies)
+{
+    public override RelationalTransaction Create(IRelationalConnection connection, DbTransaction transaction,
+        Guid transactionId, IDiagnosticsLogger<DbLoggerCategory.Database.Transaction> logger, bool transactionOwned)
+        => new PulseRelationalTransaction(connection, transaction, transactionId, logger, transactionOwned, Dependencies.SqlGenerationHelper);
+}
+
+internal sealed class PulseRelationalTransaction(IRelationalConnection connection, DbTransaction transaction,
+    Guid id, IDiagnosticsLogger<DbLoggerCategory.Database.Transaction> logger, bool owned, ISqlGenerationHelper sql)
+    : RelationalTransaction(connection, transaction, id, logger, owned, sql)
+{
+    private DbTransaction Native => this.GetDbTransaction();
+    public override bool SupportsSavepoints => Native.SupportsSavepoints;
+    public override void CreateSavepoint(string name) => Native.Save(name);
+    public override void RollbackToSavepoint(string name) => Native.Rollback(name);
+    public override void ReleaseSavepoint(string name) => Native.Release(name);
+    public override Task CreateSavepointAsync(string name, CancellationToken token = default) => Native.SaveAsync(name, token);
+    public override Task RollbackToSavepointAsync(string name, CancellationToken token = default) => Native.RollbackAsync(name, token);
+    public override Task ReleaseSavepointAsync(string name, CancellationToken token = default) => Native.ReleaseAsync(name, token);
 }
 
 internal sealed class Logging : RelationalLoggingDefinitions;

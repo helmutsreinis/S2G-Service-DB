@@ -178,7 +178,16 @@ pub struct Session {
     expires: u64,
     agent: bool,
 }
+struct Savepoint {
+    name: String,
+    state: Arc<State>,
+    changes: usize,
+    staged: u64,
+}
+
 pub(crate) struct Txn {
+    savepoints: Vec<Savepoint>,
+    needs_rollback: bool,
     conflict_read: bool,
     correlation: Option<String>,
     statement: Option<Statement>,
@@ -567,6 +576,8 @@ impl Database {
         let base = self.snapshot();
         Txn {
             conflict_read: false,
+            savepoints: Vec::new(),
+            needs_rollback: false,
             correlation: None,
             statement: None,
             expires: None,
@@ -846,6 +857,8 @@ impl Database {
         }
         let mut tx = Txn {
             conflict_read: false,
+            savepoints: Vec::new(),
+            needs_rollback: false,
             correlation: None,
             statement: w.statement.clone(),
             expires: Some(w.expires),
@@ -1274,6 +1287,10 @@ impl Session {
         self.agent = true;
         self
     }
+    pub(crate) fn needs_rollback(&self) -> bool {
+        self.tx.as_ref().is_some_and(|t| t.needs_rollback)
+    }
+
     pub fn sql(&mut self, sql: &str, params: V) -> Result<V> {
         self.run(json!({"op":"sql","sql":sql,"params":params}))
     }
@@ -1322,6 +1339,9 @@ impl Session {
         }) {
             self.tx = None;
             return Err(Error::Denied);
+        }
+        if self.needs_rollback() && op != "rollback_to" {
+            fail!("roll back to a savepoint or abort the transaction")
         }
         if matches!(op, "prepare" | "deallocate" | "prepared_stats") {
             return self.statement_control(&q);
@@ -1431,6 +1451,8 @@ impl Session {
         }
         let make = || Txn {
             conflict_read: false,
+            savepoints: Vec::new(),
+            needs_rollback: false,
             correlation: None,
             statement: statement.cloned(),
             expires: Some(self.expires.min(current.grant_deadline(&self.actor))),
@@ -1446,6 +1468,42 @@ impl Session {
             apply_ns: 0,
         };
         match op {
+            "savepoint" | "rollback_to" | "release_savepoint" => {
+                let key = name(text(&q, "name")?)?;
+                let tx = self.tx.as_mut().ok_or_else(|| invalid("no transaction"))?;
+                let pin = tx.pin.as_ref().ok_or(Error::Unknown)?;
+                if op == "savepoint" {
+                    if tx.savepoints.len() >= 16 {
+                        fail!("savepoint limit")
+                    }
+                    tx.savepoints.push(Savepoint {
+                        name: key,
+                        state: tx.s.clone(),
+                        changes: tx.changes.len(),
+                        staged: pin.staged(),
+                    });
+                } else {
+                    let i = tx
+                        .savepoints
+                        .iter()
+                        .rposition(|p| p.name == key)
+                        .ok_or_else(|| invalid("unknown savepoint"))?;
+                    if op == "rollback_to" {
+                        // Drop newer cursor data, but conservatively retain read dependencies.
+                        *pin.sorted.lock().map_err(|_| Error::Unknown)? = None;
+                        *pin.order.lock().map_err(|_| Error::Unknown)? = None;
+                        let point = &tx.savepoints[i];
+                        tx.s = point.state.clone();
+                        tx.changes.truncate(point.changes);
+                        pin.restore(point.staged);
+                        tx.needs_rollback = false;
+                        tx.savepoints.truncate(i + 1);
+                    } else {
+                        tx.savepoints.truncate(i);
+                    }
+                }
+                Ok(json!(true))
+            }
             "begin" => {
                 if self.tx.is_some() {
                     fail!("transaction active")
@@ -1535,7 +1593,28 @@ impl Session {
                     tx.check_cancel()?;
                     tx.query_cached(&q, Some(&mut entry.plan))?
                 } else {
-                    tx.execute(&q)?
+                    match tx.execute(&q) {
+                        Ok(result) => result,
+                        Err(err)
+                            if open
+                                && !tx.savepoints.is_empty()
+                                && matches!(
+                                    err,
+                                    Error::GuardFailed { .. }
+                                        | Error::DuplicateKey
+                                        | Error::ForeignKey
+                                        | Error::CheckViolation
+                                        | Error::NotNull
+                                        | Error::Invalid(_)
+                                ) =>
+                        {
+                            tx.statement = None;
+                            tx.needs_rollback = true;
+                            self.tx = Some(tx);
+                            return Err(err);
+                        }
+                        Err(err) => return Err(err),
+                    }
                 };
                 if open {
                     tx.statement = None;

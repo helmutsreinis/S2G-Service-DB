@@ -149,6 +149,15 @@ impl Parser<'_> {
     fn statement(&mut self) -> Result<V> {
         let op = self.next()?;
         Ok(match op.as_str() {
+            "savepoint" => json!({"op":"savepoint","name":self.next()?}),
+            "rollback" if self.eat("to") => {
+                self.eat("savepoint");
+                json!({"op":"rollback_to","name":self.next()?})
+            }
+            "release" => {
+                self.eat("savepoint");
+                json!({"op":"release_savepoint","name":self.next()?})
+            }
             "begin" | "rollback" | "commit" => json!({"op":op}),
             "use" => json!({"op":"use","database":self.next()?}),
             "create" => return self.create(),

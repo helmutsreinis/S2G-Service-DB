@@ -134,7 +134,7 @@ Use qualified database.table names or select a database with USE. Identifiers ar
 | Columns | INT, BIGINT, BOOL, BOOLEAN, DECIMAL up to 28 declared digits, DOUBLE, VARCHAR, TEXT, JSON, base64 BINARY and BLOB. DATE, DATETIME, TIMESTAMP and UUID are strings without semantic validation. |
 | Constraints | Single and composite primary, unique and foreign keys, NOT NULL, CHECK, enums, generators and [cascading key updates](migrations.md). |
 | Reads | SELECT, dotted JSON fields, AS aliases, up to seven INNER or LEFT joins with [compound conditions](optimizer.md#compound-joins-and-predicate-pushdown), WHERE comparisons with AND and OR, IN lists, IS NULL, IS NOT NULL, GROUP BY, COUNT, SUM, AVG, MIN, MAX, ORDER BY projected fields, LIMIT, OFFSET, HAS_ROWS(*), SUM_ZERO and EXPLAIN SELECT. Qualify both sides of a join and project explicit fields. |
-| Writes | Single-row and multirow INSERT, [UPSERT, ON CONFLICT and BULK INSERT](ingest.md), INSERT DEFAULT VALUES, UPDATE and DELETE using primary-key or complete composite index equality, [aliased set writes](#bounded-set-writes), EXPLAIN DELETE, BEGIN, COMMIT and ROLLBACK. |
+| Writes | Single-row and multirow INSERT, [UPSERT, ON CONFLICT and BULK INSERT](ingest.md), INSERT DEFAULT VALUES, UPDATE and DELETE using primary-key or complete composite index equality, [aliased set writes](#bounded-set-writes), EXPLAIN DELETE, BEGIN, [savepoints](#savepoints), COMMIT and ROLLBACK. |
 | Access | CREATE USER, ALTER USER, CREATE ROLE, GRANT, REVOKE, DENY, REVOKE DENY, SHOW USERS, SHOW GRANTS and SHOW EFFECTIVE PERMISSIONS. |
 | Delivery | CREATE WEBHOOK for the local destination, SHOW WEBHOOKS and structured pause and resume. |
 
@@ -333,6 +333,21 @@ On an active policy store this is one audited table access. A denial or failure 
 
 Under saturation a waiting mandatory audit decision reserves the next free queue slot ahead of new mutation admissions. Existing FIFO order stays intact. The admin write_stats report includes waiting_decisions plus cumulative writes.mixed_groups, shared_audit_frames and audit_queue_ns. A mixed group contains both a mutation and an audit decision. A shared decision can also share a flush with another decision.
 
+### Savepoints
+
+```sql
+BEGIN;
+SAVEPOINT before_edit;
+UPDATE inv.stock SET qty=2 WHERE id=1;
+ROLLBACK TO SAVEPOINT before_edit;
+RELEASE SAVEPOINT before_edit;
+COMMIT;
+```
+
+Within an explicit transaction, use up to 16 nested savepoints. Native commands use `op` values `savepoint`, `rollback_to` and `release_savepoint` with a `name` field (1–100 ASCII letters, digits or underscores, case-insensitive). The newest matching name wins. Rollback restores the private data snapshot and staged byte budget, clears cached cursors and removes newer savepoints. The target stays available for reuse. Release removes the target and all newer points. Only COMMIT publishes changes. Read dependencies remain conservative and version reservations can leave gaps. Session settings and client objects are outside the saved state.
+
+After a recoverable mutation error such as a duplicate key or stale guard, the native reply includes `rollback_required: true` if a savepoint remains. Roll back to a point or abort the transaction before continuing. Cancellation, revoked access, lost connections and commit failures can invalidate the whole transaction.
+
 ### Atomic batches
 
 For tracked saves, `{"op":"atomic","versions":true,"commands":[...]}` selects a restricted form of the same single-frame operation. Provide 1–64 single-row inserts, updates or deletes. Updates and deletes specify the primary key columns in schema order, the scalar or composite ID, and original values to match in `equals`. An empty object checks existence only. A stale or missing row fails the entire batch with `GUARD_FAILED` and a zero-based step. For inserts and updates the optional `returning` field names a readable generated version column. The response includes `applied` and an ordered `versions` array with nulls for steps without a requested version. For example, given a table with a composite key and generated version column, a guarded update can use the following command.
@@ -362,7 +377,7 @@ To insert related rows, set `identity` to an omitted integer identity primary ke
 
 A guarded delete uses `op` set to `delete`, `table`, `key_columns`, `id` and `equals`. Put dependent deletes before their parents. Deletes follow the usual cascade and authorization rules. A failed step rolls back all earlier mutations.
 
-Inside BEGIN, only the restricted `versions:true` form is allowed. Omit operation IDs and sequences. Multiple commands may share one transaction within its normal resource limits. Reference positions restart at zero per command. Use returned values for dependencies across commands. Results are provisional until COMMIT. A failed mutation discards the transaction, including earlier groups.
+Inside BEGIN, only the restricted `versions:true` form is allowed. Omit operation IDs and sequences. Multiple commands may share one transaction within its normal resource limits. Reference positions restart at zero per command. Use returned values for dependencies across commands. Results are provisional until COMMIT. Without a savepoint a failed mutation discards the transaction, including earlier groups.
 
 The standard form also supports guards and other operations.
 

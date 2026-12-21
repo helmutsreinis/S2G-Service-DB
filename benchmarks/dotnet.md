@@ -566,3 +566,22 @@ The full suites overlapped Windows compilation. Focused repeats ran sequentially
 The separate 30-second mixed test used four native upsert writers and two EF readers. Windows recorded 1,246,208 written rows, 204,462 reads and 8.87 ms write batch p99. Ubuntu recorded 846,976 written rows, 122,042 reads and 13.95 ms write batch p99. Both reported zero conflicts. These counts measure the existing mixed workload, independent of the EF bulk API.
 
 On each OS the 93 Rust unit tests and 121 integration tests in the selected 20 suites passed. The separate WAL smoke benchmark recorded small/full p95 of 885/1084 µs on Windows and 2649/4436 µs on Ubuntu. Client, ADO.NET, webhook and EF suites passed, including 100k-row restart recovery. New cases cover a generated identity flowing through a two-column parent key, a duplicate insert and a stale update in the third group, caller rollback and oversized groups.
+
+## Preview.19 streaming writes and savepoints
+
+Both platforms used release builds, .NET 10.0.16, local TLS and disposable stores on one host. Ubuntu 24.04 ran under WSL. Run EfTests with the server path and `--migration-bench` for the focused comparison. The first runs overlapped compilation and other work. The repeats ran sequentially after compilation.
+
+| Platform | Stream 4,097 inserts | Tracked 192 updates | Native 192 updates | Tracked B/row | Native B/row |
+|---|---:|---:|---:|---:|---:|
+| Windows initial | 406.76 ms | 19.61 ms | 11.64 ms | 6,188 | 1,956 |
+| Ubuntu initial | 333.97 ms | 11.86 ms | 10.26 ms | 5,859 | 1,955 |
+| Windows repeat | 212.47 ms | 18.04 ms | 9.46 ms | 6,184 | 1,957 |
+| Ubuntu repeat | 281.37 ms | 12.98 ms | 9.06 ms | 5,808 | 1,955 |
+
+Each stream timing covers one pass through an async producer with generated IDs and binary versions. Each full group of 64 had to return its values before the producer advanced. A separate 1,089-row retention probe in both repeats found zero live objects among 16 weak references to sampled older rows after forced collection. This checks retention of input objects. It does not measure peak process memory. The suite also checked splitting wide escaped text by encoded byte size.
+
+Updates alternated between BulkUpdateAsync and BulkUpdateNativeAsync for eight samples each. Medians include BEGIN, automatic savepoint, three groups and COMMIT. Allocation estimates divide process-wide managed allocations by rows processed. Native updates bypassed tracking and reduced allocations by 68% on Windows and 66% on Ubuntu in the repeats.
+
+The separate 30-second mixed test had no write conflicts. Initial batch p99 reached 11.79 ms on Windows and 92.28 ms on Ubuntu. Ubuntu grouped single inserts reached 515.99 ms p99. In the isolated Ubuntu repeat mixed p99 was 14.95 ms and grouped single insert p99 was 6.83 ms. Windows constraint removal peaked at 79.76 ms initially (79.16 ms in sync) and 2.51 ms in the repeat. Background contention varied and the cause of the outliers remains unconfirmed.
+
+Each OS passed 93 Rust unit tests, 122 integration tests across 20 suites and the separate WAL smoke benchmark. Small/full WAL sync benchmark p95 was 923/1,137 µs on Windows and 5,228/7,191 µs on Ubuntu. Both .NET suites passed, including nested rollback, recovery after failed SaveChanges, cancellation between groups, stale native updates and crash recovery.

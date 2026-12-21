@@ -1074,3 +1074,42 @@ fn transaction_frames_and_composite_dependencies() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn nested_savepoints_require_recovery_before_commit() -> Result<()> {
+    let (tmp, db, mut s) = fixture()?;
+    assert!(s.sql("savepoint a", V::Null).is_err());
+    s.sql("begin", V::Null)?;
+    s.sql("insert into d.orders(id,qty) values(1,10)", V::Null)?;
+    s.sql("savepoint a", V::Null)?;
+    s.sql("insert into d.orders(id,qty) values(2,20)", V::Null)?;
+    s.sql("savepoint b", V::Null)?;
+    s.sql("insert into d.orders(id,qty) values(3,30)", V::Null)?;
+    assert!(
+        s.sql("insert into d.orders(id,qty) values(1,40)", V::Null)
+            .is_err()
+    );
+    assert!(s.sql("commit", V::Null).is_err());
+    assert!(s.sql("release savepoint b", V::Null).is_err());
+    s.sql("rollback to b", V::Null)?;
+    assert_eq!(
+        s.sql("select id from d.orders order by id", V::Null)?,
+        json!([{"id":1},{"id":2}])
+    );
+    s.sql("rollback to savepoint a", V::Null)?;
+    assert!(s.sql("rollback to b", V::Null).is_err());
+    s.sql("insert into d.orders(id,qty) values(4,40)", V::Null)?;
+    s.sql("rollback to a", V::Null)?;
+    s.sql("release a", V::Null)?;
+    assert!(s.sql("rollback to a", V::Null).is_err());
+    s.sql("insert into d.orders(id,qty) values(5,50)", V::Null)?;
+    s.sql("commit", V::Null)?;
+    drop((s, db));
+    let db = Database::open(tmp.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    assert_eq!(
+        s.sql("select id from d.orders order by id", V::Null)?,
+        json!([{"id":1},{"id":5}])
+    );
+    Ok(())
+}

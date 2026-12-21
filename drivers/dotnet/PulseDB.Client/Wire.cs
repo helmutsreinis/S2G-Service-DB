@@ -15,6 +15,7 @@ public sealed class PulseException(string code, string message, Exception? inner
     public string Code { get; } = code;
     public int? Step { get; init; }
     public bool RejectedBeforeSend { get; internal init; }
+    public bool RollbackRequired { get; internal init; }
     public bool? Missing { get; init; }
     public bool OutcomeUnknown => Code == "UNKNOWN";
 }
@@ -225,6 +226,7 @@ internal sealed class Wire : IDisposable
             if (string.IsNullOrEmpty(code)) throw new InvalidDataException("Missing error code");
             throw new PulseException(code, root.GetProperty("message").GetString() ?? code)
             {
+                RollbackRequired = root.TryGetProperty("rollback_required", out var rollback) && rollback.GetBoolean(),
                 Step = root.TryGetProperty("step", out var step) ? step.GetInt32() : null,
                 Missing = root.TryGetProperty("missing", out var missing) ? missing.GetBoolean() : null
             };
