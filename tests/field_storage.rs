@@ -757,6 +757,11 @@ fn large_pack_compaction_reuses_unrelated_pages() -> Result<()> {
     compact_fixture(4500)
 }
 
+#[test]
+fn partitioned_compaction_above_65536_rows() -> Result<()> {
+    compact_fixture(65_750)
+}
+
 fn compact_fixture(extra: usize) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("store");
@@ -814,7 +819,8 @@ fn compact_fixture(extra: usize) -> Result<()> {
     let mut s = db.login("admin", PW)?;
     let mut pin = db.login("admin", PW)?;
     pin.sql("begin", V::Null)?;
-    for id in 2..8 {
+    let partitioned = extra > 65536;
+    for id in 2..if partitioned { 7 } else { 8 } {
         s.sql(
             "update d.t set body=@b where id=@id",
             json!({"id":id,"b":"q".repeat(1024)}),
@@ -828,9 +834,23 @@ fn compact_fixture(extra: usize) -> Result<()> {
         assert!(stats["reused_pages"].as_u64().unwrap() > 0);
         assert!(stats["repack_pages"].as_u64().unwrap() > 0);
     }
-    assert!(stats["pack_dead_bytes"].as_u64().unwrap() >= 6 * 8192);
-    assert_eq!(s.integrity()?["live_blobs"], 1);
+    assert!(stats["pack_local_unused_bytes"].as_u64().unwrap() >= 6 * 8192);
+    if extra > 65536 {
+        assert!(stats["pack_partitions"].as_u64().unwrap() > 1);
+        assert_eq!(stats["pack_partition"], 0);
+        assert!((1..=128).contains(&stats["pack_scan_pages"].as_u64().unwrap()));
+        assert_eq!(stats["pack_dead_bytes"], 0);
+    } else {
+        assert!(stats["pack_dead_bytes"].as_u64().unwrap() >= 6 * 8192);
+    }
     let get = |id| json!({"op":"get","table":"d.t","id":id});
+    if partitioned {
+        // Key 7 sorts beyond the filler keys, outside the selected window.
+        assert_eq!(s.integrity()?["live_blobs"], 2);
+        assert_eq!(s.run(get(7))?["body"], "7".repeat(8192));
+        s.sql("update d.t set body='released' where id=7", V::Null)?;
+    }
+    assert_eq!(s.integrity()?["live_blobs"], 1);
     assert_eq!(s.run(get(0))?["n"], 3);
     assert_eq!(s.run(get(1))?["body"], "1".repeat(8192));
     // A reused page protects its entire parent segment, including

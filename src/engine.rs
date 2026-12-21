@@ -1170,10 +1170,10 @@ impl Database {
             stage.append(&buf[..len])?;
             let sync_start = Instant::now();
             stage.sync_wal()?;
-            stage.pages.continuation_sync_us += sync_start.elapsed().as_micros() as u64;
+            stage.pages.locked_sync_us = sync_start.elapsed().as_micros() as u64;
+            stage.pages.continuation_sync_us += stage.pages.locked_sync_us;
         }
         let segment_bytes = stage.segment_bytes;
-        let mut pages = stage.pages.clone();
         let latest_view = self.snapshot();
         if latest_view.seq != latest {
             return Err(Error::Unknown);
@@ -1182,7 +1182,7 @@ impl Database {
         stage.view.blob_epoch = Arc::new(());
         let view = Arc::new(std::mem::take(&mut stage.view));
         let publish_start = Instant::now();
-        stage.install(&mut log, latest)?;
+        let mut pages = stage.install(&mut log, latest)?;
         pages.publish_us = publish_start.elapsed().as_micros() as u64;
         latest_view.pool.samples.calibrate(&pages);
         latest_view.pool.blobs.rotate(&latest_view.blob_epoch);

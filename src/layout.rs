@@ -266,6 +266,16 @@ pub(crate) struct PageStats {
     pub stage_us: u64,
     pub continuation_sync_us: u64,
     pub publish_us: u64,
+    pub manifest_move_us: u64,
+    pub manifest_flush_us: u64,
+    pub manifest_dir_us: u64,
+    pub initial_wal_us: u64,
+    pub initial_dir_us: u64,
+    pub locked_sync_us: u64,
+    pub pack_partition: u64,
+    pub pack_partitions: u64,
+    pub pack_scan_pages: u64,
+    pub pack_local_unused_bytes: u64,
     pub payload_stage_us: u64,
     pub sync_cost_bytes: u64,
     pub compacted_packs: u64,
@@ -516,7 +526,7 @@ pub(crate) fn write_pages(
         let mut tables = s
             .tables
             .iter()
-            .filter(|(_, t)| t.rows.split && t.rows.len() <= 65536 && t.rows.pages() > 0);
+            .filter(|(_, t)| t.rows.split && t.rows.pages() > 0);
         let count = tables.clone().count();
         if count == 0 {
             None
@@ -524,8 +534,7 @@ pub(crate) fn write_pages(
             s.pool
                 .samples
                 .compaction_turn()
-                .and_then(|turn| tables.nth(turn % count))
-                .map(|(k, _)| k)
+                .and_then(|turn| tables.nth(turn % count).map(|(k, _)| (k, turn / count)))
         }
     } else {
         None
@@ -555,7 +564,7 @@ pub(crate) fn write_pages(
         if tab.rows.split && w.plan.layout.depth != 0 {
             w.plan.split = true;
         }
-        w.fields.compact = candidate == Some(name);
+        w.fields.compact = candidate.filter(|(k, _)| *k == name).map(|(_, turn)| turn);
         w.fields
             .select(name, &tab.rows, incremental, &s.pool, &mut w.plan.stats)?;
         if shape.small != tab.rows.shape.small {

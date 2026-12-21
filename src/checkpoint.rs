@@ -250,7 +250,10 @@ pub(crate) struct Checkpoint {
     seq: u64,
     wal: File,
     staged: [TempPath; 2],
+    #[cfg(not(windows))]
     manifest: NamedTempFile,
+    #[cfg(windows)]
+    manifest: (File, TempPath),
     pub segment_bytes: u64,
     #[cfg(test)]
     pub disk_full: bool,
@@ -365,9 +368,19 @@ impl Checkpoint {
         let mut manifest = NamedTempFile::new_in(dir)?;
         let head = format!("{version} {prefix} {digest}");
         manifest.write_all(head.as_bytes())?;
+        // Clear the Windows temporary attribute before the private sync,
+        // outside the writer gate. Keep cleanup armed until the move.
+        #[cfg(windows)]
+        let manifest = {
+            let (handle, name) = manifest.keep().map_err(|e| e.error)?;
+            (handle, TempPath::try_from_path(name)?)
+        };
         let started = Instant::now();
         std::thread::scope(|scope| -> Result<()> {
+            #[cfg(not(windows))]
             let file = manifest.as_file();
+            #[cfg(windows)]
+            let file = &manifest.0;
             let worker =
                 std::thread::Builder::new().spawn_scoped(scope, move || file.sync_all())?;
             let result = segment.file.sync_all();
@@ -418,13 +431,42 @@ impl Checkpoint {
         self.wal.write_all(data)?;
         Ok(())
     }
-    pub fn sync_files(&self, dir: &Path) -> Result<()> {
-        self.wal.sync_all()?;
-        if self.pages.staged_payloads > 0 {
-            self.view.pool.blobs.sync(dir)
-        } else {
-            sync_dir(dir)
-        }
+    pub fn sync_files(&mut self, dir: &Path) -> Result<()> {
+        let sync_names = || {
+            if self.pages.staged_payloads > 0 {
+                self.view.pool.blobs.sync(dir)
+            } else {
+                sync_dir(dir)
+            }
+        };
+        let wal = &self.wal;
+        // WAL first lets the filesystem commit its creation metadata
+        // before we request the containing directory barrier.
+        #[cfg(not(windows))]
+        let (file_us, dir_us) = {
+            let t = Instant::now();
+            wal.sync_all()?;
+            let file_us = t.elapsed().as_micros() as u64;
+            let t = Instant::now();
+            sync_names()?;
+            (file_us, t.elapsed().as_micros() as u64)
+        };
+        #[cfg(windows)]
+        let (file_us, dir_us) = std::thread::scope(|scope| -> Result<_> {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                let t = Instant::now();
+                wal.sync_all().map(|_| t.elapsed().as_micros() as u64)
+            })?;
+            let t = Instant::now();
+            let result = sync_names();
+            let dir_us = t.elapsed().as_micros() as u64;
+            let file_us = worker.join().map_err(|_| Error::Unknown)??;
+            result?;
+            Ok((file_us, dir_us))
+        })?;
+        self.pages.initial_wal_us = file_us;
+        self.pages.initial_dir_us = dir_us;
+        Ok(())
     }
     pub fn sync_wal(&self) -> Result<()> {
         // Persist data and length on subsequent appends. The initial
@@ -432,7 +474,7 @@ impl Checkpoint {
         self.wal.sync_data()?;
         Ok(())
     }
-    pub fn install(mut self, log: &mut Log, latest: u64) -> Result<()> {
+    pub fn install(mut self, log: &mut Log, latest: u64) -> Result<PageStats> {
         if log.readonly || log.poisoned {
             return Err(Error::Unknown);
         }
@@ -453,7 +495,15 @@ impl Checkpoint {
             std::process::exit(86);
         }
         let marker = log.dir.join(format!("gen-{:020}.active", self.seq));
+        let started = Instant::now();
+        #[cfg(not(windows))]
         publish_file(self.manifest, &marker).map_err(|_| Error::Unknown)?;
+        #[cfg(windows)]
+        {
+            pulsedb_winfs::rename_new(&self.manifest.1, &marker).map_err(|_| Error::Unknown)?;
+            self.manifest.1.disable_cleanup(true);
+        }
+        self.pages.manifest_move_us = started.elapsed().as_micros() as u64;
         let directory = &log.dir;
         // Force a real barrier error after publication. The marker is a file.
         #[cfg(test)]
@@ -464,7 +514,37 @@ impl Checkpoint {
         } else {
             directory
         };
-        sync_dir(directory).map_err(|_| Error::Unknown)?;
+        // The manifest contents are durable before the write-through move.
+        // Wait for both post-move flushes before activating the new WAL.
+        #[cfg(windows)]
+        {
+            let handle = &self.manifest.0;
+            let (file_us, dir_us) = std::thread::scope(|scope| -> Result<_> {
+                let worker = std::thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        let t = Instant::now();
+                        handle.sync_all().map(|_| t.elapsed().as_micros() as u64)
+                    })
+                    .map_err(|_| Error::Unknown)?;
+                let t = Instant::now();
+                let result = sync_dir(directory);
+                let dir_us = t.elapsed().as_micros() as u64;
+                let file_us = worker
+                    .join()
+                    .map_err(|_| Error::Unknown)?
+                    .map_err(|_| Error::Unknown)?;
+                result.map_err(|_| Error::Unknown)?;
+                Ok((file_us, dir_us))
+            })?;
+            self.pages.manifest_flush_us = file_us;
+            self.pages.manifest_dir_us = dir_us;
+        }
+        #[cfg(not(windows))]
+        {
+            let t = Instant::now();
+            sync_dir(directory).map_err(|_| Error::Unknown)?;
+            self.pages.manifest_dir_us = t.elapsed().as_micros() as u64;
+        }
         #[cfg(test)]
         if matches!(log.fault, Some(Fault::AfterManifest)) {
             return Err(Error::Unknown);
@@ -477,7 +557,7 @@ impl Checkpoint {
         log.cut = self.seq;
         log.head = Some(self.head);
         log.poisoned = false;
-        Ok(())
+        Ok(self.pages)
     }
 }
 
@@ -508,9 +588,9 @@ impl Log {
         if self.readonly || self.poisoned || self.seq != 0 {
             return Err(Error::Unknown);
         }
-        let stage = Checkpoint::prepare(&self.dir, state, false, None, false)?;
+        let mut stage = Checkpoint::prepare(&self.dir, state, false, None, false)?;
         stage.sync_files(&self.dir)?;
-        stage.install(self, state.seq)
+        stage.install(self, state.seq).map(|_| ())
     }
 }
 
@@ -564,7 +644,7 @@ mod tests {
                 Some(&json!("row"))
             );
             recovered.seq = log.commit(&json!([]))?;
-            let stage = Checkpoint::stage(&path, &recovered, None, false)?;
+            let mut stage = Checkpoint::stage(&path, &recovered, None, false)?;
             stage.sync_files(&path)?;
             stage.install(&mut log, recovered.seq)?;
             drop(log);

@@ -171,7 +171,7 @@ impl Block {
 
 #[derive(Default)]
 pub(super) struct Placement {
-    pub(super) compact: bool,
+    pub(super) compact: Option<usize>,
     pub(super) rewrite: std::collections::BTreeSet<usize>,
     remap: BTreeMap<String, BTreeMap<String, Value>>,
     adaptive: bool,
@@ -190,9 +190,28 @@ impl Placement {
             .get(marker["$pulse"].as_str()?)?
             .get(marker["member"].as_str()?)
     }
-    // Rewrite only pages containing selected roots. Track a bounded sample
-    // of roots but collect every live member of those roots, including
-    // unchanged fields in the current delta.
+    // Partition using directory counts only. Unvisited pages keep their
+    // references. An alias outside the partition may retain the source
+    // pack, so only a whole-table scan reports estimated dead bytes.
+    fn partitions(base: &Base) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        let mut start = 0;
+        std::iter::from_fn(move || {
+            if start >= base.pages.len() {
+                return None;
+            }
+            let first = start;
+            let (mut bytes, mut rows) = (0u64, 0u64);
+            for p in base.pages[first..].iter().take(128) {
+                bytes += u64::from(p.length);
+                rows += u64::from(p.count);
+                if start > first && (bytes > 8 << 20 || rows > 8192) {
+                    break;
+                }
+                start += 1;
+            }
+            Some(first..start)
+        })
+    }
     fn collect(
         &mut self,
         rows: &Rows,
@@ -201,58 +220,63 @@ impl Placement {
         stats: &mut layout::PageStats,
         unique: &mut BTreeMap<String, Vec<u8>>,
     ) -> Result<()> {
-        if base.pages.iter().map(|p| p.length as u64).sum::<u64>() > 64 << 20 {
+        let count = Self::partitions(base).count();
+        if count == 0 {
+            return Ok(());
+        }
+        let part = self.compact.ok_or(Error::Unknown)? % count;
+        let window = Self::partitions(base).nth(part).ok_or(Error::Unknown)?;
+        stats.pack_partition = part as u64;
+        stats.pack_partitions = count as u64;
+        if base.pages[window.start].length > 8 << 20 {
             return Ok(());
         }
         let mut roots = BTreeMap::<String, BTreeMap<String, (u64, u64)>>::new();
         let mut pages = BTreeMap::<String, std::collections::BTreeSet<usize>>::new();
-        for entry in rows.entries() {
-            let (key, _, row) = entry?;
-            let (block, i, current) = match row {
-                RowRef::Disk(b, i) => (b, i, None),
-                RowRef::Recent(body) => {
-                    let Some((b, i)) = base.find(&key)? else {
+        for page in window {
+            let block = base.load(page, true)?;
+            stats.pack_scan_pages += 1;
+            for i in 0..block.offsets.len() {
+                if !block.split(i) {
+                    continue;
+                }
+                let key = block.frame(i).0;
+                let current = match rows.delta.get(key) {
+                    None => None,
+                    Some(v) => match &v.body {
+                        Some(Payload::Record(body)) => Some(body.read()?),
+                        _ => continue,
+                    },
+                };
+                let (_, refs): (serde::de::IgnoredAny, Row) =
+                    serde_json::from_slice(block.frame(i).2)?;
+                for (name, marker) in refs {
+                    let Some(id) = marker["member"].as_str() else {
                         continue;
                     };
-                    if !b.split(i) {
+                    let root = crate::model::text(&marker, "$pulse")?;
+                    if roots.len() >= 32 && !roots.contains_key(root) {
                         continue;
                     }
-                    (b, i, Some(body.read()?))
-                }
-                RowRef::Member => continue,
-            };
-            if !block.split(i) {
-                continue;
-            }
-            let (_, refs): (serde::de::IgnoredAny, Row) = serde_json::from_slice(block.frame(i).2)?;
-            for (name, marker) in refs {
-                let Some(id) = marker["member"].as_str() else {
-                    continue;
-                };
-                let root = crate::model::text(&marker, "$pulse")?;
-                if roots.len() >= 32 && !roots.contains_key(root) {
-                    continue;
-                }
-                if let Some(record) = &current {
-                    let Some(v) = record.get(&name) else { continue };
-                    if digest(&serde_json::to_vec(v)?) != id {
-                        continue;
+                    if let Some(record) = &current {
+                        let Some(v) = record.get(&name) else { continue };
+                        if digest(&serde_json::to_vec(v)?) != id {
+                            continue;
+                        }
                     }
+                    let offset = marker["offset"].as_u64().ok_or(Error::Unknown)?;
+                    let size = marker["bytes"]
+                        .as_u64()
+                        .filter(|n| (4096..=32768).contains(n))
+                        .ok_or(Error::Unknown)?;
+                    let group = roots.entry(root.to_owned()).or_default();
+                    if group.len() >= 64 && !group.contains_key(id) {
+                        fail!("invalid pack width")
+                    }
+                    let touched = pages.entry(root.to_owned()).or_default();
+                    touched.insert(page);
+                    group.insert(id.to_owned(), (offset, size));
                 }
-                let offset = marker["offset"].as_u64().ok_or(Error::Unknown)?;
-                let size = marker["bytes"]
-                    .as_u64()
-                    .filter(|n| (4096..=32768).contains(n))
-                    .ok_or(Error::Unknown)?;
-                let group = roots.entry(root.to_owned()).or_default();
-                if group.len() >= 64 && !group.contains_key(id) {
-                    fail!("invalid pack width")
-                }
-                let touched = pages.entry(root.to_owned()).or_default();
-                if touched.len() <= 128 {
-                    touched.insert(base.pages.partition_point(|p| p.last.before(&key)));
-                }
-                group.insert(id.to_owned(), (offset, size));
             }
         }
         let dir = pool.directory.get().ok_or(Error::Unknown)?;
@@ -286,7 +310,10 @@ impl Placement {
             }
             self.rewrite.extend(touched);
             stats.compacted_packs += 1;
-            stats.pack_dead_bytes += size - live;
+            stats.pack_local_unused_bytes += size - live;
+            if count == 1 {
+                stats.pack_dead_bytes += size - live;
+            }
         }
         Ok(())
     }
@@ -313,7 +340,7 @@ impl Placement {
             return Ok(());
         };
         let mut unique = BTreeMap::new();
-        if self.compact && !pool.memory.as_ref().is_some_and(|g| g.pressured()) {
+        if self.compact.is_some() && !pool.memory.as_ref().is_some_and(|g| g.pressured()) {
             self.collect(rows, base, pool, stats, &mut unique)?;
         }
         // Plan only new candidates. Existing split references can be carried

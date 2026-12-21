@@ -52,6 +52,8 @@ fn read(s: &mut Session, lane: usize, gate: &Barrier) -> Result<Vec<u64>> {
 #[test]
 #[ignore = "measure concurrent checkpoints with two readers and two writers"]
 fn concurrent_checkpoint_benchmark() -> Result<()> {
+    let rounds = std::env::var("PULSE_BENCH_ROUNDS").map_or(32, |v| v.parse::<usize>().unwrap());
+    assert!((2..=832).contains(&rounds) && rounds.is_multiple_of(2));
     for repeat in 0..3 {
         let mut policies = [RowLayout::Standard, RowLayout::Adaptive];
         policies.rotate_left(repeat % 2);
@@ -97,7 +99,7 @@ fn concurrent_checkpoint_benchmark() -> Result<()> {
             let mut costs = vec![];
             let mut phases = vec![];
             let start = Instant::now();
-            for round in 0..32 {
+            for round in 0..rounds {
                 // A durable change before the cut guarantees a fresh checkpoint.
                 s.sql("update d.t set n=@n where id=47", json!({"n":10000+round}))?;
                 let gate = &Barrier::new(5);
@@ -131,7 +133,14 @@ fn concurrent_checkpoint_benchmark() -> Result<()> {
                             p["stage_us"],
                             p["file_sync_us"],
                             p["continuation_sync_us"],
-                            p["publish_us"]
+                            p["publish_us"],
+                            p["manifest_move_us"],
+                            p["manifest_flush_us"],
+                            p["manifest_dir_us"],
+                            p["initial_wal_us"],
+                            p["initial_dir_us"],
+                            p["locked_sync_us"],
+                            cp["lock_ns"].as_u64().unwrap() / 1000
                         ]));
                     }
                     checkpoints.push(cp["elapsed_ns"].as_u64().unwrap() / 1000);
@@ -153,14 +162,14 @@ fn concurrent_checkpoint_benchmark() -> Result<()> {
             assert_eq!(check.integrity()?["rows"], 48);
             for id in 0..48 {
                 let row = check.run(json!({"op":"get","table":"d.t","id":id}))?;
-                let n = 360 + id / 2 + 1;
+                let n = (rounds - 2) * 12 + id / 2 + 1;
                 assert_eq!(row["n"], n);
                 let prefix = if (id / 2) % 12 == 0 { n } else { id };
                 assert_eq!(row["body"], format!("{prefix:04}{}", "v".repeat(8188)));
             }
             println!(
                 "CONCURRENT {}",
-                json!({"layout":layout,"repeat":repeat,"elapsed_us":elapsed_us,"checkpoint_us":summary(checkpoints),"lock_us":summary(locks),"write_us":summary(writes),"read_us":summary(reads),"copied_bytes":carried,"staged_files":files,"bytes":bytes,"costs":costs,"phases_us":phases})
+                json!({"layout":layout,"rounds":rounds,"repeat":repeat,"elapsed_us":elapsed_us,"checkpoint_us":summary(checkpoints),"lock_us":summary(locks),"write_us":summary(writes),"read_us":summary(reads),"copied_bytes":carried,"staged_files":files,"bytes":bytes,"costs":costs,"phases_us":phases})
             );
         }
     }
