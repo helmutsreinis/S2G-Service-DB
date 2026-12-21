@@ -53,6 +53,11 @@ impl Budget {
         })
     }
     fn reserve(&self, n: u64, error: Error) -> Result<()> {
+        let parent_error = if matches!(error, Error::TempLimit) {
+            Error::TempLimit
+        } else {
+            Error::MetadataLimit
+        };
         let old = self
             .used
             .try_update(Relaxed, Relaxed, |v| {
@@ -64,7 +69,7 @@ impl Budget {
                 error
             })?;
         if let Some(parent) = &self.parent
-            && let Err(e) = parent.reserve(n, Error::MetadataLimit)
+            && let Err(e) = parent.reserve(n, parent_error)
         {
             self.used.fetch_sub(n, Relaxed);
             self.rejected.fetch_add(1, Relaxed);
@@ -91,6 +96,16 @@ impl Budget {
             budget: self.clone(),
             bytes: n as u64,
         })
+    }
+    pub fn transient(self: &Arc<Self>, n: usize) -> Result<Option<Lease>> {
+        if self.limit.is_none() {
+            return Ok(None);
+        }
+        self.reserve(n as u64, Error::TransientLimit)?;
+        Ok(Some(Lease {
+            budget: self.clone(),
+            bytes: n as u64,
+        }))
     }
     pub fn stats(&self) -> Value {
         json!({"limit_bytes":self.limit,"used_bytes":self.used.load(Relaxed),
@@ -119,6 +134,8 @@ impl Drop for Lease {
 /// the space needed to publish a checkpoint directory.
 #[derive(Clone)]
 pub struct MemoryGroup {
+    pub(crate) transient: Arc<Budget>,
+    pub(crate) temp: Arc<Budget>,
     pub(crate) query: Arc<Budget>,
     pub(crate) peers: Arc<crate::pool::Peers>,
     pub(crate) cache: Arc<Budget>,
@@ -130,6 +147,8 @@ impl MemoryGroup {
         let cap = |n| Arc::new(Budget::new(Some(n)));
         Self {
             peers: Default::default(),
+            transient: Arc::default(),
+            temp: Arc::default(),
             query: Arc::default(),
             cache: cap(cache_bytes),
             dirty: cap(dirty_bytes),
@@ -141,8 +160,16 @@ impl MemoryGroup {
         self.query = Arc::new(Budget::new(Some(bytes)));
         self
     }
+    pub fn with_transient_bytes(mut self, bytes: u64) -> Self {
+        self.transient = Arc::new(Budget::new(Some(bytes)));
+        self
+    }
+    pub fn with_temp_bytes(mut self, bytes: u64) -> Self {
+        self.temp = Arc::new(Budget::new(Some(bytes)));
+        self
+    }
     pub fn stats(&self) -> Value {
-        json!({"query":self.query.stats(),"redistributed_bytes":self.peers.moved(),"cache":self.cache.stats(),"dirty":self.dirty.stats(),"metadata":self.metadata.stats()})
+        json!({"temp":self.temp.stats(),"transient":self.transient.stats(),"query":self.query.stats(),"redistributed_bytes":self.peers.moved(),"cache":self.cache.stats(),"dirty":self.dirty.stats(),"metadata":self.metadata.stats()})
     }
 }
 

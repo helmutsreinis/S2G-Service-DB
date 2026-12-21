@@ -207,6 +207,7 @@ impl Log {
                     | "PC14"
                     | "PC15"
                     | "PC16"
+                    | "PC17"
             )
             || generation(pieces[1])? != seq
         {
@@ -235,6 +236,7 @@ impl Log {
                 | "PC14"
                 | "PC15"
                 | "PC16"
+                | "PC17"
         ) && state.manifest_version() != pieces[0]
         {
             fail!("checkpoint version mismatch")
@@ -434,7 +436,7 @@ pub fn stage_blob(dir: &Path, data: &[u8], writer: Option<&BlobWriter>) -> Resul
     }
     let path = dir.join(&id);
     if path.exists() {
-        read_blob(dir, &id)?;
+        verify_payload(dir, &id)?;
         return Ok(id);
     }
     let watch = writer.and_then(|w| w.watch(dir));
@@ -450,11 +452,48 @@ pub fn stage_blob(dir: &Path, data: &[u8], writer: Option<&BlobWriter>) -> Resul
     }
     Ok(id)
 }
-pub fn read_blob(dir: &Path, id: &str) -> Result<Vec<u8>> {
+pub fn verify_payload(dir: &Path, id: &str) -> Result<()> {
+    let mut f = open_payload(dir, id)?.take(MAX as u64 + 1);
+    let mut hash = Sha256::new();
+    let mut buf = [0; 8192];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    if f.limit() == 0 || hex::encode(hash.finalize()) != id {
+        fail!("payload corrupt")
+    }
+    Ok(())
+}
+fn open_payload(dir: &Path, id: &str) -> Result<File> {
     if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         fail!("bad payload id")
     }
-    let f = File::open(dir.join(id))?;
+    Ok(File::open(dir.join(id))?)
+}
+pub fn read_member(dir: &Path, id: &str, offset: u64, size: u64, member: &str) -> Result<Vec<u8>> {
+    let mut f = open_payload(dir, id)?;
+    let len = f.metadata()?.len();
+    if !(SPLIT_MIN as u64..=32768).contains(&size)
+        || offset == 0
+        || len > MAX as u64
+        || offset.checked_add(size).is_none_or(|end| end >= len)
+    {
+        fail!("invalid payload range")
+    }
+    f.seek(SeekFrom::Start(offset))?;
+    let mut bytes = vec![0; size as usize];
+    f.read_exact(&mut bytes)?;
+    if digest(&bytes) != member {
+        fail!("packed field corrupt")
+    }
+    Ok(bytes)
+}
+pub fn read_blob(dir: &Path, id: &str) -> Result<Vec<u8>> {
+    let f = open_payload(dir, id)?;
     let mut bytes = Vec::new();
     f.take(MAX as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > MAX || digest(&bytes) != id {

@@ -1204,7 +1204,11 @@ impl Session {
             for entry in tab.rows.integrity_rows() {
                 let ((k, _, r), ids) = entry?;
                 payloads += ids.len();
-                checked.extend(ids);
+                for id in ids {
+                    if checked.insert(id.clone()) {
+                        verify_payload(dir, &id)?;
+                    }
+                }
                 if key(&tuple(&tab.schema.pk, |c| r.get(c))
                     .ok_or_else(|| invalid("missing primary key"))?)?
                     != k
@@ -2293,7 +2297,10 @@ impl Txn {
             }
         } else {
             for (c, v) in row.iter() {
-                r.insert(c.to_owned(), expand(&self.dir, v)?);
+                r.insert(
+                    c.to_owned(),
+                    expand_charged(&self.dir, v, Some(&self.s.pool.transient))?,
+                );
             }
         }
         Ok(json!(r))
@@ -2303,7 +2310,7 @@ impl Txn {
         let Some(value) = row.get(&parts.next().unwrap_or_default().to_lowercase()) else {
             return Ok(V::Null);
         };
-        let mut value = expand(&self.dir, value)?;
+        let mut value = expand_charged(&self.dir, value, Some(&self.s.pool.transient))?;
         for part in parts {
             value = if value.is_array() {
                 value.get(part.parse::<usize>().unwrap_or(usize::MAX))

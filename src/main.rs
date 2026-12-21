@@ -137,17 +137,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok("adaptive") => pulsedb::RowLayout::Adaptive,
         _ => return Err("PULSE_ROW_LAYOUT must be standard, small or adaptive".into()),
     };
+    let query = quota("PULSE_QUERY_BYTES")?;
+    let transient = quota("PULSE_TRANSIENT_BYTES")?;
+    let shared_temp = quota("PULSE_SHARED_TEMP_BYTES")?;
     let profile = pulsedb::StorageProfile {
         pages,
         limits,
         layout,
-        memory: quota("PULSE_QUERY_BYTES")?.map(|n| {
-            pulsedb::MemoryGroup::new(
+        memory: query.or(transient).or(shared_temp).map(|_| {
+            let mut group = pulsedb::MemoryGroup::new(
                 pages.cache_bytes as u64,
                 pages.dirty_bytes as u64,
                 limits.metadata_bytes.unwrap_or(u64::MAX),
-            )
-            .with_query_bytes(n)
+            );
+            if let Some(n) = query {
+                group = group.with_query_bytes(n)
+            }
+            if let Some(n) = transient {
+                group = group.with_transient_bytes(n)
+            }
+            if let Some(n) = shared_temp {
+                group = group.with_temp_bytes(n)
+            }
+            group
         }),
     };
     if command == "init" {

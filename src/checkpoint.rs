@@ -108,6 +108,7 @@ pub(super) fn read_segment(
             | "PC14"
             | "PC15"
             | "PC16"
+            | "PC17"
     ) {
         file.rewind()?;
         let mut state: State = decode(&mut file, len)?;
@@ -153,13 +154,13 @@ pub(super) fn read_segment(
     };
     let version = match (version, layout.catalog.as_deref()) {
         (
-            "PC16",
+            "PC16" | "PC17",
             Some(
                 v @ ("PC04" | "PC05" | "PC06" | "PC07" | "PC08" | "PC09" | "PC10" | "PC11" | "PC12"
                 | "PC13" | "PC14" | "PC15"),
             ),
         ) => v,
-        ("PC16", _) | (_, Some(_)) => fail!("split catalog mismatch"),
+        ("PC16" | "PC17", _) | (_, Some(_)) => fail!("split catalog mismatch"),
         (v, None) => v,
     };
     if (version == "PC15") == state.jobs.is_empty()
@@ -263,6 +264,7 @@ impl Checkpoint {
         let mut temp = NamedTempFile::new_in(dir)?;
         let mut segment = Segment::new(temp.as_file_mut(), pacer);
         // Coalesce small index pages and the catalog before hashing and I/O.
+        let _buffer = s.pool.transient.transient(CHUNK)?;
         let mut buffered = BufWriter::with_capacity(CHUNK, &mut segment);
         let mut view = s.clone();
         for table in view.tables.values_mut() {
@@ -326,7 +328,7 @@ impl Checkpoint {
         };
         let version = if plan.split {
             plan.layout.catalog = Some(version.to_owned());
-            "PC16"
+            "PC17"
         } else {
             version
         };

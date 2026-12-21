@@ -185,7 +185,25 @@ pub(crate) fn index_key(r: &Record, columns: &str) -> Option<String> {
     serde_json::to_string(&values).ok()
 }
 pub fn expand(dir: &Path, v: &V) -> Result<V> {
+    expand_charged(dir, v, None)
+}
+pub fn expand_charged(dir: &Path, v: &V, budget: Option<&Arc<crate::budget::Budget>>) -> Result<V> {
     if let Some(id) = v.get("$pulse").and_then(V::as_str) {
+        let size = v["bytes"].as_u64().unwrap_or(0);
+        let _bytes = budget
+            .map(|b| b.transient(size.min(crate::storage::MAX as u64) as usize))
+            .transpose()?;
+        if v.get("member").is_some() || v.get("offset").is_some() {
+            let offset = v["offset"]
+                .as_u64()
+                .ok_or_else(|| invalid("missing payload offset"))?;
+            let bytes = read_member(dir, id, offset, size, text(v, "member")?)?;
+            let value: V = serde_json::from_slice(&bytes)?;
+            if value.get("$pulse").is_some() {
+                fail!("invalid packed value")
+            }
+            return Ok(value);
+        }
         Ok(serde_json::from_slice(&read_blob(dir, id)?)?)
     } else {
         Ok(v.clone())

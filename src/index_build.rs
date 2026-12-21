@@ -133,6 +133,8 @@ impl Rows {
         statement: Option<&crate::Statement>,
     ) -> Result<Rows> {
         let mut permit = pool.sorter()?;
+        let _workspace = pool.transient.transient(2 << 20)?;
+        let mut oversized = None;
         let batch = &mut permit.batch;
         let mut levels: Vec<Vec<Rows>> = Vec::new();
         let single = !columns.contains(',');
@@ -156,6 +158,7 @@ impl Rows {
             if batch.full(size) {
                 let mut run = index_run::write(batch.sorted().rev(), pool, seq, false, false)?;
                 batch.clear();
+                oversized = None;
                 let mut i = 0;
                 loop {
                     if i == levels.len() {
@@ -169,8 +172,12 @@ impl Rows {
                     i += 1;
                 }
             }
+            if size > KEY_BYTES {
+                oversized = pool.transient.transient(size - KEY_BYTES)?;
+            }
             batch.push(&v, &pk);
         }
+        let _oversized = oversized;
         if levels.is_empty() {
             if batch.data.len() + batch.slots.len() * size_of::<(u32, u32)>() <= TARGET {
                 let mut result = Rows::default();

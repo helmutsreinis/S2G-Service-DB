@@ -99,6 +99,8 @@ pub enum Error {
     MetadataLimit,
     #[error("shared query memory quota exceeded")]
     QueryLimit,
+    #[error("shared transient memory quota exceeded")]
+    TransientLimit,
     #[error("{0}")]
     Invalid(String),
     #[error("denied")]
@@ -149,6 +151,7 @@ impl Error {
             Self::TempLimit => "TEMP_LIMIT",
             Self::MetadataLimit => "METADATA_LIMIT",
             Self::QueryLimit => "QUERY_LIMIT",
+            Self::TransientLimit => "TRANSIENT_LIMIT",
             Self::Denied => "DENIED",
             Self::Unknown => "UNKNOWN",
             Self::Conflict => "CONFLICT",

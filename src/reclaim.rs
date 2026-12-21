@@ -261,6 +261,7 @@ fn marker(dir: &Path, seq: u64, retired: bool, expected: Option<&str>) -> Result
             | "PC14"
             | "PC15"
             | "PC16"
+            | "PC17"
     ) || generation(stem)? != seq
         || hash.len() != 64
         || !hash.bytes().all(|b| b.is_ascii_hexdigit())
@@ -318,6 +319,7 @@ fn protect(
             | "PC14"
             | "PC15"
             | "PC16"
+            | "PC17"
     ) {
         fail!("reclamation requires two PC04 or newer checkpoints")
     }

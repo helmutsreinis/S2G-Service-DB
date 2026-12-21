@@ -267,6 +267,9 @@ pub(crate) struct PageStats {
     pub row_bytes: u64,
     pub split_fields: u64,
     pub staged_payloads: u64,
+    pub packed_fields: u64,
+    pub staged_bytes: u64,
+    pub cost_deferred: u64,
     pub sampled_inline: u64,
     pub split_bytes: u64,
     pub carried_fields: u64,
@@ -475,6 +478,7 @@ impl<W: Write> Builder<'_, W> {
 }
 
 pub(crate) fn write_pages(s: &State, out: &mut impl Write, incremental: bool) -> Result<Plan> {
+    let _page = s.pool.transient.transient(TARGET)?;
     let mut w = Builder {
         pool: &s.pool,
         plan: Plan::default(),
@@ -515,7 +519,8 @@ pub(crate) fn write_pages(s: &State, out: &mut impl Write, incremental: bool) ->
         if tab.rows.split && w.plan.layout.depth != 0 {
             w.plan.split = true;
         }
-        w.fields.select(name, &tab.rows, incremental, s.pool.layout);
+        w.fields
+            .select(name, &tab.rows, incremental, &s.pool, &mut w.plan.stats)?;
         if shape.small != tab.rows.shape.small {
             w.plan.stats.layout_switches += 1;
         }

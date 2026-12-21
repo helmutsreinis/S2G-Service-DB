@@ -65,7 +65,8 @@ fn split_fields_preserve_indexes_recovery_and_old_snapshots() -> Result<()> {
     s.sql("update d.t set n=1 where id=1", V::Null)?;
     s.checkpoint()?;
     assert_eq!(db.write_stats()?["checkpoint"]["pages"]["split_fields"], 2);
-    assert_eq!(s.integrity()?["live_blobs"], 2);
+    assert_eq!(s.integrity()?["live_blobs"], 1);
+    assert_eq!(db.write_stats()?["checkpoint"]["pages"]["packed_fields"], 2);
     drop((db, s));
     old_reader(&path, false);
     let db = Database::open_with_profile(&path, profile(RowLayout::Adaptive))?;
@@ -99,7 +100,7 @@ fn split_fields_preserve_indexes_recovery_and_old_snapshots() -> Result<()> {
     assert_eq!(reader.run(get.clone())?["doc"], doc);
     drop(reader);
     sweep(&s)?;
-    assert_eq!(s.integrity()?["live_blobs"], 2);
+    assert_eq!(s.integrity()?["live_blobs"], 1);
     s.sql("update d.t set n=12 where id=1", V::Null)?;
     drop((db, s));
     let mut s = Database::open(&path)?.login("admin", PW)?;
@@ -205,7 +206,7 @@ fn field_benchmark() -> Result<()> {
                 s.checkpoint()?;
                 let cp = &db.write_stats()?["checkpoint"];
                 segments += cp["segment_bytes"].as_u64().unwrap();
-                installed += cp["pages"]["split_bytes"].as_u64().unwrap();
+                installed += cp["pages"]["staged_bytes"].as_u64().unwrap();
                 if pass == 1 {
                     first = segments + installed;
                     first_us = start.elapsed().as_micros() as u64;
@@ -224,7 +225,7 @@ fn field_benchmark() -> Result<()> {
             assert_eq!(s.integrity()?["rows"], 48);
             assert_eq!(
                 s.integrity()?["live_blobs"],
-                if layout == RowLayout::Adaptive { 48 } else { 0 }
+                if layout == RowLayout::Adaptive { 3 } else { 0 }
             );
             println!(
                 "FIELDS {}",
@@ -388,9 +389,9 @@ fn worker_failure_does_not_publish_incomplete_checkpoint() -> Result<()> {
     for id in 0..8 {
         s.sql("update d.t set n=1 where id=@id", json!({"id":id}))?;
     }
-    let bad = path.join(hex::encode(Sha256::digest(serde_json::to_vec(
-        &"4".repeat(5000),
-    )?)));
+    let mut members: Vec<_> = (0..8).map(|id| id.to_string().repeat(5000)).collect();
+    members.sort_by_key(|s| hex::encode(Sha256::digest(serde_json::to_vec(s).unwrap())));
+    let bad = path.join(hex::encode(Sha256::digest(serde_json::to_vec(&members)?)));
     std::fs::write(&bad, b"corrupt")?;
     assert!(s.checkpoint().is_err());
     drop((s, db));
@@ -403,7 +404,8 @@ fn worker_failure_does_not_publish_incomplete_checkpoint() -> Result<()> {
         json!([{"n":1}])
     );
     s.checkpoint()?;
-    assert_eq!(s.integrity()?["live_blobs"], 8);
+    assert_eq!(s.integrity()?["live_blobs"], 1);
+    assert_eq!(db.write_stats()?["checkpoint"]["pages"]["packed_fields"], 8);
     Ok(())
 }
 
@@ -417,8 +419,10 @@ fn mixed_partition_benchmark() -> Result<()> {
                 modes.rotate_left(repeat % 2);
                 for layout in modes {
                     let dir = tempfile::tempdir()?;
-                    let group =
-                        MemoryGroup::new(32 << 10, 4 << 20, 2 << 20).with_query_bytes(1 << 20);
+                    let group = MemoryGroup::new(32 << 10, 4 << 20, 2 << 20)
+                        .with_query_bytes(1 << 20)
+                        .with_transient_bytes(4 << 20)
+                        .with_temp_bytes(8 << 20);
                     let mut p = profile(layout);
                     p.memory = Some(group.clone());
                     let (db, mut s) = setup(&dir.path().join("store"), p)?;
@@ -443,7 +447,10 @@ fn mixed_partition_benchmark() -> Result<()> {
                     let mut checkpoint_us = 0;
                     let mut replaced = 0;
                     let start = Instant::now();
-                    for pass in 0..4 {
+                    let mut files = 0;
+                    let mut deferred = 0;
+                    let mut timings = Vec::new();
+                    for pass in 0..40 {
                         s.sql("begin", V::Null)?;
                         for i in 0..100 {
                             let seq: usize = pass * 100 + i;
@@ -480,13 +487,20 @@ fn mixed_partition_benchmark() -> Result<()> {
                         s.sql("commit", V::Null)?;
                         let timer = Instant::now();
                         s.checkpoint()?;
-                        checkpoint_us += timer.elapsed().as_micros() as u64;
+                        let duration = timer.elapsed().as_micros() as u64;
+                        checkpoint_us += duration;
+                        timings.push(duration);
                         let cp = &db.write_stats()?["checkpoint"];
                         segments += cp["segment_bytes"].as_u64().unwrap();
-                        split += cp["pages"]["split_bytes"].as_u64().unwrap();
+                        split += cp["pages"]["staged_bytes"].as_u64().unwrap();
+                        files += cp["pages"]["staged_payloads"].as_u64().unwrap();
+                        deferred += cp["pages"]["cost_deferred"].as_u64().unwrap();
                         sampled_inline += cp["pages"]["sampled_inline"].as_u64().unwrap();
                     }
                     let elapsed_us = start.elapsed().as_micros() as u64;
+                    timings.sort_unstable();
+                    assert_eq!(group.stats()["transient"]["used_bytes"], 0);
+                    assert_eq!(group.stats()["temp"]["used_bytes"], 0);
                     assert_eq!(s.integrity()?["rows"], 32);
                     for id in 0..32 {
                         let row = s.run(json!({"op":"get","table":"d.t","id":id}))?;
@@ -496,7 +510,7 @@ fn mixed_partition_benchmark() -> Result<()> {
                     assert_eq!(group.stats()["query"]["used_bytes"], 0);
                     println!(
                         "MIXED {}",
-                        json!({"repeat":repeat,"reads_pct":reads,"hot":hot,"layout":layout,"writes":writes,"replacements":replaced,"elapsed_us":elapsed_us,"checkpoint_us":checkpoint_us,"segments":segments,"new_blob_bytes":split,"sampled_inline":sampled_inline,"peak_query":group.stats()["query"]["peak_bytes"]})
+                        json!({"repeat":repeat,"reads_pct":reads,"hot":hot,"layout":layout,"writes":writes,"replacements":replaced,"elapsed_us":elapsed_us,"checkpoint_us":checkpoint_us,"segments":segments,"new_blob_bytes":split,"sampled_inline":sampled_inline,"peak_query":group.stats()["query"]["peak_bytes"],"peak_transient":group.stats()["transient"]["peak_bytes"],"files":files,"cost_deferred":deferred,"checkpoint_p95_us":timings[37],"checkpoint_max_us":timings[39]})
                     );
                 }
             }
@@ -532,5 +546,203 @@ fn suspended_sort_competes_with_another_store_until_rollback() -> Result<()> {
     a.sql("rollback", V::Null)?;
     assert_eq!(group.stats()["query"]["used_bytes"], 0);
     assert_eq!(b.run(read)?.as_array().unwrap().len(), 3);
+    Ok(())
+}
+
+#[test]
+fn sparse_rewrite_waits_for_projection_savings() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (db, mut s) = setup(&dir.path().join("store"), profile(RowLayout::Adaptive))?;
+    let rows: Vec<_> = (0..32).map(|id| json!([id, 0, "z".repeat(8192)])).collect();
+    s.sql(
+        "bulk insert into d.t(id,n,body) values @rows",
+        json!({"rows":rows}),
+    )?;
+    s.checkpoint()?;
+    s.sql("update d.t set n=1 where id=0", V::Null)?;
+    s.checkpoint()?;
+    assert_eq!(db.write_stats()?["checkpoint"]["pages"]["cost_deferred"], 1);
+    assert_eq!(s.integrity()?["live_blobs"], 0);
+    for _ in 0..80 {
+        assert_eq!(
+            s.run(json!({"op":"get","table":"d.t","id":0,"select":["n"]}))?["n"],
+            1
+        );
+    }
+    s.sql("update d.t set n=2 where id=0", V::Null)?;
+    s.checkpoint()?;
+    assert_eq!(s.integrity()?["live_blobs"], 1);
+    Ok(())
+}
+
+#[test]
+fn shared_spill_limit_recovers_after_other_store_closes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let group = MemoryGroup::new(0, 0, 1 << 20)
+        .with_temp_bytes(6000)
+        .with_transient_bytes(1 << 20);
+    let mut p = profile(RowLayout::Standard);
+    p.memory = Some(group.clone());
+    p.limits.temp_bytes = Some(5500);
+    let (a, mut sa) = setup(&dir.path().join("a"), p.clone())?;
+    let (b, mut sb) = setup(&dir.path().join("b"), p)?;
+    let sql = "insert into d.t(id,n,body) values(1,1,@b)";
+    let params = json!({"b":"x".repeat(4000)});
+    sa.sql(sql, params.clone())?;
+    assert_eq!(
+        sb.sql(sql, params.clone()).unwrap_err().code(),
+        "TEMP_LIMIT"
+    );
+    assert_eq!(b.page_stats()?["temp"]["used_bytes"], 0);
+    assert!(group.stats()["temp"]["rejected"].as_u64().unwrap() > 0);
+    drop((sa, a));
+    assert_eq!(group.stats()["temp"]["used_bytes"], 0);
+    sb.sql(sql, params)?;
+    assert_eq!(sb.sql("select n from d.t", V::Null)?, json!([{"n":1}]));
+    assert_eq!(group.stats()["transient"]["used_bytes"], 0);
+    Ok(())
+}
+
+#[test]
+fn page_and_checkpoint_reservations_fail_cleanly() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("store");
+    let (db, mut s) = setup(&path, profile(RowLayout::Standard))?;
+    s.sql(
+        "insert into d.t(id,n,body) values(1,0,@b)",
+        json!({"b":"z".repeat(8192)}),
+    )?;
+    s.checkpoint()?;
+    drop((db, s));
+    let group = MemoryGroup::new(0, 1 << 20, 1 << 20).with_transient_bytes(4096);
+    let mut p = profile(RowLayout::Standard);
+    p.memory = Some(group.clone());
+    let db = Database::open_with_profile(&path, p)?;
+    let mut s = db.login("admin", PW)?;
+    assert_eq!(
+        s.run(json!({"op":"get","table":"d.t","id":1}))
+            .unwrap_err()
+            .code(),
+        "TRANSIENT_LIMIT"
+    );
+    assert_eq!(group.stats()["transient"]["used_bytes"], 0);
+    drop((db, s));
+    let group = MemoryGroup::new(0, 1 << 20, 1 << 20).with_transient_bytes(150000);
+    let mut p = profile(RowLayout::Standard);
+    p.memory = Some(group.clone());
+    let db = Database::open_with_profile(&path, p)?;
+    let mut s = db.login("admin", PW)?;
+    s.sql("update d.t set n=2 where id=1", V::Null)?;
+    assert_eq!(s.checkpoint().unwrap_err().code(), "TRANSIENT_LIMIT");
+    assert_eq!(group.stats()["transient"]["used_bytes"], 0);
+    drop((db, s));
+    let mut s = Database::open(&path)?.login("admin", PW)?;
+    assert_eq!(s.sql("select n from d.t", V::Null)?, json!([{"n":2}]));
+    Ok(())
+}
+
+#[test]
+fn packed_member_reads_and_whole_file_integrity() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("store");
+    let (db, mut s) = setup(&path, profile(RowLayout::Adaptive))?;
+    for id in 1..=4 {
+        s.sql(
+            "insert into d.t(id,n,body) values(@id,0,@b)",
+            json!({"id":id,"b":id.to_string().repeat(8192)}),
+        )?;
+    }
+    s.checkpoint()?;
+    for id in 1..=4 {
+        s.sql("update d.t set n=1 where id=@id", json!({"id":id}))?;
+    }
+    s.checkpoint()?;
+    assert_eq!(
+        db.write_stats()?["checkpoint"]["pages"]["staged_payloads"],
+        1
+    );
+    let file = std::fs::read_dir(&path)?
+        .flatten()
+        .find(|f| f.file_name().len() == 64)
+        .unwrap()
+        .path();
+    let mut data = std::fs::read(&file)?;
+    let pos = data.windows(5).position(|w| w == b"22222").unwrap();
+    data[pos] = b'9';
+    std::fs::write(&file, &data)?;
+    let get = |id| json!({"op":"get","table":"d.t","id":id});
+    assert_eq!(s.run(get(1))?["body"], "1".repeat(8192));
+    assert!(s.run(get(2)).is_err());
+    assert!(s.integrity().is_err());
+    data[pos] = b'2';
+    data[0] = b' ';
+    std::fs::write(&file, &data)?;
+    assert!(s.integrity().is_err());
+    data[0] = b'[';
+    std::fs::write(&file, &data)?;
+    assert_eq!(s.integrity()?["live_blobs"], 1);
+    let mut pinned = db.login("admin", PW)?;
+    pinned.sql("begin", V::Null)?;
+    for pass in 0..3 {
+        for id in 1..=4 {
+            s.sql(
+                "update d.t set body=@b where id=@id",
+                json!({"id":id,"b":format!("tiny-{pass}")}),
+            )?;
+        }
+        s.checkpoint()?;
+    }
+    sweep(&s)?;
+    assert_eq!(pinned.run(get(3))?["body"], "3".repeat(8192));
+    drop(pinned);
+    sweep(&s)?;
+    assert!(!file.exists());
+    Ok(())
+}
+
+#[test]
+fn pc16_upgrade_preserves_existing_digests() -> Result<()> {
+    let Some(server) = std::env::var_os("PULSE_PC16_SERVER") else {
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("store");
+    let (db, mut s) = setup(&path, profile(RowLayout::Standard))?;
+    for id in 1..=4 {
+        s.sql(
+            "insert into d.t(id,n,body) values(@id,0,@b)",
+            json!({"id":id,"b":id.to_string().repeat(8192)}),
+        )?;
+    }
+    s.checkpoint()?;
+    for id in 1..=4 {
+        s.sql("update d.t set n=1 where id=@id", json!({"id":id}))?;
+    }
+    drop((s, db));
+    let output = std::process::Command::new(server)
+        .env_remove("DATABASE_URL")
+        .env("PULSE_PASSWORD", PW)
+        .env("PULSE_ROW_LAYOUT", "adaptive")
+        .arg("checkpoint")
+        .arg(&path)
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let db = Database::open_with_profile(&path, profile(RowLayout::Adaptive))?;
+    let mut s = db.login("admin", PW)?;
+    assert_eq!(s.integrity()?["live_blobs"], 4);
+    s.sql("update d.t set n=2 where id=1", V::Null)?;
+    s.checkpoint()?;
+    assert_eq!(
+        db.write_stats()?["checkpoint"]["pages"]["carried_fields"],
+        1
+    );
+    drop((s, db));
+    old_reader(&path, false);
+    let mut s = Database::open(&path)?.login("admin", PW)?;
+    assert_eq!(s.integrity()?["live_blobs"], 4);
+    assert_eq!(
+        s.run(json!({"op":"get","table":"d.t","id":1}))?["body"],
+        "1".repeat(8192)
+    );
     Ok(())
 }

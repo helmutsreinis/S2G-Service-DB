@@ -131,6 +131,7 @@ pub(super) fn write(
         usage: pool.index_scratch(0)?,
     };
     let target = if last_run { TARGET } else { TARGET / 2 };
+    let _buffers = pool.transient.transient(6 * TARGET)?;
     // Initial batches arrive in descending order. Preserve ascending keys
     // inside each page and place the lowest page at the end of the file.
     // A merge can then release entire suffixes as it consumes the run.

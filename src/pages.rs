@@ -125,6 +125,8 @@ struct Base {
 }
 
 pub(crate) struct Block {
+    pub transient: Option<crate::budget::Lease>,
+    transient_budget: Arc<crate::budget::Budget>,
     directory: Option<Arc<std::path::PathBuf>>,
     pub charge: Option<crate::budget::Lease>,
     pub data: Box<[u8]>,
@@ -195,6 +197,8 @@ impl Block {
         }
         Ok(Self {
             directory: None,
+            transient: None,
+            transient_budget: Arc::default(),
             charge: None,
             data: data.into_boxed_slice(),
             offsets: offsets.into_boxed_slice(),
@@ -247,6 +251,15 @@ impl Base {
             } else {
                 page.length as usize
             };
+            let charge = s
+                .pool
+                .transient
+                .transient(page.length as usize + page.count as usize * 4)?;
+            let _compressed = if page.packed || stored < page.length as usize {
+                s.pool.transient.transient(stored)?
+            } else {
+                None
+            };
             let mut data = vec![0; stored];
             let mut file = s.file.lock().map_err(|_| Error::Unknown)?;
             file.seek(SeekFrom::Start(page.offset))?;
@@ -275,6 +288,8 @@ impl Base {
                 self.index,
             )?;
             block.directory = s.pool.directory.get().cloned();
+            block.transient = charge;
+            block.transient_budget = s.pool.transient.clone();
             Ok(block)
         })
     }

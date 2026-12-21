@@ -196,6 +196,7 @@ pub(crate) struct Pool {
     pub layout: crate::RowLayout,
     pub(crate) memory: Option<crate::MemoryGroup>,
     pub samples: crate::pages::Samples,
+    pub transient: Arc<crate::budget::Budget>,
     cache: Mutex<Cache>,
     next_file: AtomicU64,
     dirty: AtomicUsize,
@@ -364,7 +365,14 @@ impl Pool {
         } = profile;
         let pool = Arc::new(Self {
             blobs: Arc::new(crate::storage::Blobs::new(options.cache_bytes)),
-            temp: crate::budget::Budget::new(limits.temp_bytes),
+            temp: crate::budget::Budget::nested(
+                limits.temp_bytes,
+                memory.as_ref().map(|g| g.temp.clone()),
+            ),
+            transient: memory
+                .as_ref()
+                .map(|g| g.transient.clone())
+                .unwrap_or_default(),
             metadata: Arc::new(crate::budget::Budget::nested(
                 limits.metadata_bytes,
                 memory.as_ref().map(|g| g.metadata.clone()),
@@ -441,6 +449,7 @@ impl Pool {
                 cache.victim(self.options.cache_bytes).evict();
             }
         }
+        block.transient = None;
         let block = Arc::new(block);
         cache.put(id, index, block.clone(), self.options.cache_bytes);
         Ok(block)
@@ -492,6 +501,7 @@ impl Pool {
         {
             Source::Hot(row, self.clone(), charge)
         } else {
+            let _encoding = self.transient.transient(len)?;
             let bytes = serde_json::to_vec(&row)?;
             let mut active = self.scratch.lock().map_err(|_| Error::Unknown)?;
             let scratch = match active.upgrade() {
@@ -550,6 +560,9 @@ impl Drop for Body {
     }
 }
 impl Body {
+    pub fn encoded_len(&self) -> usize {
+        self.len
+    }
     // Repack a cold row without parsing and re-encoding its JSON.
     pub fn append(&self, out: &mut Vec<u8>) -> Result<()> {
         match &self.source {
@@ -574,6 +587,10 @@ impl Body {
         if let Source::Hot(row, _, _charge) = &self.source {
             return Ok(row.clone());
         }
+        let Source::Cold(s, _, _) = &self.source else {
+            return Err(Error::Unknown);
+        };
+        let _bytes = s.pool.transient.transient(self.len)?;
         let mut bytes = Vec::with_capacity(self.len);
         self.append(&mut bytes)?;
         Ok(Arc::new(serde_json::from_slice(&bytes)?))

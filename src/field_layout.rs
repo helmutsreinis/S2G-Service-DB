@@ -1,8 +1,8 @@
-//! PC16 keeps physical splits out of logical comparisons and index keys.
+//! PC16 split fields and PC17 packed fields stay out of logical comparisons and index keys.
 //! The array envelope cannot collide with an ordinary object row.
 use super::*;
 use crate::{
-    model::{Row, expand},
+    model::{Row, expand_charged},
     storage::{digest, stage_blob},
 };
 use serde_json::{Value, json};
@@ -49,6 +49,29 @@ impl Samples {
             *total += 1;
             *hits += u8::from(selected(name));
         }
+    }
+    // Estimate avoided writes and projected reads against a one-time copy,
+    // a share of the sync and future marker / random read costs.
+    fn worth(
+        &self,
+        table: &str,
+        key: &str,
+        name: &str,
+        size: usize,
+        dirty: usize,
+        rows: usize,
+    ) -> bool {
+        let (reads, hits) = self
+            .counts
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&slot(table, key, name)).copied())
+            .unwrap_or_default();
+        let rewrites = (4 * dirty.min(rows)) / rows.max(1);
+        let skipped = usize::from(reads - hits).min(8);
+        let benefit = (rewrites + skipped) * (size - 256);
+        let cost = size + 8192 / dirty.clamp(1, 16) + usize::from(hits) * (size + 4096);
+        benefit > cost
     }
     fn inline(&self, table: &str, key: &str, name: &str, split: bool) -> bool {
         let Some((total, hits)) = self
@@ -107,7 +130,7 @@ impl Block {
             let value = if defer {
                 reference
             } else {
-                let value = expand(dir, &reference)?;
+                let value = expand_charged(dir, &reference, Some(&self.transient_budget))?;
                 if value.get("$pulse").is_some() || serde_json::to_vec(&value)?.len() != size {
                     fail!("invalid split field")
                 }
@@ -125,18 +148,141 @@ pub(super) struct Placement {
     previous: Option<Arc<Base>>,
     table: String,
     pending: BTreeMap<String, Vec<u8>>,
+    planned: BTreeMap<String, Row>,
+    charges: Vec<crate::budget::Lease>,
 }
 impl Placement {
-    pub(super) fn select(&mut self, table: &str, rows: &Rows, live: bool, mode: crate::RowLayout) {
+    pub(super) fn select(
+        &mut self,
+        table: &str,
+        rows: &Rows,
+        live: bool,
+        pool: &Pool,
+        stats: &mut layout::PageStats,
+    ) -> Result<()> {
         self.table.clear();
         self.table.push_str(table);
-        // Offline copies must remain independent of the source directory.
-        self.adaptive = live && mode == crate::RowLayout::Adaptive;
-        self.previous = if self.adaptive {
+        self.planned.clear();
+        self.adaptive = live && pool.layout == crate::RowLayout::Adaptive;
+        self.previous = if self.adaptive && rows.split {
             rows.base.clone()
         } else {
             None
         };
+        let Some(base) = rows.base.as_ref().filter(|_| self.adaptive) else {
+            return Ok(());
+        };
+        let mut unique = BTreeMap::new();
+        // Plan only new candidates. Existing split references can be carried
+        // without limit by the streaming writer.
+        'keys: for (key, version) in rows.delta.iter() {
+            if stats.split_fields >= STAGE_LIMIT {
+                break;
+            }
+            let Some(Payload::Record(body)) = &version.body else {
+                continue;
+            };
+            if body.encoded_len() < MIN {
+                continue;
+            }
+            let Some((block, i)) = base.find(key)? else {
+                continue;
+            };
+            let old = block.record(i, true)?;
+            let current = body.read()?;
+            for (name, value) in current.iter() {
+                if value.get("$pulse").is_some()
+                    || !matches!(value, Value::String(_) | Value::Array(_) | Value::Object(_))
+                    || old.get(name) != Some(value)
+                {
+                    continue;
+                }
+                let mut count = crate::snapshots::Count::default();
+                serde_json::to_writer(&mut count, value)?;
+                let size = count.0 as usize;
+                if !(MIN..=MAX).contains(&size) {
+                    continue;
+                }
+                if pool.samples.inline(table, key, name, false) {
+                    stats.sampled_inline += 1;
+                    continue;
+                }
+                if !pool
+                    .samples
+                    .worth(table, key, name, size, rows.pending(), rows.len())
+                {
+                    stats.cost_deferred += 1;
+                    continue;
+                }
+                let reservation = pool.transient.transient(size)?;
+                let bytes = serde_json::to_vec(value)?;
+                let id = digest(&bytes);
+                if let std::collections::btree_map::Entry::Vacant(slot) = unique.entry(id.clone()) {
+                    slot.insert(bytes);
+                    self.charges.extend(reservation);
+                }
+                self.planned
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(name.to_string(), Value::String(id));
+                stats.split_fields += 1;
+                stats.split_bytes += size as u64;
+                if stats.split_fields >= STAGE_LIMIT {
+                    break 'keys;
+                }
+            }
+        }
+        // Each pack is an ordinary compact JSON array. Its digest participates
+        // in the existing writer journal, recovery summaries and sweep.
+        let mut markers = BTreeMap::new();
+        let mut items = unique.into_iter().peekable();
+        while items.peek().is_some() {
+            let mut chunk = Vec::new();
+            let mut len = 1;
+            while let Some((_, b)) = items.peek() {
+                if len + b.len() + 1 > 256 << 10 {
+                    break;
+                }
+                len += b.len() + 1;
+                chunk.push(items.next().ok_or(Error::Unknown)?);
+            }
+            if chunk.len() == 1 {
+                let (id, bytes) = chunk.pop().ok_or(Error::Unknown)?;
+                markers.insert(id.clone(), json!({"$pulse":id,"bytes":bytes.len()}));
+                self.pending.insert(id, bytes);
+            } else {
+                let _packing = pool.transient.transient(len)?;
+                self.charges
+                    .extend(pool.transient.transient(chunk.len() + 1)?);
+                let mut pack = Vec::with_capacity(len);
+                pack.push(b'[');
+                let mut ranges = Vec::new();
+                for (id, bytes) in chunk {
+                    ranges.push((id, pack.len(), bytes.len()));
+                    pack.extend_from_slice(&bytes);
+                    pack.push(b',');
+                }
+                *pack.last_mut().ok_or(Error::Unknown)? = b']';
+                let root = digest(&pack);
+                stats.packed_fields += ranges.len() as u64;
+                for (id, offset, size) in ranges {
+                    markers.insert(
+                        id.clone(),
+                        json!({"$pulse":root,"member":id,"offset":offset,"bytes":size}),
+                    );
+                }
+                self.pending.insert(root, pack);
+            }
+        }
+        for row in self.planned.values_mut() {
+            for field in row.values_mut() {
+                *field = markers
+                    .get(field.as_str().ok_or(Error::Unknown)?)
+                    .ok_or(Error::Unknown)?
+                    .clone();
+            }
+        }
+        Ok(())
     }
     pub(super) fn sync(&self, pool: &Pool, stats: &mut layout::PageStats) -> Result<()> {
         if self.pending.is_empty() {
@@ -149,6 +295,7 @@ impl Placement {
         let writer = pool.blobs.writer()?;
         let jobs: Vec<_> = self.pending.values().collect();
         stats.staged_payloads = jobs.len() as u64;
+        stats.staged_bytes = jobs.iter().map(|b| b.len() as u64).sum();
         // At most 4 MiB staged per checkpoint. Join every worker before
         // crossing the shared directory barrier and publishing references.
         let stage = |chunk: &[&Vec<u8>]| -> Result<()> {
@@ -198,53 +345,40 @@ impl Placement {
         }
         let start = out.len();
         row.append(out)?;
-        let Some(base) = &self.previous else {
-            return Ok(());
-        };
         if out.len() - start < MIN {
             return Ok(());
         }
-        // Compare only rewritten rows with a previous committed version.
-        // Inserts and changed fields stay inline until a later stable sample.
-        let Some((block, i)) = base.find(key)? else {
-            return Ok(());
+        let mut refs = self.planned.remove(key).unwrap_or_default();
+        let prior = if let Some(base) = &self.previous
+            && let Some((block, i)) = base.find(key)?
+            && block.split(i)
+        {
+            Some(block.record(i, true)?)
+        } else {
+            None
         };
-        let old = block.record(i, true)?;
+        if refs.is_empty() && prior.is_none() {
+            return Ok(());
+        }
         let mut current: Row = serde_json::from_slice(&out[start..])?;
-        let mut refs = Row::new();
-        for (name, value) in &current {
-            if value.get("$pulse").is_some()
-                || !matches!(value, Value::String(_) | Value::Object(_) | Value::Array(_))
-            {
-                continue;
-            }
-            let Some(prior) = old.get(name) else { continue };
-            let prior_id = prior["$pulse"].as_str();
-            if prior_id.is_none() && prior != value {
-                continue;
-            }
-            let bytes = serde_json::to_vec(value)?;
-            if !(MIN..=MAX).contains(&bytes.len()) {
-                continue;
-            }
-            if pool
-                .samples
-                .inline(&self.table, key, name, prior_id.is_some())
-            {
-                plan.stats.sampled_inline += 1;
-                continue;
-            }
-            if let Some(id) = prior_id {
-                if digest(&bytes) == id {
-                    refs.insert(name.clone(), prior.clone());
-                    plan.stats.carried_fields += 1;
+        if let Some(old) = prior {
+            for (name, value) in &current {
+                let Some(marker) = old.get(name) else {
+                    continue;
+                };
+                let Some(root) = marker["$pulse"].as_str() else {
+                    continue;
+                };
+                let id = marker["member"].as_str().unwrap_or(root);
+                if value.get("$pulse").is_some() || digest(&serde_json::to_vec(value)?) != id {
+                    continue;
                 }
-            } else if plan.stats.split_fields < STAGE_LIMIT {
-                let id = digest(&bytes);
-                refs.insert(name.clone(), json!({"$pulse":id,"bytes":bytes.len()}));
-                plan.stats.split_fields += 1;
-                plan.stats.split_bytes += bytes.len() as u64;
-                self.pending.entry(id).or_insert(bytes);
+                if pool.samples.inline(&self.table, key, name, true) {
+                    plan.stats.sampled_inline += 1;
+                    continue;
+                }
+                refs.insert(name.clone(), marker.clone());
+                plan.stats.carried_fields += 1;
             }
         }
         if !refs.is_empty() {

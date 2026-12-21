@@ -40,6 +40,13 @@ impl Writer {
         })
     }
     pub fn put(&mut self, item: &Entry) -> Result<()> {
+        let _encoded = if self.charge.pool.transient.ceiling() != u64::MAX {
+            let mut count = crate::snapshots::Count::default();
+            serde_json::to_writer(&mut count, item)?;
+            self.charge.pool.transient.transient(count.0 as usize)?
+        } else {
+            None
+        };
         let data = serde_json::to_vec(item)?;
         if data.len() > FRAME {
             fail!("sort record too large")
@@ -93,6 +100,7 @@ impl Run {
             fail!("invalid temporary frame")
         }
         f.read_exact(&mut word)?;
+        let _frame = charge.pool.transient.transient(n)?;
         let mut bytes = vec![0; n];
         f.read_exact(&mut bytes)?;
         if crc32fast::hash(&bytes) != u32::from_le_bytes(word) {
