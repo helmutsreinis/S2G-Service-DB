@@ -52,6 +52,8 @@ try
         Check(init.ExitCode == 0, "init");
     }
     ulong recoveryId = 0;
+    var managedId = Guid.NewGuid();
+    var managedRows = Enumerable.Range(16000, 67).Select(i => new StockLine { Site = i, Code = "managed" }).ToArray();
     var restartImport = new PulseImportCheckpoint(Guid.NewGuid());
     var restartRows = Enumerable.Range(20000, 67).Select(i => new StockLine { Site = i, Code = "restart" }).ToArray();
     for (int pass = 0; pass < (rankBench ? 3 : 2); pass++)
@@ -161,6 +163,15 @@ try
                 {
                     try
                     {
+                        async IAsyncEnumerable<StockLine> Interrupted()
+                        {
+                            await Task.Yield();
+                            foreach (var row in managedRows.Take(64)) yield return row;
+                            throw new EndOfStreamException();
+                        }
+                        try { await importer.ResumeBulkImportAsync(Interrupted(), managedId, batchSize: 64); }
+                        catch (EndOfStreamException) { }
+                        Check((await importer.ReadImportCheckpointAsync<StockLine>(managedId)).Rows == 64, "stored checkpoint");
                         await importer.ResumeBulkImportAsync(restartRows.ToAsyncEnumerable(), restartImport, point =>
                         {
                             if (point.Rows > 0) throw new IOException("lost confirmation");
@@ -198,6 +209,9 @@ try
                 var pending = await seed.ExecuteAsync("select id from graph.children where version=0 limit 1");
                 Check(pending.GetArrayLength() == 0, "unstamped rows after restart");
                 await using var importer = new Inventory(new DbContextOptionsBuilder<Inventory>().UsePulseDB(pool).Options);
+                var managed = await importer.ResumeBulkImportAsync(managedRows.ToAsyncEnumerable(), managedId, batchSize: 64);
+                Check(managed.Inserted == 67 && await importer.Set<StockLine>().CountAsync(p => p.Code == "managed") == 67,
+                    "database checkpoint after restart");
                 var resumed = await importer.ResumeBulkImportAsync(restartRows.ToAsyncEnumerable(), restartImport,
                     point => { restartImport = point; return Task.CompletedTask; }, batchSize: 64);
                 Check(resumed.Inserted == 67 && await importer.Set<StockLine>().CountAsync(p => p.Site >= 20000) == 67,
@@ -230,7 +244,7 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert, bool
     using (var batchObserver = await pool.RentAsync())
         await TestBatches(new DbContextOptionsBuilder<Inventory>().UsePulseDB(batchPool).Options, batchObserver);
     using (var queryPool = new PulsePool(new PulseOptions(port, "admin", secret, cert), 1))
-        await TestImports(new DbContextOptionsBuilder<Inventory>().UsePulseDB(queryPool).Options, queryPool);
+        await TestImports(new DbContextOptionsBuilder<Inventory>().UsePulseDB(queryPool).Options, queryPool, pool);
     var relations = new DbContextOptionsBuilder<Relations>().UsePulseDB(pool).Options;
     await using (var graph = new Relations(relations))
     {
@@ -602,7 +616,7 @@ static async Task TestWrites(DbContextOptions<Inventory> settings)
     Console.WriteLine("EF generated graph, aggregates, concurrency and set writes passed");
 }
 
-static async Task TestImports(DbContextOptions<Inventory> settings, PulsePool pool)
+static async Task TestImports(DbContextOptions<Inventory> settings, PulsePool pool, PulsePool competitor)
 {
     await using var db = new Inventory(settings);
     var lookup = EF.CompileAsyncQuery((Inventory context, int site) =>
@@ -642,6 +656,41 @@ static async Task TestImports(DbContextOptions<Inventory> settings, PulsePool po
         Console.WriteLine($"EF compiled={i == 0} p50={times[i][99]:F1} p95={times[i][189]:F1} us");
     }
     var lines = db.Set<StockLine>().AsNoTracking();
+    await db.EnsureImportCheckpointsAsync<StockLine>();
+    await db.EnsureImportCheckpointsAsync<StockLine>();
+    var storeId = Guid.NewGuid();
+    start = Stopwatch.GetTimestamp();
+    var stored = await db.ResumeBulkImportAsync(data.ToAsyncEnumerable(), storeId, true);
+    var importMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+    start = Stopwatch.GetTimestamp();
+    Check(stored.Updated == data.Length && await db.ResumeBulkImportAsync(data.ToAsyncEnumerable(), storeId, true) == stored,
+        "managed progress");
+    Console.WriteLine($"EF managed 2048 update={importMs:F2} replay={Stopwatch.GetElapsedTime(start).TotalMilliseconds:F2} ms");
+    data[0].Qty++;
+    try { await db.ResumeBulkImportAsync(data.ToAsyncEnumerable(), storeId, true); throw new Exception("changed managed replay"); }
+    catch (InvalidOperationException e) when (e.Message.Contains("changed")) { }
+    var badId = Guid.NewGuid();
+    var dup = new[] { new StockLine { Site = 15000, Code = "before" }, data[0] };
+    try { await db.ResumeBulkImportAsync(dup.ToAsyncEnumerable(), badId, batchSize: 1); throw new Exception("duplicate import"); }
+    catch (PulseException e) when (e.Code == "DUPLICATE_KEY") { }
+    Check((await db.ReadImportCheckpointAsync<StockLine>(badId)).Rows == 1, "failed group advanced progress");
+    // The competing session commits after this importer reads its checkpoint.
+    var raceId = Guid.NewGuid();
+    var first = new StockLine { Site = 15001, Code = "race" };
+    await db.ResumeBulkImportAsync(new[] { first }.ToAsyncEnumerable(), raceId, batchSize: 1);
+    async IAsyncEnumerable<StockLine> StaleSource()
+    {
+        yield return first;
+        await using var winner = new Inventory(new DbContextOptionsBuilder<Inventory>().UsePulseDB(competitor).Options);
+        var winning = new[] { first, new StockLine { Site = 15002, Code = "race" } };
+        await winner.ResumeBulkImportAsync(winning.ToAsyncEnumerable(), raceId, batchSize: 1);
+        yield return new StockLine { Site = 15003, Code = "race" };
+    }
+    try { await db.ResumeBulkImportAsync(StaleSource(), raceId, batchSize: 1); throw new Exception("stale writer advanced progress"); }
+    catch (DbUpdateConcurrencyException) { }
+    Check(!await lines.AnyAsync(p => p.Site == 15003) && (await db.ReadImportCheckpointAsync<StockLine>(raceId)).Rows == 2,
+        "stale checkpoint failed to undo staged rows");
+    await TestSets(db);
     var recover = Enumerable.Range(13000, 131).Select(i => new StockLine { Site = i, Code = "recover" }).ToArray();
     var checkpoint = new PulseImportCheckpoint(Guid.NewGuid());
     Task Persist(PulseImportCheckpoint p)
@@ -674,6 +723,43 @@ static async Task TestImports(DbContextOptions<Inventory> settings, PulsePool po
     await db.BulkUpsertAsync(new[] { new StockLine { Site = 14000, Code = "rollback" } });
     await tx.RollbackAsync();
     Check(!await lines.AnyAsync(p => p.Site == 14000), "upsert escaped transaction");
+}
+
+static async Task TestSets(Inventory db)
+{
+    var lines = db.Set<StockLine>().AsNoTracking();
+    var imported = lines.Where(x => x.Code == "import");
+    var inner = imported.Select(x => x.Site);
+    var middle = lines.Where(x => inner.Contains(x.Site)).Select(x => x.Site);
+    var nested = lines.Where(x => middle.Contains(x.Site));
+    var left = imported.Where(x => x.Site < 11500).Select(x => x.Site);
+    var right = imported.Where(x => x.Site >= 11000).Select(x => x.Site);
+    var union = left.Union(right).OrderBy(x => x);
+    var timings = new List<double>();
+    for (int i = 0; i < 5; i++)
+    {
+        var start = Stopwatch.GetTimestamp();
+        Check(await nested.CountAsync() == 2048, "nested membership");
+        var unique = await imported.Select(x => x.Code).Distinct().ToListAsync();
+        Check(unique.SequenceEqual(new[] { "import" }), "distinct projected value");
+        var merged = await union.ToListAsync();
+        Check(merged.SequenceEqual(Enumerable.Range(10000, 2048)), "ordered union");
+        timings.Add(Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+    }
+    Console.WriteLine($"EF sets 2048 nested+distinct+union median={timings.Order().ElementAt(2):F2} ms");
+    Check(await imported.Select(x => x.Code).Distinct().CountAsync() == 1, "distinct count");
+    Check(await left.Union(right).CountAsync() == 2048, "union count");
+    Check((await left.Concat(right).ToListAsync()).Count == 2548, "union all");
+    Check((await union.Skip(1499).Take(2).ToListAsync()).SequenceEqual(new[] {11499,11500}), "union offset");
+    var stats = await imported.Where(x => x.Site <= 10001).GroupBy(x => x.Code)
+        .Select(g => new { V = EF.Functions.PopulationVariance(g.Select(x => x.Site)),
+            S = EF.Functions.PopulationStandardDeviation(g.Select(x => x.Site)) }).SingleAsync();
+    Check(stats.V == 0.25 && stats.S == 0.5, "population aggregates");
+    await db.BulkUpsertAsync(new[] { new FlagSample { Id = 1, Enabled = true }, new FlagSample { Id = 2 } });
+    var flags = await db.Set<FlagSample>().GroupBy(x => x.Bucket)
+        .Select(g => new { All = EF.Functions.BoolAnd(g.Select(x => x.Enabled)),
+            Any = EF.Functions.BoolOr(g.Select(x => x.Enabled)) }).SingleAsync();
+    Check(flags.All == false && flags.Any == true, "boolean aggregates");
 }
 
 static async Task TestRelations(Relations db)
@@ -1548,6 +1634,13 @@ static async Task TestVersions(DbContextOptions<Inventory> settings)
     Check(await db.SaveChangesAsync() == 1 && (await lines.SingleAsync()).Site == 2, "guarded delete");
 }
 
+sealed class FlagSample
+{
+    public int Id { get; set; }
+    public int Bucket { get; set; }
+    public bool Enabled { get; set; }
+}
+
 sealed class Stamp
 {
     public int Id { get; set; }
@@ -1603,6 +1696,7 @@ sealed class Inventory(DbContextOptions<Inventory> options) : DbContext(options)
     {
         model.Entity<Badge>().ToTable("badges", "inv").Property(p => p.Version).IsRowVersion();
         model.Entity<Badge>().HasIndex(p => new { p.GroupId, p.Code }).IsUnique();
+        model.Entity<FlagSample>().ToTable("flag_samples", "inv").Property(p => p.Id).ValueGeneratedNever();
         model.Entity<Stamp>().ToTable("stamps", "inv").Property(p => p.Time).IsRowVersion().IsRequired();
         model.Entity<StockLine>().ToTable("lines", "inv").HasKey(p => new { p.Site, p.Code });
         model.Entity<StockLine>().Property(p => p.Version).IsRowVersion();

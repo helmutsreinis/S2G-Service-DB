@@ -121,9 +121,25 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
         return GenerateSelect(select, false);
     }
 
+    private static bool CountsSet(SelectExpression select) =>
+        select.Projection is [{ Expression: SqlFunctionExpression { Name: "COUNT", Arguments: [SqlFragmentExpression { Sql: "*" }] } }] &&
+        select.Predicate == null && select.Having == null && select.GroupBy.Count == 0 &&
+        select.Orderings.Count == 0 && select.Offset == null && select.Limit == null && select.Tags.Count == 0;
+
     private Expression GenerateSelect(SelectExpression select, bool any, bool membership = false)
     {
-        if (select.Tables.Count == 0 || select.IsDistinct ||
+        if (!any && !membership && CountsSet(select) &&
+            select.Tables is [SelectExpression { IsDistinct: true, Limit: null, Offset: null, Orderings.Count: 0 } distinct])
+        {
+            Sql.Append("SELECT COUNT(*) AS p00000 FROM (");
+            GenerateSelect(distinct, false, true);
+            Sql.Append(") AS counted");
+            return select;
+        }
+        if (select.Tables is [UnionExpression union]) return SetQuery(select, union, any, membership);
+        if (select.IsDistinct && (any || select.GroupBy.Count != 0 || select.Projection.Any(p => p.Expression is not ColumnExpression)))
+            throw new NotSupportedException("Distinct requires projected columns");
+        if (select.Tables.Count == 0 ||
             select.Tags.Count != 0)
             throw new NotSupportedException("Unsupported projection, Distinct or tags");
         if (any && (select.Limit != null || select.Offset != null || select.Orderings.Count > 0))
@@ -143,7 +159,7 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
         if (!any && select.Projection.Count == 0)
             throw new NotSupportedException("Expected a column projection");
 
-        Sql.Append("SELECT ");
+        Sql.Append(select.IsDistinct ? "SELECT DISTINCT " : "SELECT ");
         if (any) Sql.Append("HAS_ROWS(*) AS p00000");
         for (int i = 0; !any && i < select.Projection.Count; i++)
         {
@@ -221,6 +237,36 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
             Sql.Append(i == 0 ? " HAVING " : " AND ");
             Having(filters[i], i);
         }
+        return Tail(select, scalarAggregate, any, membership);
+    }
+
+    private Expression SetQuery(SelectExpression select, UnionExpression union, bool any, bool membership)
+    {
+        bool count = CountsSet(select);
+        if (any || membership || select.Predicate != null || select.GroupBy.Count != 0 || select.Having != null ||
+            select.Tags.Count != 0 || select.Offset != null && select.Orderings.Count == 0 ||
+            !count && (select.Projection.Count != union.Source1.Projection.Count ||
+            select.Projection.Where((p, i) => p.Expression is not ColumnExpression c ||
+                c.TableAlias != union.Alias || c.Name != union.Source1.Projection[i].Alias).Any()))
+            throw new NotSupportedException("Project matching columns before Union or Concat");
+        foreach (var branch in new[] { union.Source1, union.Source2 })
+        {
+            if (branch.Tables is not [TableExpression] || branch.Limit != null || branch.Offset != null ||
+                branch.GroupBy.Count != 0 || branch.Having != null || branch.Orderings.Count != 0 ||
+                branch.Projection.Any(p => p.Expression is not ColumnExpression))
+                throw new NotSupportedException("Expected two simple table projections");
+        }
+        if (count) Sql.Append("SELECT COUNT(*) AS p00000 FROM (");
+        GenerateSelect(union.Source1, false, true);
+        Sql.Append(union.IsDistinct || select.IsDistinct ? " UNION " : " UNION ALL ");
+        GenerateSelect(union.Source2, false, true);
+        if (!count) return Tail(select, false, false, false);
+        Sql.Append(") AS counted");
+        return select;
+    }
+
+    private Expression Tail(SelectExpression select, bool scalarAggregate, bool any, bool membership)
+    {
         for (int i = 0; i < select.Orderings.Count; i++)
         {
             var order = select.Orderings[i];
@@ -304,7 +350,7 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
         bool zero = expression is SqlFunctionExpression { Name: "COALESCE", Arguments:
             [SqlFunctionExpression { Name: "SUM" }, SqlConstantExpression { Value: 0 or 0L or 0m or 0d }] };
         if (zero) expression = ((SqlFunctionExpression)expression).Arguments![0];
-        if (expression is not SqlFunctionExpression { Name: "COUNT" or "MIN" or "MAX" or "SUM" or "AVG", Arguments: [var arg] } fn)
+        if (expression is not SqlFunctionExpression { Name: "COUNT" or "MIN" or "MAX" or "SUM" or "AVG" or "VAR_POP" or "STDDEV_POP" or "BOOL_AND" or "BOOL_OR", Arguments: [var arg] } fn)
             throw new NotSupportedException("Expected a mapped column or aggregate");
         Sql.Append(zero ? "SUM_ZERO" : fn.Name).Append("(");
         if (fn.Name == "COUNT" && arg is SqlFragmentExpression { Sql: "*" }) Sql.Append("*");

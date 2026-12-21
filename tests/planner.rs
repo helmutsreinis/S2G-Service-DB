@@ -64,6 +64,22 @@ fn expressions_and_diagnostics_are_bounded_and_authorized() -> Result<()> {
         "bulk insert into d.y(id,n) values @rows",
         json!({"rows":(5..135).map(|k|json!([k,k])).collect::<Vec<_>>()}),
     )?;
+    assert_eq!(
+        s.sql(
+            "select id from d.x where id in (select n from d.y) order by id",
+            V::Null
+        )?,
+        json!([{"id":1},{"id":5}])
+    );
+    assert_eq!(s.sql("select id from d.x where id in (select n from d.y where id in (select id from d.y where id>=5))",V::Null)?,json!([{"id":5}]));
+    assert!(matches!(
+        reader.sql("select id from d.x union select id from d.y", V::Null),
+        Err(pulsedb::Error::Denied)
+    ));
+    s.sql(
+        "bulk insert into d.y(id,n) values @rows",
+        json!({"rows":(135..4100).map(|k|json!([k,k])).collect::<Vec<_>>()}),
+    )?;
     assert!(
         s.sql(
             "select id from d.x where id in (select n from d.y)",
@@ -71,7 +87,7 @@ fn expressions_and_diagnostics_are_bounded_and_authorized() -> Result<()> {
         )
         .is_err()
     );
-    assert_eq!(s.integrity()?["rows"], 139);
+    assert_eq!(s.integrity()?["rows"], 4104);
     Ok(())
 }
 

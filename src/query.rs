@@ -246,6 +246,28 @@ impl Txn {
         self.query_cached(q, None)
     }
     pub fn query_cached(&self, q: &V, cache: Option<&mut PlanCache>) -> Result<V> {
+        self.query_level(q, cache, 0)
+    }
+    fn query_level(&self, q: &V, cache: Option<&mut PlanCache>, depth: u8) -> Result<V> {
+        let count = q
+            .get("set_count")
+            .map(|v| v.as_str().ok_or_else(|| invalid("count alias")))
+            .transpose()?;
+        if count.is_some()
+            && (q["op"] != "select"
+                || (q["distinct"] != true && q.get("union").is_none())
+                || ["order", "offset", "limit", "stream", "page"]
+                    .iter()
+                    .any(|k| q.get(k).is_some()))
+        {
+            fail!("count requires an unpaged distinct or union")
+        }
+        if q.get("union").is_some() {
+            if depth != 0 {
+                fail!("nested union")
+            }
+            return self.union_rows(q);
+        }
         let analyze = q["op"] == "explain" && q["analyze"] == true;
         let started = analyze.then(std::time::Instant::now);
         if analyze && q.get("page").is_some() {
@@ -333,7 +355,17 @@ impl Txn {
             if !scalar(f)
                 && !matches!(
                     f,
-                    "" | "count" | "has_rows" | "sum_zero" | "sum" | "avg" | "min" | "max"
+                    "" | "count"
+                        | "has_rows"
+                        | "sum_zero"
+                        | "sum"
+                        | "avg"
+                        | "min"
+                        | "max"
+                        | "bool_and"
+                        | "bool_or"
+                        | "var_pop"
+                        | "stddev_pop"
                 )
             {
                 fail!("aggregate")
@@ -406,7 +438,11 @@ impl Txn {
                 );
                 continue;
             }
-            if pred[1] == "in_select" {
+            let membership = pred[1] == "in_select";
+            if membership {
+                if depth >= 3 {
+                    fail!("membership nesting limit")
+                }
                 if subquery {
                     fail!("one IN subquery per query")
                 }
@@ -416,20 +452,19 @@ impl Txn {
                     || inner["cols"].as_array().map(Vec::len) != Some(1)
                     || inner["cols"][0]["col"] == "*"
                     || inner.get("page").is_some()
-                    || inner["where"].as_array().is_some_and(|ps| {
-                        ps.iter().any(|p| p[1] == "in_select" || p[1] == "exists")
-                    })
+                    || inner.get("stream").is_some()
+                    || inner.get("union").is_some()
                 {
                     fail!("expected a single projected subquery field")
                 }
                 let alias = text(&inner["cols"][0], "as")?.to_owned();
                 let limit = if inner["limit"].is_null() {
-                    129
+                    4097
                 } else {
                     inner["limit"]
                         .as_u64()
                         .ok_or_else(|| invalid("subquery limit"))?
-                        .min(129)
+                        .min(4097)
                 };
                 inner["limit"] = json!(limit);
                 inner["result_bytes"] = json!(1 << 20);
@@ -437,12 +472,12 @@ impl Txn {
                 if q["op"] == "explain" && !analyze {
                     inner["op"] = json!("explain");
                     inner["analyze"] = json!(false);
-                    self.query(&inner)?;
+                    self.query_level(&inner, None, depth + 1)?;
                 } else {
-                    let result = self.query(&inner)?;
+                    let result = self.query_level(&inner, None, depth + 1)?;
                     let rows = result.as_array().ok_or_else(|| invalid("subquery rows"))?;
-                    if rows.len() > 128 {
-                        fail!("IN subquery exceeds 128 rows")
+                    if rows.len() > 4096 {
+                        fail!("IN subquery exceeds 4096 rows")
                     }
                     for row in rows {
                         values.push(row[&alias].clone())
@@ -466,7 +501,7 @@ impl Txn {
                 let values = pred
                     .get_mut(2)
                     .and_then(V::as_array_mut)
-                    .filter(|v| (1..=128).contains(&v.len()))
+                    .filter(|v| !v.is_empty() && v.len() <= if membership { 4096 } else { 128 })
                     .ok_or_else(|| invalid("IN requires 1..128 values"))?;
                 // In a WHERE conjunction, neither NULL nor UNKNOWN qualifies.
                 values.retain(|v| !v.is_null());
@@ -517,7 +552,18 @@ impl Txn {
             bindings = planner::Bindings::default();
             right_bindings = planner::Bindings::default();
         }
-        let group = q["group"].as_array().cloned().unwrap_or_default();
+        let mut group = q["group"].as_array().cloned().unwrap_or_default();
+        if q["distinct"] == true {
+            if wildcard
+                || aggregate
+                || !group.is_empty()
+                || cols.is_empty()
+                || cols.iter().any(|c| c["fn"] != "")
+            {
+                fail!("DISTINCT requires explicit column projections")
+            }
+            group = cols.iter().map(|c| c["col"].clone()).collect();
+        }
         for g in &group {
             needed.push(resolve(g.as_str().ok_or_else(|| invalid("group"))?)?.1);
         }
@@ -828,27 +874,8 @@ impl Txn {
             }
             report = description;
         }
-        let ceiling = std::env::var("PULSE_RESULT_BYTES")
-            .ok()
-            .map(|s| {
-                s.parse::<usize>()
-                    .ok()
-                    .filter(|v| (1024..=64 << 20).contains(v))
-                    .ok_or_else(|| invalid("PULSE_RESULT_BYTES must be 1024..67108864"))
-            })
-            .transpose()?
-            .unwrap_or(16 << 20);
         let stream = q["stream"] == true;
-        let budget = match q.get("result_bytes") {
-            None => ceiling,
-            Some(n) => n
-                .as_u64()
-                .filter(|n| (1024..=67108864).contains(n))
-                .ok_or_else(|| invalid("result_bytes must be 1024..67108864"))?
-                as usize,
-        }
-        .min(ceiling)
-        .min(if stream { 3 << 20 } else { usize::MAX });
+        let budget = result_budget(q, stream)?;
         let restart = stream && !indexed && (grouped || ordered.is_some() || has_join);
         let paged = restart
             || (stream && indexed)
@@ -1261,6 +1288,14 @@ impl Txn {
                 }
                 cursor
             };
+            if let Some(alias) = count {
+                let mut n = 0u64;
+                while cursor.next()?.is_some() {
+                    self.check_cancel()?;
+                    n += 1;
+                }
+                return Ok(json!([{(alias):n}]));
+            }
             while output.len() < max {
                 self.check_cancel()?;
                 let Some(entry) = cursor.next()? else { break };
@@ -1347,5 +1382,177 @@ impl Txn {
             return Ok(report);
         }
         Ok(V::Array(output))
+    }
+}
+
+fn result_budget(q: &V, stream: bool) -> Result<usize> {
+    let ceiling = std::env::var("PULSE_RESULT_BYTES")
+        .ok()
+        .map(|s| {
+            s.parse::<usize>()
+                .ok()
+                .filter(|v| (1024..=64 << 20).contains(v))
+                .ok_or_else(|| invalid("PULSE_RESULT_BYTES must be 1024..67108864"))
+        })
+        .transpose()?
+        .unwrap_or(16 << 20);
+
+    let budget = match q.get("result_bytes") {
+        None => ceiling,
+        Some(n) => {
+            n.as_u64()
+                .filter(|n| (1024..=67108864).contains(n))
+                .ok_or_else(|| invalid("result_bytes must be 1024..67108864"))? as usize
+        }
+    }
+    .min(ceiling)
+    .min(if stream { 3 << 20 } else { usize::MAX });
+    Ok(budget)
+}
+
+impl Txn {
+    fn union_rows(&self, q: &V) -> Result<V> {
+        let mut left = q.clone();
+        let right = left["union"].take();
+        let object = left.as_object_mut().ok_or_else(|| invalid("union"))?;
+        for key in [
+            "union",
+            "union_all",
+            "order",
+            "offset",
+            "limit",
+            "set_count",
+        ] {
+            object.remove(key);
+        }
+        let mut names = Vec::new();
+        let mut types = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut mapped_budget = crate::commit::JsonBudget(8 << 20);
+        let mut count = 0usize;
+        let order = q["order"].as_array().map_or(&[][..], Vec::as_slice);
+        if order.len() > 16 {
+            fail!("union order limit")
+        }
+        let mut out = window::Ordered::new(order, &[]);
+        let budget = result_budget(q, false)?;
+        for (index, mut branch) in [left, right].into_iter().enumerate() {
+            if branch["op"] != "select"
+                || [
+                    "page",
+                    "stream",
+                    "order",
+                    "offset",
+                    "limit",
+                    "union",
+                    "set_count",
+                    "group",
+                    "having",
+                    "join",
+                ]
+                .iter()
+                .any(|k| branch.get(k).is_some())
+            {
+                fail!("UNION requires two simple selects")
+            }
+            let table = self.target(&branch)?;
+            let access = self.access(&table, READ)?;
+            let schema = &self.s.get(&table)?.schema;
+            let mut aliases = Vec::new();
+            let mut kinds = Vec::new();
+            for c in branch["cols"]
+                .as_array()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| invalid("union columns"))?
+            {
+                let field = text(c, "col")?.rsplit('.').next().unwrap_or_default();
+                access.read(field)?;
+                let alias = text(c, "as")?.to_owned();
+                if c["fn"] != ""
+                    || aliases.len() >= 256
+                    || alias.len() > 256
+                    || aliases.contains(&alias)
+                {
+                    fail!("expected distinct column names")
+                }
+                aliases.push(alias);
+                kinds.push(
+                    schema
+                        .fields
+                        .get(field)
+                        .ok_or_else(|| invalid("expected typed union column"))?
+                        .clone(),
+                );
+            }
+            if index == 0 {
+                names = aliases.clone();
+                types = kinds;
+            } else if types != kinds {
+                fail!("union types or width differ")
+            }
+            if order
+                .iter()
+                .any(|term| !names.iter().any(|n| term[0] == *n))
+            {
+                fail!("order by union output alias")
+            }
+            branch["limit"] = json!(10000);
+            branch["result_bytes"] = json!(budget.min(4 << 20));
+            let V::Array(rows) = self.query_level(&branch, None, 0)? else {
+                fail!("union rows")
+            };
+            if rows.len() >= 10000 {
+                fail!("union branch exceeds 9999 rows")
+            }
+            for row in rows {
+                self.check_cancel()?;
+                let mut mapped = json!({});
+                for (name, alias) in names.iter().zip(&aliases) {
+                    mapped[name] = row[alias].clone();
+                }
+                // Remapping short names to larger output aliases must not inflate the set without bound.
+                serde_json::to_writer(&mut mapped_budget, &mapped)
+                    .map_err(|_| invalid("union materialization budget"))?;
+                if q["union_all"] != true && !seen.insert(serde_json::to_string(&mapped)?) {
+                    continue;
+                }
+                count += 1;
+                if q.get("set_count").is_none() {
+                    out.push(self, mapped)?;
+                }
+            }
+        }
+        if let Some(alias) = q["set_count"].as_str() {
+            return Ok(json!([{(alias):count}]));
+        }
+        let number = |key: &str, default: u64| {
+            q.get(key)
+                .map_or(Ok(default), |v| v.as_u64().ok_or_else(|| invalid(key)))
+        };
+        let mut skip = number("offset", 0)?;
+        let limit = number("limit", 1000)?.min(10000) as usize;
+        let mut cursor = out.sorter.finish(self)?;
+        let mut result = Vec::new();
+        let mut remaining = crate::commit::JsonBudget(budget.saturating_sub(2));
+        while result.len() < limit {
+            self.check_cancel()?;
+            let Some((_, row)) = cursor.next()? else {
+                break;
+            };
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            serde_json::to_writer(&mut remaining, &row)
+                .map_err(|_| invalid("union result byte budget"))?;
+            if !result.is_empty() {
+                remaining.0 = remaining
+                    .0
+                    .checked_sub(1)
+                    .ok_or_else(|| invalid("union result byte budget"))?;
+            }
+            result.push(row);
+        }
+        Ok(V::Array(result))
     }
 }

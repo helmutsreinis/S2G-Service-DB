@@ -23,7 +23,7 @@ SELECT id FROM demo.events AS e WHERE NOT EXISTS (SELECT 1 FROM demo.links AS l 
 
 Ungrouped SELECT projections support LOWER, UPPER, LENGTH and OCTET_LENGTH on a single text column. Null inputs yield null. LENGTH counts Unicode scalar values and OCTET_LENGTH counts UTF-8 bytes.
 
-AND binds more tightly than OR. Disjunctions use a scan and can evaluate both sides. One EXISTS or NOT EXISTS probe can correlate a qualified outer column to a compatible indexed inner column by equality. Use the inner column first. The inner query must have the form shown. Both sides enforce permissions and row visibility, and a null outer value has no match. The probe shares the million-candidate join budget. Nested subqueries and multiple subqueries are unsupported.
+AND binds more tightly than OR. Disjunctions use a scan and can evaluate both sides. One EXISTS or NOT EXISTS probe can correlate a qualified outer column to a compatible indexed inner column by equality. Use the inner column first. The inner query must have the form shown. Both sides enforce permissions and row visibility, and a null outer value has no match. The probe shares the million-candidate join budget. Use at most one subquery per level. Single-column IN subqueries may nest up to three levels, each with a 4,096-row and 1 MiB limit.
 
 ## Join planning
 

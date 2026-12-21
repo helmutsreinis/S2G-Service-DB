@@ -147,3 +147,61 @@ fn having_precedes_order_and_limit_with_fresh_bindings() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn sets_and_population_aggregates() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Database::create(dir.path().join("store"), PW)?;
+    let mut s = db.login("admin", PW)?;
+    s.sql("create database d", V::Null)?;
+    s.sql(
+        "create table d.x(id int primary key,n int,ok boolean)",
+        V::Null,
+    )?;
+    s.sql(
+        "insert into d.x(id,n,ok) values(1,1,true),(2,3,false),(3,3,null),(4,null,null)",
+        V::Null,
+    )?;
+    assert_eq!(
+        s.sql(
+            "select distinct n from d.x where id<4 order by n desc limit 1",
+            V::Null
+        )?,
+        json!([{"n":3}])
+    );
+    assert_eq!(
+        s.sql(
+            "select count(*) as n from (select distinct n from d.x) as u",
+            V::Null
+        )?,
+        json!([{"n":3}])
+    );
+    assert_eq!(
+        s.sql(
+            "select count(*) as n from (select n from d.x union select id from d.x) as u",
+            V::Null
+        )?,
+        json!([{"n":5}])
+    );
+    assert_eq!(s.sql("select n as a from d.x where id<=2 union select id as b from d.x where id>=2 order by a desc limit 2 offset 1",V::Null)?,json!([{"a":3},{"a":2}]));
+    assert_eq!(
+        s.sql("select n from d.x union all select n from d.x", V::Null)?
+            .as_array()
+            .unwrap()
+            .len(),
+        8
+    );
+    assert_eq!(s.sql("select bool_and(ok) as a,bool_or(ok) as b,var_pop(n) as v,stddev_pop(n) as sd from d.x where id<=2",V::Null)?,json!([{"a":false,"b":true,"v":1.0,"sd":1.0}]));
+    assert_eq!(
+        s.sql(
+            "select var_pop(n) as v,bool_or(ok) as b from d.x where id=4",
+            V::Null
+        )?,
+        json!([{"v":null,"b":null}])
+    );
+    assert!(
+        s.sql("select n from d.x union select ok from d.x", V::Null)
+            .is_err()
+    );
+    Ok(())
+}

@@ -194,7 +194,7 @@ EXPLAIN ANALYZE SELECT id FROM demo.events WHERE n BETWEEN 10 AND 20;
 
 BETWEEN includes both bounds. LIKE and NOT LIKE match the entire string case-sensitively. A percent matches any sequence and an underscore matches one Unicode scalar. A backslash escapes the next character. Null values match neither form. Use equality for an exact country code. Up to eight patterns of 1,024 bytes each are accepted subject to the regex compilation budget.
 
-One uncorrelated IN subquery can project a single column. Both queries use the same snapshot with independent access checks. The inner query must return at most 128 rows within 1 MiB. Overflow fails the statement instead of silently truncating membership. Nested subqueries and subqueries inside read_batch are unavailable.
+A SELECT can use one single-column IN subquery per level, nested up to three levels. Every level uses the same snapshot with independent access checks. Each inner result must fit 4,096 rows within 1 MiB. Overflow fails the statement. Subqueries and unions are excluded from read_batch.
 
 EXPLAIN ANALYZE executes a SELECT within its normal result budget and returns the plan with actual_rows. Human administrators also see elapsed_us, outer records visited and join_candidates. Plain EXPLAIN skips execution, using an empty membership set for subquery planning. Mutation analysis is rejected.
 
@@ -332,6 +332,19 @@ One `read_batch` can combine 1–16 native get, get_many and select commands aga
 On an active policy store this is one audited table access. A denial or failure returns no partial results. The reply waits for durable publication and rechecks authorization. The command list and encoded response are each limited to 4 MiB, with additional space reserved for response framing. The operation excludes agents, joins, nested batches, SQL text, writes, table overrides and per-step session controls. Use get_many for a list of IDs with identical projections.
 
 Under saturation a waiting mandatory audit decision reserves the next free queue slot ahead of new mutation admissions. Existing FIFO order stays intact. The admin write_stats report includes waiting_decisions plus cumulative writes.mixed_groups, shared_audit_frames and audit_queue_ns. A mixed group contains both a mutation and an audit decision. A shared decision can also share a flush with another decision.
+
+### Set operations and statistics
+
+```sql
+SELECT DISTINCT site, code FROM inv.lines ORDER BY site;
+SELECT site AS k FROM inv.lines UNION SELECT site FROM inv.archive ORDER BY k LIMIT 50;
+SELECT COUNT(*) AS n FROM (SELECT DISTINCT site FROM inv.lines) AS sites;
+SELECT site, VAR_POP(qty) AS variance, STDDEV_POP(qty) AS spread FROM inv.lines GROUP BY site;
+```
+
+DISTINCT groups explicit columns and can spill to disk. UNION combines two simple SELECTs with matching declared column types in projection order. Use UNION ALL to preserve duplicates. Only the combined result accepts ordering and pagination. Both branches use the same snapshot and separate access checks. A branch is limited to 9,999 rows, 256 columns and 4 MiB. The remapped rows together must fit 8 MiB. Count an unpaged union or distinct set with an outer COUNT(*). UNION does not support joins, grouped branches, nested unions, cursor streaming or EXPLAIN.
+
+BOOL_AND and BOOL_OR aggregate boolean fields. VAR_POP and STDDEV_POP compute population statistics in floating point using a running mean and second moment. These functions skip nulls and return null for an empty input.
 
 ### Filtering groups
 

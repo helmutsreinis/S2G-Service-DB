@@ -247,6 +247,28 @@ pub(super) fn accumulate(acc: &mut [(V, u64)], cols: &[V], values: V) -> Result<
         *n += 1;
         match text(c, "fn")? {
             "count" | "has_rows" => (),
+            "bool_and" | "bool_or" => {
+                let x = v
+                    .as_bool()
+                    .ok_or_else(|| invalid("boolean aggregate input"))?;
+                let and = c["fn"] == "bool_and";
+                let old = cur.as_bool().unwrap_or(and);
+                *cur = json!(if and { old && x } else { old || x });
+            }
+            "var_pop" | "stddev_pop" => {
+                // Welford state is included in the partial group when spilling.
+                let x = v
+                    .as_f64()
+                    .filter(|x| x.is_finite())
+                    .ok_or_else(|| invalid("numeric input"))?;
+                let mean = cur[0].as_f64().unwrap_or(0.0);
+                let next = mean + (x - mean) / (*n as f64);
+                let m2 = cur[1].as_f64().unwrap_or(0.0) + (x - mean) * (x - next);
+                if !m2.is_finite() || !next.is_finite() {
+                    fail!("variance overflow")
+                }
+                *cur = json!([next, m2]);
+            }
             "sum" | "sum_zero" | "avg" => {
                 let sum = dec(cur)
                     .unwrap_or_default()
@@ -266,6 +288,15 @@ pub(super) fn grouped_row(cols: &[V], acc: &[(V, u64)]) -> Result<V> {
     for (c, (v, n)) in cols.iter().zip(acc) {
         row[text(c, "as")?] = match text(c, "fn")? {
             "count" => json!(n),
+            "var_pop" | "stddev_pop" if *n > 0 => {
+                let variance =
+                    v[1].as_f64().ok_or_else(|| invalid("variance state"))? / (*n as f64);
+                json!(if c["fn"] == "stddev_pop" {
+                    variance.sqrt()
+                } else {
+                    variance
+                })
+            }
             "has_rows" => json!(*n > 0),
             "sum_zero" if *n == 0 => json!(0),
             "avg" if *n > 0 => serde_json::from_str(

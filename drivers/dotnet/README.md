@@ -22,14 +22,14 @@ On Linux, `bash test-linux.sh ../../target/release/pulsedb` runs the whole seque
 From a consuming .NET 10 project, replace the path with the absolute artifacts directory containing the packages.
 
 ```sh
-dotnet add package PulseDB.Data --version 0.1.0-preview.20 --source /path/to/drivers/dotnet/artifacts
+dotnet add package PulseDB.Data --version 0.1.0-preview.21 --source /path/to/drivers/dotnet/artifacts
 ```
 
 For the typed API alone, substitute `PulseDB.Client`. Configure the local feed for subsequent restores. This preview is built locally.
 
 ## EF Core 10
 
-For EF, enable the local artifacts feed alongside a source for Microsoft packages in the consuming project. Run `dotnet add package PulseDB.EntityFrameworkCore --version 0.1.0-preview.20`. Reuse an application-owned pool per identity. Each context gets its own connection and borrows a session as needed.
+For EF, enable the local artifacts feed alongside a source for Microsoft packages in the consuming project. Run `dotnet add package PulseDB.EntityFrameworkCore --version 0.1.0-preview.21`. Reuse an application-owned pool per identity. Each context gets its own connection and borrows a session as needed.
 
 ```csharp
 using Microsoft.EntityFrameworkCore;
@@ -156,6 +156,23 @@ Each call tracks the input in memory, performs one SaveChanges and clears the tr
 
 `await db.BulkUpsertAsync(rows, batchSize: 512)` accepts synchronous or asynchronous flat rows and returns Rows, Inserted, Updated and Skipped counts. Supply explicit primary keys, including every composite component. This sends compact column and value arrays to the Rust server. Each conflicting primary key updates mutable input columns unconditionally. Use BulkUpdateNativeAsync for optimistic concurrency. Generated row versions are omitted and must be reloaded. Use an empty context, scalar foreign keys, no related objects and full read, insert and update rights. Choose 1–8,192 rows per request. Encoded byte limits can split a batch earlier. Without an explicit transaction, each successful batch commits independently.
 
+#### Database-managed progress
+
+Provision the checkpoint table once per target database as a schema administrator. The application supplies a stable nonempty GUID for each import and reopens the same ordered input from the beginning on retry.
+
+```csharp
+await admin.EnsureImportCheckpointsAsync<Item>();
+var progress = await db.ResumeBulkImportAsync(ReadSourceFromStart(), importId,
+    upsert: true, batchSize: 512, cancellationToken: token);
+var saved = await db.ReadImportCheckpointAsync<Item>(importId, token);
+```
+
+The provider creates `pulse_import_checkpoints` in the mapped database. Each batch commits data and the new progress row together. A stale writer fails the guarded update and its staged rows roll back. After an uncertain commit, reopen with the same ID. The provider verifies the previously committed prefix and skips its writes. Replay still reads that prefix. Keep the table, model, input order, import mode and batch size unchanged. Confirmed partial batches require the original input boundaries. Use a new ID for new data.
+
+Use a dedicated import principal with read, insert and update rights on the ledger and the necessary target grants. The ledger contains counts and digests, shared by authorized principals in that database. A GUID is not an access control. Restrict direct edits and delete completed checkpoints only after the retry window closes. Use an empty context without an existing transaction. Each batch must fit the server's transaction budget.
+
+#### Application-managed progress
+
 For a replayable source use `ResumeBulkImportAsync` with a persisted checkpoint. It defaults to insert only. Set `upsert: true` for merges.
 
 ```csharp
@@ -170,7 +187,7 @@ The callback runs before dispatch and after acknowledgement. If it fails, or the
 
 ### Streaming writes and partial rollback
 
-Preview.19 requires the matching server. `BulkInsertStreamAsync` consumes an `IAsyncEnumerable<T>`. `BulkUpdateNativeAsync` accepts either an asynchronous or synchronous sequence. Both bypass the EF change tracker and SaveChanges interceptors. Use an empty context, distinct flat entities, scalar foreign keys and writable generated properties. Native updates send all mutable scalar fields and compare supplied tokens. Supply a complete primary key. A stale input raises DbUpdateConcurrencyException with its zero-based position.
+Preview.21 requires the matching server. `BulkInsertStreamAsync` consumes an `IAsyncEnumerable<T>`. `BulkUpdateNativeAsync` accepts either an asynchronous or synchronous sequence. Both bypass the EF change tracker and SaveChanges interceptors. Use an empty context, distinct flat entities, scalar foreign keys and writable generated properties. Native updates send all mutable scalar fields and compare supplied tokens. Supply a complete primary key. A stale input raises DbUpdateConcurrencyException with its zero-based position.
 
 ```csharp
 // Each batch commits independently.
@@ -199,7 +216,7 @@ var parents = await db.Set<Parent>().AsNoTracking()
     .Include(p => p.Children).OrderBy(p => p.Id).Take(20).ToListAsync();
 ```
 
-The provider translates inner and left equality joins, reference and collection Include, column projections, simple comparisons, ordering by projected columns, Count, First, Single and Take(1–10000). For a limited collection Include, use a single-column primary key and order by that key. PulseDB selects up to 128 parent keys in a subquery before joining their children. Larger matching key sets fail. Unbounded reads and expanded graphs reject 10,000 or more result rows before materialization. The byte budget still applies. Use the typed client's snapshot stream for large reads.
+The provider translates inner and left equality joins, reference and collection Include, column projections, simple comparisons, ordering by projected columns, Count, First, Single and Take(1–10000). For a limited collection Include, use a single-column primary key and order by that key. PulseDB selects up to 4,096 parent keys in a subquery before joining their children. Larger matching key sets fail. Unbounded reads and expanded graphs reject 10,000 or more result rows before materialization. The byte budget still applies. Use the typed client's snapshot stream for large reads.
 
 Use the matching Rust server for ordered Skip and Any. For example, `db.Set<Item>().OrderBy(x => x.Id).Skip(100).Take(20)` runs OFFSET on the server. Always supply a stable, unique ordering. Limited collection queries apply Skip before joining. For eligible Skip queries ordered by a projected integer primary key or a non-null indexed integer on a table with an integer primary key, the server uses a sparse rank index starting at 4,096 rows. EXPLAIN reports `persistent_rank` or `secondary_rank`. Equality and range predicates on the ordering column can use the same directory. Check for `rank_filtered` in EXPLAIN. For example, `ratings.Where(x => x.Score >= -40000 && x.Score < 40000).OrderBy(x => x.Score).Skip(70000).Take(20)` can skip the first 70,000 matches. A single non-unique sort column leaves the order of ties unspecified. It counts signed key widths in groups of up to 512 lexical keys and visits the groups overlapping the page. The directory is saved in checkpoints. Existing large stores gain it at the next checkpoint. Without a directory the engine uses a bounded key scan. Other shapes retain the existing scan, index or spill paths. Use a snapshot stream for sequential traversal. `await db.Set<Item>().AnyAsync(x => x.Id == 42)` uses HAS_ROWS(*) and stops scanning at the first qualifying row. Apply Any directly to a table or filtered set.
 
@@ -218,7 +235,7 @@ Tracked inserts, modified columns and deletes use parameterized commands in one 
 
 ### Identities and concurrency
 
-Use the matching server for preview.20. Single int and long primary keys generated on add become native identity columns with EnsureCreated. Leave the key at its CLR default to obtain a generated value. SaveChanges propagates the returned key before inserting dependent rows. Use `ValueGeneratedNever()` for application-assigned keys. In a hand-written migration use `t.Column<long>(nullable: false).Annotation("PulseDB:Identity", true)`. Existing tables need matching DDL.
+Use the matching server for preview.21. Single int and long primary keys generated on add become native identity columns with EnsureCreated. Leave the key at its CLR default to obtain a generated value. SaveChanges propagates the returned key before inserting dependent rows. Use `ValueGeneratedNever()` for application-assigned keys. In a hand-written migration use `t.Column<long>(nullable: false).Annotation("PulseDB:Identity", true)`. Existing tables need matching DDL.
 
 Configure an application-managed version with `model.Entity<Stock>().Property(p => p.Version).IsConcurrencyToken()`. On tracked updates and deletes the provider matches the original values and the primary key. Increment the token in every writer that changes the row. A stale match raises DbUpdateConcurrencyException. Use a fresh context to reload and resolve conflicts. Both single and composite keys support original-value checks, including nullable tokens.
 
@@ -277,7 +294,21 @@ var ids = context.Set<Child>().Where(c => c.Id > 5).Select(c => c.ParentId);
 var matching = await context.Set<Parent>().Where(p => ids.Contains(p.Id)).ToListAsync();
 ```
 
-Use one correlated Any or negated Any with a compatible indexed inner equality, or one positive Contains subquery projecting a single column. Membership accepts up to 128 inner rows and rejects overflow. Nested subqueries and paginated membership are unsupported.
+Use one correlated Any or negated Any with a compatible indexed inner equality, or one positive Contains subquery projecting a single column. Membership supports three nested subqueries with one subquery per level. Each inner result is limited to 4,096 rows and 1 MiB. Paginated membership and negated Contains subqueries remain unsupported.
+
+### Sets and grouped statistics
+
+```csharp
+var keys = db.Set<Item>().Select(x => x.CategoryId);
+var distinct = await keys.Distinct().CountAsync();
+var combined = await keys.Union(otherKeys).OrderBy(x => x).Take(100).ToListAsync();
+var stats = await db.Set<Item>().GroupBy(x => x.CategoryId)
+    .Select(g => new { g.Key, Variance = EF.Functions.PopulationVariance(g.Select(x => x.Qty)),
+        Spread = EF.Functions.PopulationStandardDeviation(g.Select(x => x.Qty)) })
+    .ToListAsync();
+```
+
+Use Distinct on mapped columns. Union removes duplicate rows and Concat preserves them. Project matching columns before combining two simple table queries. Order or page the combined result. Each branch accepts up to 9,999 rows within 4 MiB. The ordinary result guard still applies. Use Count or LongCount directly on an unpaged distinct or union projection. For boolean group columns use `EF.Functions.BoolAnd` and `EF.Functions.BoolOr`. Population statistics use double precision.
 
 ### Aggregates and set writes
 

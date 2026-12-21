@@ -56,6 +56,7 @@ internal sealed class PulseExtension : RelationalOptionsExtension
             .TryAdd<IRelationalTransactionFactory, TransactionFactory>()
             .TryAdd<IRelationalTypeMappingSource, Mappings>()
             .TryAdd<IQuerySqlGeneratorFactory, GeneratorFactory>()
+            .TryAdd<IAggregateMethodCallTranslatorProvider, AggregateProvider>()
             .TryAdd<ISqlGenerationHelper, Identifiers>()
             .TryAdd<IUpdateSqlGenerator, Updates>()
             .TryAdd<IModificationCommandBatchFactory, Batches>()

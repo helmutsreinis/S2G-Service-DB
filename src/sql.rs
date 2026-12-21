@@ -524,11 +524,11 @@ impl Parser<'_> {
                 self.mutation_target(json!({"op":"update","table":t,"row":row}))?
             }
             "delete" => return self.delete(false),
-            "select" => return self.select(false, false),
+            "select" => return self.set_select(0),
             "explain" => {
                 if self.eat("analyze") {
                     self.need("select")?;
-                    let mut q = self.select(true, false)?;
+                    let mut q = self.select(true, 0)?;
                     q["analyze"] = json!(true);
                     return Ok(q);
                 }
@@ -536,7 +536,7 @@ impl Parser<'_> {
                     return self.delete(true);
                 } else {
                     self.need("select")?;
-                    return self.select(true, false);
+                    return self.select(true, 0);
                 }
             }
             "alter" => {
@@ -985,6 +985,7 @@ impl Parser<'_> {
                 | ")"
                 | "where"
                 | "group"
+                | "union"
                 | "having"
                 | "order"
                 | "limit"
@@ -1062,7 +1063,28 @@ impl Parser<'_> {
         }
         Ok(json!({"op":"create_procedure","name":id,"definition":{"params":params,"steps":steps}}))
     }
-    fn select(&mut self, explain: bool, nested: bool) -> Result<V> {
+    fn set_select(&mut self, depth: u8) -> Result<V> {
+        let mut left = self.select(false, depth)?;
+        if self.eat("union") {
+            let all = self.eat("all");
+            self.need("select")?;
+            let mut right = self.select(false, depth)?;
+            for field in ["order", "limit", "offset", "set_count"] {
+                if left.get(field).is_some() || (field == "set_count" && right.get(field).is_some())
+                {
+                    fail!("order or paginate the complete union")
+                }
+                if let Some(value) = right.as_object_mut().and_then(|o| o.remove(field)) {
+                    left[field] = value;
+                }
+            }
+            left["union"] = right;
+            left["union_all"] = json!(all);
+        }
+        Ok(left)
+    }
+    fn select(&mut self, explain: bool, depth: u8) -> Result<V> {
+        let distinct = self.eat("distinct");
         let mut cols = vec![];
         loop {
             let mut col = self.next()?;
@@ -1085,6 +1107,23 @@ impl Parser<'_> {
             }
         }
         self.need("from")?;
+        if self.eat("(") {
+            if depth != 0
+                || explain
+                || distinct
+                || cols.len() != 1
+                || cols[0]["fn"] != "count"
+                || cols[0]["col"] != "*"
+            {
+                fail!("only COUNT(*) over a set is supported")
+            }
+            self.need("select")?;
+            let mut inner = self.set_select(1)?;
+            self.need(")")?;
+            self.alias()?;
+            inner["set_count"] = cols[0]["as"].clone();
+            return Ok(inner);
+        }
         let t = self.next()?;
         let alias = self.alias()?;
         let mut q =
@@ -1123,7 +1162,10 @@ impl Parser<'_> {
         } else if !joins.is_empty() {
             q["join"] = V::Array(joins);
         }
-        self.filter(&mut q, nested)?;
+        if distinct {
+            q["distinct"] = json!(true);
+        }
+        self.filter(&mut q, depth)?;
         self.select_tail(q)
     }
     fn returning(&mut self, mut q: V) -> Result<V> {
@@ -1168,14 +1210,14 @@ impl Parser<'_> {
         if self.eat("all") {
             q["all"] = json!(true);
         } else {
-            self.filter(&mut q, true)?;
+            self.filter(&mut q, 3)?;
             if q.get("where").is_none() {
                 fail!("set mutation requires WHERE or ALL")
             }
         }
         if delete { Ok(q) } else { self.returning(q) }
     }
-    fn filter(&mut self, q: &mut V, nested: bool) -> Result<()> {
+    fn filter(&mut self, q: &mut V, depth: u8) -> Result<()> {
         if self.eat("where") {
             let mut predicates = vec![];
             // Postfix bytecode. Zero consumes a predicate, 1 means OR, 2 means AND.
@@ -1233,10 +1275,10 @@ impl Parser<'_> {
                     } else if op == "in" {
                         self.need("(")?;
                         if self.eat("select") {
-                            if nested {
+                            if depth >= 3 {
                                 fail!("nested subquery")
                             }
-                            let inner = self.select(false, true)?;
+                            let inner = self.select(false, depth + 1)?;
                             self.need(")")?;
                             op = "in_select".into();
                             inner

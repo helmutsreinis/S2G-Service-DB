@@ -31,8 +31,63 @@ public static class PulseImportExtensions
         int batchSize = 512, CancellationToken cancellationToken = default) where T : class =>
         Import(db, rows, upsert, checkpoint, save ?? throw new ArgumentNullException(nameof(save)), batchSize, cancellationToken);
 
+    private static string CheckpointTable<T>(DbContext db) where T : class
+    {
+        if (db.Database.GetDbConnection() is not PulseConnection || db.Database.CurrentTransaction != null)
+            throw new InvalidOperationException("Database-managed imports require an independent PulseDB connection");
+        var type = db.Model.FindEntityType(typeof(T)) ?? throw new InvalidOperationException("Unknown entity");
+        var ledger = Identifiers.Table("pulse_import_checkpoints", type.GetSchema());
+        if (ledger == Identifiers.Table(type.GetTableName()!, type.GetSchema()))
+            throw new InvalidOperationException("Cannot import into the checkpoint table");
+        return ledger;
+    }
+
+    /// <summary>Provision once with a schema administrator in the target database.</summary>
+    public static async Task EnsureImportCheckpointsAsync<T>(this DbContext db, CancellationToken token = default) where T : class
+    {
+        var ledger = CheckpointTable<T>(db);
+        await db.Database.OpenConnectionAsync(token).ConfigureAwait(false);
+        try
+        {
+            using var command = db.Database.GetDbConnection().CreateCommand();
+            command.CommandText = $"CREATE TABLE IF NOT EXISTS {ledger} (id text primary key, payload text not null)";
+            await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+        }
+        finally { await db.Database.CloseConnectionAsync().ConfigureAwait(false); }
+    }
+
+    public static async Task<PulseImportCheckpoint> ReadImportCheckpointAsync<T>(this DbContext db, Guid importId,
+        CancellationToken token = default) where T : class
+    {
+        if (importId == Guid.Empty) throw new ArgumentException("Expected a stable import identifier");
+        var ledger = CheckpointTable<T>(db);
+        await db.Database.OpenConnectionAsync(token).ConfigureAwait(false);
+        try
+        {
+            using var command = db.Database.GetDbConnection().CreateCommand();
+            command.CommandText = $"SELECT payload FROM {ledger} WHERE id=@id";
+            command.Parameters.Add(new PulseParameter("id", importId.ToString("N")));
+            var stored = await command.ExecuteScalarAsync(token).ConfigureAwait(false);
+            if (stored == null) return new(importId);
+            if (stored is not string payload || JsonSerializer.Deserialize<PulseImportCheckpoint>(payload) is not { } checkpoint ||
+                checkpoint.ImportId != importId || checkpoint.PendingSequence != null || checkpoint.Rows <= 0)
+                throw new InvalidOperationException("Invalid stored checkpoint");
+            return checkpoint;
+        }
+        finally { await db.Database.CloseConnectionAsync().ConfigureAwait(false); }
+    }
+
+    /// <summary>Import from the beginning with a durable checkpoint in each batch transaction.</summary>
+    public static async Task<PulseImportCheckpoint> ResumeBulkImportAsync<T>(this DbContext db, IAsyncEnumerable<T> rows,
+        Guid importId, bool upsert = false, int batchSize = 512, CancellationToken cancellationToken = default) where T : class
+    {
+        var checkpoint = await db.ReadImportCheckpointAsync<T>(importId, cancellationToken).ConfigureAwait(false);
+        return await Import(db, rows, upsert, checkpoint, null, batchSize, cancellationToken, CheckpointTable<T>(db))
+            .ConfigureAwait(false);
+    }
+
     private static async Task<PulseImportCheckpoint> Import<T>(DbContext db, IAsyncEnumerable<T> rows, bool upsert,
-        PulseImportCheckpoint progress, Func<PulseImportCheckpoint, Task>? save, int batchSize, CancellationToken token) where T : class
+        PulseImportCheckpoint progress, Func<PulseImportCheckpoint, Task>? save, int batchSize, CancellationToken token, string? ledger = null) where T : class
     {
         ArgumentNullException.ThrowIfNull(rows);
         ArgumentNullException.ThrowIfNull(progress);
@@ -121,7 +176,7 @@ public static class PulseImportExtensions
             batch.Clear();
             bytes = 0;
             string? operation = null;
-            if (save != null)
+            if (save != null || ledger != null)
             {
                 prefix = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
                     new { progress.ImportId, prefix, table, columns, upsert, batchSize, data })));
@@ -132,6 +187,9 @@ public static class PulseImportExtensions
                     offset = end;
                     return;
                 }
+            }
+            if (save != null)
+            {
                 if (progress.PendingSequence == null)
                 {
                     var sequence = await connection.GetOperationSequenceAsync(token).ConfigureAwait(false);
@@ -141,7 +199,9 @@ public static class PulseImportExtensions
                 if (progress.PendingDigest != prefix) throw new InvalidOperationException("Pending batch changed");
                 operation = FormattableString.Invariant($"import-{progress.ImportId:N}-{offset}");
             }
-            var result = await connection.ExecuteBulkAsync(table, columns, data, upsert, tx, operation,
+            await using var owned = ledger == null ? null : await connection.BeginTransactionAsync(token).ConfigureAwait(false);
+            var prior = progress;
+            var result = await connection.ExecuteBulkAsync(table, columns, data, upsert, owned ?? tx, operation,
                 progress.PendingSequence, token).ConfigureAwait(false);
             long inserted = result.GetProperty("inserted").GetInt64();
             long updated = result.GetProperty("updated").GetInt64();
@@ -150,6 +210,24 @@ public static class PulseImportExtensions
             offset = end;
             progress = progress with { Rows = end, Prefix = prefix, PendingSequence = null, PendingDigest = null,
                 Inserted = progress.Inserted + inserted, Updated = progress.Updated + updated, Skipped = progress.Skipped + skipped };
+            if (owned != null)
+            {
+                string id = prior.ImportId.ToString("N");
+                string payload = JsonSerializer.Serialize(progress);
+                object advance = prior.Rows == 0
+                    ? new { op = "insert", table = ledger, row = new { id, payload } }
+                    : new { op = "update", table = ledger, id, key_columns = "id",
+                        row = new { payload }, equals = new { payload = JsonSerializer.Serialize(prior) } };
+                try
+                {
+                    await connection.ExecuteVersionedBatchAsync([advance], owned, token).ConfigureAwait(false);
+                }
+                catch (PulseDB.Client.PulseException e) when (e.Code is "GUARD_FAILED" or "DUPLICATE_KEY")
+                {
+                    throw new DbUpdateConcurrencyException("Another writer advanced this import", e);
+                }
+                await owned.CommitAsync(token).ConfigureAwait(false);
+            }
             if (save != null) await save(progress).ConfigureAwait(false);
         }
     }

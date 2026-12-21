@@ -36,6 +36,7 @@ impl Txn {
                 || [
                     "table",
                     "join",
+                    "union",
                     "operation_id",
                     "operation_seq",
                     "statement_id",

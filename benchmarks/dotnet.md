@@ -603,3 +603,22 @@ Each UPSERT timing covers one pass of 2,048 rows in four autocommit batches. The
 The recovery suite failed the checkpoint callback after a commit, rejected changed confirmed and pending input, then verified replay preserved the stored version. A separate insert-only run lost confirmation after 64 rows, restarted the server and completed all 67 without duplicating writes. The client retained the checkpoint in memory for the server restart. Applications must persist it for client crash recovery.
 
 Both systems passed 93 Rust unit tests, 123 integration tests across 20 suites, the separate WAL smoke benchmark and both .NET suites. Ubuntu initially reported MaintenanceBusy in a parallel lock fixture. The serial rerun passed. After explicitly unlocking the fixture file, the parallel protocol suite passed three consecutive Ubuntu runs and a Windows rerun. WAL small/full p95 measured 1,140/4,804 µs on Windows and 3,311/4,275 µs on Ubuntu. In the separate 30-second mixed test, Windows and Ubuntu recorded zero write conflicts and write batch p99 of 8.37 and 13.12 ms respectively.
+
+## Preview.21 sets and database-managed imports
+
+Release builds on Windows x64 and Ubuntu 24.04 x64 under WSL used .NET 10.0.16, local TLS and disposable stores on one host. Run EfTests with the server path and `--migration-bench` for the focused comparison. Full runs overlapped compilation. Focused repeats ran sequentially after compilation.
+
+| Run | Ordinary UPSERT update | Managed update | Completed replay | Set queries |
+|---|---:|---:|---:|---:|
+| Windows full | 30.34 ms | 187.22 ms | 20.84 ms | 38.04 ms |
+| Ubuntu full | 41.52 ms | 83.54 ms | 20.52 ms | 62.79 ms |
+| Windows focused | 27.96 ms | 49.72 ms | 10.22 ms | 31.83 ms |
+| Ubuntu focused | 31.72 ms | 61.86 ms | 7.79 ms | 34.73 ms |
+
+Each update timing covers one pass of 2,048 composite-key rows in four batches. Ordinary UPSERT changed quantities. Managed UPSERT rewrote these rows and committed progress with each group. Timings include digest construction, transaction control and the guarded checkpoint write. Focused managed updates cost 1.78× the ordinary time on Windows and 1.95× on Ubuntu. The fixed order and single samples limit comparisons. Completed replay reads the ledger and verifies the entire input without rewriting the rows.
+
+Set timing is the median of five passes. Each pass counts rows through two nested membership subqueries, projects a single distinct value over 2,048 rows and materializes an ordered union of two overlapping projections with 2,048 distinct keys. Additional correctness checks cover set counts, duplicate-preserving Concat, pagination, population variance and standard deviation, boolean aggregates and permissions on both branches.
+
+The separate 30-second mixed test had zero write conflicts and write batch p99 of 9.60 ms on Windows and 24.61 ms on Ubuntu. Windows compiled lookup p95 dropped from 2,883.7 µs during the full run to 222.7 µs in isolation. Ubuntu measured 819.1 and 548.6 µs. The timing differences do not establish the cause.
+
+Both platforms passed 93 Rust unit tests, 124 integration tests in 20 selected suites, the separate WAL smoke benchmark and the .NET client and EF suites. Small/full WAL p95 was 915/1,055 µs on Windows and 2,833/3,358 µs on Ubuntu. Recovery tests stopped a source after 64 rows, killed the disposable server, and resumed to 67 rows from the database checkpoint. A stale writer lost its guarded checkpoint update and its staged row rolled back. Duplicate inserts and modified prefixes also failed without advancing progress.
