@@ -2,6 +2,39 @@
 use super::*;
 use std::io::Write;
 
+// Per-table policy follows the published directory. Speculative checkpoints
+// and failed switches never age the live policy. Count distinct changed keys,
+// so repeatedly patching one hot row still looks sparse.
+#[derive(Clone, Copy, Serialize, Deserialize, Default)]
+pub(crate) struct Shape {
+    pub(super) small: bool,
+    age: u8,
+}
+impl Shape {
+    fn next(self, rows: &Rows, mode: crate::RowLayout) -> Self {
+        use crate::RowLayout::*;
+        let changed = rows.pending();
+        let size = rows.len().max(1);
+        let small = match mode {
+            Standard => false,
+            Small => true,
+            Adaptive if changed == 0 => return self,
+            Adaptive if self.age < 2 => self.small,
+            Adaptive if changed <= size / 8 => true,
+            Adaptive if changed >= size.div_ceil(2) => false,
+            Adaptive => self.small,
+        };
+        Self {
+            small,
+            age: if small != self.small {
+                1
+            } else {
+                self.age.saturating_add(1).min(2)
+            },
+        }
+    }
+}
+
 // A layout directly names each file backing a live page. No recursive
 // manifest lookup is needed. Force a self-contained generation periodically
 // so startup verifies at most eight files, even for mostly idle tables.
@@ -9,6 +42,8 @@ pub(crate) const MAX_DEPTH: u8 = 7;
 #[derive(Serialize, Deserialize, Default)]
 pub(crate) struct Layout {
     pub depth: u8,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) shapes: BTreeMap<String, Shape>,
     pub rows: Directory,
     pub indexes: BTreeMap<String, Directory>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -107,6 +142,7 @@ impl Binder<'_> {
             );
         }
         Ok(Rows {
+            shape: Shape::default(),
             pending_version: None,
             base: Some(Arc::new(Base {
                 files: self.files.clone(),
@@ -149,6 +185,7 @@ pub(crate) fn attach(
                 .ok_or_else(|| invalid("missing table directory"))?,
             false,
         )?;
+        table.rows.shape = layout.shapes.remove(name).unwrap_or_default();
         if table.schema.rules.backfilling {
             table.rows.pending_version = table.schema.rules.row_version.clone();
         }
@@ -223,6 +260,9 @@ pub(crate) fn attach(
 pub(crate) struct PageStats {
     pub compacted_ranks: u64,
     pub written_pages: u64,
+    pub row_bytes: u64,
+    pub layout_switches: u64,
+    pub changed_keys: u64,
     pub reused_pages: u64,
     pub reused_bytes: u64,
     pub index_bytes: u64,
@@ -243,6 +283,7 @@ struct Builder<'a, W> {
     out: &'a mut W,
     buf: Vec<u8>,
     index_target: usize,
+    row_target: usize,
 }
 impl<W: Write> Builder<'_, W> {
     fn reuse(&mut self, base: &Base, page: &Page) -> Result<()> {
@@ -290,6 +331,8 @@ impl<W: Write> Builder<'_, W> {
         self.plan.stats.written_pages += 1;
         if index {
             self.plan.stats.index_bytes += length as u64;
+        } else {
+            self.plan.stats.row_bytes += length as u64;
         }
         self.buf.clear();
         Ok(())
@@ -332,7 +375,9 @@ impl<W: Write> Builder<'_, W> {
             count += 1;
             // Shorter durable index pages reduce cold-probe reads. Avoid
             // repeating very large high keys too often in the directory.
-            let target = if index && last.len() <= 1024 {
+            let target = if !index {
+                self.row_target
+            } else if last.len() <= 1024 {
                 self.index_target
             } else {
                 TARGET
@@ -350,6 +395,33 @@ impl<W: Write> Builder<'_, W> {
             && let Some(base) = &rows.base
             && base.scratch.is_none()
         {
+            // Coalesce a previously split run when every page is already
+            // dirty. Never pull a clean page into the migration.
+            if !index
+                && rows.shape.small
+                && self.row_target == TARGET
+                && rows.pending() >= base.pages.len()
+                && !base.pages.is_empty()
+            {
+                let mut low = Unbounded;
+                let all_dirty = base.pages.iter().all(|p| {
+                    let key = p.last.text().into_owned();
+                    let dirty = rows
+                        .delta
+                        .range::<_, String>((low.clone(), Included(key.clone())))
+                        .next()
+                        .is_some();
+                    low = Excluded(key);
+                    dirty
+                });
+                if all_dirty {
+                    self.write_range(&mut pages, rows.entries(), false)?;
+                    if pages.iter().map(|p| p.count as usize).sum::<usize>() != rows.len() {
+                        fail!("invalid page count")
+                    }
+                    return Ok(pages);
+                }
+            }
             let mut low = Unbounded;
             for (i, page) in base.pages.iter().enumerate() {
                 let last = page.last.text().into_owned();
@@ -394,6 +466,7 @@ pub(crate) fn write_pages(s: &State, out: &mut impl Write, incremental: bool) ->
         plan: Plan::default(),
         out,
         index_target: 16 << 10,
+        row_target: TARGET,
         buf: Vec::with_capacity(TARGET),
     };
     if incremental
@@ -403,6 +476,15 @@ pub(crate) fn write_pages(s: &State, out: &mut impl Write, incremental: bool) ->
         w.plan.layout.depth = depth + 1;
     }
     for (name, tab) in &s.tables {
+        let shape = tab.rows.shape.next(&tab.rows, s.pool.layout);
+        if shape.small != tab.rows.shape.small {
+            w.plan.stats.layout_switches += 1;
+        }
+        if s.pool.layout != crate::RowLayout::Standard {
+            w.plan.layout.shapes.insert(name.clone(), shape);
+        }
+        w.plan.stats.changed_keys += tab.rows.pending() as u64;
+        w.row_target = if shape.small { 8 << 10 } else { TARGET };
         let rows = w.build(&tab.rows, false)?;
         w.plan.layout.rows.insert(name.clone(), rows);
         let mut indexes = Directory::new();

@@ -124,6 +124,8 @@ pub(crate) struct Pool {
     pub metadata: Arc<crate::budget::Budget>,
     pub temp: crate::budget::Budget,
     pub options: PageOptions,
+    pub layout: crate::RowLayout,
+    memory: Option<crate::MemoryGroup>,
     cache: Mutex<Cache>,
     next_file: AtomicU64,
     dirty: AtomicUsize,
@@ -278,16 +280,38 @@ impl Pool {
     }
     #[cfg(test)]
     pub fn new(options: PageOptions) -> Arc<Self> {
-        Self::limited(options, Default::default())
+        Self::configured(crate::StorageProfile {
+            pages: options,
+            ..Default::default()
+        })
     }
-    pub fn limited(options: PageOptions, limits: crate::StorageLimits) -> Arc<Self> {
+    pub fn configured(profile: crate::StorageProfile) -> Arc<Self> {
+        let crate::StorageProfile {
+            pages: options,
+            limits,
+            memory,
+            layout,
+        } = profile;
         Arc::new(Self {
             blobs: Arc::new(crate::storage::Blobs::new(options.cache_bytes)),
             temp: crate::budget::Budget::new(limits.temp_bytes),
-            metadata: Arc::new(crate::budget::Budget::new(limits.metadata_bytes)),
+            metadata: Arc::new(crate::budget::Budget::nested(
+                limits.metadata_bytes,
+                memory.as_ref().map(|g| g.metadata.clone()),
+            )),
+            memory,
+            layout,
             options,
             ..Default::default()
         })
+    }
+    pub fn verification_profile(&self) -> crate::StorageProfile {
+        crate::StorageProfile {
+            pages: self.options,
+            memory: self.memory.clone(),
+            layout: self.layout,
+            ..Default::default()
+        }
     }
     pub fn file_id(&self) -> u64 {
         self.next_file.fetch_add(1, Relaxed)
@@ -305,16 +329,35 @@ impl Pool {
                 return Ok(b);
             }
         }
-        let block = Arc::new(load()?);
+        let mut block = load()?;
         self.reads.fetch_add(block.data.len() as u64, Relaxed);
-        if !scan {
-            self.cache.lock().map_err(|_| Error::Unknown)?.put(
-                id,
-                index,
-                block.clone(),
-                self.options.cache_bytes,
-            );
+        if scan || block.size() > self.options.cache_bytes {
+            return Ok(Arc::new(block));
         }
+        let mut cache = self.cache.lock().map_err(|_| Error::Unknown)?;
+        if let Some(group) = &self.memory {
+            // Evict only our own pages. Another store may pin the rest.
+            let size = block.size();
+            if cache.class(index).blocks.contains_key(&id)
+                || !group
+                    .cache
+                    .can_fit(size, cache.rows.bytes + cache.indexes.bytes)
+            {
+                return Ok(Arc::new(block));
+            }
+            loop {
+                if let Ok(lease) = group.cache.lease(size) {
+                    block.charge = Some(lease);
+                    break;
+                }
+                if cache.rows.bytes + cache.indexes.bytes == 0 {
+                    return Ok(Arc::new(block));
+                }
+                cache.victim(self.options.cache_bytes).evict();
+            }
+        }
+        let block = Arc::new(block);
+        cache.put(id, index, block.clone(), self.options.cache_bytes);
         Ok(block)
     }
     pub fn stats(&self) -> Result<Value> {
@@ -323,7 +366,7 @@ impl Pool {
         let b = &self.builds;
         let g = b.gate.lock().map_err(|_| Error::Unknown)?;
         Ok(
-            json!({"options": self.options, "cached_bytes":r.bytes+i.bytes, "blocks":r.blocks.len()+i.blocks.len(),
+            json!({"options": self.options,"layout":self.layout,"memory_group":self.memory.as_ref().map(crate::MemoryGroup::stats), "cached_bytes":r.bytes+i.bytes, "blocks":r.blocks.len()+i.blocks.len(),
           "hits":r.hits+i.hits,"misses":r.misses+i.misses,"evictions":r.evictions+i.evictions,
           "row_cache":r.stats(),"index_cache":i.stats(),
           "temp":self.temp.stats(),"metadata":self.metadata.stats(),
@@ -351,15 +394,17 @@ impl Pool {
         if len > crate::pages::MAX_ROW {
             fail!("row exceeds page format limit")
         }
-        let source = if self
-            .dirty
-            .try_update(Relaxed, Relaxed, |used| {
-                used.checked_add(len)
-                    .filter(|n| *n <= self.options.dirty_bytes)
-            })
-            .is_ok()
+        let reservation = self.memory.as_ref().map(|g| g.dirty.lease(len)).transpose();
+        let source = if let Ok(charge) = reservation
+            && self
+                .dirty
+                .try_update(Relaxed, Relaxed, |used| {
+                    used.checked_add(len)
+                        .filter(|n| *n <= self.options.dirty_bytes)
+                })
+                .is_ok()
         {
-            Source::Hot(row, self.clone())
+            Source::Hot(row, self.clone(), charge)
         } else {
             let bytes = serde_json::to_vec(&row)?;
             let mut active = self.scratch.lock().map_err(|_| Error::Unknown)?;
@@ -404,7 +449,7 @@ impl Drop for Scratch {
     }
 }
 enum Source {
-    Hot(Arc<Record>, Arc<Pool>),
+    Hot(Arc<Record>, Arc<Pool>, Option<crate::budget::Lease>),
     Cold(Arc<Scratch>, u64, u32),
 }
 pub(crate) struct Body {
@@ -413,7 +458,7 @@ pub(crate) struct Body {
 }
 impl Drop for Body {
     fn drop(&mut self) {
-        if let Source::Hot(_, pool) = &self.source {
+        if let Source::Hot(_, pool, _) = &self.source {
             pool.dirty.fetch_sub(self.len, Relaxed);
         }
     }
@@ -422,7 +467,7 @@ impl Body {
     // Repack a cold row without parsing and re-encoding its JSON.
     pub fn append(&self, out: &mut Vec<u8>) -> Result<()> {
         match &self.source {
-            Source::Hot(row, _) => serde_json::to_writer(out, row)?,
+            Source::Hot(row, _, _charge) => serde_json::to_writer(out, row)?,
             Source::Cold(s, offset, crc) => {
                 let start = out.len();
                 out.resize(start + self.len, 0);
@@ -440,7 +485,7 @@ impl Body {
         Ok(())
     }
     pub fn read(&self) -> Result<Arc<Record>> {
-        if let Source::Hot(row, _) = &self.source {
+        if let Source::Hot(row, _, _charge) = &self.source {
             return Ok(row.clone());
         }
         let mut bytes = Vec::with_capacity(self.len);

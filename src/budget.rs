@@ -16,6 +16,7 @@ pub struct StorageLimits {
 
 #[derive(Default)]
 pub(crate) struct Budget {
+    parent: Option<Arc<Budget>>,
     limit: Option<u64>,
     used: AtomicU64,
     peak: AtomicU64,
@@ -28,6 +29,18 @@ impl Budget {
             ..Default::default()
         }
     }
+    pub fn nested(limit: Option<u64>, parent: Option<Arc<Budget>>) -> Self {
+        Self {
+            parent,
+            ..Self::new(limit)
+        }
+    }
+    pub fn can_fit(&self, n: usize, reclaimable: usize) -> bool {
+        self.limit.is_none_or(|cap| {
+            cap.saturating_sub(self.used.load(Relaxed).saturating_sub(reclaimable as u64))
+                >= n as u64
+        })
+    }
     fn reserve(&self, n: u64, error: Error) -> Result<()> {
         let old = self
             .used
@@ -39,6 +52,13 @@ impl Budget {
                 self.rejected.fetch_add(1, Relaxed);
                 error
             })?;
+        if let Some(parent) = &self.parent
+            && let Err(e) = parent.reserve(n, Error::MetadataLimit)
+        {
+            self.used.fetch_sub(n, Relaxed);
+            self.rejected.fetch_add(1, Relaxed);
+            return Err(e);
+        }
         self.peak.fetch_max(old + n, Relaxed);
         Ok(())
     }
@@ -47,6 +67,9 @@ impl Budget {
     }
     pub fn release(&self, n: u64) {
         self.used.fetch_sub(n, Relaxed);
+        if let Some(parent) = &self.parent {
+            parent.release(n);
+        }
     }
     pub fn metadata(self: &Arc<Self>, n: usize) -> Result<Arc<Lease>> {
         self.lease(n).map(Arc::new)
@@ -78,4 +101,43 @@ impl Drop for Lease {
     fn drop(&mut self) {
         self.budget.release(self.bytes);
     }
+}
+
+/// Shared ceilings for stores in one process. Clone the same handle into
+/// each StorageProfile. Separate quotas keep cache pressure from consuming
+/// the space needed to publish a checkpoint directory.
+#[derive(Clone)]
+pub struct MemoryGroup {
+    pub(crate) cache: Arc<Budget>,
+    pub(crate) dirty: Arc<Budget>,
+    pub(crate) metadata: Arc<Budget>,
+}
+impl MemoryGroup {
+    pub fn new(cache_bytes: u64, dirty_bytes: u64, metadata_bytes: u64) -> Self {
+        let cap = |n| Arc::new(Budget::new(Some(n)));
+        Self {
+            cache: cap(cache_bytes),
+            dirty: cap(dirty_bytes),
+            metadata: cap(metadata_bytes),
+        }
+    }
+    pub fn stats(&self) -> Value {
+        json!({"cache":self.cache.stats(),"dirty":self.dirty.stats(),"metadata":self.metadata.stats()})
+    }
+}
+/// Checkpoint target for newly written row pages. Index pages are independent.
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowLayout {
+    #[default]
+    Standard,
+    Small,
+    Adaptive,
+}
+#[derive(Clone, Default)]
+pub struct StorageProfile {
+    pub pages: crate::PageOptions,
+    pub limits: StorageLimits,
+    pub memory: Option<MemoryGroup>,
+    pub layout: RowLayout,
 }

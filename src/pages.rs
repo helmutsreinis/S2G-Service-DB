@@ -125,6 +125,7 @@ struct Base {
 }
 
 pub(crate) struct Block {
+    pub charge: Option<crate::budget::Lease>,
     pub data: Box<[u8]>,
     offsets: Box<[u32]>,
     index: bool,
@@ -192,6 +193,7 @@ impl Block {
             fail!("page directory mismatch")
         }
         Ok(Self {
+            charge: None,
             data: data.into_boxed_slice(),
             offsets: offsets.into_boxed_slice(),
             index,
@@ -303,6 +305,7 @@ impl PartialEq for Version {
 }
 #[derive(Default, Clone)]
 pub(crate) struct Rows {
+    shape: layout::Shape,
     pub(crate) pending_version: Option<String>,
     base: Option<Arc<Base>>,
     delta: OrdMap<String, Version>,
@@ -313,6 +316,8 @@ impl State {
         let mut stats = self.pool.stats()?;
         stats["directory_pages"] =
             serde_json::json!(self.tables.values().map(|t| t.rows.pages()).sum::<usize>());
+        stats["small_page_tables"] =
+            serde_json::json!(self.tables.values().filter(|t| t.rows.shape.small).count());
         stats["overlay_keys"] = serde_json::json!(
             self.tables
                 .values()

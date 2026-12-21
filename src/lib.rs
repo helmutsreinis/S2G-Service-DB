@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 mod budget;
-pub use budget::StorageLimits;
+pub use budget::{MemoryGroup, RowLayout, StorageLimits, StorageProfile};
 mod commit;
 pub use commit::CommitOptions;
 mod ddl;

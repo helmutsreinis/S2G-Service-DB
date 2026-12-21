@@ -534,6 +534,31 @@ Metadata accounting charges a retained key and version header per overlay entry 
 
 Embedded Rust callers can pass `PageOptions { cache_bytes, dirty_bytes }` to `Database::create_with_pages`, `open_with_pages` or `inspect_with_pages`. These settings do not change WAL sync or the on-disk format. To exercise a small budget, run the [embedded example](../examples/paged.rs) using the [Linux limit command](../benchmarks/paging.md).
 
+### Adaptive row pages and shared memory
+
+Set `PULSE_ROW_LAYOUT=adaptive` on the process that writes checkpoints, or configure the embedded profile below. The default `standard` targets 64 KiB row pages. The fixed `small` policy targets 8 KiB. Records remain whole, so a page can exceed its target. Secondary index targets and the existing large-value cutoff are independent.
+
+Adaptive placement starts at 64 KiB. It measures each table separately at checkpoint time, counting distinct inserted, updated and removed keys in the overlay relative to current live rows. After two checkpoints with changes at the same target, at most one eighth changed selects 8 KiB and at least half changed selects 64 KiB. Intermediate densities retain the current target. Idle checkpoints do not advance the count. The optional target and residence counters travel with the published directory across restarts. A standard checkpoint drops these hints. A different target applies to rewritten pages only. Incremental checkpoints reuse clean pages. When all old pages need rewriting, a switch back to standard can coalesce small pages. Full consolidation also repacks rows.
+
+For a service embedding several stores, clone the same group into each profile. This example allows 64 MiB of retained page data and offsets, 128 MiB of recent row bodies measured as JSON, and 32 MiB of charged metadata across the group. Per-store limits still apply independently.
+
+```rust
+use pulsedb::{Database, MemoryGroup, RowLayout, StorageProfile};
+let memory = MemoryGroup::new(64 << 20, 128 << 20, 32 << 20);
+let profile = StorageProfile {
+    memory: Some(memory.clone()),
+    layout: RowLayout::Adaptive,
+    ..Default::default()
+};
+let a = Database::open_with_profile("store-a", profile.clone())?;
+let b = Database::open_with_profile("store-b", profile)?;
+println!("{}", memory.stats());
+```
+
+Use `create_with_profile` for initialization and `inspect_with_profile` for offline inspection. Group quotas apply within one process and only to participating stores. A cache miss can evict local pages or bypass caching. Dirty rows spill to scratch under pressure and metadata exhaustion rejects the operation. Allow space for both old and staged directories. Pins can keep charges alive after a checkpoint. The three ceilings exclude transient reads, allocator overhead, catalog objects, query workspaces, client buffers and background tasks. Monitor process RSS separately.
+
+Inspect `pages.memory_group` for usage, peaks and reservation failures and `pages.small_page_tables` for the number of tables targeting 8 KiB. The last checkpoint reports `checkpoint.pages.changed_keys`, `layout_switches` and `row_bytes`. These count overlay entries, target transitions and new row frames across all tables. Compare with `checkpoint.segment_bytes` for total segment cost including directory and catalog. See the [layout experiment](../benchmarks/adaptive-storage.md).
+
 Open **Writes** to inspect page counts, recent keys, cache hits, misses and scratch space. The `pages` object in `write_stats`, `memory_stats` and the embedded `Database::page_stats()` output also reports evictions and cumulative page and temporary I/O. The embedded method returns this object directly. Scan reads count toward `page_read_bytes`. The startup digest pass and catalog are excluded. Cache and scratch gauges cover all live views, including pinned readers. Directory and overlay counts refer to the current view. An overlay key may be a deletion. `index_pages`, `index_memberships`, `index_overlay_keys` and `incremental_depth` describe the disk index directory, live count, pending membership changes and generation depth.
 
 The `row_cache` and `index_cache` sections report separate hits, misses, evictions, block counts and cached bytes. Both classes use the same `PULSE_CACHE_BYTES` ceiling. Recently probed index pages receive temporary priority. Idle pages can be reclaimed. An index-only query can show zero row reads.

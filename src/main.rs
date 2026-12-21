@@ -131,8 +131,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         temp_bytes: quota("PULSE_TEMP_BYTES")?,
         metadata_bytes: quota("PULSE_METADATA_BYTES")?,
     };
+    let layout = match env::var("PULSE_ROW_LAYOUT").as_deref() {
+        Ok("standard") | Err(env::VarError::NotPresent) => pulsedb::RowLayout::Standard,
+        Ok("small") => pulsedb::RowLayout::Small,
+        Ok("adaptive") => pulsedb::RowLayout::Adaptive,
+        _ => return Err("PULSE_ROW_LAYOUT must be standard, small or adaptive".into()),
+    };
+    let profile = pulsedb::StorageProfile {
+        pages,
+        limits,
+        layout,
+        memory: None,
+    };
     if command == "init" {
-        Database::create_with_limits(&dir, &password()?, pages, limits)?;
+        Database::create_with_profile(&dir, &password()?, profile)?;
         println!("Initialized");
         return Ok(());
     }
@@ -140,9 +152,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         command.as_str(),
         "check" | "backup" | "restore" | "compact" | "export-audit"
     ) {
-        Database::inspect_with_limits(&dir, pages, limits)?
+        Database::inspect_with_profile(&dir, profile)?
     } else {
-        Database::open_with_limits(&dir, pages, limits)?
+        Database::open_with_profile(&dir, profile)?
     };
     let db = if !matches!(command.as_str(), "serve" | "checkpoint" | "stdio") {
         db

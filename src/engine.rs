@@ -220,6 +220,21 @@ impl Database {
         options: PageOptions,
         limits: crate::StorageLimits,
     ) -> Result<Self> {
+        Self::create_with_profile(
+            path,
+            password,
+            crate::StorageProfile {
+                pages: options,
+                limits,
+                ..Default::default()
+            },
+        )
+    }
+    pub fn create_with_profile(
+        path: impl AsRef<Path>,
+        password: &str,
+        profile: crate::StorageProfile,
+    ) -> Result<Self> {
         let admin = User::new(password, true, false)?;
         let mut log = Log::open(path.as_ref(), true)?;
         let changes = vec![
@@ -227,7 +242,7 @@ impl Database {
             Change::AuditLimits(Default::default()),
         ];
         let mut s = State {
-            pool: Pool::limited(options, limits),
+            pool: Pool::configured(profile),
             ..Default::default()
         };
         for change in &changes {
@@ -247,7 +262,20 @@ impl Database {
         options: PageOptions,
         limits: crate::StorageLimits,
     ) -> Result<Self> {
-        Self::open_inner(path.as_ref(), false, options, limits)
+        Self::open_with_profile(
+            path,
+            crate::StorageProfile {
+                pages: options,
+                limits,
+                ..Default::default()
+            },
+        )
+    }
+    pub fn open_with_profile(
+        path: impl AsRef<Path>,
+        profile: crate::StorageProfile,
+    ) -> Result<Self> {
+        Self::open_inner(path.as_ref(), false, profile)
     }
     pub fn inspect(path: impl AsRef<Path>) -> Result<Self> {
         Self::inspect_with_pages(path, PageOptions::default())
@@ -260,16 +288,24 @@ impl Database {
         options: PageOptions,
         limits: crate::StorageLimits,
     ) -> Result<Self> {
-        Self::open_inner(path.as_ref(), true, options, limits)
+        Self::inspect_with_profile(
+            path,
+            crate::StorageProfile {
+                pages: options,
+                limits,
+                ..Default::default()
+            },
+        )
     }
-    fn open_inner(
-        path: &Path,
-        readonly: bool,
-        options: PageOptions,
-        limits: crate::StorageLimits,
+    pub fn inspect_with_profile(
+        path: impl AsRef<Path>,
+        profile: crate::StorageProfile,
     ) -> Result<Self> {
+        Self::open_inner(path.as_ref(), true, profile)
+    }
+    fn open_inner(path: &Path, readonly: bool, profile: crate::StorageProfile) -> Result<Self> {
         let mut log = Log::access(path, false, readonly)?;
-        let mut s = log.load_checkpoint(Pool::limited(options, limits))?;
+        let mut s = log.load_checkpoint(Pool::configured(profile))?;
         if let Some(policy) = &s.policy {
             policy.validate(&s)?;
         }
@@ -1249,7 +1285,10 @@ impl Session {
         let start = Instant::now();
         let before = Self::verify_state(self.authorized_admin()?.as_ref(), &self.db.0.dir)?;
         let seq = self.backup_inner(destination)?;
-        let copy = Database::inspect_with_pages(destination, self.db.snapshot().pool.options)?;
+        let copy = Database::inspect_with_profile(
+            destination,
+            self.db.snapshot().pool.verification_profile(),
+        )?;
         let after = Self::verify_state(&copy.snapshot(), destination)?;
         Ok(
             json!({"seq":seq,"before":before,"after":after,"elapsed_us":start.elapsed().as_micros()}),
