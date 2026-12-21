@@ -267,8 +267,19 @@ impl Checkpoint {
         compact: bool,
     ) -> Result<Self> {
         let prefix = format!("gen-{:020}-{:016x}", s.seq, rand::random::<u64>());
-        let mut temp = NamedTempFile::new_in(dir)?;
-        let mut segment = Segment::new(temp.as_file_mut(), pacer);
+        // A segment is unreachable until the manifest is published. Like
+        // the continuation WAL it can use its unique final name immediately.
+        let segment_path = dir.join(format!("{prefix}.seg"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&segment_path)?;
+        let segment_guard = TempPath::try_from_path(segment_path)?;
+        let mut segment = Segment::new(&mut file, pacer);
         // Coalesce small index pages and the catalog before hashing and I/O.
         let _buffer = s.pool.transient.transient(CHUNK)?;
         let mut buffered = BufWriter::with_capacity(CHUNK, &mut segment);
@@ -365,9 +376,7 @@ impl Checkpoint {
             Ok(())
         })?;
         plan.stats.file_sync_us = started.elapsed().as_micros() as u64;
-        let segment_path = dir.join(format!("{prefix}.seg"));
-        publish_file(temp, &segment_path)?;
-        let segment_guard = TempPath::try_from_path(segment_path)?;
+        drop(file);
         plan.files.insert(
             prefix.clone(),
             pages::Segment::open(
@@ -410,7 +419,7 @@ impl Checkpoint {
         Ok(())
     }
     pub fn sync_files(&self, dir: &Path) -> Result<()> {
-        self.sync_wal()?;
+        self.wal.sync_all()?;
         if self.pages.staged_payloads > 0 {
             self.view.pool.blobs.sync(dir)
         } else {
@@ -418,7 +427,9 @@ impl Checkpoint {
         }
     }
     pub fn sync_wal(&self) -> Result<()> {
-        self.wal.sync_all()?;
+        // Persist data and length on subsequent appends. The initial
+        // file creation still receives a full sync and directory barrier.
+        self.wal.sync_data()?;
         Ok(())
     }
     pub fn install(mut self, log: &mut Log, latest: u64) -> Result<()> {

@@ -1112,6 +1112,7 @@ impl Database {
         }
         after_cut()?;
         let mut stage = Checkpoint::stage(&inner.dir, &state, inner.maintenance.pacer(), compact)?;
+        stage.pages.stage_us = started.elapsed().as_micros() as u64;
         let mut synced_names = false;
         let mut carried = state.clone();
         let mut buf = vec![0; CHUNK];
@@ -1137,12 +1138,14 @@ impl Database {
             if len == CHUNK {
                 continue;
             }
+            let sync_start = Instant::now();
             if synced_names {
                 stage.sync_wal()?;
             } else {
                 stage.sync_files(&inner.dir)?;
                 synced_names = true;
             }
+            stage.pages.continuation_sync_us += sync_start.elapsed().as_micros() as u64;
             let snapshot = self.snapshot();
             pages::advance(&mut stage.view, &carried, &snapshot)?;
             carried = snapshot;
@@ -1165,10 +1168,12 @@ impl Database {
         if end != through {
             let len = log.read_committed(through, &mut buf)?;
             stage.append(&buf[..len])?;
+            let sync_start = Instant::now();
             stage.sync_wal()?;
+            stage.pages.continuation_sync_us += sync_start.elapsed().as_micros() as u64;
         }
         let segment_bytes = stage.segment_bytes;
-        let pages = stage.pages.clone();
+        let mut pages = stage.pages.clone();
         let latest_view = self.snapshot();
         if latest_view.seq != latest {
             return Err(Error::Unknown);
@@ -1176,7 +1181,9 @@ impl Database {
         pages::advance(&mut stage.view, &carried, &latest_view)?;
         stage.view.blob_epoch = Arc::new(());
         let view = Arc::new(std::mem::take(&mut stage.view));
+        let publish_start = Instant::now();
         stage.install(&mut log, latest)?;
+        pages.publish_us = publish_start.elapsed().as_micros() as u64;
         latest_view.pool.samples.calibrate(&pages);
         latest_view.pool.blobs.rotate(&latest_view.blob_epoch);
         // Readers may continue on the previous, logically identical view

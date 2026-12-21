@@ -124,8 +124,12 @@ pub(crate) struct Peers {
     stores: Mutex<Vec<Weak<Pool>>>,
     clock: AtomicU64,
     reclaimed: AtomicU64,
+    pressure_evictions: AtomicU64,
 }
 impl Peers {
+    pub fn pressure_evictions(&self) -> u64 {
+        self.pressure_evictions.load(Relaxed)
+    }
     pub fn moved(&self) -> u64 {
         self.reclaimed.load(Relaxed)
     }
@@ -424,6 +428,22 @@ impl Pool {
         }
         let mut block = load()?;
         self.reads.fetch_add(block.data.len() as u64, Relaxed);
+        // On misses shed a bounded amount of replaceable data. Pinned
+        // blocks keep their leases until the last reader releases them.
+        if let Some(g) = &self.memory
+            && g.pressured()
+        {
+            if let Ok(mut cache) = self.cache.try_lock() {
+                for _ in 0..2 {
+                    if cache.rows.bytes + cache.indexes.bytes == 0 {
+                        break;
+                    }
+                    cache.victim(self.options.cache_bytes).evict();
+                    g.peers.pressure_evictions.fetch_add(1, Relaxed);
+                }
+            }
+            return Ok(Arc::new(block));
+        }
         if scan || block.size() > self.options.cache_bytes {
             return Ok(Arc::new(block));
         }

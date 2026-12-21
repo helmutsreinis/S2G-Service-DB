@@ -749,6 +749,15 @@ fn pc16_upgrade_preserves_existing_digests() -> Result<()> {
 
 #[test]
 fn automatic_pack_compaction_preserves_pinned_and_carried_members() -> Result<()> {
+    compact_fixture(0)
+}
+
+#[test]
+fn large_pack_compaction_reuses_unrelated_pages() -> Result<()> {
+    compact_fixture(4500)
+}
+
+fn compact_fixture(extra: usize) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("store");
     let (db, mut s) = setup(&path, profile(RowLayout::Adaptive))?;
@@ -767,13 +776,28 @@ fn automatic_pack_compaction_preserves_pinned_and_carried_members() -> Result<()
     let first = &db.write_stats()?["checkpoint"]["pages"];
     assert_eq!(first["packed_fields"], 8);
     let us = first["payload_stage_us"].as_u64().unwrap();
-    let expected = (7 * 8192 + (us * 16).clamp(2048, 131072)) / 8;
+    let expected = (7 * 8192
+        + (us * 16).clamp(2048, 131072)
+        + ((us * 16).saturating_sub(131072) / 4).min(393216))
+        / 8;
     s.sql("update d.t set n=2 where id=0", V::Null)?;
     s.checkpoint()?;
     assert_eq!(
         db.write_stats()?["checkpoint"]["pages"]["sync_cost_bytes"],
         expected
     );
+    for start in (0..extra).step_by(250) {
+        let rows: Vec<_> = (start..start + 250)
+            .map(|id| json!([id + 100, 0, "z".repeat(160)]))
+            .collect();
+        s.sql(
+            "bulk insert into d.t(id,n,body) values @rows",
+            json!({"rows":rows}),
+        )?;
+    }
+    if extra > 0 {
+        s.checkpoint()?;
+    }
     drop((s, db));
     let old = std::fs::read_dir(&path)?
         .flatten()
@@ -800,12 +824,19 @@ fn automatic_pack_compaction_preserves_pinned_and_carried_members() -> Result<()
     db.maintenance_step()?;
     let stats = &db.write_stats()?["checkpoint"]["pages"];
     assert_eq!(stats["compacted_packs"], 1);
+    if extra > 0 {
+        assert!(stats["reused_pages"].as_u64().unwrap() > 0);
+        assert!(stats["repack_pages"].as_u64().unwrap() > 0);
+    }
     assert!(stats["pack_dead_bytes"].as_u64().unwrap() >= 6 * 8192);
     assert_eq!(s.integrity()?["live_blobs"], 1);
     let get = |id| json!({"op":"get","table":"d.t","id":id});
     assert_eq!(s.run(get(0))?["n"], 3);
     assert_eq!(s.run(get(1))?["body"], "1".repeat(8192));
-    for n in 4..7 {
+    // A reused page protects its entire parent segment, including
+    // obsolete roots. Cross a full consolidation and rotate past it
+    // before testing that the pinned reader alone protects the pack.
+    for n in 4..if extra > 0 { 14 } else { 7 } {
         s.sql("update d.t set n=@n where id=0", json!({"n":n}))?;
         s.checkpoint()?;
     }
@@ -819,7 +850,7 @@ fn automatic_pack_compaction_preserves_pinned_and_carried_members() -> Result<()
     let mut s = Database::open(&path)?.login("admin", PW)?;
     assert_eq!(s.run(get(0))?["body"], "0".repeat(8192));
     assert_eq!(s.run(get(2))?["body"], "q".repeat(1024));
-    assert_eq!(s.integrity()?["rows"], 8);
+    assert_eq!(s.integrity()?["rows"], 8 + extra);
     Ok(())
 }
 
@@ -858,5 +889,39 @@ fn decoded_budget_counts_nested_values_and_releases_on_error() -> Result<()> {
     assert_eq!(stats["used_bytes"], 0);
     assert!(stats["peak_bytes"].as_u64().unwrap() <= 6000);
     assert!(stats["rejected"].as_u64().unwrap() >= 2);
+    Ok(())
+}
+
+#[test]
+fn dirty_pressure_sheds_shared_cache_then_readmits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let group = MemoryGroup::new(1 << 20, 9000, 4 << 20);
+    let config = || StorageProfile {
+        memory: Some(group.clone()),
+        ..Default::default()
+    };
+    let (_db, mut reader) = setup(&dir.path().join("reader"), config())?;
+    let (_other, mut writer) = setup(&dir.path().join("writer"), config())?;
+    for id in 0..4 {
+        reader.sql(
+            "insert into d.t(id,n,body) values(@id,0,@b)",
+            json!({"id":id,"b":"a".repeat(8192)}),
+        )?;
+    }
+    reader.checkpoint()?;
+    let get = json!({"op":"get","table":"d.t","id":0});
+    assert_eq!(reader.run(get.clone())?["n"], 0);
+    assert!(group.stats()["cache"]["used_bytes"].as_u64().unwrap() > 0);
+    writer.sql(
+        "insert into d.t(id,n,body) values(1,1,@b)",
+        json!({"b":"b".repeat(8192)}),
+    )?;
+    assert_eq!(group.stats()["pressure"], true);
+    assert_eq!(reader.integrity()?["rows"], 4);
+    assert!(group.stats()["pressure_evictions"].as_u64().unwrap() > 0);
+    writer.checkpoint()?;
+    assert_eq!(group.stats()["pressure"], false);
+    assert_eq!(reader.run(get)?["n"], 0);
+    assert!(group.stats()["cache"]["used_bytes"].as_u64().unwrap() > 0);
     Ok(())
 }

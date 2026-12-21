@@ -263,9 +263,13 @@ pub(crate) fn attach(
 #[derive(Default, Serialize, Clone)]
 pub(crate) struct PageStats {
     pub file_sync_us: u64,
+    pub stage_us: u64,
+    pub continuation_sync_us: u64,
+    pub publish_us: u64,
     pub payload_stage_us: u64,
     pub sync_cost_bytes: u64,
     pub compacted_packs: u64,
+    pub repack_pages: u64,
     pub pack_dead_bytes: u64,
     pub compacted_ranks: u64,
     pub written_pages: u64,
@@ -413,8 +417,7 @@ impl<W: Write> Builder<'_, W> {
     }
     fn build(&mut self, rows: &Rows, index: bool) -> Result<Vec<Page>> {
         let mut pages = Vec::new();
-        if (index || !self.fields.repacking())
-            && self.plan.layout.depth != 0
+        if self.plan.layout.depth != 0
             && let Some(base) = &rows.base
             && base.scratch.is_none()
         {
@@ -454,7 +457,11 @@ impl<W: Write> Builder<'_, W> {
                     .range::<_, String>((low.clone(), high.clone()))
                     .next()
                     .is_some();
-                if dirty {
+                let repack = !index && self.fields.rewrite.contains(&i);
+                if repack {
+                    self.plan.stats.repack_pages += 1;
+                }
+                if dirty || repack {
                     self.write_range(&mut pages, rows.range(low, high, i..i + 1, true), index)?;
                 } else {
                     self.reuse(base, page)?;
@@ -509,7 +516,7 @@ pub(crate) fn write_pages(
         let mut tables = s
             .tables
             .iter()
-            .filter(|(_, t)| t.rows.split && t.rows.len() <= 4096 && t.rows.pages() > 0);
+            .filter(|(_, t)| t.rows.split && t.rows.len() <= 65536 && t.rows.pages() > 0);
         let count = tables.clone().count();
         if count == 0 {
             None

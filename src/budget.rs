@@ -43,6 +43,10 @@ impl Budget {
             .as_ref()
             .map_or(local, |parent| local.min(parent.available()))
     }
+    pub fn pressured(&self) -> bool {
+        self.limit
+            .is_some_and(|cap| cap > 0 && self.used.load(Relaxed) >= cap - cap / 8)
+    }
     pub fn ceiling(&self) -> u64 {
         self.limit.unwrap_or(u64::MAX)
     }
@@ -165,6 +169,12 @@ impl MemoryGroup {
         }
     }
     /// Configure before cloning the group into participating store profiles.
+    pub(crate) fn pressured(&self) -> bool {
+        self.decoded.pressured()
+            || self.dirty.pressured()
+            || self.query.pressured()
+            || self.transient.pressured()
+    }
     pub fn with_query_bytes(mut self, bytes: u64) -> Self {
         self.query = Arc::new(Budget::new(Some(bytes)));
         self
@@ -182,7 +192,7 @@ impl MemoryGroup {
         self
     }
     pub fn stats(&self) -> Value {
-        json!({"decoded":self.decoded.stats(),"temp":self.temp.stats(),"transient":self.transient.stats(),"query":self.query.stats(),"redistributed_bytes":self.peers.moved(),"cache":self.cache.stats(),"dirty":self.dirty.stats(),"metadata":self.metadata.stats()})
+        json!({"pressure":self.pressured(),"pressure_evictions":self.peers.pressure_evictions(),"decoded":self.decoded.stats(),"temp":self.temp.stats(),"transient":self.transient.stats(),"query":self.query.stats(),"redistributed_bytes":self.peers.moved(),"cache":self.cache.stats(),"dirty":self.dirty.stats(),"metadata":self.metadata.stats()})
     }
 }
 

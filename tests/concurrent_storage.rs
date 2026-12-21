@@ -95,6 +95,7 @@ fn concurrent_checkpoint_benchmark() -> Result<()> {
             let mut files = 0;
             let mut bytes = 0;
             let mut costs = vec![];
+            let mut phases = vec![];
             let start = Instant::now();
             for round in 0..32 {
                 // A durable change before the cut guarantees a fresh checkpoint.
@@ -123,6 +124,16 @@ fn concurrent_checkpoint_benchmark() -> Result<()> {
                     }
                     let cp = &db.write_stats()?["checkpoint"];
                     assert_eq!(cp["seq"], cut);
+                    let p = &cp["pages"];
+                    if p["stage_us"].is_number() {
+                        phases.push(json!([
+                            cp["elapsed_ns"].as_u64().unwrap() / 1000,
+                            p["stage_us"],
+                            p["file_sync_us"],
+                            p["continuation_sync_us"],
+                            p["publish_us"]
+                        ]));
+                    }
                     checkpoints.push(cp["elapsed_ns"].as_u64().unwrap() / 1000);
                     locks.push(cp["lock_ns"].as_u64().unwrap() / 1000);
                     carried += cp["copied_bytes"].as_u64().unwrap();
@@ -149,7 +160,7 @@ fn concurrent_checkpoint_benchmark() -> Result<()> {
             }
             println!(
                 "CONCURRENT {}",
-                json!({"layout":layout,"repeat":repeat,"elapsed_us":elapsed_us,"checkpoint_us":summary(checkpoints),"lock_us":summary(locks),"write_us":summary(writes),"read_us":summary(reads),"copied_bytes":carried,"staged_files":files,"bytes":bytes,"costs":costs})
+                json!({"layout":layout,"repeat":repeat,"elapsed_us":elapsed_us,"checkpoint_us":summary(checkpoints),"lock_us":summary(locks),"write_us":summary(writes),"read_us":summary(reads),"copied_bytes":carried,"staged_files":files,"bytes":bytes,"costs":costs,"phases_us":phases})
             );
         }
     }

@@ -36,7 +36,9 @@ impl Samples {
             return;
         }
         let unit = pages.payload_stage_us / pages.staged_payloads;
-        let sample = unit.saturating_mul(16).clamp(2048, 131072);
+        // Compress the slow tail so a single long flush cannot dominate.
+        let raw = unit.saturating_mul(16);
+        let sample = raw.clamp(2048, 131072) + (raw.saturating_sub(131072) / 4).min(393216);
         self.sync_cost
             .store((self.sync_cost() * 7 + sample) / 8, Relaxed);
     }
@@ -170,6 +172,7 @@ impl Block {
 #[derive(Default)]
 pub(super) struct Placement {
     pub(super) compact: bool,
+    pub(super) rewrite: std::collections::BTreeSet<usize>,
     remap: BTreeMap<String, BTreeMap<String, Value>>,
     adaptive: bool,
     previous: Option<Arc<Base>>,
@@ -187,7 +190,7 @@ impl Placement {
             .get(marker["$pulse"].as_str()?)?
             .get(marker["member"].as_str()?)
     }
-    // A selected table is rewritten in full. Track only a bounded sample
+    // Rewrite only pages containing selected roots. Track a bounded sample
     // of roots but collect every live member of those roots, including
     // unchanged fields in the current delta.
     fn collect(
@@ -198,10 +201,11 @@ impl Placement {
         stats: &mut layout::PageStats,
         unique: &mut BTreeMap<String, Vec<u8>>,
     ) -> Result<()> {
-        if base.pages.iter().map(|p| p.length as u64).sum::<u64>() > 8 << 20 {
+        if base.pages.iter().map(|p| p.length as u64).sum::<u64>() > 64 << 20 {
             return Ok(());
         }
         let mut roots = BTreeMap::<String, BTreeMap<String, (u64, u64)>>::new();
+        let mut pages = BTreeMap::<String, std::collections::BTreeSet<usize>>::new();
         for entry in rows.entries() {
             let (key, _, row) = entry?;
             let (block, i, current) = match row {
@@ -244,6 +248,10 @@ impl Placement {
                 if group.len() >= 64 && !group.contains_key(id) {
                     fail!("invalid pack width")
                 }
+                let touched = pages.entry(root.to_owned()).or_default();
+                if touched.len() <= 128 {
+                    touched.insert(base.pages.partition_point(|p| p.last.before(&key)));
+                }
                 group.insert(id.to_owned(), (offset, size));
             }
         }
@@ -253,6 +261,10 @@ impl Placement {
                 || unique.len() + members.len() + stats.split_fields as usize > STAGE_LIMIT as usize
             {
                 break;
+            }
+            let touched = pages.remove(&root).ok_or(Error::Unknown)?;
+            if touched.len() > 128 {
+                continue;
             }
             if root.len() != 64 || !root.bytes().all(|b| b.is_ascii_hexdigit()) {
                 fail!("invalid pack id")
@@ -272,6 +284,7 @@ impl Placement {
                     .or_default()
                     .insert(id, Value::Null);
             }
+            self.rewrite.extend(touched);
             stats.compacted_packs += 1;
             stats.pack_dead_bytes += size - live;
         }
@@ -289,6 +302,7 @@ impl Placement {
         self.table.push_str(table);
         self.planned.clear();
         self.remap.clear();
+        self.rewrite.clear();
         self.adaptive = live && pool.layout == crate::RowLayout::Adaptive;
         self.previous = if self.adaptive && rows.split {
             rows.base.clone()
@@ -299,7 +313,7 @@ impl Placement {
             return Ok(());
         };
         let mut unique = BTreeMap::new();
-        if self.compact {
+        if self.compact && !pool.memory.as_ref().is_some_and(|g| g.pressured()) {
             self.collect(rows, base, pool, stats, &mut unique)?;
         }
         // Plan only new candidates. Existing split references can be carried
