@@ -97,6 +97,13 @@ impl Budget {
             bytes: n as u64,
         })
     }
+    pub fn decoded(self: &Arc<Self>, n: usize) -> Result<Lease> {
+        self.reserve(n as u64, Error::DecodedLimit)?;
+        Ok(Lease {
+            budget: self.clone(),
+            bytes: n as u64,
+        })
+    }
     pub fn transient(self: &Arc<Self>, n: usize) -> Result<Option<Lease>> {
         if self.limit.is_none() {
             return Ok(None);
@@ -134,6 +141,7 @@ impl Drop for Lease {
 /// the space needed to publish a checkpoint directory.
 #[derive(Clone)]
 pub struct MemoryGroup {
+    pub(crate) decoded: Arc<Budget>,
     pub(crate) transient: Arc<Budget>,
     pub(crate) temp: Arc<Budget>,
     pub(crate) query: Arc<Budget>,
@@ -147,6 +155,7 @@ impl MemoryGroup {
         let cap = |n| Arc::new(Budget::new(Some(n)));
         Self {
             peers: Default::default(),
+            decoded: Arc::default(),
             transient: Arc::default(),
             temp: Arc::default(),
             query: Arc::default(),
@@ -160,6 +169,10 @@ impl MemoryGroup {
         self.query = Arc::new(Budget::new(Some(bytes)));
         self
     }
+    pub fn with_decoded_bytes(mut self, bytes: u64) -> Self {
+        self.decoded = Arc::new(Budget::new(Some(bytes)));
+        self
+    }
     pub fn with_transient_bytes(mut self, bytes: u64) -> Self {
         self.transient = Arc::new(Budget::new(Some(bytes)));
         self
@@ -169,14 +182,31 @@ impl MemoryGroup {
         self
     }
     pub fn stats(&self) -> Value {
-        json!({"temp":self.temp.stats(),"transient":self.transient.stats(),"query":self.query.stats(),"redistributed_bytes":self.peers.moved(),"cache":self.cache.stats(),"dirty":self.dirty.stats(),"metadata":self.metadata.stats()})
+        json!({"decoded":self.decoded.stats(),"temp":self.temp.stats(),"transient":self.transient.stats(),"query":self.query.stats(),"redistributed_bytes":self.peers.moved(),"cache":self.cache.stats(),"dirty":self.dirty.stats(),"metadata":self.metadata.stats()})
     }
 }
 
 /// Retained operator state follows the owner, including suspended cursors.
 #[derive(Default)]
-pub(crate) struct QueryCharge(Option<Lease>);
+pub(crate) struct QueryCharge(Option<Lease>, Option<Lease>);
 impl QueryCharge {
+    pub fn output(&mut self, pool: &crate::pool::Pool, v: &Value) -> Result<()> {
+        let Some(g) = pool
+            .memory
+            .as_ref()
+            .filter(|g| g.decoded.ceiling() != u64::MAX)
+        else {
+            return Ok(());
+        };
+        let bytes = size_of::<Value>() + crate::record::owned(v);
+        if let Some(lease) = &mut self.1 {
+            lease.budget.reserve(bytes as u64, Error::DecodedLimit)?;
+            lease.bytes += bytes as u64;
+        } else {
+            self.1 = Some(g.decoded.decoded(bytes)?);
+        }
+        Ok(())
+    }
     pub fn resize(&mut self, pool: &crate::pool::Pool, bytes: usize) -> Result<()> {
         let Some(group) = &pool.memory else {
             return Ok(());

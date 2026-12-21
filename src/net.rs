@@ -378,6 +378,7 @@ impl Client {
             Some("METADATA_LIMIT") => Err(Error::MetadataLimit),
             Some("QUERY_LIMIT") => Err(Error::QueryLimit),
             Some("TRANSIENT_LIMIT") => Err(Error::TransientLimit),
+            Some("DECODED_LIMIT") => Err(Error::DecodedLimit),
             Some("DENIED") => Err(Error::Denied),
             Some("CONFLICT") => Err(Error::Conflict),
             Some("DATABASE_EXISTS") => Err(Error::DatabaseExists),

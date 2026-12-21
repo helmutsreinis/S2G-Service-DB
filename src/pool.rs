@@ -593,6 +593,7 @@ impl Body {
         let _bytes = s.pool.transient.transient(self.len)?;
         let mut bytes = Vec::with_capacity(self.len);
         self.append(&mut bytes)?;
-        Ok(Arc::new(serde_json::from_slice(&bytes)?))
+        serde_json::from_slice::<Record>(&bytes)?
+            .decoded(s.pool.memory.as_ref().map(|g| &g.decoded))
     }
 }

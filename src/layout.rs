@@ -262,6 +262,11 @@ pub(crate) fn attach(
 
 #[derive(Default, Serialize, Clone)]
 pub(crate) struct PageStats {
+    pub file_sync_us: u64,
+    pub payload_stage_us: u64,
+    pub sync_cost_bytes: u64,
+    pub compacted_packs: u64,
+    pub pack_dead_bytes: u64,
     pub compacted_ranks: u64,
     pub written_pages: u64,
     pub row_bytes: u64,
@@ -408,7 +413,8 @@ impl<W: Write> Builder<'_, W> {
     }
     fn build(&mut self, rows: &Rows, index: bool) -> Result<Vec<Page>> {
         let mut pages = Vec::new();
-        if self.plan.layout.depth != 0
+        if (index || !self.fields.repacking())
+            && self.plan.layout.depth != 0
             && let Some(base) = &rows.base
             && base.scratch.is_none()
         {
@@ -477,7 +483,12 @@ impl<W: Write> Builder<'_, W> {
     }
 }
 
-pub(crate) fn write_pages(s: &State, out: &mut impl Write, incremental: bool) -> Result<Plan> {
+pub(crate) fn write_pages(
+    s: &State,
+    out: &mut impl Write,
+    incremental: bool,
+    compact: bool,
+) -> Result<Plan> {
     let _page = s.pool.transient.transient(TARGET)?;
     let mut w = Builder {
         pool: &s.pool,
@@ -494,6 +505,24 @@ pub(crate) fn write_pages(s: &State, out: &mut impl Write, incremental: bool) ->
     {
         w.plan.layout.depth = depth + 1;
     }
+    let candidate = if compact && s.pool.layout == crate::RowLayout::Adaptive {
+        let mut tables = s
+            .tables
+            .iter()
+            .filter(|(_, t)| t.rows.split && t.rows.len() <= 4096 && t.rows.pages() > 0);
+        let count = tables.clone().count();
+        if count == 0 {
+            None
+        } else {
+            s.pool
+                .samples
+                .compaction_turn()
+                .and_then(|turn| tables.nth(turn % count))
+                .map(|(k, _)| k)
+        }
+    } else {
+        None
+    };
     for (name, tab) in &s.tables {
         let mut shape = tab.rows.shape.next(&tab.rows, s.pool.layout);
         if s.pool.layout == crate::RowLayout::Adaptive {
@@ -519,6 +548,7 @@ pub(crate) fn write_pages(s: &State, out: &mut impl Write, incremental: bool) ->
         if tab.rows.split && w.plan.layout.depth != 0 {
             w.plan.split = true;
         }
+        w.fields.compact = candidate == Some(name);
         w.fields
             .select(name, &tab.rows, incremental, &s.pool, &mut w.plan.stats)?;
         if shape.small != tab.rows.shape.small {
@@ -559,6 +589,7 @@ pub(crate) fn write_pages(s: &State, out: &mut impl Write, incremental: bool) ->
                 .insert(c.clone(), pages);
         }
     }
+    w.plan.stats.sync_cost_bytes = s.pool.samples.sync_cost();
     w.fields.sync(&s.pool, &mut w.plan.stats)?;
     if w.plan.files.is_empty() {
         w.plan.layout.depth = 0;

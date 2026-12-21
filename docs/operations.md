@@ -550,13 +550,16 @@ Adaptive placement starts at 64 KiB. It measures each table separately at checkp
 
 When a nonzero cache ceiling is below 64 KiB, adaptive placement requests small pages immediately. The lower of the local and group ceilings applies. An estimate of available directory headroom can veto small pages. This estimate uses previous page count, pending keys and a nominal key width. Actual byte quotas still govern admission. Check `cache_adjustments` and `metadata_vetoes` in the last checkpoint's page counters.
 
-For a service embedding several stores, clone the same group into each profile. This example allows 64 MiB of retained page data and offsets, 128 MiB of recent row bodies measured as JSON, 32 MiB of charged metadata, 64 MiB of query reservations, 64 MiB of transient buffers and 1 GiB of live scratch files across the group. Per-store limits still apply independently.
+Inspect `checkpoint.pages.sync_cost_bytes` for the migration allowance in effect at the cut. The next estimate uses `payload_stage_us` and `staged_payloads` after publication. `file_sync_us` measures the overlapping private segment and manifest sync window. These are elapsed times and can include scheduling delays. See the [concurrent benchmark](../benchmarks/concurrent-checkpoints.md).
+
+For a service embedding several stores, clone the same group into each profile. This example allows 64 MiB of retained page data and offsets, 128 MiB of recent row bodies measured as JSON, 32 MiB of charged metadata, 64 MiB of query reservations, 64 MiB of transient buffers, 128 MiB of decoded objects and 1 GiB of live scratch files across the group. Per-store limits still apply independently.
 
 ```rust
 use pulsedb::{Database, MemoryGroup, RowLayout, StorageProfile};
 let memory = MemoryGroup::new(64 << 20, 128 << 20, 32 << 20)
     .with_query_bytes(64 << 20)
     .with_transient_bytes(64 << 20)
+    .with_decoded_bytes(128 << 20)
     .with_temp_bytes(1 << 30);
 let profile = StorageProfile {
     memory: Some(memory.clone()),
@@ -572,9 +575,13 @@ Use `create_with_profile` for initialization and `inspect_with_profile` for offl
 
 The query quota covers active SELECT and point-read reservations, retained output and batch rows, IN lists, hash join keys, grouped states, sort blocks and 64 KiB spill buffers. The minimum reservation is 1 KiB per SELECT level or point request. Accounting uses serialized sizes plus estimated slot costs. A suspended sorted stream can hold memory until consumption, rollback or close. Sorters try to spill on pressure. If a reservation still fails, the operation returns `QUERY_LIMIT`. Use smaller projections or pages, release pinned streams or reduce concurrency. Inspect `memory_group.query` in page stats for the limit, current charge, peak and failed reservations, including attempts recovered by spilling. Zero prevents queries requiring reservations.
 
+Use `with_decoded_bytes` before cloning a shared group, or set `PULSE_DECODED_BYTES` for a server. The default is unlimited. Check `memory_group.decoded` for current and peak reservations and failures. Disk and scratch row decoding, point and batch responses, and retained SQL result rows charge estimates for cells, keys, strings, array capacities and nested objects. Shared patches can retain the original row's charge until their last reference drops. New writes also have separate dirty-body accounting. The decoded limit returns `DECODED_LIMIT` when a reservation fails. A low limit may prevent reads, replay or checkpoints.
+
+Reservations occur after decoding and before retaining the object. These estimates do not cap peak RSS during parsing or cover all intermediate expressions, caller-owned results, or transport buffers. Query and decoded quotas are independent and may both constrain the same query.
+
 Configure `with_transient_bytes` and `with_temp_bytes` before cloning the group. The corresponding server settings are `PULSE_TRANSIENT_BYTES` and `PULSE_SHARED_TEMP_BYTES`. Both accept nonnegative byte counts and default to unlimited. A single-store server still applies the tighter of the shared disk ceiling and `PULSE_TEMP_BYTES`. Check `memory_group.transient` and `memory_group.temp` for current usage, peaks and rejections.
 
-Transient reservations cover page loads and offsets until cache admission or release, decompression input, selected payload and scratch I/O, serialized merge frames, checkpoint buffers, field staging and index builder workspaces. A failed reservation returns `TRANSIENT_LIMIT`. Allow at least 192 KiB for the two normal checkpoint buffers plus room for pages, staging and concurrent operations. Index builds reserve 2 MiB per active batch plus run buffers. Low ceilings can prevent checkpoints or recovery. Raise the limit before retrying. Monitor process RSS separately. Decoded object trees, oversized buffer capacity, allocator overhead, client buffers, some maintenance paths and planner state remain outside these estimates.
+Transient reservations cover page loads and offsets until cache admission or release, decompression input, selected payload and scratch I/O, serialized merge frames, checkpoint buffers, field staging and index builder workspaces. A failed reservation returns `TRANSIENT_LIMIT`. Allow at least 192 KiB for the two normal checkpoint buffers plus room for pages, staging and concurrent operations. Index builds reserve 2 MiB per active batch plus run buffers. Low ceilings can prevent checkpoints or recovery. Raise the limit before retrying. Monitor process RSS separately. Oversized buffer capacity, allocator overhead, client buffers, some maintenance paths and planner state remain outside these estimates.
 
 The shared temporary disk ceiling applies to live row spills, external query runs and index scratch reservations. Overlapping readers can keep files charged. `TEMP_LIMIT` applies to either ceiling. Durable payload, WAL, checkpoint publication, archived data and filesystem allocation overhead need separate free space.
 
@@ -700,6 +707,8 @@ The server runs no scheduled cleanup or rotation by default. Configure these opt
 | `PULSE_AUTO_CHECKPOINT_SECS` | Rotate after 1 to 31,536,000 seconds with a nonempty WAL. Time starts when the worker first observes work after startup or a rotation. |
 | `PULSE_AUTO_RECLAIM` | Omit for manual cleanup. `generations` retires superseded generations. `blobs` also removes verified, unreferenced external values. |
 | `PULSE_AUTO_RECLAIM_MIB_PER_SEC` | Optional verification rate from 1 to 4,096 MiB/s. Requires automatic reclamation. |
+
+For background pack compaction, enable adaptive layout, a rotation threshold and `PULSE_AUTO_RECLAIM=blobs`. Embedded hosts use automatic rotation with both `reclaim` and `blobs` enabled. The first eligible rotation and every eighth thereafter consider one table in rotation. Tables over 4,096 rows or 8 MiB of base pages are skipped. The scan considers up to 32 pack roots and rewrites at most two with at least half the file unused and enough transient headroom. It can miss roots beyond the sample. Manual checkpoints skip this work. Expect additional read and rewrite I/O on compaction turns. `compacted_packs` and `pack_dead_bytes` report selected roots and estimated unused bytes. Recovery generations and readers can delay physical deletion.
 
 For example, the following PowerShell settings rotate at 64 MiB or ten minutes and permit generation cleanup only. Use `export NAME=value` for the same variables in a POSIX shell.
 

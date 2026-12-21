@@ -256,10 +256,16 @@ pub(crate) struct Checkpoint {
     pub disk_full: bool,
 }
 impl Checkpoint {
-    pub fn stage(dir: &Path, s: &State, pacer: Option<Pacer>) -> Result<Self> {
-        Self::prepare(dir, s, true, pacer)
+    pub fn stage(dir: &Path, s: &State, pacer: Option<Pacer>, compact: bool) -> Result<Self> {
+        Self::prepare(dir, s, true, pacer, compact)
     }
-    fn prepare(dir: &Path, s: &State, incremental: bool, pacer: Option<Pacer>) -> Result<Self> {
+    fn prepare(
+        dir: &Path,
+        s: &State,
+        incremental: bool,
+        pacer: Option<Pacer>,
+        compact: bool,
+    ) -> Result<Self> {
         let prefix = format!("gen-{:020}-{:016x}", s.seq, rand::random::<u64>());
         let mut temp = NamedTempFile::new_in(dir)?;
         let mut segment = Segment::new(temp.as_file_mut(), pacer);
@@ -274,7 +280,7 @@ impl Checkpoint {
                 Arc::make_mut(table).build_composites(s.seq, &s.pool, None)?;
             }
         }
-        let mut plan = pages::write_pages(&view, &mut buffered, incremental)?;
+        let mut plan = pages::write_pages(&view, &mut buffered, incremental, compact)?;
         // An open handle may outlive its directory entry. Never knowingly
         // publish references to absent or truncated files. Reopen checks
         // full digests, including same-length damage.
@@ -341,9 +347,24 @@ impl Checkpoint {
         }
         segment.write_all(&size.to_le_bytes())?;
         segment.write_all(version.as_bytes())?;
-        segment.file.sync_all()?;
         let segment_bytes = segment.bytes;
         let digest = hex::encode(segment.hash.finalize());
+        // Both files remain private until their syncs succeed. The manifest
+        // name is published only after the continuation and directory barrier.
+        let mut manifest = NamedTempFile::new_in(dir)?;
+        let head = format!("{version} {prefix} {digest}");
+        manifest.write_all(head.as_bytes())?;
+        let started = Instant::now();
+        std::thread::scope(|scope| -> Result<()> {
+            let file = manifest.as_file();
+            let worker =
+                std::thread::Builder::new().spawn_scoped(scope, move || file.sync_all())?;
+            let result = segment.file.sync_all();
+            worker.join().map_err(|_| Error::Unknown)??;
+            result?;
+            Ok(())
+        })?;
+        plan.stats.file_sync_us = started.elapsed().as_micros() as u64;
         let segment_path = dir.join(format!("{prefix}.seg"));
         publish_file(temp, &segment_path)?;
         let segment_guard = TempPath::try_from_path(segment_path)?;
@@ -366,10 +387,6 @@ impl Checkpoint {
             .open(&path)?;
         let wal_guard = TempPath::try_from_path(path)?;
         wal.write_all(MAGIC)?;
-        let mut manifest = NamedTempFile::new_in(dir)?;
-        let head = format!("{version} {prefix} {digest}");
-        manifest.write_all(head.as_bytes())?;
-        manifest.as_file().sync_all()?;
         Ok(Self {
             head,
             pages: plan.stats,
@@ -393,8 +410,16 @@ impl Checkpoint {
         Ok(())
     }
     pub fn sync_files(&self, dir: &Path) -> Result<()> {
+        self.sync_wal()?;
+        if self.pages.staged_payloads > 0 {
+            self.view.pool.blobs.sync(dir)
+        } else {
+            sync_dir(dir)
+        }
+    }
+    pub fn sync_wal(&self) -> Result<()> {
         self.wal.sync_all()?;
-        sync_dir(dir)
+        Ok(())
     }
     pub fn install(mut self, log: &mut Log, latest: u64) -> Result<()> {
         if log.readonly || log.poisoned {
@@ -472,7 +497,7 @@ impl Log {
         if self.readonly || self.poisoned || self.seq != 0 {
             return Err(Error::Unknown);
         }
-        let stage = Checkpoint::prepare(&self.dir, state, false, None)?;
+        let stage = Checkpoint::prepare(&self.dir, state, false, None, false)?;
         stage.sync_files(&self.dir)?;
         stage.install(self, state.seq)
     }
@@ -528,7 +553,7 @@ mod tests {
                 Some(&json!("row"))
             );
             recovered.seq = log.commit(&json!([]))?;
-            let stage = Checkpoint::stage(&path, &recovered, None)?;
+            let stage = Checkpoint::stage(&path, &recovered, None, false)?;
             stage.sync_files(&path)?;
             stage.install(&mut log, recovered.seq)?;
             drop(log);
@@ -560,7 +585,7 @@ mod tests {
         t.rows.put("7", false, Some(row), 1, &s.pool)?;
         s.tables.insert("d.t".into(), Arc::new(t));
         let mut bytes = vec![];
-        let plan = pages::write_pages(&s, &mut bytes, false)?;
+        let plan = pages::write_pages(&s, &mut bytes, false, false)?;
         let mut meta = serde_json::to_value(&s)?;
         meta["tables"]["d.t"]["idx"] = json!({"x":{"1":["7"]}});
         let footer = serde_json::to_vec(&(meta, plan.layout.rows))?;
@@ -580,7 +605,7 @@ mod tests {
             Ok(())
         };
         check(&old)?;
-        let stage = Checkpoint::stage(dir.path(), &old, None)?;
+        let stage = Checkpoint::stage(dir.path(), &old, None, false)?;
         assert_eq!(stage.pages.reused_pages, 0);
         assert_eq!(stage.view.page_stats()?["index_pages"], 1);
         assert_eq!(stage.view.page_stats()?["index_overlay_keys"], 0);

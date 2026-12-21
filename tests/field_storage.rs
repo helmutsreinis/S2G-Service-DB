@@ -746,3 +746,117 @@ fn pc16_upgrade_preserves_existing_digests() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn automatic_pack_compaction_preserves_pinned_and_carried_members() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("store");
+    let (db, mut s) = setup(&path, profile(RowLayout::Adaptive))?;
+    for id in 0..8 {
+        s.sql(
+            "insert into d.t(id,n,body) values(@id,0,@b)",
+            json!({"id":id,"b":id.to_string().repeat(8192)}),
+        )?;
+    }
+    s.checkpoint()?;
+    for id in 0..8 {
+        s.sql("update d.t set n=1 where id=@id", json!({"id":id}))?;
+    }
+    s.checkpoint()?;
+    assert_eq!(s.integrity()?["live_blobs"], 1);
+    let first = &db.write_stats()?["checkpoint"]["pages"];
+    assert_eq!(first["packed_fields"], 8);
+    let us = first["payload_stage_us"].as_u64().unwrap();
+    let expected = (7 * 8192 + (us * 16).clamp(2048, 131072)) / 8;
+    s.sql("update d.t set n=2 where id=0", V::Null)?;
+    s.checkpoint()?;
+    assert_eq!(
+        db.write_stats()?["checkpoint"]["pages"]["sync_cost_bytes"],
+        expected
+    );
+    drop((s, db));
+    let old = std::fs::read_dir(&path)?
+        .flatten()
+        .find(|f| f.file_name().len() == 64)
+        .unwrap()
+        .path();
+    let db = Database::open_with_profile(&path, profile(RowLayout::Adaptive))?
+        .with_automatic_maintenance(pulsedb::AutomaticMaintenance {
+            wal_bytes: Some(4096),
+            reclaim: true,
+            blobs: true,
+            ..Default::default()
+        })?;
+    let mut s = db.login("admin", PW)?;
+    let mut pin = db.login("admin", PW)?;
+    pin.sql("begin", V::Null)?;
+    for id in 2..8 {
+        s.sql(
+            "update d.t set body=@b where id=@id",
+            json!({"id":id,"b":"q".repeat(1024)}),
+        )?;
+    }
+    s.sql("update d.t set n=3 where id=0", V::Null)?;
+    db.maintenance_step()?;
+    let stats = &db.write_stats()?["checkpoint"]["pages"];
+    assert_eq!(stats["compacted_packs"], 1);
+    assert!(stats["pack_dead_bytes"].as_u64().unwrap() >= 6 * 8192);
+    assert_eq!(s.integrity()?["live_blobs"], 1);
+    let get = |id| json!({"op":"get","table":"d.t","id":id});
+    assert_eq!(s.run(get(0))?["n"], 3);
+    assert_eq!(s.run(get(1))?["body"], "1".repeat(8192));
+    for n in 4..7 {
+        s.sql("update d.t set n=@n where id=0", json!({"n":n}))?;
+        s.checkpoint()?;
+    }
+    sweep(&s)?;
+    assert!(old.exists());
+    assert_eq!(pin.run(get(2))?["body"], "2".repeat(8192));
+    drop(pin);
+    sweep(&s)?;
+    assert!(!old.exists());
+    drop((db, s));
+    let mut s = Database::open(&path)?.login("admin", PW)?;
+    assert_eq!(s.run(get(0))?["body"], "0".repeat(8192));
+    assert_eq!(s.run(get(2))?["body"], "q".repeat(1024));
+    assert_eq!(s.integrity()?["rows"], 8);
+    Ok(())
+}
+
+#[test]
+fn decoded_budget_counts_nested_values_and_releases_on_error() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("store");
+    let group = MemoryGroup::new(1 << 20, 1 << 20, 1 << 20).with_decoded_bytes(6000);
+    let mut p = profile(RowLayout::Standard);
+    p.memory = Some(group.clone());
+    let (_db, mut s) = setup(&path, p)?;
+    s.sql(
+        "insert into d.t(id,n,doc) values(1,1,@d)",
+        json!({"d":{"nested":vec![1;512]}}),
+    )?;
+    s.sql(
+        "insert into d.t(id,n,body) values(2,2,@b)",
+        json!({"b":"x".repeat(1800)}),
+    )?;
+    s.checkpoint()?;
+    assert_eq!(
+        s.run(json!({"op":"get","table":"d.t","id":1}))
+            .unwrap_err()
+            .code(),
+        "DECODED_LIMIT"
+    );
+    assert_eq!(group.stats()["decoded"]["used_bytes"], 0);
+    assert_eq!(
+        s.run(json!({"op":"get_many","table":"d.t","ids":[2,2,2]}))
+            .unwrap_err()
+            .code(),
+        "DECODED_LIMIT"
+    );
+    assert_eq!(s.run(json!({"op":"get","table":"d.t","id":2}))?["n"], 2);
+    let stats = &group.stats()["decoded"];
+    assert_eq!(stats["used_bytes"], 0);
+    assert!(stats["peak_bytes"].as_u64().unwrap() <= 6000);
+    assert!(stats["rejected"].as_u64().unwrap() >= 2);
+    Ok(())
+}

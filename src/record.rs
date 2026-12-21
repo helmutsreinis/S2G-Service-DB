@@ -13,9 +13,28 @@ struct Cell {
 }
 type Field = Arc<Cell>;
 
-#[derive(PartialEq, Deserialize)]
+#[derive(Deserialize)]
 #[serde(from = "Row")]
-pub(crate) struct Record(Box<[Field]>);
+pub(crate) struct Record(Box<[Field]>, Option<Arc<crate::budget::Lease>>);
+impl PartialEq for Record {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+// Exclude the Value slot already counted by the enclosing container.
+pub(crate) fn owned(v: &Value) -> usize {
+    match v {
+        Value::Array(a) => a.capacity() * size_of::<Value>() + a.iter().map(owned).sum::<usize>(),
+        Value::Object(o) => o
+            .iter()
+            .map(|(k, v)| size_of::<(String, Value)>() + 32 + k.capacity() + owned(v))
+            .sum(),
+        Value::String(s) => s.capacity(),
+        Value::Number(n) => n.as_str().len(),
+        _ => 0,
+    }
+}
 
 impl From<Row> for Record {
     fn from(row: Row) -> Self {
@@ -28,6 +47,7 @@ impl From<Row> for Record {
                     })
                 })
                 .collect(),
+            None,
         )
     }
 }
@@ -37,6 +57,21 @@ impl Serialize for Record {
     }
 }
 impl Record {
+    pub fn decoded(
+        mut self,
+        budget: Option<&Arc<crate::budget::Budget>>,
+    ) -> crate::Result<Arc<Self>> {
+        if let Some(b) = budget.filter(|b| b.ceiling() != u64::MAX) {
+            let bytes = size_of::<Self>()
+                + 16
+                + self
+                    .iter()
+                    .map(|(k, v)| size_of::<Field>() + size_of::<Cell>() + 16 + k.len() + owned(v))
+                    .sum::<usize>();
+            self.1 = Some(Arc::new(b.decoded(bytes)?));
+        }
+        Ok(Arc::new(self))
+    }
     // Compact JSON has one colon and two quotes per key, plus commas
     // and braces. Defer escaping and nested values to serde_json.
     pub fn simple_size(&self) -> Option<usize> {
@@ -82,7 +117,7 @@ impl Record {
             }));
         }
         fields.extend(prior.cloned());
-        Self(fields.into_boxed_slice())
+        Self(fields.into_boxed_slice(), old.1.clone())
     }
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.0

@@ -127,6 +127,7 @@ struct Base {
 pub(crate) struct Block {
     pub transient: Option<crate::budget::Lease>,
     transient_budget: Arc<crate::budget::Budget>,
+    decoded_budget: Option<Arc<crate::budget::Budget>>,
     directory: Option<Arc<std::path::PathBuf>>,
     pub charge: Option<crate::budget::Lease>,
     pub data: Box<[u8]>,
@@ -199,6 +200,7 @@ impl Block {
             directory: None,
             transient: None,
             transient_budget: Arc::default(),
+            decoded_budget: None,
             charge: None,
             data: data.into_boxed_slice(),
             offsets: offsets.into_boxed_slice(),
@@ -290,6 +292,7 @@ impl Base {
             block.directory = s.pool.directory.get().cloned();
             block.transient = charge;
             block.transient_budget = s.pool.transient.clone();
+            block.decoded_budget = s.pool.memory.as_ref().map(|g| g.decoded.clone());
             Ok(block)
         })
     }
@@ -917,7 +920,7 @@ mod tests {
         table.idx.insert("x".into(), idx);
         state.tables.insert("d.t".into(), Arc::new(table));
         let mut data = Vec::new();
-        let plan = write_pages(&state, &mut data, false)?;
+        let plan = write_pages(&state, &mut data, false, false)?;
         assert_eq!(hex::encode(&data), "03000000310037");
         let mut page = plan
             .layout
@@ -957,7 +960,7 @@ mod tests {
         t.rows.put("7", false, Some(row), 5, &state.pool)?;
         state.tables.insert("d.t".into(), Arc::new(t));
         let mut data = Vec::new();
-        let plan = write_pages(&state, &mut data, false)?;
+        let plan = write_pages(&state, &mut data, false, false)?;
         let mut dir = plan.layout.rows;
         assert_eq!(
             hex::encode(&data),

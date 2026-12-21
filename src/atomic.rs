@@ -56,6 +56,7 @@ impl Txn {
                 &self.s.pool,
                 (4 << 20) - 1024 - output.0 + (results.len() + 1) * size_of::<V>(),
             )?;
+            charge.output(&self.s.pool, &result)?;
             results.push(result);
         }
         Ok(V::Array(results))

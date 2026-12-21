@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 // Hints only. Never retain field names, keys or values.
 #[derive(Default)]
 pub(crate) struct Samples {
+    sync_cost: AtomicU64,
+    rotations: AtomicU64,
     ticks: AtomicU64,
     counts: Mutex<BTreeMap<u64, (u8, u8)>>,
 }
@@ -21,6 +23,27 @@ fn slot(table: &str, key: &str, name: &str) -> u64 {
     h.finish()
 }
 impl Samples {
+    pub fn sync_cost(&self) -> u64 {
+        match self.sync_cost.load(Relaxed) {
+            0 => 8192,
+            n => n,
+        }
+    }
+    // Only successful checkpoints train this store. Convert observed time
+    // to a byte penalty at a conservative 16 bytes/us reference rate.
+    pub fn calibrate(&self, pages: &layout::PageStats) {
+        if pages.staged_payloads == 0 {
+            return;
+        }
+        let unit = pages.payload_stage_us / pages.staged_payloads;
+        let sample = unit.saturating_mul(16).clamp(2048, 131072);
+        self.sync_cost
+            .store((self.sync_cost() * 7 + sample) / 8, Relaxed);
+    }
+    pub fn compaction_turn(&self) -> Option<usize> {
+        let tick = self.rotations.fetch_add(1, Relaxed);
+        tick.is_multiple_of(8).then_some((tick / 8) as usize)
+    }
     pub fn entries(&self) -> usize {
         self.counts.lock().map_or(0, |m| m.len())
     }
@@ -70,7 +93,9 @@ impl Samples {
         let rewrites = (4 * dirty.min(rows)) / rows.max(1);
         let skipped = usize::from(reads - hits).min(8);
         let benefit = (rewrites + skipped) * (size - 256);
-        let cost = size + 8192 / dirty.clamp(1, 16) + usize::from(hits) * (size + 4096);
+        let cost = size
+            + self.sync_cost() as usize / dirty.clamp(1, 16)
+            + usize::from(hits) * (size + 4096);
         benefit > cost
     }
     fn inline(&self, table: &str, key: &str, name: &str, split: bool) -> bool {
@@ -104,7 +129,7 @@ impl Block {
     pub(super) fn record(&self, i: usize, defer: bool) -> Result<Arc<Record>> {
         let bytes = self.frame(i).2;
         if !self.split(i) {
-            return Ok(Arc::new(serde_json::from_slice(bytes)?));
+            return serde_json::from_slice::<Record>(bytes)?.decoded(self.decoded_budget.as_ref());
         }
         let (mut row, refs): (Row, Row) = serde_json::from_slice(bytes)?;
         let dir = self
@@ -138,12 +163,14 @@ impl Block {
             };
             row.insert(name, value);
         }
-        Ok(Arc::new(row.into()))
+        Record::from(row).decoded(self.decoded_budget.as_ref())
     }
 }
 
 #[derive(Default)]
 pub(super) struct Placement {
+    pub(super) compact: bool,
+    remap: BTreeMap<String, BTreeMap<String, Value>>,
     adaptive: bool,
     previous: Option<Arc<Base>>,
     table: String,
@@ -152,6 +179,104 @@ pub(super) struct Placement {
     charges: Vec<crate::budget::Lease>,
 }
 impl Placement {
+    pub(super) fn repacking(&self) -> bool {
+        !self.remap.is_empty()
+    }
+    fn replacement(&self, marker: &Value) -> Option<&Value> {
+        self.remap
+            .get(marker["$pulse"].as_str()?)?
+            .get(marker["member"].as_str()?)
+    }
+    // A selected table is rewritten in full. Track only a bounded sample
+    // of roots but collect every live member of those roots, including
+    // unchanged fields in the current delta.
+    fn collect(
+        &mut self,
+        rows: &Rows,
+        base: &Base,
+        pool: &Pool,
+        stats: &mut layout::PageStats,
+        unique: &mut BTreeMap<String, Vec<u8>>,
+    ) -> Result<()> {
+        if base.pages.iter().map(|p| p.length as u64).sum::<u64>() > 8 << 20 {
+            return Ok(());
+        }
+        let mut roots = BTreeMap::<String, BTreeMap<String, (u64, u64)>>::new();
+        for entry in rows.entries() {
+            let (key, _, row) = entry?;
+            let (block, i, current) = match row {
+                RowRef::Disk(b, i) => (b, i, None),
+                RowRef::Recent(body) => {
+                    let Some((b, i)) = base.find(&key)? else {
+                        continue;
+                    };
+                    if !b.split(i) {
+                        continue;
+                    }
+                    (b, i, Some(body.read()?))
+                }
+                RowRef::Member => continue,
+            };
+            if !block.split(i) {
+                continue;
+            }
+            let (_, refs): (serde::de::IgnoredAny, Row) = serde_json::from_slice(block.frame(i).2)?;
+            for (name, marker) in refs {
+                let Some(id) = marker["member"].as_str() else {
+                    continue;
+                };
+                let root = crate::model::text(&marker, "$pulse")?;
+                if roots.len() >= 32 && !roots.contains_key(root) {
+                    continue;
+                }
+                if let Some(record) = &current {
+                    let Some(v) = record.get(&name) else { continue };
+                    if digest(&serde_json::to_vec(v)?) != id {
+                        continue;
+                    }
+                }
+                let offset = marker["offset"].as_u64().ok_or(Error::Unknown)?;
+                let size = marker["bytes"]
+                    .as_u64()
+                    .filter(|n| (4096..=32768).contains(n))
+                    .ok_or(Error::Unknown)?;
+                let group = roots.entry(root.to_owned()).or_default();
+                if group.len() >= 64 && !group.contains_key(id) {
+                    fail!("invalid pack width")
+                }
+                group.insert(id.to_owned(), (offset, size));
+            }
+        }
+        let dir = pool.directory.get().ok_or(Error::Unknown)?;
+        for (root, members) in roots {
+            if stats.compacted_packs >= 2
+                || unique.len() + members.len() + stats.split_fields as usize > STAGE_LIMIT as usize
+            {
+                break;
+            }
+            if root.len() != 64 || !root.bytes().all(|b| b.is_ascii_hexdigit()) {
+                fail!("invalid pack id")
+            }
+            let size = std::fs::metadata(dir.join(&root))?.len();
+            let live = members.values().map(|(_, n)| n + 1).sum::<u64>() + 1;
+            if size < 2 * live || size > 256 << 10 || pool.transient.available() < live * 3 {
+                continue;
+            }
+            crate::storage::verify_payload(dir, &root)?;
+            for (id, (offset, n)) in members {
+                self.charges.extend(pool.transient.transient(n as usize)?);
+                let data = crate::storage::read_member(dir, &root, offset, n, &id)?;
+                unique.insert(id.clone(), data);
+                self.remap
+                    .entry(root.clone())
+                    .or_default()
+                    .insert(id, Value::Null);
+            }
+            stats.compacted_packs += 1;
+            stats.pack_dead_bytes += size - live;
+        }
+        Ok(())
+    }
     pub(super) fn select(
         &mut self,
         table: &str,
@@ -163,6 +288,7 @@ impl Placement {
         self.table.clear();
         self.table.push_str(table);
         self.planned.clear();
+        self.remap.clear();
         self.adaptive = live && pool.layout == crate::RowLayout::Adaptive;
         self.previous = if self.adaptive && rows.split {
             rows.base.clone()
@@ -173,10 +299,13 @@ impl Placement {
             return Ok(());
         };
         let mut unique = BTreeMap::new();
+        if self.compact {
+            self.collect(rows, base, pool, stats, &mut unique)?;
+        }
         // Plan only new candidates. Existing split references can be carried
         // without limit by the streaming writer.
         'keys: for (key, version) in rows.delta.iter() {
-            if stats.split_fields >= STAGE_LIMIT {
+            if stats.split_fields >= STAGE_LIMIT || unique.len() >= STAGE_LIMIT as usize {
                 break;
             }
             let Some(Payload::Record(body)) = &version.body else {
@@ -227,7 +356,7 @@ impl Placement {
                     .insert(name.to_string(), Value::String(id));
                 stats.split_fields += 1;
                 stats.split_bytes += size as u64;
-                if stats.split_fields >= STAGE_LIMIT {
+                if stats.split_fields >= STAGE_LIMIT || unique.len() >= STAGE_LIMIT as usize {
                     break 'keys;
                 }
             }
@@ -274,6 +403,11 @@ impl Placement {
                 self.pending.insert(root, pack);
             }
         }
+        for map in self.remap.values_mut() {
+            for (id, marker) in map {
+                *marker = markers.get(id).ok_or(Error::Unknown)?.clone();
+            }
+        }
         for row in self.planned.values_mut() {
             for field in row.values_mut() {
                 *field = markers
@@ -304,7 +438,8 @@ impl Placement {
             }
             Ok(())
         };
-        if jobs.len() < 4 {
+        let started = std::time::Instant::now();
+        if jobs.len() < 2 {
             stage(&jobs)?;
         } else {
             std::thread::scope(|scope| -> Result<()> {
@@ -323,7 +458,10 @@ impl Placement {
                 result
             })?;
         }
-        pool.blobs.sync(dir)
+        stats.payload_stage_us = started.elapsed().as_micros() as u64;
+        // Checkpoint::sync_files crosses the shared directory barrier
+        // before publication. The checkpoint guard excludes reclamation.
+        Ok(())
     }
     pub(super) fn append(
         &mut self,
@@ -340,6 +478,16 @@ impl Placement {
                     return Ok(());
                 }
                 plan.split = true;
+                if self.repacking() {
+                    let (inline, mut refs): (Row, Row) = serde_json::from_slice(block.frame(*i).2)?;
+                    for marker in refs.values_mut() {
+                        if let Some(new) = self.replacement(marker) {
+                            *marker = new.clone();
+                        }
+                    }
+                    serde_json::to_writer(out, &(inline, refs))?;
+                    return Ok(());
+                }
             }
             return row.append(out);
         }
@@ -377,7 +525,10 @@ impl Placement {
                     plan.stats.sampled_inline += 1;
                     continue;
                 }
-                refs.insert(name.clone(), marker.clone());
+                refs.insert(
+                    name.clone(),
+                    self.replacement(marker).unwrap_or(marker).clone(),
+                );
                 plan.stats.carried_fields += 1;
             }
         }

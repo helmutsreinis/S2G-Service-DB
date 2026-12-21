@@ -1319,6 +1319,7 @@ impl Txn {
                             .ok_or_else(|| invalid("missing primary key"))?)?);
                     }
                     charge.add(&self.s.pool, size + size_of::<V>())?;
+                    charge.output(&self.s.pool, &row)?;
                     output.push(row);
                     if unordered && output.len() >= max {
                         break 'scan;
@@ -1441,7 +1442,9 @@ impl Txn {
                 }
                 result_bytes += size;
                 charge.add(&self.s.pool, size + size_of::<V>())?;
-                output.push(projected.unwrap_or(entry.1));
+                let result = projected.unwrap_or(entry.1);
+                charge.output(&self.s.pool, &result)?;
+                output.push(result);
                 cursor.position += 1;
             }
         }
@@ -1689,6 +1692,7 @@ impl Txn {
                 &self.s.pool,
                 1024 + budget - remaining.0 + (result.len() + 1) * size_of::<V>(),
             )?;
+            charge.output(&self.s.pool, &row)?;
             result.push(row);
         }
         Ok(V::Array(result))

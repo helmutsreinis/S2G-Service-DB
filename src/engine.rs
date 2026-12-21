@@ -1034,7 +1034,7 @@ impl Session {
         before_switch: impl FnOnce() -> Result<()>,
     ) -> Result<u64> {
         self.db
-            .rotate_with_authority(|| self.authorized_admin(), after_cut, before_switch)
+            .rotate_with_authority(|| self.authorized_admin(), after_cut, before_switch, false)
     }
 }
 impl Database {
@@ -1082,6 +1082,7 @@ impl Database {
         authorize: impl Fn() -> Result<Arc<State>>,
         after_cut: impl FnOnce() -> Result<()>,
         before_switch: impl FnOnce() -> Result<()>,
+        compact: bool,
     ) -> Result<u64> {
         authorize()?;
         let inner = &self.0;
@@ -1110,7 +1111,8 @@ impl Database {
             return Ok(state.seq);
         }
         after_cut()?;
-        let mut stage = Checkpoint::stage(&inner.dir, &state, inner.maintenance.pacer())?;
+        let mut stage = Checkpoint::stage(&inner.dir, &state, inner.maintenance.pacer(), compact)?;
+        let mut synced_names = false;
         let mut carried = state.clone();
         let mut buf = vec![0; CHUNK];
         let mut through = offset;
@@ -1135,7 +1137,12 @@ impl Database {
             if len == CHUNK {
                 continue;
             }
-            stage.sync_files(&inner.dir)?;
+            if synced_names {
+                stage.sync_wal()?;
+            } else {
+                stage.sync_files(&inner.dir)?;
+                synced_names = true;
+            }
             let snapshot = self.snapshot();
             pages::advance(&mut stage.view, &carried, &snapshot)?;
             carried = snapshot;
@@ -1158,7 +1165,7 @@ impl Database {
         if end != through {
             let len = log.read_committed(through, &mut buf)?;
             stage.append(&buf[..len])?;
-            stage.sync_files(&inner.dir)?;
+            stage.sync_wal()?;
         }
         let segment_bytes = stage.segment_bytes;
         let pages = stage.pages.clone();
@@ -1170,6 +1177,7 @@ impl Database {
         stage.view.blob_epoch = Arc::new(());
         let view = Arc::new(std::mem::take(&mut stage.view));
         stage.install(&mut log, latest)?;
+        latest_view.pool.samples.calibrate(&pages);
         latest_view.pool.blobs.rotate(&latest_view.blob_epoch);
         // Readers may continue on the previous, logically identical view
         // throughout the manifest sync. The writer gate remains held.
@@ -1838,6 +1846,7 @@ impl Txn {
                     let answer = match tab.rows.point(&k, access.scope.is_none())? {
                         Some(row) if access.visible(&row) => {
                             let result = access.project(self, &row, &q["select"])?;
+                            charge.output(&self.s.pool, &result)?;
                             if self.s.pool.layout == crate::RowLayout::Adaptive {
                                 self.s
                                     .pool

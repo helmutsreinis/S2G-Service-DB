@@ -140,11 +140,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let query = quota("PULSE_QUERY_BYTES")?;
     let transient = quota("PULSE_TRANSIENT_BYTES")?;
     let shared_temp = quota("PULSE_SHARED_TEMP_BYTES")?;
+    let decoded = quota("PULSE_DECODED_BYTES")?;
     let profile = pulsedb::StorageProfile {
         pages,
         limits,
         layout,
-        memory: query.or(transient).or(shared_temp).map(|_| {
+        memory: query.or(transient).or(shared_temp).or(decoded).map(|_| {
             let mut group = pulsedb::MemoryGroup::new(
                 pages.cache_bytes as u64,
                 pages.dirty_bytes as u64,
@@ -158,6 +159,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if let Some(n) = shared_temp {
                 group = group.with_temp_bytes(n)
+            }
+            if let Some(n) = decoded {
+                group = group.with_decoded_bytes(n)
             }
             group
         }),

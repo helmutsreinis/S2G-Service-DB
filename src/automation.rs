@@ -212,7 +212,8 @@ impl Database {
         match job {
             None => Ok(()),
             Some(Job::Rotate) => {
-                let result = self.rotate_with_authority(current, || Ok(()), || Ok(()));
+                let result =
+                    self.rotate_with_authority(current, || Ok(()), || Ok(()), config.blobs);
                 let mut p = progress()?;
                 p.rotation.finish(result.as_ref().err());
                 if result.is_ok() {
