@@ -272,6 +272,7 @@ pub(crate) struct PageStats {
     pub initial_wal_us: u64,
     pub initial_dir_us: u64,
     pub locked_sync_us: u64,
+    pub tail_sync_us: u64,
     pub pack_partition: u64,
     pub pack_partitions: u64,
     pub pack_scan_pages: u64,

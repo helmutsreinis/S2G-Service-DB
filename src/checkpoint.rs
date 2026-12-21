@@ -241,6 +241,24 @@ pub(crate) struct CheckpointStats {
     pub segment_bytes: u64,
     pub copied_bytes: u64,
     pub final_copy_bytes: u64,
+    pub mirrored_commits: u64,
+    pub handoff_wait_us: u64,
+}
+
+pub(crate) struct Published {
+    wal: File,
+    head: String,
+    cut: u64,
+    pages: PageStats,
+}
+impl Published {
+    pub fn activate(self, log: &mut Log, latest: u64) -> Result<PageStats> {
+        log.activate(self.wal, latest).map_err(|_| Error::Unknown)?;
+        log.cut = self.cut;
+        log.head = Some(self.head);
+        log.poisoned = false;
+        Ok(self.pages)
+    }
 }
 
 pub(crate) struct Checkpoint {
@@ -257,6 +275,8 @@ pub(crate) struct Checkpoint {
     pub segment_bytes: u64,
     #[cfg(test)]
     pub disk_full: bool,
+    #[cfg(test)]
+    fault: Option<Fault>,
 }
 impl Checkpoint {
     pub fn stage(dir: &Path, s: &State, pacer: Option<Pacer>, compact: bool) -> Result<Self> {
@@ -420,6 +440,8 @@ impl Checkpoint {
             segment_bytes,
             #[cfg(test)]
             disk_full: false,
+            #[cfg(test)]
+            fault: None,
         })
     }
     pub fn append(&mut self, data: &[u8]) -> Result<()> {
@@ -478,23 +500,39 @@ impl Checkpoint {
         if log.readonly || log.poisoned {
             return Err(Error::Unknown);
         }
-        // Past this boundary a failed call may already have published.
-        // Stop accepting writes until recovery selects the active generation.
-        // A pre-publication I/O error may discard our own staged files.
-        // Once publication starts, recovery must be able to access both.
+        self.protect(log);
+        log.poisoned = true;
+        self.publish(&log.dir)?.activate(log, latest)
+    }
+    fn protect(&mut self, _log: &Log) {
+        #[cfg(test)]
+        {
+            self.fault = _log.fault.clone();
+        }
         for file in &mut self.staged {
             file.disable_cleanup(true);
         }
-        log.poisoned = true;
+    }
+    pub fn mirror(&mut self, log: &mut Log) -> Result<()> {
+        if log.readonly || log.poisoned || log.mirror.is_some() {
+            return Err(Error::Unknown);
+        }
+        // The clone shares the continuation cursor. From here on only
+        // Log::append writes it, serialized by the normal writer mutex.
+        log.mirror = Some(self.wal.try_clone()?);
+        self.protect(log);
+        Ok(())
+    }
+    pub fn publish(mut self, dir: &Path) -> Result<Published> {
         #[cfg(test)]
-        if matches!(log.fault, Some(Fault::BeforeManifest)) {
+        if matches!(self.fault, Some(Fault::BeforeManifest)) {
             return Err(Error::Unknown);
         }
         #[cfg(test)]
-        if matches!(log.fault, Some(Fault::ExitBeforeManifest)) {
+        if matches!(self.fault, Some(Fault::ExitBeforeManifest)) {
             std::process::exit(86);
         }
-        let marker = log.dir.join(format!("gen-{:020}.active", self.seq));
+        let marker = dir.join(format!("gen-{:020}.active", self.seq));
         let started = Instant::now();
         #[cfg(not(windows))]
         publish_file(self.manifest, &marker).map_err(|_| Error::Unknown)?;
@@ -504,12 +542,12 @@ impl Checkpoint {
             self.manifest.1.disable_cleanup(true);
         }
         self.pages.manifest_move_us = started.elapsed().as_micros() as u64;
-        let directory = &log.dir;
+        let directory = dir;
         // Force a real barrier error after publication. The marker is a file.
         #[cfg(test)]
         let failed = marker.join("invalid");
         #[cfg(test)]
-        let directory = if matches!(log.fault, Some(Fault::ManifestDirectory)) {
+        let directory = if matches!(self.fault, Some(Fault::ManifestDirectory)) {
             &failed
         } else {
             directory
@@ -546,18 +584,19 @@ impl Checkpoint {
             self.pages.manifest_dir_us = t.elapsed().as_micros() as u64;
         }
         #[cfg(test)]
-        if matches!(log.fault, Some(Fault::AfterManifest)) {
+        if matches!(self.fault, Some(Fault::AfterManifest)) {
             return Err(Error::Unknown);
         }
         #[cfg(test)]
-        if matches!(log.fault, Some(Fault::ExitAfterManifest)) {
+        if matches!(self.fault, Some(Fault::ExitAfterManifest)) {
             std::process::exit(87);
         }
-        log.activate(self.wal, latest).map_err(|_| Error::Unknown)?;
-        log.cut = self.seq;
-        log.head = Some(self.head);
-        log.poisoned = false;
-        Ok(self.pages)
+        Ok(Published {
+            wal: self.wal,
+            cut: self.seq,
+            head: self.head,
+            pages: self.pages,
+        })
     }
 }
 

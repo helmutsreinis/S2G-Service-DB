@@ -14,7 +14,9 @@ use crate::{
 use std::time::Instant;
 
 #[cfg(test)]
+#[derive(Clone)]
 pub(crate) enum Fault {
+    MirrorSync,
     PartialFrame,
     SyncError,
     AfterSync,
@@ -45,6 +47,9 @@ pub(crate) struct Log {
     opener: u32,
     pub readonly: bool,
     wal: File,
+    // Both recovery paths must contain every acknowledged publication-window write.
+    pub(crate) mirror: Option<File>,
+    pub(crate) last_sync_us: u64,
     watch: reclaim::Watch,
     pub checkpoint_stats: CheckpointStats,
     pub dir: PathBuf,
@@ -136,6 +141,8 @@ impl Log {
             opener: std::process::id(),
             readonly,
             wal,
+            mirror: None,
+            last_sync_us: 0,
             watch: Default::default(),
             checkpoint_stats: CheckpointStats::default(),
             dir: path.into(),
@@ -364,6 +371,9 @@ impl Log {
             return Err(Error::Unknown);
         }
         self.wal.write_all(frame).map_err(|_| Error::Unknown)?;
+        if let Some(other) = &mut self.mirror {
+            other.write_all(frame).map_err(|_| Error::Unknown)?;
+        }
         let append = nanos(begin.elapsed());
         #[cfg(test)]
         if matches!(self.fault, Some(Fault::SyncError)) {
@@ -371,7 +381,16 @@ impl Log {
         }
         let begin = Instant::now();
         self.wal.sync_all().map_err(|_| Error::Unknown)?;
+        if let Some(other) = &self.mirror {
+            #[cfg(test)]
+            if matches!(self.fault, Some(Fault::MirrorSync)) {
+                return Err(Error::Unknown);
+            }
+            other.sync_data().map_err(|_| Error::Unknown)?;
+            self.writes.mirrored_flushes += 1;
+        }
         let sync = nanos(begin.elapsed());
+        self.last_sync_us = sync / 1000;
         #[cfg(test)]
         if let Some(Fault::CancelAfterSync(s)) = &self.fault {
             assert!(!s.cancel(), "late cancellation won after sync");

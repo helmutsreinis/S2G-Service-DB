@@ -855,9 +855,13 @@ fn subprocess_manifest_switch_replays_pending_deliveries() -> Result<()> {
             } else {
                 Fault::ExitBeforeManifest
             });
-        s.checkpoint_inner(
+        db.rotate_with_authority(
+            || s.authorized_admin(),
             || Ok(()),
+            || Ok(()),
+            false,
             || {
+                assert_eq!(db.write_stats()?["publishing"], true);
                 writer.run(insert(3, "concurrent"))?;
                 Ok(())
             },
@@ -943,6 +947,65 @@ fn disk_full_in_continuation_leaves_original_log_appendable() -> Result<()> {
     assert_eq!(Database::inspect(&path)?.stats()?["events"], 2);
     Ok(())
 }
+#[test]
+fn mirrored_ddl_and_write_survive_switch() -> Result<()> {
+    let (dir, db, mut s) = store(Default::default())?;
+    s.run(insert(1, "initial"))?;
+    let mut other = db.login("admin", PW)?;
+    db.rotate_with_authority(
+        || s.authorized_admin(),
+        || Ok(()),
+        || Ok(()),
+        false,
+        || {
+            assert_eq!(db.write_stats()?["publishing"], true);
+            assert!(matches!(other.checkpoint(), Err(Error::MaintenanceBusy)));
+            other.run(insert(2, "mirrored"))?;
+            other.sql("create table test.second(id int primary key)", V::Null)?;
+            Ok(())
+        },
+    )?;
+    let stats = db.write_stats()?;
+    assert_eq!(stats["publishing"], false);
+    assert_eq!(stats["checkpoint"]["mirrored_commits"], 2);
+    assert_eq!(stats["writes"]["mirrored_flushes"], 2);
+    other.sql("insert into test.second(id) values(1)", V::Null)?;
+    drop((other, s, db));
+    let db = Database::open(dir.path().join("store"))?;
+    assert_eq!(db.login("admin", PW)?.integrity()?["rows"], 3);
+    Ok(())
+}
+
+#[test]
+fn mirror_failure_does_not_clear_poison_on_activation() -> Result<()> {
+    let (dir, db, mut s) = store(Default::default())?;
+    s.run(insert(1, "initial"))?;
+    let mut other = db.login("admin", PW)?;
+    db.0.log.lock().unwrap().fault = Some(Fault::MirrorSync);
+    let result = db.rotate_with_authority(
+        || s.authorized_admin(),
+        || Ok(()),
+        || Ok(()),
+        false,
+        || {
+            assert!(matches!(
+                other.run(insert(2, "unknown")),
+                Err(Error::Unknown)
+            ));
+            Ok(())
+        },
+    );
+    assert!(matches!(result, Err(Error::Unknown)));
+    assert_eq!(db.write_stats()?["halted"], true);
+    assert!(matches!(s.run(insert(3, "blocked")), Err(Error::Unknown)));
+    drop((s, other, db));
+    let db = Database::open(dir.path().join("store"))?;
+    let mut s = db.login("admin", PW)?;
+    s.integrity()?;
+    s.run(insert(3, "accepted"))?;
+    Ok(())
+}
+
 #[test]
 fn checkpoint_switch_interruption_preserves_rows() -> Result<()> {
     for fault in [

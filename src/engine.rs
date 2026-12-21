@@ -422,7 +422,7 @@ impl Database {
         let log = self.0.log_or_halt();
         let queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
         Ok(
-            json!({"options":self.0.options,"writes":log.writes,"halted":log.poisoned,
+            json!({"options":self.0.options,"writes":log.writes,"halted":log.poisoned,"publishing":log.mirror.is_some(),
             "queue_depth":queue.jobs.len(),"peak_queue":queue.peak,"waiting_decisions":queue.waiting_decisions,
             "maintenance":self.0.maintenance.stats(),
             "automatic":self.0.automatic.report(&log),
@@ -1033,8 +1033,13 @@ impl Session {
         after_cut: impl FnOnce() -> Result<()>,
         before_switch: impl FnOnce() -> Result<()>,
     ) -> Result<u64> {
-        self.db
-            .rotate_with_authority(|| self.authorized_admin(), after_cut, before_switch, false)
+        self.db.rotate_with_authority(
+            || self.authorized_admin(),
+            after_cut,
+            before_switch,
+            false,
+            || Ok(()),
+        )
     }
 }
 impl Database {
@@ -1083,6 +1088,7 @@ impl Database {
         after_cut: impl FnOnce() -> Result<()>,
         before_switch: impl FnOnce() -> Result<()>,
         compact: bool,
+        during_switch: impl FnOnce() -> Result<()>,
     ) -> Result<u64> {
         authorize()?;
         let inner = &self.0;
@@ -1168,10 +1174,6 @@ impl Database {
         if end != through {
             let len = log.read_committed(through, &mut buf)?;
             stage.append(&buf[..len])?;
-            let sync_start = Instant::now();
-            stage.sync_wal()?;
-            stage.pages.locked_sync_us = sync_start.elapsed().as_micros() as u64;
-            stage.pages.continuation_sync_us += stage.pages.locked_sync_us;
         }
         let segment_bytes = stage.segment_bytes;
         let latest_view = self.snapshot();
@@ -1181,18 +1183,47 @@ impl Database {
         pages::advance(&mut stage.view, &carried, &latest_view)?;
         stage.view.blob_epoch = Arc::new(());
         let view = Arc::new(std::mem::take(&mut stage.view));
-        let publish_start = Instant::now();
-        let mut pages = stage.install(&mut log, latest)?;
-        pages.publish_us = publish_start.elapsed().as_micros() as u64;
-        latest_view.pool.samples.calibrate(&pages);
-        latest_view.pool.blobs.rotate(&latest_view.blob_epoch);
-        // Readers may continue on the previous, logically identical view
-        // throughout the manifest sync. The writer gate remains held.
+        // Install the logically identical base while both WAL cursors are
+        // aligned. Later DDL and writes then build on the new base directly.
+        stage.mirror(&mut log)?;
         inner.publish_view(&mut log, view)?;
+        latest_view.pool.blobs.rotate(&latest_view.blob_epoch);
+        drop(log);
+        held += begin.elapsed();
+        // Keep the checkpoint/reclamation guard, but allow durable writes
+        // to both recovery paths during the tail sync and manifest barriers.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if end != through {
+                let t = Instant::now();
+                stage.sync_wal().map_err(|_| Error::Unknown)?;
+                stage.pages.tail_sync_us = t.elapsed().as_micros() as u64;
+                stage.pages.continuation_sync_us += stage.pages.tail_sync_us;
+            }
+            during_switch()?;
+            let start = Instant::now();
+            let published = stage.publish(&inner.dir)?;
+            Ok::<_, Error>((published, start.elapsed().as_micros() as u64))
+        }));
+        let waiting = Instant::now();
+        let mut log = inner.log_or_halt();
+        let begin = Instant::now();
+        let handoff_wait_us = waiting.elapsed().as_micros() as u64;
+        if log.mirror.take().is_none() || log.poisoned {
+            log.poisoned = true;
+            return Err(Error::Unknown);
+        }
+        log.poisoned = true;
+        let (published, publish_us) = result.ok().and_then(Result::ok).ok_or(Error::Unknown)?;
+        let published_seq = log.seq;
+        let mut pages = published.activate(&mut log, published_seq)?;
+        pages.publish_us = publish_us;
+        latest_view.pool.samples.calibrate(&pages);
         log.checkpoint_stats = CheckpointStats {
             pages,
             seq: state.seq,
-            published_seq: latest,
+            published_seq,
+            mirrored_commits: published_seq - latest,
+            handoff_wait_us,
             elapsed_ns: nanos(started.elapsed()),
             lock_ns: nanos(held + begin.elapsed()),
             segment_bytes,

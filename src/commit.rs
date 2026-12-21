@@ -82,6 +82,7 @@ fn histogram_edges() {
 pub(crate) struct WriteStats {
     /// Ungrouped WAL commits (including DDL) are separate from group totals.
     pub direct_commits: u64,
+    pub mirrored_flushes: u64,
     pub direct_append_ns: u64,
     pub direct_sync_ns: u64,
     pub direct_sync_histogram: LatencyHistogram,
