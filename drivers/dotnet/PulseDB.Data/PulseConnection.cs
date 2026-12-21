@@ -100,6 +100,14 @@ public sealed class PulseConnection : DbConnection
             (object)new { op = "bulk_insert", table, columns, rows, upsert, operation_id = operationId, operation_seq = sequence }, token);
     }
 
+    public Task<System.Text.Json.JsonElement> ExecuteImportBatchAsync(string table, string[] columns, object?[][] rows,
+        bool upsert, Guid importId, string? prior, string prefix, string? binding, CancellationToken token)
+    {
+        if (Transaction != null) throw new InvalidOperationException("Import batches require autocommit");
+        return Client.CommandAsync(new { op = "import_batch", table, columns, rows, upsert,
+            import_id = importId, prior, prefix, binding }, token);
+    }
+
     public override void Close()
     {
         var before = State;

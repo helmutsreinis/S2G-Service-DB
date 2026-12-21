@@ -53,6 +53,7 @@ try
     }
     ulong recoveryId = 0;
     var managedId = Guid.NewGuid();
+    var seekId = Guid.NewGuid();
     var managedRows = Enumerable.Range(16000, 67).Select(i => new StockLine { Site = i, Code = "managed" }).ToArray();
     var restartImport = new PulseImportCheckpoint(Guid.NewGuid());
     var restartRows = Enumerable.Range(20000, 67).Select(i => new StockLine { Site = i, Code = "restart" }).ToArray();
@@ -172,6 +173,10 @@ try
                         try { await importer.ResumeBulkImportAsync(Interrupted(), managedId, batchSize: 64); }
                         catch (EndOfStreamException) { }
                         Check((await importer.ReadImportCheckpointAsync<StockLine>(managedId)).Rows == 64, "stored checkpoint");
+                        try { await importer.ResumeSeekableImportAsync<StockLine>(seekId, "snapshot", 67,
+                            (_, _) => Interrupted(), true, 64); }
+                        catch (EndOfStreamException) { }
+                        Check((await importer.ReadImportCheckpointAsync<StockLine>(seekId)).Rows == 64, "seek checkpoint");
                         await importer.ResumeBulkImportAsync(restartRows.ToAsyncEnumerable(), restartImport, point =>
                         {
                             if (point.Rows > 0) throw new IOException("lost confirmation");
@@ -212,6 +217,12 @@ try
                 var managed = await importer.ResumeBulkImportAsync(managedRows.ToAsyncEnumerable(), managedId, batchSize: 64);
                 Check(managed.Inserted == 67 && await importer.Set<StockLine>().CountAsync(p => p.Code == "managed") == 67,
                     "database checkpoint after restart");
+                var sought = await importer.ResumeSeekableImportAsync<StockLine>(seekId, "snapshot", 67, (offset, _) =>
+                {
+                    Check(offset == 64, "seek after process restart");
+                    return managedRows.Skip((int)offset).ToAsyncEnumerable();
+                }, true, 64);
+                Check(sought.Updated == 67, "seek counts");
                 var resumed = await importer.ResumeBulkImportAsync(restartRows.ToAsyncEnumerable(), restartImport,
                     point => { restartImport = point; return Task.CompletedTask; }, batchSize: 64);
                 Check(resumed.Inserted == 67 && await importer.Set<StockLine>().CountAsync(p => p.Site >= 20000) == 67,
@@ -666,6 +677,26 @@ static async Task TestImports(DbContextOptions<Inventory> settings, PulsePool po
     Check(stored.Updated == data.Length && await db.ResumeBulkImportAsync(data.ToAsyncEnumerable(), storeId, true) == stored,
         "managed progress");
     Console.WriteLine($"EF managed 2048 update={importMs:F2} replay={Stopwatch.GetElapsedTime(start).TotalMilliseconds:F2} ms");
+    var seek = Guid.NewGuid();
+    start = Stopwatch.GetTimestamp();
+    var done = await db.ResumeSeekableImportAsync<StockLine>(seek, "v1", data.Length,
+        (offset, _) => data.Skip((int)offset).ToAsyncEnumerable(), true);
+    double seekMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+    start = Stopwatch.GetTimestamp();
+    Check(done.Updated == data.Length && await db.ResumeSeekableImportAsync<StockLine>(seek, "v1", data.Length,
+        (_, _) => throw new Exception("reopened complete source"), true) == done, "seek completion");
+    Console.WriteLine($"EF seek 2048 update={seekMs:F2} resume={Stopwatch.GetElapsedTime(start).TotalMilliseconds:F2} ms");
+    try { await db.ResumeSeekableImportAsync<StockLine>(seek, "changed", data.Length,
+        (_, _) => throw new Exception("opened changed source"), true); throw new Exception("changed source"); }
+    catch (InvalidOperationException e) when (e.Message.Contains("changed")) { }
+    foreach (var length in new[] { 0, 1, 3 })
+    {
+        var mismatch = Guid.NewGuid();
+        try { await db.ResumeSeekableImportAsync<StockLine>(mismatch, "v1", length,
+            (_, _) => data.Take(2).ToAsyncEnumerable(), true); throw new Exception("source length"); }
+        catch (InvalidOperationException e) when (e.Message.Contains("length")) { }
+        Check((await db.ReadImportCheckpointAsync<StockLine>(mismatch)).Rows == 0, "partial final batch");
+    }
     data[0].Qty++;
     try { await db.ResumeBulkImportAsync(data.ToAsyncEnumerable(), storeId, true); throw new Exception("changed managed replay"); }
     catch (InvalidOperationException e) when (e.Message.Contains("changed")) { }
@@ -760,6 +791,19 @@ static async Task TestSets(Inventory db)
         .Select(g => new { All = EF.Functions.BoolAnd(g.Select(x => x.Enabled)),
             Any = EF.Functions.BoolOr(g.Select(x => x.Enabled)) }).SingleAsync();
     Check(flags.All == false && flags.Any == true, "boolean aggregates");
+    Check(await left.Intersect(right).CountAsync() == 500 && await left.Except(right).CountAsync() == 1000, "set counts");
+    Check((await left.Except(right).OrderByDescending(i => i).Take(2).ToListAsync()).SequenceEqual(new[] {10999,10998}), "except order");
+    await db.BulkUpsertAsync(Enumerable.Range(3,11998).Select(i => new FlagSample { Id = i }));
+    var samples = db.Set<FlagSample>();
+    var ids = samples.Select(x => x.Id);
+    var lowerHalf = samples.Where(x => x.Id <= 6000).Select(x => x.Id);
+    var started = Stopwatch.GetTimestamp();
+    Check(await ids.Union(ids).CountAsync() == 12000 && await ids.Intersect(lowerHalf).CountAsync() == 6000 &&
+        await ids.Except(lowerHalf).CountAsync() == 6000, "external sets");
+    Check(await samples.Where(x => ids.Contains(x.Id)).CountAsync() == 12000, "large membership");
+    var counts = await samples.GroupBy(x => x.Bucket).Select(g => new { g.Key, N = g.Select(x => x.Id).Distinct().Count() }).ToListAsync();
+    Check(counts.Single().N == 12000, "grouped count distinct");
+    Console.WriteLine($"EF sets 12000 union+intersect+except+membership+distinct count={Stopwatch.GetElapsedTime(started).TotalMilliseconds:F2} ms");
 }
 
 static async Task TestRelations(Relations db)
@@ -1080,6 +1124,14 @@ static async Task TestRankAndBackfill(Relations graph, PulseClient seed, PulsePo
     var plan = await seed.ExecuteAsync("explain select id,score from graph.ratings where score>=-40000 and score<40000 order by score limit 20 offset 70000");
     Check(plan.GetProperty("sort").GetString() == "secondary_rank" && plan.GetProperty("rank_filtered").GetBoolean(), "filtered rank plan");
     var ratings = graph.Set<Rating>().AsNoTracking();
+    var allowed = ratings.Where(x => x.Id < 65536).Select(x => x.Id);
+    Check(await ratings.Where(x => allowed.Contains(x.Id)).CountAsync() == 65536, "membership boundary");
+    try
+    {
+        await seed.ExecuteAsync("select count(*) as n from graph.ratings where id in (select id from graph.ratings where id<65537)");
+        throw new Exception("silently truncated membership");
+    }
+    catch (PulseException e) when (e.Code == "INVALID" && e.Message.Contains("65536")) { }
     var times = new List<double>();
     for (int i = -5; i < 30; i++)
     {

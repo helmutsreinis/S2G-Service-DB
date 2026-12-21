@@ -138,7 +138,7 @@ Use qualified database.table names or select a database with USE. Identifiers ar
 | Access | CREATE USER, ALTER USER, CREATE ROLE, GRANT, REVOKE, DENY, REVOKE DENY, SHOW USERS, SHOW GRANTS and SHOW EFFECTIVE PERMISSIONS. |
 | Delivery | CREATE WEBHOOK for the local destination, SHOW WEBHOOKS and structured pause and resume. |
 
-The default ordinary read limit is 1,000 rows and the maximum is 10,000. The join budget is one million candidate pairs. The planner costs equality probes, composite membership, integer ranges and scans. It estimates one row per fully bound unique key. [Prepared SELECTs](ingest.md#prepared-statements) can reuse an access path within a session. See [compound filters and indexed EXISTS](optimizer.md) for supported disjunctions and correlation. Unions and MySQL protocol compatibility remain unavailable.
+The default ordinary read limit is 1,000 rows and the maximum is 10,000. The join budget is one million candidate pairs. The planner costs equality probes, composite membership, integer ranges and scans. It estimates one row per fully bound unique key. [Prepared SELECTs](ingest.md#prepared-statements) can reuse an access path within a session. See [compound filters and indexed EXISTS](optimizer.md) for supported disjunctions and correlation. MySQL protocol compatibility remains unavailable.
 
 ### Database-generated versions
 
@@ -194,7 +194,7 @@ EXPLAIN ANALYZE SELECT id FROM demo.events WHERE n BETWEEN 10 AND 20;
 
 BETWEEN includes both bounds. LIKE and NOT LIKE match the entire string case-sensitively. A percent matches any sequence and an underscore matches one Unicode scalar. A backslash escapes the next character. Null values match neither form. Use equality for an exact country code. Up to eight patterns of 1,024 bytes each are accepted subject to the regex compilation budget.
 
-A SELECT can use one single-column IN subquery per level, nested up to three levels. Every level uses the same snapshot with independent access checks. Each inner result must fit 4,096 rows within 1 MiB. Overflow fails the statement. Subqueries and unions are excluded from read_batch.
+A SELECT can use one single-column IN subquery per level, nested up to three levels. Every level uses the same snapshot with independent access checks. Each inner result must fit 65,536 rows within 8 MiB and the configured result ceiling. Overflow fails the statement. Subqueries and set operations are excluded from read_batch.
 
 EXPLAIN ANALYZE executes a SELECT within its normal result budget and returns the plan with actual_rows. Human administrators also see elapsed_us, outer records visited and join_candidates. Plain EXPLAIN skips execution, using an empty membership set for subquery planning. Mutation analysis is rejected.
 
@@ -342,7 +342,9 @@ SELECT COUNT(*) AS n FROM (SELECT DISTINCT site FROM inv.lines) AS sites;
 SELECT site, VAR_POP(qty) AS variance, STDDEV_POP(qty) AS spread FROM inv.lines GROUP BY site;
 ```
 
-DISTINCT groups explicit columns and can spill to disk. UNION combines two simple SELECTs with matching declared column types in projection order. Use UNION ALL to preserve duplicates. Only the combined result accepts ordering and pagination. Both branches use the same snapshot and separate access checks. A branch is limited to 9,999 rows, 256 columns and 4 MiB. The remapped rows together must fit 8 MiB. Count an unpaged union or distinct set with an outer COUNT(*). UNION does not support joins, grouped branches, nested unions, cursor streaming or EXPLAIN.
+DISTINCT groups explicit columns and can spill to disk. UNION, INTERSECT and EXCEPT combine two simple SELECTs with matching declared column types in projection order. Each distinct operation compares entire projected rows, treating matching NULLs as equal. UNION ALL preserves duplicates. Order and paginate the combined result using the first projection's aliases. Both branches use the same snapshot and separate access checks. Each branch accepts up to 256 columns. The external sorter handles intermediate results under the temporary disk quota. The normal response limits still apply. An outer COUNT(*) counts the entire unpaged set. Joins, grouped branches, nested sets, cursor streaming and EXPLAIN remain unsupported for set operations.
+
+COUNT(DISTINCT column) excludes NULL, including for all-NULL groups. Select a single distinct count with optional group keys. Counting a SELECT DISTINCT result with an outer COUNT(*) includes its NULL row.
 
 BOOL_AND and BOOL_OR aggregate boolean fields. VAR_POP and STDDEV_POP compute population statistics in floating point using a running mean and second moment. These functions skip nulls and return null for an empty input.
 

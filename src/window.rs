@@ -246,7 +246,7 @@ pub(super) fn accumulate(acc: &mut [(V, u64)], cols: &[V], values: V) -> Result<
         }
         *n += 1;
         match text(c, "fn")? {
-            "count" | "has_rows" => (),
+            "count" | "count_distinct" | "has_rows" => (),
             "bool_and" | "bool_or" => {
                 let x = v
                     .as_bool()
@@ -287,7 +287,7 @@ pub(super) fn grouped_row(cols: &[V], acc: &[(V, u64)]) -> Result<V> {
     let mut row = json!({});
     for (c, (v, n)) in cols.iter().zip(acc) {
         row[text(c, "as")?] = match text(c, "fn")? {
-            "count" => json!(n),
+            "count" | "count_distinct" => json!(n),
             "var_pop" | "stddev_pop" if *n > 0 => {
                 let variance =
                     v[1].as_f64().ok_or_else(|| invalid("variance state"))? / (*n as f64);

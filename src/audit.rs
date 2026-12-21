@@ -93,6 +93,7 @@ fn action(op: &str) -> &str {
         | "insert_many"
         | "upsert"
         | "bulk_insert"
+        | "import_batch"
         | "update_set"
         | "delete_set"
         | "patch"

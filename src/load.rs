@@ -46,7 +46,99 @@ pub(super) struct Conflict {
     any: bool,
 }
 
+// Preserve the existing ledger's JSON spelling for exact compare-and-swap.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase", deny_unknown_fields)]
+struct Progress {
+    import_id: String,
+    rows: u64,
+    inserted: u64,
+    updated: u64,
+    skipped: u64,
+    prefix: String,
+    pending_sequence: Option<u64>,
+    pending_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_binding: Option<String>,
+}
 impl Txn {
+    fn advance_import(&mut self, table: &str, q: &V, counts: [usize; 3]) -> Result<()> {
+        let db = table.split_once('.').ok_or_else(|| invalid("database"))?.0;
+        let ledger = format!("{db}.pulse_import_checkpoints");
+        if table == ledger {
+            fail!("reserved import destination")
+        }
+        self.access(&ledger, READ)?.full()?;
+        let guid = text(q, "import_id")?;
+        let id = guid.replace('-', "");
+        let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let prefix = text(q, "prefix")?;
+        let binding = q
+            .get("binding")
+            .filter(|v| !v.is_null())
+            .map(|v| v.as_str().ok_or_else(|| invalid("binding")))
+            .transpose()?;
+        if !hex(&id, 32)
+            || guid.len() != 36
+            || !hex(prefix, 64)
+            || binding.is_some_and(|s| !hex(s, 64))
+        {
+            fail!("invalid import metadata")
+        }
+        let mut p = if q["prior"].is_null() {
+            Progress {
+                import_id: guid.into(),
+                rows: 0,
+                inserted: 0,
+                updated: 0,
+                skipped: 0,
+                prefix: String::new(),
+                pending_sequence: None,
+                pending_digest: None,
+                source_binding: binding.map(String::from),
+            }
+        } else {
+            let prior = text(q, "prior")?;
+            if prior.len() > 1024 {
+                fail!("import checkpoint size")
+            }
+            let old: Progress = serde_json::from_str(prior)?;
+            if old.import_id != guid
+                || old.source_binding.as_deref() != binding
+                || old.pending_sequence.is_some()
+                || old.pending_digest.is_some()
+                || !hex(&old.prefix, 64)
+                || old.rows == 0
+                || old
+                    .inserted
+                    .checked_add(old.updated)
+                    .and_then(|v| v.checked_add(old.skipped))
+                    != Some(old.rows)
+            {
+                fail!("invalid import checkpoint")
+            }
+            old
+        };
+        p.rows = p
+            .rows
+            .checked_add(counts.iter().sum::<usize>() as u64)
+            .filter(|n| *n <= i64::MAX as u64)
+            .ok_or_else(|| invalid("import length"))?;
+        p.inserted += counts[0] as u64;
+        p.updated += counts[1] as u64;
+        p.skipped += counts[2] as u64;
+        p.prefix = prefix.into();
+        let payload = serde_json::to_string(&p)?;
+        let step = if q["prior"].is_null() {
+            json!({"op":"insert","table":ledger,"row":{"id":id,"payload":payload}})
+        } else {
+            json!({"op":"update","table":ledger,"id":id,"key_columns":"id","row":{"payload":payload},"equals":{"payload":q["prior"]}})
+        };
+        // Use normal guarded mutations so permissions and tenant checks still apply.
+        self.atomic(&json!({"op":"atomic","versions":true,"commands":[step]}))?;
+        Ok(())
+    }
+
     fn conflict(&self, q: &V, t: &str) -> Result<Conflict> {
         let flag = |k: &str| {
             q.get(k).map_or(Ok(false), |v| {
@@ -90,7 +182,8 @@ impl Txn {
     pub(super) fn load_rows(&mut self, q: &V) -> Result<V> {
         let t = self.target(q)?;
         self.access(&t, INSERT)?;
-        let bulk = q["op"] == "bulk_insert";
+        let managed = q["op"] == "import_batch";
+        let bulk = managed || q["op"] == "bulk_insert";
         let compact = if bulk {
             Some(columns(&q["columns"])?)
         } else {
@@ -161,6 +254,9 @@ impl Txn {
         }
         if !upsert && !bulk {
             return Ok(json!({"ids":ids}));
+        }
+        if managed {
+            self.advance_import(&t, q, counts)?;
         }
         let mut result = json!({"inserted":counts[0],"updated":counts[1],"skipped":counts[2]});
         if !bulk {

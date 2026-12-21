@@ -34,6 +34,9 @@ impl Bindings {
                 tuple.push(value);
             } else if varying.is_none() {
                 let list = filters[*self.lists.get(c)?][2].as_array()?;
+                if list.len() > 4096 {
+                    return None;
+                }
                 if list.is_empty() {
                     return Some((vec![], true));
                 }

@@ -205,3 +205,61 @@ fn sets_and_population_aggregates() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn external_set_inputs_and_distinct_counts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Database::create(dir.path().join("store"), PW)?;
+    let mut s = db.login("admin", PW)?;
+    s.sql("create database d", V::Null)?;
+    s.sql("create table d.x(id int primary key,n int)", V::Null)?;
+    for start in [0, 6000] {
+        s.sql("bulk insert into d.x(id,n) values @rows",json!({"rows":(start..start+6000).map(|k|json!([k,if k%2==0{Some(k%10)}else{None}])).collect::<Vec<_>>()}))?;
+    }
+    for (op, n) in [
+        ("union", 12001),
+        ("union all", 24000),
+        ("intersect", 5),
+        ("except", 11995),
+    ] {
+        assert_eq!(
+            s.sql(
+                &format!(
+                    "select count(*) as c from (select id from d.x {op} select n from d.x) as u"
+                ),
+                V::Null
+            )?,
+            json!([{"c":n}])
+        );
+    }
+    assert_eq!(
+        s.sql(
+            "select n from d.x where n>=0 intersect select n from d.x order by n desc limit 2",
+            V::Null
+        )?,
+        json!([{"n":8},{"n":6}])
+    );
+    assert_eq!(
+        s.sql("select count(distinct n) as c from d.x", V::Null)?,
+        json!([{"c":5}])
+    );
+    assert_eq!(
+        s.sql(
+            "select count(distinct id) as c from d.x where id in (select id from d.x order by id)",
+            V::Null
+        )?,
+        json!([{"c":12000}])
+    );
+    assert_eq!(
+        s.sql(
+            "select n,count(distinct n) as c from d.x where id=1 group by n",
+            V::Null
+        )?,
+        json!([{"n":null,"c":0}])
+    );
+    assert!(
+        s.sql("select n from d.x except all select n from d.x", V::Null)
+            .is_err()
+    );
+    Ok(())
+}

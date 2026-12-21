@@ -80,12 +80,12 @@ fn expressions_and_diagnostics_are_bounded_and_authorized() -> Result<()> {
         "bulk insert into d.y(id,n) values @rows",
         json!({"rows":(135..4100).map(|k|json!([k,k])).collect::<Vec<_>>()}),
     )?;
-    assert!(
+    assert_eq!(
         s.sql(
-            "select id from d.x where id in (select n from d.y)",
+            "select id from d.x where id in (select n from d.y) order by id",
             V::Null
-        )
-        .is_err()
+        )?,
+        json!([{"id":1},{"id":5}])
     );
     assert_eq!(s.integrity()?["rows"], 4104);
     Ok(())

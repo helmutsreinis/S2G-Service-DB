@@ -1398,6 +1398,7 @@ impl Session {
                     | "insert_many"
                     | "upsert"
                     | "bulk_insert"
+                    | "import_batch"
                     | "update_set"
                     | "delete_set"
                     | "atomic"
@@ -1813,7 +1814,9 @@ impl Txn {
             "update_set" | "delete_set" if !self.agent => self.mutate_set(q),
             "decrement" | "increment" => self.adjust_integer(q),
             "insert" | "update" => self.write(q),
-            "insert_many" | "upsert" | "bulk_insert" if !self.agent => self.load_rows(q),
+            "insert_many" | "upsert" | "bulk_insert" | "import_batch" if !self.agent => {
+                self.load_rows(q)
+            }
             "patch" => {
                 let t = self.target(q)?;
                 let access = self.access(&t, READ | UPDATE)?;

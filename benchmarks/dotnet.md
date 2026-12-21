@@ -622,3 +622,23 @@ Set timing is the median of five passes. Each pass counts rows through two neste
 The separate 30-second mixed test had zero write conflicts and write batch p99 of 9.60 ms on Windows and 24.61 ms on Ubuntu. Windows compiled lookup p95 dropped from 2,883.7 µs during the full run to 222.7 µs in isolation. Ubuntu measured 819.1 and 548.6 µs. The timing differences do not establish the cause.
 
 Both platforms passed 93 Rust unit tests, 124 integration tests in 20 selected suites, the separate WAL smoke benchmark and the .NET client and EF suites. Small/full WAL p95 was 915/1,055 µs on Windows and 2,833/3,358 µs on Ubuntu. Recovery tests stopped a source after 64 rows, killed the disposable server, and resumed to 67 rows from the database checkpoint. A stale writer lost its guarded checkpoint update and its staged row rolled back. Duplicate inserts and modified prefixes also failed without advancing progress.
+
+## Preview.22 — external set operations and seekable imports
+
+Release builds on Windows x64 and Ubuntu 24.04 x64 under WSL, .NET 10.0.16. Medians in milliseconds across three separate EfTests `--migration-bench` processes per platform, one platform at a time. Each process used a disposable local database.
+
+| Workload | Windows | Ubuntu |
+|---|---:|---:|
+| Ordinary 2,048-row UPSERT update | 29.74 | 31.75 |
+| Database-managed update | 54.06 | 48.28 |
+| Completed replay with prefix verification | 10.98 | 8.58 |
+| Seekable update | 39.75 | 37.01 |
+| Completed seekable retry | 2.03 | 2.11 |
+| Previous 2,048-row query mix, median of five | 36.08 | 25.92 |
+| Five queries over 12,000 rows | 439.48 | 255.39 |
+
+Each managed update uses four batches of 512 composite-key rows. After the ledger lookup each batch now needs one command in place of BEGIN, bulk write, guarded progress write and COMMIT. The previous single focused managed update samples were 49.72 ms on Windows and 61.86 ms on Ubuntu. The new Windows median was slower and the Ubuntu median faster. The seekable update always ran after the replay-mode update, so warmup may affect that comparison. Completed seekable retries took about 81% less time on Windows and 75% less on Ubuntu. They trust a stable version and do not read the source.
+
+The five larger queries count a self-union, intersection and difference with a half-range, full membership and grouped distinct IDs. The 2,048-row mix took longer on Windows and less time on Ubuntu than the previous 31.83/34.73 ms samples. The new engine can spill both inputs beyond the old branch limit. Results remain bounded.
+
+Both platforms passed 93 Rust unit tests, 125 integration tests across 20 selected suites, the separate WAL smoke benchmark and the .NET client, ADO.NET and EF Core suites. The latter checked membership at 65,536 keys and rejection at 65,537, source length and version mismatches, rollback on stale ledger updates and seek to row offset 64 after server restart. Concurrent full runs shared the machine with other build/test work. The 30-second load had zero write conflicts and batch p99 of 16.40 ms on Windows and 38.51 ms on Ubuntu. Small/full WAL p95 was 1,509/1,827 µs and 5,059/6,030 µs respectively.

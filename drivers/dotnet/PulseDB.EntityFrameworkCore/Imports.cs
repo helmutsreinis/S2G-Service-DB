@@ -8,7 +8,11 @@ using System.Text.Json;
 namespace PulseDB.EntityFrameworkCore;
 
 public sealed record PulseImportCheckpoint(Guid ImportId, long Rows = 0, long Inserted = 0, long Updated = 0,
-    long Skipped = 0, string? Prefix = null, ulong? PendingSequence = null, string? PendingDigest = null);
+    long Skipped = 0, string? Prefix = null, ulong? PendingSequence = null, string? PendingDigest = null)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? SourceBinding { get; init; }
+}
 
 public sealed record PulseBulkResult(long Rows, long Inserted, long Updated, long Skipped);
 
@@ -86,10 +90,23 @@ public static class PulseImportExtensions
             .ConfigureAwait(false);
     }
 
-    private static async Task<PulseImportCheckpoint> Import<T>(DbContext db, IAsyncEnumerable<T> rows, bool upsert,
-        PulseImportCheckpoint progress, Func<PulseImportCheckpoint, Task>? save, int batchSize, CancellationToken token, string? ledger = null) where T : class
+    /// <summary>Resume an immutable source at the next zero-based row. Change sourceVersion whenever the data or order changes.</summary>
+    public static async Task<PulseImportCheckpoint> ResumeSeekableImportAsync<T>(this DbContext db, Guid importId,
+        string sourceVersion, long totalRows, Func<long, CancellationToken, IAsyncEnumerable<T>> readFrom,
+        bool upsert = false, int batchSize = 512, CancellationToken cancellationToken = default) where T : class
     {
-        ArgumentNullException.ThrowIfNull(rows);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sourceVersion);
+        ArgumentNullException.ThrowIfNull(readFrom);
+        if (totalRows < 0) throw new ArgumentOutOfRangeException(nameof(totalRows));
+        var checkpoint = await db.ReadImportCheckpointAsync<T>(importId, cancellationToken).ConfigureAwait(false);
+        return await Import<T>(db, null, upsert, checkpoint, null, batchSize, cancellationToken, CheckpointTable<T>(db),
+            readFrom, sourceVersion, totalRows).ConfigureAwait(false);
+    }
+
+    private static async Task<PulseImportCheckpoint> Import<T>(DbContext db, IAsyncEnumerable<T>? rows, bool upsert,
+        PulseImportCheckpoint progress, Func<PulseImportCheckpoint, Task>? save, int batchSize, CancellationToken token, string? ledger = null,
+        Func<long, CancellationToken, IAsyncEnumerable<T>>? readFrom = null, string? sourceVersion = null, long totalRows = 0) where T : class
+    {
         ArgumentNullException.ThrowIfNull(progress);
         token.ThrowIfCancellationRequested();
         if (batchSize is < 1 or > 8192) throw new ArgumentOutOfRangeException(nameof(batchSize));
@@ -112,10 +129,25 @@ public static class PulseImportExtensions
         var columns = fields.Select(p => Identifiers.Name(p.GetColumnName())).ToArray();
         var identity = key.Properties.SingleOrDefault(Schema.Identity);
         var batch = new List<object?[]>(batchSize);
-        int budget = (4 << 20) - 1024 - JsonSerializer.SerializeToUtf8Bytes(columns).Length;
+        // Preserve byte-based batch boundaries for replay checkpoints from earlier versions.
+        int budget = (4 << 20) - (readFrom == null ? 1024 : 2048) - JsonSerializer.SerializeToUtf8Bytes(columns).Length;
         int bytes = 0;
         long offset = 0;
         string? prefix = null;
+        if (readFrom != null)
+        {
+            var binding = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+                new { sourceVersion, totalRows, table, columns, upsert, batchSize })));
+            if (progress.Rows > totalRows || progress.Rows > 0 && progress.SourceBinding != binding)
+                throw new InvalidOperationException("Seekable source or import settings changed");
+            if (progress.Rows == totalRows && totalRows > 0) return progress;
+            progress = progress with { SourceBinding = binding };
+            offset = progress.Rows;
+            prefix = progress.Prefix;
+            rows = readFrom(offset, token);
+        }
+        else if (progress.SourceBinding != null) throw new InvalidOperationException("Expected a seekable source");
+        ArgumentNullException.ThrowIfNull(rows);
         var point = tx != null && db.Database.AutoSavepointsEnabled ? "bulk_" + Guid.NewGuid().ToString("N") : null;
         await db.Database.OpenConnectionAsync(token).ConfigureAwait(false);
         try
@@ -126,6 +158,8 @@ public static class PulseImportExtensions
                 await foreach (var row in rows.WithCancellation(token).ConfigureAwait(false))
                 {
                     token.ThrowIfCancellationRequested();
+                    if (readFrom != null && batch.Count >= totalRows - offset)
+                        throw new InvalidOperationException("Source exceeds declared length");
                     if (row == null || row.GetType() != typeof(T) ||
                         (identity != null && Equals(identity.GetGetter().GetClrValue(row), identity.Sentinel)))
                         throw new InvalidOperationException("Supply an explicit key for every import row");
@@ -148,8 +182,10 @@ public static class PulseImportExtensions
                     if (bytes + size > budget) await Flush().ConfigureAwait(false);
                     batch.Add(values);
                     bytes += size;
-                    if (batch.Count == batchSize) await Flush().ConfigureAwait(false);
+                    if (batch.Count == batchSize && (readFrom == null || batch.Count < totalRows - offset)) await Flush().ConfigureAwait(false);
                 }
+                if (readFrom != null && batch.Count != totalRows - offset)
+                    throw new InvalidOperationException("Source ended before declared length");
                 if (batch.Count > 0) await Flush().ConfigureAwait(false);
                 if (offset != progress.Rows || progress.PendingSequence != null)
                     throw new InvalidOperationException("Source ended before checkpoint");
@@ -199,10 +235,23 @@ public static class PulseImportExtensions
                 if (progress.PendingDigest != prefix) throw new InvalidOperationException("Pending batch changed");
                 operation = FormattableString.Invariant($"import-{progress.ImportId:N}-{offset}");
             }
-            await using var owned = ledger == null ? null : await connection.BeginTransactionAsync(token).ConfigureAwait(false);
-            var prior = progress;
-            var result = await connection.ExecuteBulkAsync(table, columns, data, upsert, owned ?? tx, operation,
-                progress.PendingSequence, token).ConfigureAwait(false);
+            JsonElement result;
+            if (ledger == null)
+                result = await connection.ExecuteBulkAsync(table, columns, data, upsert, tx, operation,
+                    progress.PendingSequence, token).ConfigureAwait(false);
+            else
+            {
+                try
+                {
+                    result = await connection.ExecuteImportBatchAsync(table, columns, data, upsert, progress.ImportId,
+                        progress.Rows == 0 ? null : JsonSerializer.Serialize(progress), prefix!, progress.SourceBinding, token)
+                        .ConfigureAwait(false);
+                }
+                catch (PulseDB.Client.PulseException e) when (e.Code == "GUARD_FAILED")
+                {
+                    throw new DbUpdateConcurrencyException("Another writer advanced this import", e);
+                }
+            }
             long inserted = result.GetProperty("inserted").GetInt64();
             long updated = result.GetProperty("updated").GetInt64();
             long skipped = result.GetProperty("skipped").GetInt64();
@@ -210,24 +259,6 @@ public static class PulseImportExtensions
             offset = end;
             progress = progress with { Rows = end, Prefix = prefix, PendingSequence = null, PendingDigest = null,
                 Inserted = progress.Inserted + inserted, Updated = progress.Updated + updated, Skipped = progress.Skipped + skipped };
-            if (owned != null)
-            {
-                string id = prior.ImportId.ToString("N");
-                string payload = JsonSerializer.Serialize(progress);
-                object advance = prior.Rows == 0
-                    ? new { op = "insert", table = ledger, row = new { id, payload } }
-                    : new { op = "update", table = ledger, id, key_columns = "id",
-                        row = new { payload }, equals = new { payload = JsonSerializer.Serialize(prior) } };
-                try
-                {
-                    await connection.ExecuteVersionedBatchAsync([advance], owned, token).ConfigureAwait(false);
-                }
-                catch (PulseDB.Client.PulseException e) when (e.Code is "GUARD_FAILED" or "DUPLICATE_KEY")
-                {
-                    throw new DbUpdateConcurrencyException("Another writer advanced this import", e);
-                }
-                await owned.CommitAsync(token).ConfigureAwait(false);
-            }
             if (save != null) await save(progress).ConfigureAwait(false);
         }
     }

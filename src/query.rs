@@ -246,9 +246,15 @@ impl Txn {
         self.query_cached(q, None)
     }
     pub fn query_cached(&self, q: &V, cache: Option<&mut PlanCache>) -> Result<V> {
-        self.query_level(q, cache, 0)
+        self.query_level(q, cache, 0, None)
     }
-    fn query_level(&self, q: &V, cache: Option<&mut PlanCache>, depth: u8) -> Result<V> {
+    fn query_level(
+        &self,
+        q: &V,
+        cache: Option<&mut PlanCache>,
+        depth: u8,
+        mut sink: Option<&mut dyn FnMut(V) -> Result<()>>,
+    ) -> Result<V> {
         let count = q
             .get("set_count")
             .map(|v| v.as_str().ok_or_else(|| invalid("count alias")))
@@ -356,6 +362,7 @@ impl Txn {
                 && !matches!(
                     f,
                     "" | "count"
+                        | "count_distinct"
                         | "has_rows"
                         | "sum_zero"
                         | "sum"
@@ -459,28 +466,29 @@ impl Txn {
                 }
                 let alias = text(&inner["cols"][0], "as")?.to_owned();
                 let limit = if inner["limit"].is_null() {
-                    4097
+                    65537
                 } else {
                     inner["limit"]
                         .as_u64()
                         .ok_or_else(|| invalid("subquery limit"))?
-                        .min(4097)
+                        .min(65537)
                 };
                 inner["limit"] = json!(limit);
-                inner["result_bytes"] = json!(1 << 20);
+                inner["result_bytes"] = json!(8 << 20);
                 let mut values = vec![];
                 if q["op"] == "explain" && !analyze {
                     inner["op"] = json!("explain");
                     inner["analyze"] = json!(false);
-                    self.query_level(&inner, None, depth + 1)?;
+                    self.query_level(&inner, None, depth + 1, None)?;
                 } else {
-                    let result = self.query_level(&inner, None, depth + 1)?;
-                    let rows = result.as_array().ok_or_else(|| invalid("subquery rows"))?;
-                    if rows.len() > 4096 {
-                        fail!("IN subquery exceeds 4096 rows")
+                    let V::Array(rows) = self.query_level(&inner, None, depth + 1, None)? else {
+                        fail!("subquery rows")
+                    };
+                    if rows.len() > 65536 {
+                        fail!("IN subquery exceeds 65536 rows")
                     }
-                    for row in rows {
-                        values.push(row[&alias].clone())
+                    for mut row in rows {
+                        values.push(row[&alias].take())
                     }
                 }
                 // An empty membership set cannot match a row.
@@ -501,7 +509,7 @@ impl Txn {
                 let values = pred
                     .get_mut(2)
                     .and_then(V::as_array_mut)
-                    .filter(|v| !v.is_empty() && v.len() <= if membership { 4096 } else { 128 })
+                    .filter(|v| !v.is_empty() && v.len() <= if membership { 65536 } else { 128 })
                     .ok_or_else(|| invalid("IN requires 1..128 values"))?;
                 // In a WHERE conjunction, neither NULL nor UNKNOWN qualifies.
                 values.retain(|v| !v.is_null());
@@ -939,7 +947,11 @@ impl Txn {
                 }
             }
         } else if let Some(desc) = integer_page {
-            let limit = q["limit"].as_u64().unwrap_or(1000).min(10000) as usize;
+            let limit =
+                q["limit"]
+                    .as_u64()
+                    .unwrap_or(1000)
+                    .min(if depth > 0 { 65537 } else { 10000 }) as usize;
             let page = if let Some(index) = composite {
                 Some(index.page(offset, limit, || self.check_cancel())?)
             } else if let Some((rank, source, _, bounds)) = ranked {
@@ -962,6 +974,11 @@ impl Txn {
         } else {
             plan.open(outer_table, &bindings)?
         };
+        let distinct_at = cols.iter().position(|c| c["fn"] == "count_distinct");
+        if distinct_at.is_some() && cols.iter().filter(|c| c["fn"] != "").count() != 1 {
+            fail!("COUNT(DISTINCT) requires a single aggregate")
+        }
+        let mut distinct_pairs = window::Sorter::new(vec![false, false]);
         let mut groups = window::Groups::default();
         let mut global = if grouped && group.is_empty() {
             vec![(V::Null, 0); cols.len()]
@@ -977,7 +994,7 @@ impl Txn {
         }
         let mut output = vec![];
         let mut work = 0;
-        let max = if stream {
+        let max = if stream || sink.is_some() {
             if q["limit"].is_null() {
                 usize::MAX
             } else {
@@ -990,7 +1007,7 @@ impl Txn {
             q["limit"]
                 .as_u64()
                 .ok_or_else(|| invalid("limit"))?
-                .min(10000) as usize
+                .min(if depth > 0 { 65537 } else { 10000 }) as usize
         };
         let unordered = !materialize;
         let max = max.saturating_sub(consumed);
@@ -1200,7 +1217,16 @@ impl Txn {
                             field(r, o, key)?
                         });
                     }
-                    if group.is_empty() {
+                    if let Some(i) = distinct_at {
+                        distinct_pairs.push(
+                            self,
+                            vec![
+                                V::String(serde_json::to_string(&k)?),
+                                V::String(serde_json::to_string(&values[i])?),
+                            ],
+                            V::Array(values),
+                        )?;
+                    } else if group.is_empty() {
                         window::accumulate(&mut global, &cols, V::Array(values))?;
                         if existence_only {
                             break 'scan;
@@ -1236,6 +1262,10 @@ impl Txn {
                         sorted.push(self, row)?;
                         continue 'outer;
                     }
+                    if let Some(emit) = sink.as_mut() {
+                        emit(row)?;
+                        continue 'outer;
+                    }
                     let size = serde_json::to_vec(&row)?.len() + usize::from(!output.is_empty());
                     if result_bytes + size > budget {
                         if paged && !output.is_empty() {
@@ -1269,6 +1299,31 @@ impl Txn {
             let mut cursor = if let Some(cursor) = cached {
                 cursor
             } else {
+                if distinct_at.is_some() {
+                    spills += distinct_pairs.spills;
+                    let mut cursor = distinct_pairs.finish(self)?;
+                    let mut prev = Vec::new();
+                    while let Some((keys, row)) = cursor.next()? {
+                        self.check_cancel()?;
+                        if keys == prev {
+                            continue;
+                        }
+                        if group.is_empty() {
+                            window::accumulate(&mut global, &cols, row)?;
+                        } else {
+                            groups.push(
+                                self,
+                                &cols,
+                                keys[0]
+                                    .as_str()
+                                    .ok_or_else(|| invalid("group key"))?
+                                    .to_owned(),
+                                row,
+                            )?;
+                        }
+                        prev = keys;
+                    }
+                }
                 if grouped {
                     if group.is_empty() {
                         sorted.push(self, window::grouped_row(&cols, &global)?)?;
@@ -1332,6 +1387,10 @@ impl Txn {
                 } else {
                     None
                 };
+                if let Some(emit) = sink.as_mut() {
+                    emit(projected.unwrap_or(entry.1))?;
+                    continue;
+                }
                 let size = serde_json::to_vec(projected.as_ref().unwrap_or(&entry.1))?.len()
                     + usize::from(!output.is_empty());
                 if stream
@@ -1418,6 +1477,7 @@ impl Txn {
         for key in [
             "union",
             "union_all",
+            "set_op",
             "order",
             "offset",
             "limit",
@@ -1427,8 +1487,12 @@ impl Txn {
         }
         let mut names = Vec::new();
         let mut types = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        let mut mapped_budget = crate::commit::JsonBudget(8 << 20);
+        let kind = q.get("set_op").map_or(Some("union"), V::as_str);
+        let all = q["union_all"] == true;
+        if !matches!(kind, Some("union" | "intersect" | "except")) || all && kind != Some("union") {
+            fail!("unsupported set operation")
+        }
+        let mut sets = window::Sorter::new(vec![false]);
         let mut count = 0usize;
         let order = q["order"].as_array().map_or(&[][..], Vec::as_slice);
         if order.len() > 16 {
@@ -1436,7 +1500,7 @@ impl Txn {
         }
         let mut out = window::Ordered::new(order, &[]);
         let budget = result_budget(q, false)?;
-        for (index, mut branch) in [left, right].into_iter().enumerate() {
+        for (index, branch) in [left, right].into_iter().enumerate() {
             if branch["op"] != "select"
                 || [
                     "page",
@@ -1496,30 +1560,65 @@ impl Txn {
             {
                 fail!("order by union output alias")
             }
-            branch["limit"] = json!(10000);
-            branch["result_bytes"] = json!(budget.min(4 << 20));
-            let V::Array(rows) = self.query_level(&branch, None, 0)? else {
-                fail!("union rows")
+            self.query_level(
+                &branch,
+                None,
+                0,
+                Some(&mut |mut row| {
+                    self.check_cancel()?;
+                    let mut mapped = json!({});
+                    for (name, alias) in names.iter().zip(&aliases) {
+                        mapped[name] = row[alias].take();
+                    }
+                    if all {
+                        count += 1;
+                        if q.get("set_count").is_none() {
+                            out.push(self, mapped)?;
+                        }
+                    } else {
+                        sets.push(
+                            self,
+                            vec![V::String(serde_json::to_string(&mapped)?)],
+                            json!(1u8 << index),
+                        )?;
+                    }
+                    Ok(())
+                }),
+            )?;
+        }
+        if !all {
+            // Merge equal projected rows, retaining one membership bit per input.
+            let mut cursor = sets.finish(self)?;
+            let mut previous: Option<String> = None;
+            let mut mask = 0;
+            let mut flush = |key: &str, bits: u64| -> Result<()> {
+                if kind == Some("union")
+                    || kind == Some("intersect") && bits == 3
+                    || kind == Some("except") && bits == 1
+                {
+                    count += 1;
+                    if q.get("set_count").is_none() {
+                        out.push(self, serde_json::from_str(key)?)?;
+                    }
+                }
+                Ok(())
             };
-            if rows.len() >= 10000 {
-                fail!("union branch exceeds 9999 rows")
-            }
-            for row in rows {
+            while let Some((mut keys, side)) = cursor.next()? {
                 self.check_cancel()?;
-                let mut mapped = json!({});
-                for (name, alias) in names.iter().zip(&aliases) {
-                    mapped[name] = row[alias].clone();
+                let Some(V::String(key)) = keys.pop() else {
+                    fail!("set key")
+                };
+                if let Some(old) = previous.as_ref()
+                    && old != &key
+                {
+                    flush(old, mask)?;
+                    mask = 0;
                 }
-                // Remapping short names to larger output aliases must not inflate the set without bound.
-                serde_json::to_writer(&mut mapped_budget, &mapped)
-                    .map_err(|_| invalid("union materialization budget"))?;
-                if q["union_all"] != true && !seen.insert(serde_json::to_string(&mapped)?) {
-                    continue;
-                }
-                count += 1;
-                if q.get("set_count").is_none() {
-                    out.push(self, mapped)?;
-                }
+                previous = Some(key);
+                mask |= side.as_u64().ok_or_else(|| invalid("set side"))?;
+            }
+            if let Some(key) = previous {
+                flush(&key, mask)?;
             }
         }
         if let Some(alias) = q["set_count"].as_str() {

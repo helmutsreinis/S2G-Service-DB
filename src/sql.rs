@@ -986,6 +986,8 @@ impl Parser<'_> {
                 | "where"
                 | "group"
                 | "union"
+                | "intersect"
+                | "except"
                 | "having"
                 | "order"
                 | "limit"
@@ -1065,7 +1067,12 @@ impl Parser<'_> {
     }
     fn set_select(&mut self, depth: u8) -> Result<V> {
         let mut left = self.select(false, depth)?;
-        if self.eat("union") {
+        if matches!(self.peek(), "union" | "intersect" | "except") {
+            let kind = self.next()?;
+            left["set_op"] = json!(kind);
+            if kind != "union" && self.peek() == "all" {
+                fail!("ALL requires UNION")
+            }
             let all = self.eat("all");
             self.need("select")?;
             let mut right = self.select(false, depth)?;
@@ -1091,6 +1098,9 @@ impl Parser<'_> {
             let mut fun = String::new();
             if self.eat("(") {
                 fun = col;
+                if fun == "count" && self.eat("distinct") {
+                    fun = "count_distinct".into();
+                }
                 col = self.next()?;
                 self.need(")")?;
             }

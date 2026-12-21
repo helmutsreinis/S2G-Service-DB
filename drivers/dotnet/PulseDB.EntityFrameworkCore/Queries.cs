@@ -136,7 +136,7 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
             Sql.Append(") AS counted");
             return select;
         }
-        if (select.Tables is [UnionExpression union]) return SetQuery(select, union, any, membership);
+        if (select.Tables is [SetOperationBase union]) return SetQuery(select, union, any, membership);
         if (select.IsDistinct && (any || select.GroupBy.Count != 0 || select.Projection.Any(p => p.Expression is not ColumnExpression)))
             throw new NotSupportedException("Distinct requires projected columns");
         if (select.Tables.Count == 0 ||
@@ -240,7 +240,7 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
         return Tail(select, scalarAggregate, any, membership);
     }
 
-    private Expression SetQuery(SelectExpression select, UnionExpression union, bool any, bool membership)
+    private Expression SetQuery(SelectExpression select, SetOperationBase union, bool any, bool membership)
     {
         bool count = CountsSet(select);
         if (any || membership || select.Predicate != null || select.GroupBy.Count != 0 || select.Having != null ||
@@ -248,7 +248,7 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
             !count && (select.Projection.Count != union.Source1.Projection.Count ||
             select.Projection.Where((p, i) => p.Expression is not ColumnExpression c ||
                 c.TableAlias != union.Alias || c.Name != union.Source1.Projection[i].Alias).Any()))
-            throw new NotSupportedException("Project matching columns before Union or Concat");
+            throw new NotSupportedException("Project matching columns before a set operation");
         foreach (var branch in new[] { union.Source1, union.Source2 })
         {
             if (branch.Tables is not [TableExpression] || branch.Limit != null || branch.Offset != null ||
@@ -258,7 +258,13 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
         }
         if (count) Sql.Append("SELECT COUNT(*) AS p00000 FROM (");
         GenerateSelect(union.Source1, false, true);
-        Sql.Append(union.IsDistinct || select.IsDistinct ? " UNION " : " UNION ALL ");
+        Sql.Append(union switch
+        {
+            UnionExpression => union.IsDistinct || select.IsDistinct ? " UNION " : " UNION ALL ",
+            IntersectExpression { IsDistinct: true } => " INTERSECT ",
+            ExceptExpression { IsDistinct: true } => " EXCEPT ",
+            _ => throw new NotSupportedException("Unsupported set operation")
+        });
         GenerateSelect(union.Source2, false, true);
         if (!count) return Tail(select, false, false, false);
         Sql.Append(") AS counted");
@@ -356,6 +362,11 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
         if (fn.Name == "COUNT" && arg is SqlFragmentExpression { Sql: "*" }) Sql.Append("*");
         else
         {
+            if (fn.Name == "COUNT" && arg is DistinctExpression { Operand: ColumnExpression distinct })
+            {
+                Sql.Append("DISTINCT ");
+                arg = distinct;
+            }
             if (fn.Name == "AVG" && arg is SqlUnaryExpression { OperatorType: ExpressionType.Convert, Type: var type } cast &&
                 type == typeof(double)) arg = cast.Operand;
             if (arg is not ColumnExpression column) throw new NotSupportedException("Aggregate a mapped column");
