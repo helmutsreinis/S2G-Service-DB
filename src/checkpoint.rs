@@ -107,6 +107,7 @@ pub(super) fn read_segment(
             | "PC13"
             | "PC14"
             | "PC15"
+            | "PC16"
     ) {
         file.rewind()?;
         let mut state: State = decode(&mut file, len)?;
@@ -149,6 +150,17 @@ pub(super) fn read_segment(
         )
     } else {
         pages::decode_directory(&pool, || decode(&mut file, size))?
+    };
+    let version = match (version, layout.catalog.as_deref()) {
+        (
+            "PC16",
+            Some(
+                v @ ("PC04" | "PC05" | "PC06" | "PC07" | "PC08" | "PC09" | "PC10" | "PC11" | "PC12"
+                | "PC13" | "PC14" | "PC15"),
+            ),
+        ) => v,
+        ("PC16", _) | (_, Some(_)) => fail!("split catalog mismatch"),
+        (v, None) => v,
     };
     if (version == "PC15") == state.jobs.is_empty()
         || state.jobs.len() > 16
@@ -286,14 +298,6 @@ impl Checkpoint {
                 Arc::make_mut(table).build_rank(&s.pool.metadata)?;
             }
         }
-        serde_json::to_writer(&mut buffered, &(&view, &plan.layout))?;
-        buffered.flush()?;
-        drop(buffered);
-        let size = segment.bytes - offset;
-        if size > LIMIT {
-            fail!("checkpoint catalog exceeds 256 MiB")
-        }
-        segment.write_all(&size.to_le_bytes())?;
         // Old readers must not reinterpret a managed hook as a legacy insert.
         let version = if !s.jobs.is_empty() {
             "PC15"
@@ -320,6 +324,20 @@ impl Checkpoint {
         } else {
             "PC05"
         };
+        let version = if plan.split {
+            plan.layout.catalog = Some(version.to_owned());
+            "PC16"
+        } else {
+            version
+        };
+        serde_json::to_writer(&mut buffered, &(&view, &plan.layout))?;
+        buffered.flush()?;
+        drop(buffered);
+        let size = segment.bytes - offset;
+        if size > LIMIT {
+            fail!("checkpoint catalog exceeds 256 MiB")
+        }
+        segment.write_all(&size.to_le_bytes())?;
         segment.write_all(version.as_bytes())?;
         segment.file.sync_all()?;
         let segment_bytes = segment.bytes;

@@ -35,6 +35,17 @@ impl Budget {
             ..Self::new(limit)
         }
     }
+    pub fn available(&self) -> u64 {
+        let local = self
+            .limit
+            .map_or(u64::MAX, |cap| cap.saturating_sub(self.used.load(Relaxed)));
+        self.parent
+            .as_ref()
+            .map_or(local, |parent| local.min(parent.available()))
+    }
+    pub fn ceiling(&self) -> u64 {
+        self.limit.unwrap_or(u64::MAX)
+    }
     pub fn can_fit(&self, n: usize, reclaimable: usize) -> bool {
         self.limit.is_none_or(|cap| {
             cap.saturating_sub(self.used.load(Relaxed).saturating_sub(reclaimable as u64))
@@ -108,6 +119,7 @@ impl Drop for Lease {
 /// the space needed to publish a checkpoint directory.
 #[derive(Clone)]
 pub struct MemoryGroup {
+    pub(crate) peers: Arc<crate::pool::Peers>,
     pub(crate) cache: Arc<Budget>,
     pub(crate) dirty: Arc<Budget>,
     pub(crate) metadata: Arc<Budget>,
@@ -116,13 +128,14 @@ impl MemoryGroup {
     pub fn new(cache_bytes: u64, dirty_bytes: u64, metadata_bytes: u64) -> Self {
         let cap = |n| Arc::new(Budget::new(Some(n)));
         Self {
+            peers: Default::default(),
             cache: cap(cache_bytes),
             dirty: cap(dirty_bytes),
             metadata: cap(metadata_bytes),
         }
     }
     pub fn stats(&self) -> Value {
-        json!({"cache":self.cache.stats(),"dirty":self.dirty.stats(),"metadata":self.metadata.stats()})
+        json!({"redistributed_bytes":self.peers.moved(),"cache":self.cache.stats(),"dirty":self.dirty.stats(),"metadata":self.metadata.stats()})
     }
 }
 /// Checkpoint target for newly written row pages. Index pages are independent.

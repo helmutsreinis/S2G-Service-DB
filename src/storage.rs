@@ -35,6 +35,7 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"PULSE01\0";
+pub(crate) const SPLIT_MIN: usize = 4096;
 pub(crate) const MAX: usize = 16 << 20;
 pub(crate) struct Log {
     pub head: Option<String>,
@@ -205,6 +206,7 @@ impl Log {
                     | "PC13"
                     | "PC14"
                     | "PC15"
+                    | "PC16"
             )
             || generation(pieces[1])? != seq
         {
@@ -232,6 +234,7 @@ impl Log {
                 | "PC13"
                 | "PC14"
                 | "PC15"
+                | "PC16"
         ) && state.manifest_version() != pieces[0]
         {
             fail!("checkpoint version mismatch")

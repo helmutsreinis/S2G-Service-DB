@@ -294,7 +294,7 @@ impl Sweep {
         for id in &self.ids {
             let path = dir.join(id);
             let Some(len) = regular(&path)? else { continue };
-            if len <= 32768 || len > MAX as u64 {
+            if len < crate::storage::SPLIT_MIN as u64 || len > MAX as u64 {
                 continue;
             }
             // Reject damage or a misleading filename. Never follow symlinks.

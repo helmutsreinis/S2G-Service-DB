@@ -305,7 +305,9 @@ impl Database {
     }
     fn open_inner(path: &Path, readonly: bool, profile: crate::StorageProfile) -> Result<Self> {
         let mut log = Log::access(path, false, readonly)?;
-        let mut s = log.load_checkpoint(Pool::configured(profile))?;
+        let pool = Pool::configured(profile);
+        let _ = pool.directory.set(Arc::new(log.dir.clone()));
+        let mut s = log.load_checkpoint(pool)?;
         if let Some(policy) = &s.policy {
             policy.validate(&s)?;
         }
@@ -322,6 +324,7 @@ impl Database {
         Ok(Self::wrap(log, s))
     }
     fn wrap(log: Log, s: State) -> Self {
+        let _ = s.pool.directory.set(Arc::new(log.dir.clone()));
         if !log.readonly {
             s.clean_runs(&log.dir);
             let _ = s.pool.run_dir.set(log.dir.clone());
@@ -1198,8 +1201,10 @@ impl Session {
         let mut rows = 0;
         for tab in state.tables.values() {
             tab.verify_indexes()?;
-            for entry in tab.rows.iter() {
-                let (k, _, r) = entry?;
+            for entry in tab.rows.integrity_rows() {
+                let ((k, _, r), ids) = entry?;
+                payloads += ids.len();
+                checked.extend(ids);
                 if key(&tuple(&tab.schema.pk, |c| r.get(c))
                     .ok_or_else(|| invalid("missing primary key"))?)?
                     != k
@@ -1316,7 +1321,8 @@ impl Session {
         }
         log.checkpoint(&state)?;
         drop(log);
-        let verify = Database::inspect_with_pages(destination, state.pool.options)?;
+        let verify =
+            Database::inspect_with_profile(destination, state.pool.verification_profile())?;
         if verify.snapshot().seq != state.seq {
             fail!("backup verification")
         }
@@ -1821,7 +1827,7 @@ impl Txn {
                 let access = self.access(&t, READ)?;
                 access.projection(&q["select"])?;
                 let tab = self.s.get(&t)?;
-                let lookup = |id: &V| match tab.rows.get(&key(id)?)? {
+                let lookup = |id: &V| match tab.rows.point(&key(id)?, access.scope.is_none())? {
                     Some(row) if access.visible(&row) => access.project(self, &row, &q["select"]),
                     _ => Ok(V::Null),
                 };

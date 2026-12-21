@@ -125,6 +125,7 @@ struct Base {
 }
 
 pub(crate) struct Block {
+    directory: Option<Arc<std::path::PathBuf>>,
     pub charge: Option<crate::budget::Lease>,
     pub data: Box<[u8]>,
     offsets: Box<[u32]>,
@@ -193,6 +194,7 @@ impl Block {
             fail!("page directory mismatch")
         }
         Ok(Self {
+            directory: None,
             charge: None,
             data: data.into_boxed_slice(),
             offsets: offsets.into_boxed_slice(),
@@ -263,7 +265,7 @@ impl Base {
                 }
                 data = raw;
             }
-            Block::parse(
+            let mut block = Block::parse(
                 data,
                 page,
                 i.checked_sub(1)
@@ -271,7 +273,9 @@ impl Base {
                     .as_deref(),
                 s.seq,
                 self.index,
-            )
+            )?;
+            block.directory = s.pool.directory.get().cloned();
+            Ok(block)
         })
     }
     fn find(&self, key: &str) -> Result<Option<(Arc<Block>, usize)>> {
@@ -306,6 +310,7 @@ impl PartialEq for Version {
 #[derive(Default, Clone)]
 pub(crate) struct Rows {
     shape: layout::Shape,
+    split: bool,
     pub(crate) pending_version: Option<String>,
     base: Option<Arc<Base>>,
     delta: OrdMap<String, Version>,
@@ -353,7 +358,7 @@ enum RowRef<'a> {
 impl RowRef<'_> {
     fn read(self) -> Result<Arc<Record>> {
         match self {
-            Self::Disk(block, i) => Ok(Arc::new(serde_json::from_slice(block.frame(i).2)?)),
+            Self::Disk(block, i) => block.record(i, false),
             Self::Recent(body) => body.read(),
             Self::Member => fail!("expected row"),
         }
@@ -404,6 +409,9 @@ impl Rows {
         self.delta.len()
     }
     pub fn get(&self, key: &str) -> Result<Option<Arc<Record>>> {
+        self.point(key, false)
+    }
+    pub fn point(&self, key: &str, defer: bool) -> Result<Option<Arc<Record>>> {
         if let Some(v) = self.delta.get(key) {
             return match &v.body {
                 Some(Payload::Record(b)) => Ok(Some(self.visible(b.read()?))),
@@ -417,9 +425,7 @@ impl Rows {
         let Some((block, j)) = base.find(key)? else {
             return Ok(None);
         };
-        Ok(Some(self.visible(Arc::new(serde_json::from_slice(
-            block.frame(j).2,
-        )?))))
+        Ok(Some(self.visible(block.record(j, defer)?)))
     }
     pub fn version(&self, key: &str) -> Result<Option<u64>> {
         if let Some(v) = self.delta.get(key) {
@@ -451,6 +457,22 @@ impl Rows {
         self.delta
             .insert(key.into(), Version { seq, body, _charge });
         Ok(())
+    }
+    pub fn integrity_rows(&self) -> impl Iterator<Item = Result<(Item, Vec<String>)>> + '_ {
+        self.entries().map(|entry| {
+            let (key, seq, body) = entry?;
+            let mut ids = Vec::new();
+            if let RowRef::Disk(block, i) = &body
+                && block.split(*i)
+            {
+                let (_, refs): (serde::de::IgnoredAny, crate::model::Row) =
+                    serde_json::from_slice(block.frame(*i).2)?;
+                for marker in refs.values() {
+                    ids.push(crate::model::text(marker, "$pulse")?.to_owned());
+                }
+            }
+            Ok(((key, seq, self.visible(body.read()?)), ids))
+        })
     }
     pub fn iter(&self) -> impl Iterator<Item = Result<Item>> + '_ {
         self.entries().map(|entry| {
@@ -823,6 +845,8 @@ pub(crate) fn advance(staged: &mut State, old: &State, new: &State) -> Result<()
 #[path = "index_build.rs"]
 mod index_build;
 pub(crate) use index_build::Batch;
+#[path = "field_layout.rs"]
+mod field_layout;
 #[path = "index_run.rs"]
 mod index_run;
 #[path = "layout.rs"]

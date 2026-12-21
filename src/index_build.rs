@@ -142,7 +142,9 @@ impl Rows {
             }
             let (pk, _, row) = row?;
             let value = match row {
-                RowRef::Disk(block, i) if single => projected(block.frame(i).2, columns)?,
+                RowRef::Disk(block, i) if single && !block.split(i) => {
+                    projected(block.frame(i).2, columns)?
+                }
                 other => crate::model::index_key(other.read()?.as_ref(), columns),
             };
             let Some(v) = value else { continue };

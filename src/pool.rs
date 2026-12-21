@@ -117,8 +117,77 @@ impl Cache {
     }
 }
 
+// Weak handles avoid a cycle from group to store. The requesting cache
+// never waits on a peer cache, even during simultaneous misses.
+#[derive(Default)]
+pub(crate) struct Peers {
+    stores: Mutex<Vec<Weak<Pool>>>,
+    clock: AtomicU64,
+    reclaimed: AtomicU64,
+}
+impl Peers {
+    pub fn moved(&self) -> u64 {
+        self.reclaimed.load(Relaxed)
+    }
+    fn register(&self, pool: &Arc<Pool>) {
+        let mut list = self.stores.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|p| p.strong_count() > 0);
+        list.push(Arc::downgrade(pool));
+    }
+    fn borrow(&self, requester: &Pool, budget: &crate::budget::Budget, size: usize, local: usize) {
+        if budget.can_fit(size, 0) || size as u64 > budget.ceiling() {
+            return;
+        }
+        let Ok(mut list) = self.stores.try_lock() else {
+            return;
+        };
+        list.retain(|p| p.strong_count() > 0);
+        let mut donors: Vec<_> = list
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|p| !std::ptr::eq(p.as_ref(), requester))
+            // Concurrent hits must not change the ordering during sort.
+            .map(|p| (p.last_touch.load(Relaxed), p))
+            .collect();
+        drop(list);
+        donors.sort_unstable_by_key(|(stamp, _)| *stamp);
+        for (_, donor) in donors {
+            // An active neighbour keeps its share if local replacement
+            // suffices. Idle stores lend unused capacity after eight probes.
+            let credit = if self
+                .clock
+                .load(Relaxed)
+                .saturating_sub(donor.last_touch.load(Relaxed))
+                > 8
+            {
+                0
+            } else {
+                local
+            };
+            if budget.can_fit(size, credit) {
+                break;
+            }
+            let Ok(mut cache) = donor.cache.try_lock() else {
+                continue;
+            };
+            while !budget.can_fit(size, credit) && cache.rows.bytes + cache.indexes.bytes > 0 {
+                let victim = cache.victim(donor.options.cache_bytes);
+                let before = victim.bytes;
+                victim.evict();
+                self.reclaimed
+                    .fetch_add((before - victim.bytes) as u64, Relaxed);
+            }
+            if budget.can_fit(size, credit) {
+                break;
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Pool {
+    last_touch: AtomicU64,
+    pub directory: OnceLock<Arc<std::path::PathBuf>>,
     pub blobs: Arc<crate::storage::Blobs>,
     segments: Mutex<BTreeMap<String, Weak<crate::pages::Segment>>>,
     pub metadata: Arc<crate::budget::Budget>,
@@ -292,7 +361,7 @@ impl Pool {
             memory,
             layout,
         } = profile;
-        Arc::new(Self {
+        let pool = Arc::new(Self {
             blobs: Arc::new(crate::storage::Blobs::new(options.cache_bytes)),
             temp: crate::budget::Budget::new(limits.temp_bytes),
             metadata: Arc::new(crate::budget::Budget::nested(
@@ -303,7 +372,18 @@ impl Pool {
             layout,
             options,
             ..Default::default()
-        })
+        });
+        if let Some(g) = &pool.memory {
+            g.peers.register(&pool);
+        }
+        pool
+    }
+    pub fn cache_ceiling(&self) -> u64 {
+        self.memory
+            .as_ref()
+            .map_or(self.options.cache_bytes as u64, |m| {
+                m.cache.ceiling().min(self.options.cache_bytes as u64)
+            })
     }
     pub fn verification_profile(&self) -> crate::StorageProfile {
         crate::StorageProfile {
@@ -324,6 +404,10 @@ impl Pool {
         load: impl FnOnce() -> Result<Block>,
     ) -> Result<Arc<Block>> {
         if !scan {
+            if let Some(g) = &self.memory {
+                self.last_touch
+                    .store(g.peers.clock.fetch_add(1, Relaxed), Relaxed);
+            }
             let mut cache = self.cache.lock().map_err(|_| Error::Unknown)?;
             if let Some(b) = cache.get(id, index) {
                 return Ok(b);
@@ -336,13 +420,13 @@ impl Pool {
         }
         let mut cache = self.cache.lock().map_err(|_| Error::Unknown)?;
         if let Some(group) = &self.memory {
-            // Evict only our own pages. Another store may pin the rest.
             let size = block.size();
-            if cache.class(index).blocks.contains_key(&id)
-                || !group
-                    .cache
-                    .can_fit(size, cache.rows.bytes + cache.indexes.bytes)
-            {
+            if cache.class(index).blocks.contains_key(&id) {
+                return Ok(Arc::new(block));
+            }
+            let local = cache.rows.bytes + cache.indexes.bytes;
+            group.peers.borrow(self, &group.cache, size, local);
+            if !group.cache.can_fit(size, local) {
                 return Ok(Arc::new(block));
             }
             loop {

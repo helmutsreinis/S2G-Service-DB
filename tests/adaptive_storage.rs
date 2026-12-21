@@ -70,8 +70,12 @@ fn shared_memory_follows_snapshots_and_stores() -> Result<()> {
     assert_eq!(memory.stats()["dirty"]["used_bytes"], 0);
     sb.checkpoint()?;
     assert_eq!(read(&mut sa, 1)?["n"], 0);
-    assert_eq!(read(&mut sb, 1)?["n"], 0);
     assert!(a.page_stats()?["cached_bytes"].as_u64().unwrap() > 1024);
+    assert_eq!(read(&mut sb, 1)?["n"], 0);
+    assert_eq!(a.page_stats()?["cached_bytes"], 0);
+    assert!(b.page_stats()?["cached_bytes"].as_u64().unwrap() > 1024);
+    assert!(memory.stats()["redistributed_bytes"].as_u64().unwrap() > 1024);
+    assert_eq!(read(&mut sa, 1)?["n"], 0);
     assert_eq!(b.page_stats()?["cached_bytes"], 0);
     drop((sa, a));
     assert_eq!(read(&mut sb, 1)?["n"], 0);
@@ -82,6 +86,39 @@ fn shared_memory_follows_snapshots_and_stores() -> Result<()> {
         assert_eq!(stats["used_bytes"], 0);
         assert!(stats["peak_bytes"].as_u64().unwrap() <= stats["limit_bytes"].as_u64().unwrap());
     }
+    Ok(())
+}
+#[test]
+fn concurrent_store_probes_respect_group_ceiling() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let memory = MemoryGroup::new(2400, 65536, 1 << 20);
+    let mut stores = Vec::new();
+    for id in 0..4 {
+        let (db, mut s) = setup(
+            &dir.path().join(id.to_string()),
+            RowLayout::Standard,
+            Some(memory.clone()),
+        )?;
+        seed(&mut s, 1, 1)?;
+        update(&mut s, 1, id)?;
+        s.checkpoint()?;
+        stores.push((db, s));
+    }
+    let barrier = std::sync::Barrier::new(stores.len());
+    std::thread::scope(|scope| {
+        for (id, (_, s)) in stores.iter_mut().enumerate() {
+            let gate = &barrier;
+            scope.spawn(move || {
+                gate.wait();
+                for _ in 0..400 {
+                    assert_eq!(read(s, 1).unwrap()["n"], id);
+                }
+            });
+        }
+    });
+    assert!(memory.stats()["cache"]["peak_bytes"].as_u64().unwrap() <= 2400);
+    drop(stores);
+    assert_eq!(memory.stats()["cache"]["used_bytes"], 0);
     Ok(())
 }
 #[test]

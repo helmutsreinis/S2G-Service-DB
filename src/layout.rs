@@ -41,6 +41,8 @@ impl Shape {
 pub(crate) const MAX_DEPTH: u8 = 7;
 #[derive(Serialize, Deserialize, Default)]
 pub(crate) struct Layout {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<String>,
     pub depth: u8,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) shapes: BTreeMap<String, Shape>,
@@ -143,6 +145,7 @@ impl Binder<'_> {
         }
         Ok(Rows {
             shape: Shape::default(),
+            split: false,
             pending_version: None,
             base: Some(Arc::new(Base {
                 files: self.files.clone(),
@@ -185,6 +188,7 @@ pub(crate) fn attach(
                 .ok_or_else(|| invalid("missing table directory"))?,
             false,
         )?;
+        table.rows.split = layout.catalog.is_some();
         table.rows.shape = layout.shapes.remove(name).unwrap_or_default();
         if table.schema.rules.backfilling {
             table.rows.pending_version = table.schema.rules.row_version.clone();
@@ -261,6 +265,11 @@ pub(crate) struct PageStats {
     pub compacted_ranks: u64,
     pub written_pages: u64,
     pub row_bytes: u64,
+    pub split_fields: u64,
+    pub split_bytes: u64,
+    pub carried_fields: u64,
+    pub metadata_vetoes: u64,
+    pub cache_adjustments: u64,
     pub layout_switches: u64,
     pub changed_keys: u64,
     pub reused_pages: u64,
@@ -271,6 +280,7 @@ pub(crate) struct PageStats {
 }
 #[derive(Default)]
 pub(crate) struct Plan {
+    pub split: bool,
     pub layout: Layout,
     pub files: Files,
     pub offset: u64,
@@ -284,6 +294,7 @@ struct Builder<'a, W> {
     buf: Vec<u8>,
     index_target: usize,
     row_target: usize,
+    fields: field_layout::Placement,
 }
 impl<W: Write> Builder<'_, W> {
     fn reuse(&mut self, base: &Base, page: &Page) -> Result<()> {
@@ -364,7 +375,8 @@ impl<W: Write> Builder<'_, W> {
                 buf.extend(seq.to_le_bytes());
                 buf.extend(key.as_bytes());
                 let body = buf.len();
-                row.append(buf)?;
+                self.fields
+                    .append(row, &key, buf, &mut self.plan, self.pool)?;
                 let n = buf.len() - body;
                 if n > MAX_ROW {
                     fail!("row too large")
@@ -467,6 +479,7 @@ pub(crate) fn write_pages(s: &State, out: &mut impl Write, incremental: bool) ->
         out,
         index_target: 16 << 10,
         row_target: TARGET,
+        fields: field_layout::Placement::default(),
         buf: Vec::with_capacity(TARGET),
     };
     if incremental
@@ -476,7 +489,31 @@ pub(crate) fn write_pages(s: &State, out: &mut impl Write, incremental: bool) ->
         w.plan.layout.depth = depth + 1;
     }
     for (name, tab) in &s.tables {
-        let shape = tab.rows.shape.next(&tab.rows, s.pool.layout);
+        let mut shape = tab.rows.shape.next(&tab.rows, s.pool.layout);
+        if s.pool.layout == crate::RowLayout::Adaptive {
+            let cache = s.pool.cache_ceiling();
+            if cache > 0 && cache < (TARGET as u64) && !shape.small {
+                shape.small = true;
+                w.plan.stats.cache_adjustments += 1;
+            }
+            // Estimates only guide placement. Actual directory reservations
+            // remain authoritative and include pinned generations.
+            let estimate = (tab.rows.pages() as u64)
+                .saturating_mul(if tab.rows.shape.small { 1 } else { 8 })
+                .saturating_add(tab.rows.pending() as u64)
+                .saturating_mul((size_of::<Page>() + 16) as u64);
+            if shape.small && s.pool.metadata.available() < estimate {
+                shape.small = false;
+                w.plan.stats.metadata_vetoes += 1;
+            }
+            if shape.small != tab.rows.shape.small {
+                shape.age = 1;
+            }
+        }
+        if tab.rows.split && w.plan.layout.depth != 0 {
+            w.plan.split = true;
+        }
+        w.fields.select(&tab.rows, incremental, s.pool.layout);
         if shape.small != tab.rows.shape.small {
             w.plan.stats.layout_switches += 1;
         }
@@ -515,6 +552,7 @@ pub(crate) fn write_pages(s: &State, out: &mut impl Write, incremental: bool) ->
                 .insert(c.clone(), pages);
         }
     }
+    w.fields.sync(&s.pool)?;
     if w.plan.files.is_empty() {
         w.plan.layout.depth = 0;
     }
