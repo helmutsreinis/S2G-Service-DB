@@ -83,6 +83,23 @@ public sealed class PulseConnection : DbConnection
         return Client.CommandAsync(new { op = "atomic", versions = true, commands }, token);
     }
 
+    public async Task<ulong> GetOperationSequenceAsync(CancellationToken token = default)
+    {
+        if (Transaction != null) throw new InvalidOperationException("Receipts require autocommit");
+        return (await Client.CommandAsync(new { op = "operation_window" }, token).ConfigureAwait(false))
+            .GetProperty("seq").GetUInt64();
+    }
+
+    public Task<System.Text.Json.JsonElement> ExecuteBulkAsync(string table, string[] columns, object?[][] rows,
+        bool upsert, DbTransaction? transaction, string? operationId, ulong? sequence, CancellationToken token)
+    {
+        if (transaction != Transaction || (operationId == null) != (sequence == null) ||
+            (operationId != null && transaction != null))
+            throw new InvalidOperationException("Assign the active transaction or an autocommit receipt");
+        return Client.CommandAsync(operationId == null ? new { op = "bulk_insert", table, columns, rows, upsert } :
+            (object)new { op = "bulk_insert", table, columns, rows, upsert, operation_id = operationId, operation_seq = sequence }, token);
+    }
+
     public override void Close()
     {
         var before = State;

@@ -627,6 +627,9 @@ async fn wire_storage_limits_and_cleanup_rights() -> R<()> {
                 Err(pulsedb::Error::MaintenanceBusy)
             ));
         }
+        // A concurrent server spawn can briefly inherit the open file
+        // description on Unix. Explicitly unlock before the zero-wait probe.
+        held.unlock()?;
         drop(held);
         assert_eq!(admin.run(json!({"op":"reclaim"})).await?["applied"], false);
         let result = admin

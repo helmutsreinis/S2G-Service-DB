@@ -333,6 +333,10 @@ On an active policy store this is one audited table access. A denial or failure 
 
 Under saturation a waiting mandatory audit decision reserves the next free queue slot ahead of new mutation admissions. Existing FIFO order stays intact. The admin write_stats report includes waiting_decisions plus cumulative writes.mixed_groups, shared_audit_frames and audit_queue_ns. A mixed group contains both a mutation and an audit decision. A shared decision can also share a flush with another decision.
 
+### Filtering groups
+
+Use projected aliases in HAVING, for example `SELECT site AS k, COUNT(*) AS n FROM inv.lines GROUP BY site HAVING n >= @minimum ORDER BY k LIMIT 20`. PulseDB evaluates the comparisons after merging groups and before sorting and pagination. Up to 16 scalar comparisons may be joined with AND. The structured equivalent uses `"having":[["n",">=",2]]`. A group requires a GROUP BY clause.
+
 ### Savepoints
 
 ```sql

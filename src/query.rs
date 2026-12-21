@@ -521,6 +521,26 @@ impl Txn {
         for g in &group {
             needed.push(resolve(g.as_str().ok_or_else(|| invalid("group"))?)?.1);
         }
+        let having = match q.get("having") {
+            None => &[][..],
+            Some(V::Array(terms)) if !group.is_empty() && (1..=16).contains(&terms.len()) => {
+                terms.as_slice()
+            }
+            _ => fail!("HAVING requires grouping and 1..16 comparisons"),
+        };
+        for term in having {
+            if term.as_array().map(Vec::len) != Some(3)
+                || !cols.iter().any(|c| c["as"] == term[0])
+                || !matches!(
+                    term[1].as_str(),
+                    Some("=" | "!=" | "<>" | "<" | ">" | "<=" | ">=")
+                )
+                || term[2].is_object()
+                || term[2].is_array()
+            {
+                fail!("expected HAVING comparison on projected alias")
+            }
+        }
         if aggregate || !group.is_empty() {
             for c in &cols {
                 if scalar(text(c, "fn")?) {
@@ -921,7 +941,7 @@ impl Txn {
         } else {
             vec![]
         };
-        let mut sorted = window::Ordered::new(ordered.map_or(&[][..], Vec::as_slice));
+        let mut sorted = window::Ordered::new(ordered.map_or(&[][..], Vec::as_slice), having);
         if ordered.is_some() {
             sorted.sorter.top = q["limit"]
                 .as_u64()

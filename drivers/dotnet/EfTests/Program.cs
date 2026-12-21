@@ -52,6 +52,8 @@ try
         Check(init.ExitCode == 0, "init");
     }
     ulong recoveryId = 0;
+    var restartImport = new PulseImportCheckpoint(Guid.NewGuid());
+    var restartRows = Enumerable.Range(20000, 67).Select(i => new StockLine { Site = i, Code = "restart" }).ToArray();
     for (int pass = 0; pass < (rankBench ? 3 : 2); pass++)
     {
         using var server = Start("serve");
@@ -155,6 +157,20 @@ try
             {
                 await Run(pool, port, secret, cert, migrationBench);
                 if (migrationBench) break;
+                await using (var importer = new Inventory(new DbContextOptionsBuilder<Inventory>().UsePulseDB(pool).Options))
+                {
+                    try
+                    {
+                        await importer.ResumeBulkImportAsync(restartRows.ToAsyncEnumerable(), restartImport, point =>
+                        {
+                            if (point.Rows > 0) throw new IOException("lost confirmation");
+                            restartImport = point;
+                            return Task.CompletedTask;
+                        }, batchSize: 64);
+                        throw new Exception("expected lost confirmation");
+                    }
+                    catch (IOException) when (restartImport.PendingSequence != null) { }
+                }
                 recoveryId = await graph.Database.StartVersionBackfillAsync("graph", "children", "version", 256);
                 for (int i = 0; i < 500; i++)
                 {
@@ -181,7 +197,12 @@ try
                 await RejectOrphan(seed);
                 var pending = await seed.ExecuteAsync("select id from graph.children where version=0 limit 1");
                 Check(pending.GetArrayLength() == 0, "unstamped rows after restart");
-                Console.WriteLine("EF server crash recovery passed for 100k rows");
+                await using var importer = new Inventory(new DbContextOptionsBuilder<Inventory>().UsePulseDB(pool).Options);
+                var resumed = await importer.ResumeBulkImportAsync(restartRows.ToAsyncEnumerable(), restartImport,
+                    point => { restartImport = point; return Task.CompletedTask; }, batchSize: 64);
+                Check(resumed.Inserted == 67 && await importer.Set<StockLine>().CountAsync(p => p.Site >= 20000) == 67,
+                    "import receipt after restart");
+                Console.WriteLine("EF server crash recovery passed for 100k rows and pending import");
             }
         }
         finally
@@ -208,6 +229,8 @@ static async Task Run(PulsePool pool, int port, string secret, byte[] cert, bool
     using (var batchPool = new PulsePool(new PulseOptions(port, "admin", secret, cert), 4))
     using (var batchObserver = await pool.RentAsync())
         await TestBatches(new DbContextOptionsBuilder<Inventory>().UsePulseDB(batchPool).Options, batchObserver);
+    using (var queryPool = new PulsePool(new PulseOptions(port, "admin", secret, cert), 1))
+        await TestImports(new DbContextOptionsBuilder<Inventory>().UsePulseDB(queryPool).Options, queryPool);
     var relations = new DbContextOptionsBuilder<Relations>().UsePulseDB(pool).Options;
     await using (var graph = new Relations(relations))
     {
@@ -579,6 +602,80 @@ static async Task TestWrites(DbContextOptions<Inventory> settings)
     Console.WriteLine("EF generated graph, aggregates, concurrency and set writes passed");
 }
 
+static async Task TestImports(DbContextOptions<Inventory> settings, PulsePool pool)
+{
+    await using var db = new Inventory(settings);
+    var lookup = EF.CompileAsyncQuery((Inventory context, int site) =>
+        context.Set<StockLine>().AsNoTracking().Where(p => p.Site == site && p.Code == "import").Select(p => p.Qty).Single());
+    var data = Enumerable.Range(10000, 2048).Select(i => new StockLine { Site = i, Code = "import", Qty = i }).ToArray();
+    var start = Stopwatch.GetTimestamp();
+    var initial = await db.BulkUpsertAsync(data);
+    Check(initial.Inserted == data.Length && initial.Updated == 0, "bulk insert path");
+    var firstMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+    foreach (var item in data) item.Qty++;
+    start = Stopwatch.GetTimestamp();
+    var update = await db.BulkUpsertAsync(data.ToAsyncEnumerable());
+    Check(update.Updated == data.Length && update.Inserted == 0, "bulk conflict path");
+    Console.WriteLine($"EF upsert 2048 insert={firstMs:F2} update={Stopwatch.GetElapsedTime(start).TotalMilliseconds:F2} ms");
+    var times = new[] { new List<double>(), new List<double>() };
+    for (int i = -20; i < 200; i++)
+    {
+        int site = 10020 + i;
+        foreach (var variant in new[] { 0, 1 })
+        {
+            start = Stopwatch.GetTimestamp();
+            int qty = variant == 0 ? await lookup(db, site) : await db.Set<StockLine>().AsNoTracking()
+                .Where(p => p.Site == site && p.Code == "import").Select(p => p.Qty).SingleAsync();
+            if (i >= 0) times[variant].Add(Stopwatch.GetElapsedTime(start).TotalMicroseconds);
+            Check(qty == site + 1, "compiled query binding");
+        }
+    }
+    using (var lease = await pool.RentAsync())
+    {
+        var stats = await lease.CommandAsync(new { op = "prepared_stats", name = "stmt_1" });
+        Check(stats.GetProperty("hits").GetInt64() > 0, "prepared cache hits");
+        Console.WriteLine($"EF prepared plan {stats}");
+    }
+    for (int i = 0; i < 2; i++)
+    {
+        times[i].Sort();
+        Console.WriteLine($"EF compiled={i == 0} p50={times[i][99]:F1} p95={times[i][189]:F1} us");
+    }
+    var lines = db.Set<StockLine>().AsNoTracking();
+    var recover = Enumerable.Range(13000, 131).Select(i => new StockLine { Site = i, Code = "recover" }).ToArray();
+    var checkpoint = new PulseImportCheckpoint(Guid.NewGuid());
+    Task Persist(PulseImportCheckpoint p)
+    {
+        checkpoint = JsonSerializer.Deserialize<PulseImportCheckpoint>(JsonSerializer.Serialize(p))!;
+        return Task.CompletedTask;
+    }
+    try
+    {
+        await db.ResumeBulkImportAsync(recover.ToAsyncEnumerable(), checkpoint,
+            p => p.Rows == 128 ? throw new IOException("lost checkpoint") : Persist(p), true, 64);
+        throw new Exception("expected checkpoint failure");
+    }
+    catch (IOException) { }
+    var version = (await lines.SingleAsync(p => p.Site == 13100)).Version;
+    Check(checkpoint.Rows == 64 && checkpoint.PendingSequence != null, "pending saved");
+    foreach (var i in new[] { 0, 100 })
+    {
+        recover[i].Qty++;
+        try { await db.ResumeBulkImportAsync(recover.ToAsyncEnumerable(), checkpoint, Persist, true, 64); throw new Exception("accepted modified replay"); }
+        catch (InvalidOperationException e) when (e.Message.Contains("changed")) { }
+        recover[i].Qty--;
+    }
+    await using var fresh = new Inventory(settings);
+    var result = await fresh.ResumeBulkImportAsync(recover.ToAsyncEnumerable(), checkpoint, Persist, true, 64);
+    Check(result.Rows == 131 && result.Inserted == 131 && result.Updated == 0 && result.PendingSequence == null &&
+        (await lines.SingleAsync(p => p.Site == 13100)).Version == version, "idempotent recovery");
+    Check(await fresh.ResumeBulkImportAsync(recover.ToAsyncEnumerable(), result, Persist, true, 64) == result, "completed replay");
+    await using var tx = await db.Database.BeginTransactionAsync();
+    await db.BulkUpsertAsync(new[] { new StockLine { Site = 14000, Code = "rollback" } });
+    await tx.RollbackAsync();
+    Check(!await lines.AnyAsync(p => p.Site == 14000), "upsert escaped transaction");
+}
+
 static async Task TestRelations(Relations db)
 {
     var parent = new Parent { Id = 1, Title = "one" };
@@ -588,6 +685,18 @@ static async Task TestRelations(Relations db)
     Check(await db.SaveChangesAsync() == 4, "graph insert");
     db.ChangeTracker.Clear();
     Check(await db.Set<Child>().CountAsync() == 2, "children");
+    var hasChildren = db.Set<Parent>().Where(p => p.Children.Any());
+    Check((await hasChildren.SingleAsync()).Id == 1 &&
+        (await db.Set<Parent>().Where(p => !p.Children.Any()).SingleAsync()).Id == 2, "correlated Any");
+    var ids = db.Set<Child>().Where(c => c.Id > 5).Select(c => c.ParentId);
+    Check((await db.Set<Parent>().Where(p => ids.Contains(p.Id)).SingleAsync()).Id == 1, "membership");
+    async Task<int[]> Groups(int min) => await db.Set<Child>().GroupBy(c => c.ParentId)
+        .Where(g => g.Count() >= min).Select(g => new { g.Key, N = g.Count() })
+        .Select(g => g.N).ToArrayAsync();
+    Check((await Groups(2)).Single() == 2 && (await Groups(3)).Length == 0, "group having");
+    var keys = await db.Set<Child>().GroupBy(c => c.ParentId).Where(g => g.Count() > 1 && g.Max(c => c.Id) <= 6)
+        .Select(g => g.Key).ToListAsync();
+    Check(keys.Single() == 1, "unprojected aggregate conditions");
     var joined = await (from c in db.Set<Child>() join p in db.Set<Parent>() on c.ParentId equals p.Id
                         orderby c.Id select new { c.Id, p.Title }).Take(2).ToListAsync();
     Check(joined.Count == 2 && joined[1].Title == "one", "join");

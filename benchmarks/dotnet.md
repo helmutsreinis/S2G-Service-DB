@@ -585,3 +585,21 @@ Updates alternated between BulkUpdateAsync and BulkUpdateNativeAsync for eight s
 The separate 30-second mixed test had no write conflicts. Initial batch p99 reached 11.79 ms on Windows and 92.28 ms on Ubuntu. Ubuntu grouped single inserts reached 515.99 ms p99. In the isolated Ubuntu repeat mixed p99 was 14.95 ms and grouped single insert p99 was 6.83 ms. Windows constraint removal peaked at 79.76 ms initially (79.16 ms in sync) and 2.51 ms in the repeat. Background contention varied and the cause of the outliers remains unconfirmed.
 
 Each OS passed 93 Rust unit tests, 122 integration tests across 20 suites and the separate WAL smoke benchmark. Small/full WAL sync benchmark p95 was 923/1,137 µs on Windows and 5,228/7,191 µs on Ubuntu. Both .NET suites passed, including nested rollback, recovery after failed SaveChanges, cancellation between groups, stale native updates and crash recovery.
+
+## Preview.20 prepared reads, grouped filters and imports
+
+.NET 10.0.16 release builds on Windows x64 and Ubuntu 24.04 x64 under WSL used disposable stores and local TLS. Run EfTests with the release server path and `--migration-bench` for the focused benchmark. The full suite also interrupts a real server with a pending import and restarts it.
+
+| Run | Compiled p50 / p95 µs | Ordinary LINQ p50 / p95 µs | UPSERT insert ms | UPSERT update ms |
+|---|---:|---:|---:|---:|
+| Windows full | 257.0 / 353.1 | 373.7 / 513.5 | 89.70 | 33.73 |
+| Ubuntu full | 455.3 / 630.5 | 551.8 / 847.7 | 122.01 | 37.67 |
+| Ubuntu focused repeat | 401.3 / 513.5 | 483.6 / 667.1 | 86.20 | 32.48 |
+
+Each lookup reads one quantity by composite key on a single pooled session. Twenty warmup pairs precede 200 measured pairs. The compiled delegate ran first in each pair. Both variants shared the same native plan, with 439 hits and one miss per run. These figures compare EF execution paths with native preparation enabled on both. The Ubuntu full run overlapped Windows compilation. The repeat ran in isolation.
+
+Each UPSERT timing covers one pass of 2,048 rows in four autocommit batches. The first pass includes cold setup and inserts every row. The second updates all quantities. This is a functional throughput sample. It cannot isolate insert cost from warmup.
+
+The recovery suite failed the checkpoint callback after a commit, rejected changed confirmed and pending input, then verified replay preserved the stored version. A separate insert-only run lost confirmation after 64 rows, restarted the server and completed all 67 without duplicating writes. The client retained the checkpoint in memory for the server restart. Applications must persist it for client crash recovery.
+
+Both systems passed 93 Rust unit tests, 123 integration tests across 20 suites, the separate WAL smoke benchmark and both .NET suites. Ubuntu initially reported MaintenanceBusy in a parallel lock fixture. The serial rerun passed. After explicitly unlocking the fixture file, the parallel protocol suite passed three consecutive Ubuntu runs and a Windows rerun. WAL small/full p95 measured 1,140/4,804 µs on Windows and 3,311/4,275 µs on Ubuntu. In the separate 30-second mixed test, Windows and Ubuntu recorded zero write conflicts and write batch p99 of 8.37 and 13.12 ms respectively.

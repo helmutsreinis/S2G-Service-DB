@@ -279,18 +279,37 @@ pub(super) fn grouped_row(cols: &[V], acc: &[(V, u64)]) -> Result<V> {
 
 pub(super) struct Ordered<'a> {
     order: &'a [V],
+    having: &'a [V],
     kinds: Vec<Option<u8>>,
     pub sorter: Sorter,
 }
 impl<'a> Ordered<'a> {
-    pub fn new(order: &'a [V]) -> Self {
+    pub fn new(order: &'a [V], having: &'a [V]) -> Self {
         Self {
             order,
+            having,
             kinds: vec![None; order.len()],
             sorter: Sorter::new(order.iter().map(|term| term[1] == true).collect()),
         }
     }
     pub fn push(&mut self, tx: &Txn, row: V) -> Result<()> {
+        // In-memory and spilled groups converge here, before ordering and LIMIT.
+        for term in self.having {
+            let value = &row[term[0].as_str().ok_or_else(|| invalid("having alias"))?];
+            if !value.is_null()
+                && !term[2].is_null()
+                && std::mem::discriminant(value) != std::mem::discriminant(&term[2])
+            {
+                fail!("incompatible HAVING comparison")
+            }
+            if !test(
+                value,
+                term[1].as_str().ok_or_else(|| invalid("having operator"))?,
+                &term[2],
+            )? {
+                return Ok(());
+            }
+        }
         let mut keys = Vec::with_capacity(self.order.len());
         for (term, kind) in self.order.iter().zip(&mut self.kinds) {
             let name = term[0].as_str().ok_or_else(|| invalid("order"))?;

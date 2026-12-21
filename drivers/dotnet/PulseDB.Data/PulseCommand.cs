@@ -16,6 +16,7 @@ public sealed class PulseCommand : DbCommand
     public override int CommandTimeout { get => timeout; set => timeout = value >= 0 ? value : throw new ArgumentOutOfRangeException(nameof(value)); }
     public override CommandType CommandType { get => CommandType.Text; set { if (value != CommandType.Text) throw new NotSupportedException("Text commands only"); } }
     /// <summary>Reject buffered results above this size before returning a reader.</summary>
+    public bool PrepareOnExecute { get; set; }
     public int? MaximumRows { get; set; }
     public override bool DesignTimeVisible { get; set; }
     public override UpdateRowSource UpdatedRowSource { get; set; }
@@ -47,7 +48,7 @@ public sealed class PulseCommand : DbCommand
                 prepared = sql;
                 return default;
             }
-            return sql == prepared
+            return sql == prepared || (PrepareOnExecute && sql.Length <= 8192)
                 ? await db.Client.ExecutePreparedAsync(sql, args.Bind(), limit.Token).ConfigureAwait(false)
                 : await db.Client.ExecuteAsync(sql, args.Bind(), limit.Token).ConfigureAwait(false);
         }

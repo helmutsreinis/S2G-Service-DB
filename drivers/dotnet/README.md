@@ -22,14 +22,14 @@ On Linux, `bash test-linux.sh ../../target/release/pulsedb` runs the whole seque
 From a consuming .NET 10 project, replace the path with the absolute artifacts directory containing the packages.
 
 ```sh
-dotnet add package PulseDB.Data --version 0.1.0-preview.19 --source /path/to/drivers/dotnet/artifacts
+dotnet add package PulseDB.Data --version 0.1.0-preview.20 --source /path/to/drivers/dotnet/artifacts
 ```
 
 For the typed API alone, substitute `PulseDB.Client`. Configure the local feed for subsequent restores. This preview is built locally.
 
 ## EF Core 10
 
-For EF, enable the local artifacts feed alongside a source for Microsoft packages in the consuming project. Run `dotnet add package PulseDB.EntityFrameworkCore --version 0.1.0-preview.19`. Reuse an application-owned pool per identity. Each context gets its own connection and borrows a session as needed.
+For EF, enable the local artifacts feed alongside a source for Microsoft packages in the consuming project. Run `dotnet add package PulseDB.EntityFrameworkCore --version 0.1.0-preview.20`. Reuse an application-owned pool per identity. Each context gets its own connection and borrows a session as needed.
 
 ```csharp
 using Microsoft.EntityFrameworkCore;
@@ -152,6 +152,22 @@ await db.BulkUpdateAsync(items, cancellationToken);
 
 Each call tracks the input in memory, performs one SaveChanges and clears the tracker. Calls reject a nonempty tracker. Generated identities and versions flow back to the objects. Updates write all mutable scalar fields and use supplied concurrency tokens as the original values. Keep those tokens unchanged from the read. These helpers require explicit properties and do not stream rows. For a single expression applied to a set, use ExecuteUpdate instead.
 
+### Native UPSERT and recoverable imports
+
+`await db.BulkUpsertAsync(rows, batchSize: 512)` accepts synchronous or asynchronous flat rows and returns Rows, Inserted, Updated and Skipped counts. Supply explicit primary keys, including every composite component. This sends compact column and value arrays to the Rust server. Each conflicting primary key updates mutable input columns unconditionally. Use BulkUpdateNativeAsync for optimistic concurrency. Generated row versions are omitted and must be reloaded. Use an empty context, scalar foreign keys, no related objects and full read, insert and update rights. Choose 1–8,192 rows per request. Encoded byte limits can split a batch earlier. Without an explicit transaction, each successful batch commits independently.
+
+For a replayable source use `ResumeBulkImportAsync` with a persisted checkpoint. It defaults to insert only. Set `upsert: true` for merges.
+
+```csharp
+var checkpoint = await LoadCheckpointAsync() ?? new PulseImportCheckpoint(Guid.NewGuid());
+var result = await db.ResumeBulkImportAsync(ReadSourceFromStart(), checkpoint,
+    SaveCheckpointDurablyAsync, upsert: true, batchSize: 512, cancellationToken: token);
+```
+
+The application supplies the source and checkpoint functions. Serialize the entire record atomically to trusted durable storage before completing the callback. Keep one writer per import. Bind the checkpoint to the same store, account, model, options and immutable ordered input. Use a new ID for a different import. Recovery requires autocommit. The provider re-enumerates confirmed rows to validate a running digest, skips their writes and retries a pending batch with its original operation ID and sequence. Progress contains counts, digests and receipt metadata. It contains no row payloads.
+
+The callback runs before dispatch and after acknowledgement. If it fails, or the connection is lost, reopen with the last persisted checkpoint. Never manufacture a fresh sequence for an uncertain batch. A changed prefix or pending batch stops recovery. Receipt expiry or a mismatched receipt requires reconciliation against the destination. See [retention and retries](../../docs/operations.md#history-limits-and-safe-retries).
+
 ### Streaming writes and partial rollback
 
 Preview.19 requires the matching server. `BulkInsertStreamAsync` consumes an `IAsyncEnumerable<T>`. `BulkUpdateNativeAsync` accepts either an asynchronous or synchronous sequence. Both bypass the EF change tracker and SaveChanges interceptors. Use an empty context, distinct flat entities, scalar foreign keys and writable generated properties. Native updates send all mutable scalar fields and compare supplied tokens. Supply a complete primary key. A stale input raises DbUpdateConcurrencyException with its zero-based position.
@@ -202,7 +218,7 @@ Tracked inserts, modified columns and deletes use parameterized commands in one 
 
 ### Identities and concurrency
 
-Use the matching server for preview.19. Single int and long primary keys generated on add become native identity columns with EnsureCreated. Leave the key at its CLR default to obtain a generated value. SaveChanges propagates the returned key before inserting dependent rows. Use `ValueGeneratedNever()` for application-assigned keys. In a hand-written migration use `t.Column<long>(nullable: false).Annotation("PulseDB:Identity", true)`. Existing tables need matching DDL.
+Use the matching server for preview.20. Single int and long primary keys generated on add become native identity columns with EnsureCreated. Leave the key at its CLR default to obtain a generated value. SaveChanges propagates the returned key before inserting dependent rows. Use `ValueGeneratedNever()` for application-assigned keys. In a hand-written migration use `t.Column<long>(nullable: false).Annotation("PulseDB:Identity", true)`. Existing tables need matching DDL.
 
 Configure an application-managed version with `model.Entity<Stock>().Property(p => p.Version).IsConcurrencyToken()`. On tracked updates and deletes the provider matches the original values and the primary key. Increment the token in every writer that changes the row. A stale match raises DbUpdateConcurrencyException. Use a fresh context to reload and resolve conflicts. Both single and composite keys support original-value checks, including nullable tokens.
 
@@ -248,12 +264,27 @@ item.Version++;
 await db.SaveChangesAsync();
 ```
 
-### Aggregates and set writes
+### Query caching and subqueries
 
-Mapped columns support Count, LongCount, Sum, Average, Min and Max, including projections grouped by mapped columns. Sum returns zero on empty input. HAVING, distinct aggregates and arbitrary computed aggregate arguments remain unsupported.
+EF caches parameterized query shapes. The provider checks Take on every execution and requests native prepared statements for generated SELECTs of up to 8,192 UTF-16 code units. Each physical session retains at most 16 SQL templates across leases. Values and results are bound separately on each call. Reuse an EF compiled delegate for hot queries against one model.
 
 ```csharp
-var totals = await db.Set<Stock>().GroupBy(x => x.BinId)
+var lookup = EF.CompileAsyncQuery((Store db, long id) =>
+    db.Set<Item>().AsNoTracking().Where(p => p.Id == id).Select(p => p.Qty).Single());
+int quantity = await lookup(context, 42);
+var active = await context.Set<Parent>().Where(p => p.Children.Any()).ToListAsync();
+var ids = context.Set<Child>().Where(c => c.Id > 5).Select(c => c.ParentId);
+var matching = await context.Set<Parent>().Where(p => ids.Contains(p.Id)).ToListAsync();
+```
+
+Use one correlated Any or negated Any with a compatible indexed inner equality, or one positive Contains subquery projecting a single column. Membership accepts up to 128 inner rows and rejects overflow. Nested subqueries and paginated membership are unsupported.
+
+### Aggregates and set writes
+
+Mapped columns support Count, LongCount, Sum, Average, Min and Max, including projections grouped by mapped columns. Sum returns zero on empty input. Use Where after GroupBy to compare grouped columns or aggregates with constants and parameters, including aggregates absent from the projection. Up to 16 comparisons joined with AND are supported. Distinct aggregates and arbitrary computed aggregate arguments remain unsupported.
+
+```csharp
+var totals = await db.Set<Stock>().GroupBy(x => x.BinId).Where(g => g.Count() >= 2)
     .Select(g => new { g.Key, Total = g.Sum(x => x.Qty) }).ToListAsync();
 var changed = await db.Set<Stock>().Where(x => x.Id == id && x.Version == expected)
     .ExecuteUpdateAsync(set => set.SetProperty(x => x.Qty, quantity)

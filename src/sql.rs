@@ -985,6 +985,7 @@ impl Parser<'_> {
                 | ")"
                 | "where"
                 | "group"
+                | "having"
                 | "order"
                 | "limit"
                 | "offset"
@@ -1302,6 +1303,18 @@ impl Parser<'_> {
         if self.eat("group") {
             self.need("by")?;
             q["group"] = json!(self.list()?);
+            if self.eat("having") {
+                let mut terms = Vec::new();
+                loop {
+                    let alias = name(&self.next()?)?;
+                    let op = self.next()?;
+                    terms.push(json!([alias, op, self.val()?]));
+                    if !self.eat("and") {
+                        break;
+                    }
+                }
+                q["having"] = V::Array(terms);
+            }
         }
         if self.eat("order") {
             self.need("by")?;

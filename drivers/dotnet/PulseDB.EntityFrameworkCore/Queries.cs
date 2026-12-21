@@ -24,32 +24,19 @@ internal sealed class Identifiers(RelationalSqlGenerationHelperDependencies depe
     public override void DelimitIdentifier(StringBuilder builder, string identifier) => builder.Append(Name(identifier));
 }
 
-internal sealed class ProcessorFactory(RelationalParameterBasedSqlProcessorDependencies dependencies)
-    : IRelationalParameterBasedSqlProcessorFactory
+// EF can cache a parameterized template only when its bounds are checked
+// at execution time. Never capture the first invocation's Take value.
+internal sealed class QueryBinding(string? limit) : IRelationalParameter
 {
-    public RelationalParameterBasedSqlProcessor Create(RelationalParameterBasedSqlProcessorParameters parameters)
-        => new Processor(dependencies, parameters);
-
-    private sealed class Processor(RelationalParameterBasedSqlProcessorDependencies dependencies,
-        RelationalParameterBasedSqlProcessorParameters parameters) : RelationalParameterBasedSqlProcessor(dependencies, parameters)
+    public string InvariantName => "$pulse_query";
+    public void AddDbParameter(DbCommand command, object? value)
     {
-        public override Expression Process(Expression queryExpression, ParametersCacheDecorator parameters)
-        {
-            var result = base.Process(queryExpression, parameters);
-            if (result is SelectExpression { Limit: { } limit })
-            {
-                var value = limit switch
-                {
-                    SqlParameterExpression parameter => parameters.GetAndDisableCaching()[parameter.Name],
-                    SqlConstantExpression constant => constant.Value,
-                    _ => null
-                };
-                if (value is not (int and >= 1 and <= 10000))
-                    throw new NotSupportedException("PulseDB Take must be between 1 and 10000");
-            }
-            return result;
-        }
+        if (limit != null && value is not (int and >= 1 and <= 10000))
+            throw new NotSupportedException("PulseDB Take must be between 1 and 10000");
+        ((PulseCommand)command).PrepareOnExecute = true;
     }
+    public void AddDbParameter(DbCommand command, IReadOnlyDictionary<string, object?>? values) =>
+        AddDbParameter(command, limit == null ? null : values![limit]);
 }
 
 internal sealed class GeneratorFactory(QuerySqlGeneratorDependencies dependencies) : IQuerySqlGeneratorFactory
@@ -78,7 +65,11 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
             case DeleteExpression delete when delete.Tags.Count == 0:
                 Mutation(delete.Table, delete.SelectExpression, null);
                 break;
-            case SelectExpression:
+            case SelectExpression select:
+                var limit = select.Limit ?? (select.Tables.FirstOrDefault() as SelectExpression)?.Limit;
+                if (limit is not (null or SqlParameterExpression or SqlConstantExpression { Value: int and >= 1 and <= 10000 }))
+                    throw new NotSupportedException("PulseDB Take must be between 1 and 10000");
+                Sql.AddParameter(new QueryBinding((limit as SqlParameterExpression)?.Name));
                 base.GenerateRootCommand(expression);
                 break;
             default:
@@ -130,11 +121,11 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
         return GenerateSelect(select, false);
     }
 
-    private Expression GenerateSelect(SelectExpression select, bool any)
+    private Expression GenerateSelect(SelectExpression select, bool any, bool membership = false)
     {
         if (select.Tables.Count == 0 || select.IsDistinct ||
-            select.Having != null || select.Tags.Count != 0)
-            throw new NotSupportedException("Unsupported projection, HAVING, Distinct or tags");
+            select.Tags.Count != 0)
+            throw new NotSupportedException("Unsupported projection, Distinct or tags");
         if (any && (select.Limit != null || select.Offset != null || select.Orderings.Count > 0))
             throw new NotSupportedException("Apply Any directly to a filtered set");
         if (select.Offset != null && select.Orderings.Count == 0)
@@ -161,6 +152,22 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
             else Aggregate(select.Projection[i].Expression);
             // PulseDB serializes row objects in key order. EF reads by ordinal.
             Sql.Append($" AS p{i:D5}");
+        }
+        var filters = new List<SqlBinaryExpression>();
+        if (select.Having != null)
+        {
+            if (select.GroupBy.Count == 0 || any || membership)
+                throw new NotSupportedException("HAVING requires a grouped result");
+            GroupFilters(select.Having, filters);
+            // These trailing aliases follow all pNNNNN ordinals in the wire response.
+            // EF can filter on aggregates that are absent from its projection.
+            for (int i = 0; i < filters.Count; i++)
+            {
+                Sql.Append(", ");
+                if (filters[i].Left is ColumnExpression column) Visit(column);
+                else Aggregate(filters[i].Left);
+                Sql.Append($" AS z{i:D5}");
+            }
         }
         Sql.Append(" FROM ");
         Source(table, root?.Alias);
@@ -209,6 +216,11 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
             Sql.Append(i == 0 ? " GROUP BY " : ", ");
             Visit(column);
         }
+        for (int i = 0; i < filters.Count; i++)
+        {
+            Sql.Append(i == 0 ? " HAVING " : " AND ");
+            Having(filters[i], i);
+        }
         for (int i = 0; i < select.Orderings.Count; i++)
         {
             var order = select.Orderings[i];
@@ -221,13 +233,69 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
             Sql.Append(" LIMIT ");
             Visit(select.Limit);
         }
-        else if (!scalarAggregate && !any)
+        else if (!scalarAggregate && !any && !membership)
         {
             Sql.Append(" LIMIT 10000");
             Sql.AddParameter(new ResultGuard());
         }
         Offset(select);
         return select;
+    }
+
+    private static void GroupFilters(SqlExpression expression, List<SqlBinaryExpression> terms)
+    {
+        if (expression is SqlBinaryExpression { OperatorType: ExpressionType.AndAlso } and)
+        {
+            GroupFilters(and.Left, terms);
+            GroupFilters(and.Right, terms);
+        }
+        else if (terms.Count < 16 && expression is SqlBinaryExpression { Right: SqlParameterExpression or SqlConstantExpression } comparison)
+            terms.Add(comparison);
+        else throw new NotSupportedException("Use up to 16 grouped comparisons with constants or parameters");
+    }
+
+    private void Having(SqlBinaryExpression comparison, int index)
+    {
+        Sql.Append($"z{index:D5} ").Append(comparison.OperatorType switch
+        {
+            ExpressionType.Equal => "= ", ExpressionType.NotEqual => "<> ",
+            ExpressionType.GreaterThan => "> ", ExpressionType.GreaterThanOrEqual => ">= ",
+            ExpressionType.LessThan => "< ", ExpressionType.LessThanOrEqual => "<= ",
+            _ => throw new NotSupportedException("Expected a group comparison")
+        });
+        Visit(comparison.Right);
+    }
+
+    protected override void GenerateIn(InExpression expression, bool negated)
+    {
+        if (expression.Subquery is not { } inner) { base.GenerateIn(expression, negated); return; }
+        if (negated) throw new NotSupportedException("Negated membership subquery");
+        if (expression.Item is not ColumnExpression || inner.Projection is not [{ Expression: ColumnExpression }] ||
+            inner.Limit != null || inner.Offset != null || inner.Tables is not [TableExpression])
+            throw new NotSupportedException("Use one projected column for a membership subquery");
+        Visit(expression.Item);
+        Sql.Append(" IN (");
+        GenerateSelect(inner, false, true);
+        Sql.Append(")");
+    }
+
+    protected override void GenerateExists(ExistsExpression expression, bool negate)
+    {
+        var query = expression.Subquery;
+        if (query.Tables is not [TableExpression table] || query.Limit != null || query.Offset != null ||
+            query.GroupBy.Count != 0 || query.Having != null || query.Tags.Count != 0 ||
+            query.Predicate is not SqlBinaryExpression { OperatorType: ExpressionType.Equal,
+                Left: ColumnExpression left, Right: ColumnExpression right } ||
+            (left.TableAlias == table.Alias) == (right.TableAlias == table.Alias))
+            throw new NotSupportedException("Correlate Any through one indexed equality");
+        var (inner, outer) = left.TableAlias == table.Alias ? (left, right) : (right, left);
+        Sql.Append(negate ? "NOT EXISTS (SELECT 1 FROM " : "EXISTS (SELECT 1 FROM ");
+        Source(table);
+        Sql.Append(" WHERE ");
+        Visit(inner);
+        Sql.Append(" = ");
+        Visit(outer);
+        Sql.Append(")");
     }
 
     private void Aggregate(SqlExpression expression)

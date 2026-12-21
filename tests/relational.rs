@@ -114,3 +114,36 @@ fn exact_decimal_scale_and_order() -> Result<()> {
     assert_eq!(rows[2]["v"].to_string(), large);
     Ok(())
 }
+
+#[test]
+fn having_precedes_order_and_limit_with_fresh_bindings() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Database::create(dir.path().join("store"), PW)?;
+    let mut s = db.login("admin", PW)?;
+    s.sql("create database d", V::Null)?;
+    s.sql(
+        "create table d.items(id int primary key,site int,n int)",
+        V::Null,
+    )?;
+    s.sql(
+        "insert into d.items(id,site,n) values(1,1,1),(2,2,4),(3,2,6),(4,3,7),(5,3,8)",
+        V::Null,
+    )?;
+    s.prepare("groups","select site as k,count(*) as c,sum(n) as total from d.items group by site having c >= @min and total < @max order by k limit 1")?;
+    assert_eq!(
+        s.execute_prepared("groups", json!({"min":2,"max":12}))?,
+        json!([{"k":2,"c":2,"total":10}])
+    );
+    assert_eq!(
+        s.execute_prepared("groups", json!({"min":2,"max":9}))?,
+        json!([])
+    );
+    assert!(
+        s.sql(
+            "select site as k from d.items group by site having n > 1",
+            V::Null
+        )
+        .is_err()
+    );
+    Ok(())
+}
