@@ -837,7 +837,7 @@ fn subprocess_manifest_switch_replays_pending_deliveries() -> Result<()> {
     // unwinding, dropping file guards or performing an orderly shutdown.
     const CHILD: &str = "PULSE_TEST_FRESH_CHECKPOINT_CHILD";
     if let Some(path) = std::env::var_os(CHILD) {
-        let db = Database::create(path, PW)?;
+        let db = Database::create(&path, PW)?;
         let mut s = db.login("admin", PW)?;
         s.sql("create database test", V::Null)?;
         s.sql(
@@ -849,12 +849,17 @@ fn subprocess_manifest_switch_replays_pending_deliveries() -> Result<()> {
         s.checkpoint()?;
         s.run(insert(2, "snapshot"))?;
         let mut writer = db.login("admin", PW)?;
-        db.0.log.lock().unwrap().fault =
-            Some(if std::env::var_os("PULSE_TEST_AFTER_SWITCH").is_some() {
+        db.0.log.lock().unwrap().fault = Some(
+            if std::env::var_os("PULSE_TEST_AFTER_SWITCH").as_deref()
+                == Some(std::ffi::OsStr::new("rename"))
+            {
+                Fault::ExitAfterRename
+            } else if std::env::var_os("PULSE_TEST_AFTER_SWITCH").is_some() {
                 Fault::ExitAfterManifest
             } else {
                 Fault::ExitBeforeManifest
-            });
+            },
+        );
         db.rotate_with_authority(
             || s.authorized_admin(),
             || Ok(()),
@@ -862,13 +867,18 @@ fn subprocess_manifest_switch_replays_pending_deliveries() -> Result<()> {
             false,
             || {
                 assert_eq!(db.write_stats()?["publishing"], true);
-                writer.run(insert(3, "concurrent"))?;
+                let acknowledged = writer.run(insert(3, "concurrent"))?;
+                std::fs::write(
+                    std::path::Path::new(&path).with_extension("ack"),
+                    serde_json::to_vec(&(db.snapshot().seq, acknowledged))?,
+                )?;
                 Ok(())
             },
         )?;
         panic!("checkpoint failpoint was not reached");
     }
-    for after in [false, true] {
+    for (phase, code) in [("before", 86), ("rename", 88), ("after", 87)] {
+        let after = phase != "before";
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("fresh");
         let mut child = std::process::Command::new(std::env::current_exe()?);
@@ -880,12 +890,12 @@ fn subprocess_manifest_switch_replays_pending_deliveries() -> Result<()> {
             .env(CHILD, &path)
             .env_remove("PULSE_TEST_AFTER_SWITCH");
         if after {
-            child.env("PULSE_TEST_AFTER_SWITCH", "1");
+            child.env("PULSE_TEST_AFTER_SWITCH", phase);
         }
         let result = child.output()?;
         assert_eq!(
             result.status.code(),
-            Some(if after { 87 } else { 86 }),
+            Some(code),
             "child failed: {}",
             String::from_utf8_lossy(&result.stdout)
         );
@@ -898,7 +908,32 @@ fn subprocess_manifest_switch_replays_pending_deliveries() -> Result<()> {
         assert_eq!(manifests, if after { 2 } else { 1 });
         let db = Database::open(&path)?;
         let mut admin = db.login("admin", PW)?;
-        admin.run(insert(3, "concurrent"))?;
+        let (seq, ack): (u64, V) =
+            serde_json::from_slice(&std::fs::read(path.with_extension("ack"))?)?;
+        assert_eq!(db.snapshot().seq, seq);
+        assert_eq!(
+            db.snapshot().receipts.get("admin:key-3").unwrap()["response"],
+            ack
+        );
+        assert_eq!(
+            admin.sql("select label from test.items where id=3", V::Null)?,
+            json!([{"label":"concurrent"}])
+        );
+        assert_eq!(admin.integrity()?["rows"], 3);
+        assert_eq!(db.stats()?["pending"], 3);
+        assert_eq!(db.stats()?["events"], 3);
+        for ext in ["seg", "wal", "pending"] {
+            let count = std::fs::read_dir(&path)?
+                .flatten()
+                .filter(|e| {
+                    e.path().extension().is_some_and(|x| x == ext)
+                        && e.file_name().to_string_lossy().starts_with("gen-")
+                })
+                .count();
+            assert_eq!(count, if ext == "pending" { 0 } else { manifests });
+        }
+        assert_eq!(admin.run(insert(3, "concurrent"))?, ack);
+        assert_eq!(db.snapshot().seq, seq);
         assert_eq!(admin.integrity()?["rows"], 3);
         assert_eq!(db.stats()?["pending"], 3);
         assert_eq!(db.stats()?["events"], 3);

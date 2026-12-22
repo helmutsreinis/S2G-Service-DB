@@ -243,26 +243,8 @@ fn marker(dir: &Path, seq: u64, retired: bool, expected: Option<&str>) -> Result
     let [version, stem, hash] = parts.as_slice() else {
         fail!("invalid retirement manifest")
     };
-    if !matches!(
-        *version,
-        "PC01"
-            | "PC02"
-            | "PC03"
-            | "PC04"
-            | "PC05"
-            | "PC06"
-            | "PC07"
-            | "PC08"
-            | "PC09"
-            | "PC10"
-            | "PC11"
-            | "PC12"
-            | "PC13"
-            | "PC14"
-            | "PC15"
-            | "PC16"
-            | "PC17"
-    ) || generation(stem)? != seq
+    if !FORMATS.contains(version)
+        || generation(stem)? != seq
         || hash.len() != 64
         || !hash.bytes().all(|b| b.is_ascii_hexdigit())
     {
@@ -751,6 +733,74 @@ impl Removal {
         }
         self.bytes += total;
         self.markers.push(marker_path(dir, m.seq, true));
+        Ok(())
+    }
+}
+
+// Called under the exclusive store lock only after successful writable replay.
+// A retained segment can only depend on strictly older generations. Never
+// infer ownership from a .seg or .wal filename alone. Remove the ticket last.
+impl Log {
+    pub(crate) fn clean_pending(&self) -> Result<()> {
+        for entry in fs::read_dir(&self.dir)? {
+            let path = entry?.path();
+            if path.extension().is_none_or(|x| x != "pending") {
+                continue;
+            }
+            let Some(name) = path.file_stem().and_then(|x| x.to_str()) else {
+                continue;
+            };
+            let Ok(seq) = generation(name) else { continue };
+            if seq <= self.cut
+                || seq > self.seq
+                || !matches!(regular(&path), Ok(Some(1..=256)))
+                || [true, false]
+                    .iter()
+                    .any(|r| !matches!(regular(&marker_path(&self.dir, seq, *r)), Ok(None)))
+            {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let mut fields = text.split(' ');
+            let (Some(version), Some(stem), Some(hash), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            if !FORMATS.contains(&version)
+                || stem != name
+                || hash.len() != 64
+                || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                continue;
+            }
+            let seg = path.with_extension("seg");
+            let wal = path.with_extension("wal");
+            let (Ok(segment), Ok(log)) = (regular(&seg), regular(&wal)) else {
+                continue;
+            };
+            if segment.is_some() && checkpoint::checked_file(&seg, hash).is_err() {
+                continue;
+            }
+            if log.is_some() {
+                let mut magic = [0; 8];
+                if File::open(&wal)
+                    .and_then(|mut f| f.read_exact(&mut magic))
+                    .is_err()
+                    || &magic != MAGIC
+                {
+                    continue;
+                }
+                fs::remove_file(wal)?;
+            }
+            if segment.is_some() {
+                fs::remove_file(seg)?;
+            }
+            sync_dir(&self.dir)?;
+            fs::remove_file(path)?;
+        }
         Ok(())
     }
 }

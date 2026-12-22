@@ -9,7 +9,9 @@ use crate::{
 };
 use std::io::{BufReader, BufWriter};
 use std::sync::Arc;
-use tempfile::{NamedTempFile, TempPath};
+#[cfg(any(test, not(windows)))]
+use tempfile::NamedTempFile;
+use tempfile::TempPath;
 
 pub(crate) const CHUNK: usize = 128 << 10;
 const LIMIT: u64 = 256 << 20;
@@ -372,6 +374,9 @@ impl Checkpoint {
         } else {
             version
         };
+        if !FORMATS.contains(&version) {
+            fail!("unsupported checkpoint writer")
+        }
         serde_json::to_writer(&mut buffered, &(&view, &plan.layout))?;
         buffered.flush()?;
         drop(buffered);
@@ -385,7 +390,12 @@ impl Checkpoint {
         let digest = hex::encode(segment.hash.finalize());
         // Both files remain private until their syncs succeed. The manifest
         // name is published only after the continuation and directory barrier.
-        let mut manifest = NamedTempFile::new_in(dir)?;
+        // Give the already-synced private manifest a recoverable identity.
+        let mut manifest = tempfile::Builder::new()
+            .prefix(&prefix)
+            .rand_bytes(0)
+            .suffix(".pending")
+            .tempfile_in(dir)?;
         let head = format!("{version} {prefix} {digest}");
         manifest.write_all(head.as_bytes())?;
         // Clear the Windows temporary attribute before the private sync,
@@ -509,6 +519,10 @@ impl Checkpoint {
         {
             self.fault = _log.fault.clone();
         }
+        #[cfg(windows)]
+        self.manifest.1.disable_cleanup(true);
+        #[cfg(not(windows))]
+        self.manifest.disable_cleanup(true);
         for file in &mut self.staged {
             file.disable_cleanup(true);
         }
@@ -540,6 +554,10 @@ impl Checkpoint {
         {
             pulsedb_winfs::rename_new(&self.manifest.1, &marker).map_err(|_| Error::Unknown)?;
             self.manifest.1.disable_cleanup(true);
+        }
+        #[cfg(test)]
+        if matches!(self.fault, Some(Fault::ExitAfterRename)) {
+            std::process::exit(88);
         }
         self.pages.manifest_move_us = started.elapsed().as_micros() as u64;
         let directory = dir;
@@ -753,4 +771,44 @@ mod tests {
         }
         Ok(())
     }
+}
+#[test]
+fn fuzz_segment_decoder() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let samples: serde_json::Value =
+        serde_json::from_str(include_str!("../tests/compatibility-samples.json"))?;
+    let version = "PC17";
+    let mut file = PathBuf::new();
+    for (name, data) in samples[version].as_object().unwrap() {
+        assert_eq!(
+            Path::new(name).file_name().and_then(|s| s.to_str()),
+            Some(name.as_str())
+        );
+        let path = dir.path().join(name);
+        let packed = STANDARD.decode(data.as_str().unwrap()).unwrap();
+        assert!(u32::from_le_bytes(packed[..4].try_into().unwrap()) < 1 << 20);
+        let bytes = lz4_flex::decompress_size_prepended(&packed).unwrap();
+        fs::write(&path, &bytes)?;
+        if name.ends_with(".seg") && bytes.ends_with(version.as_bytes()) {
+            file = path;
+        }
+    }
+    let seed = fs::read(&file)?;
+    for (i, b) in crate::decoder_cases::cases(&seed).enumerate() {
+        fs::write(&file, &b)?;
+        // Refresh the outer digest to exercise trailer and catalog decoding.
+        let result = read_segment(
+            &file,
+            &hex::encode(Sha256::digest(&b)),
+            version,
+            Arc::default(),
+        );
+        if i == 0 {
+            result?;
+        } else if !b.ends_with(version.as_bytes()) {
+            assert!(result.is_err(), "case {i}");
+        }
+    }
+    Ok(())
 }

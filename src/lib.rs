@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 mod budget;
+#[cfg(test)]
+mod decoder_cases;
 pub use budget::{MemoryGroup, RowLayout, StorageLimits, StorageProfile};
 mod commit;
 pub use commit::CommitOptions;

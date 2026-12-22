@@ -441,3 +441,22 @@ impl Client {
             .await
     }
 }
+#[tokio::test]
+async fn fuzz_protocol_decoder() {
+    let body = br#"{"op":"get","key":17}"#;
+    let seed = [&(body.len() as u32).to_be_bytes()[..], body].concat();
+    for (i, b) in crate::decoder_cases::cases(&seed).enumerate() {
+        let mut stream = b.as_slice();
+        let actual = read_bounded(&mut stream, 128).await.ok();
+        let expected = b.get(..4).and_then(|h| {
+            let n = u32::from_be_bytes(h.try_into().unwrap()) as usize;
+            if n > 128 {
+                return None;
+            }
+            let value = serde_json::from_slice::<V>(b.get(4..4 + n)?).ok()?;
+            assert_eq!(stream, &b[4 + n..]);
+            Some(value)
+        });
+        assert_eq!(actual, expected, "case {i}");
+    }
+}

@@ -27,6 +27,7 @@ pub(crate) enum Fault {
     ContinuationFull,
     ExitBeforeManifest,
     ExitAfterManifest,
+    ExitAfterRename,
 }
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -62,6 +63,11 @@ pub(crate) struct Log {
     pub fault: Option<Fault>,
 }
 // Parse a complete generated file stem before using it as a relative path.
+// Frozen PC17 ceiling. A new encoding requires an explicit compatibility review.
+const FORMATS: [&str; 17] = [
+    "PC01", "PC02", "PC03", "PC04", "PC05", "PC06", "PC07", "PC08", "PC09", "PC10", "PC11", "PC12",
+    "PC13", "PC14", "PC15", "PC16", "PC17",
+];
 fn generation(name: &str) -> Result<u64> {
     let bad = || Error::Invalid("invalid generation name".into());
     let (seq, nonce) = name
@@ -195,29 +201,7 @@ impl Log {
             .take(256)
             .read_to_string(&mut manifest)?;
         let pieces: Vec<_> = manifest.split_whitespace().collect();
-        if pieces.len() != 3
-            || !matches!(
-                pieces[0],
-                "PC01"
-                    | "PC02"
-                    | "PC03"
-                    | "PC04"
-                    | "PC05"
-                    | "PC06"
-                    | "PC07"
-                    | "PC08"
-                    | "PC09"
-                    | "PC10"
-                    | "PC11"
-                    | "PC12"
-                    | "PC13"
-                    | "PC14"
-                    | "PC15"
-                    | "PC16"
-                    | "PC17"
-            )
-            || generation(pieces[1])? != seq
-        {
+        if pieces.len() != 3 || !FORMATS.contains(&pieces[0]) || generation(pieces[1])? != seq {
             fail!("invalid manifest")
         }
         let prefix = pieces[1];
@@ -264,6 +248,21 @@ impl Log {
         self.cut = seq;
         self.head = Some(manifest);
         Ok(state)
+    }
+    // A previous process may have exited after writing a complete frame or
+    // moving a manifest but before flushing it. Receipt retries can return
+    // success without another append. Make all recovered successes durable
+    // before exposing them or discarding any private generation.
+    pub fn seal_recovery(&self) -> Result<()> {
+        self.wal.sync_all()?;
+        #[cfg(windows)]
+        if self.head.is_some() {
+            OpenOptions::new()
+                .write(true)
+                .open(self.dir.join(format!("gen-{:020}.active", self.cut)))?
+                .sync_all()?;
+        }
+        sync_dir(&self.dir)
     }
     pub fn replay<T: DeserializeOwned>(
         &mut self,
@@ -673,4 +672,34 @@ mod tests {
         );
         Ok(())
     }
+}
+#[test]
+fn fuzz_wal_decoder() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut log = Log::access(&root.path().join("store"), true, false)?;
+    let value = serde_json::json!([{"id":17,"payload":"data"}]);
+    let mut seed = Vec::new();
+    Log::encode_into(&mut seed, 1, &value)?;
+    log.readonly = true; // reject incomplete tails without repairing the test image
+    for (i, b) in crate::decoder_cases::cases(&seed).enumerate() {
+        log.wal.set_len(8)?;
+        log.wal.seek(SeekFrom::Start(8))?;
+        log.wal.write_all(&b)?;
+        log.wal.seek(SeekFrom::Start(8))?;
+        log.seq = 0;
+        log.bytes = 8 + b.len() as u64;
+        let mut seen = Vec::new();
+        let ok = log
+            .replay(|v: serde_json::Value, n| {
+                seen.push((n, v));
+                Ok(())
+            })
+            .is_ok();
+        assert_eq!(ok, b.is_empty() || b == seed, "case {i}");
+        assert_eq!(seen.len(), usize::from(b.starts_with(&seed)), "case {i}");
+        if !seen.is_empty() {
+            assert_eq!(seen[0], (1, value.clone()));
+        }
+    }
+    Ok(())
 }

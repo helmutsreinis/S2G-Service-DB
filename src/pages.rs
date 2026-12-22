@@ -148,6 +148,10 @@ impl Block {
         if crc32fast::hash(&data) != page.crc {
             fail!("page checksum mismatch at {}", page.offset)
         }
+        let minimum = if index { 7 } else { HEADER + 3 };
+        if page.count == 0 || page.count as usize > data.len() / minimum {
+            fail!("impossible page count")
+        }
         let mut offsets = Vec::with_capacity(page.count as usize);
         let mut pos = 0;
         let mut previous = lower;
@@ -989,5 +993,43 @@ mod tests {
         };
         assert!(attach(&mut state, "test", files, layout, false).is_err());
         Ok(())
+    }
+}
+#[test]
+fn fuzz_page_decoder() {
+    for index in [false, true] {
+        let (key, seed) = if index {
+            ("a\0b", b"\x03\0\0\0a\0b".to_vec())
+        } else {
+            (
+                "a",
+                [
+                    1u16.to_le_bytes().as_slice(),
+                    &2u32.to_le_bytes(),
+                    &1u64.to_le_bytes(),
+                    b"a{}",
+                ]
+                .concat(),
+            )
+        };
+        for (i, data) in crate::decoder_cases::cases(&seed).enumerate() {
+            let mut page = Page {
+                charge: None,
+                packed: false,
+                file: None,
+                offset: 0,
+                length: data.len() as u32,
+                count: 1,
+                last: HighKey::new(key.into()),
+                crc: crc32fast::hash(&data),
+            };
+            if let Ok(block) = Block::parse(data.clone(), &page, None, 1, index) {
+                assert_eq!(block.key_bytes(0), key.as_bytes());
+            } else {
+                assert_ne!(i, 0);
+            }
+            page.count = u32::MAX;
+            assert!(Block::parse(data, &page, None, 1, index).is_err());
+        }
     }
 }

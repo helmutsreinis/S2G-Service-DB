@@ -128,6 +128,27 @@ impl LogCheck<'_> {
         let mut reader = BufReader::new((&mut file).take(remaining));
         while remaining > 0 {
             let mut h = [0; 20];
+            // A crash during mirrored append may leave an incomplete frame
+            // beyond the durable cut on the older WAL. Never trim that file,
+            // reuse a proof for it or excuse a missing frame through the cut.
+            if remaining < 20 && self.head.is_none() && seq >= self.cut {
+                let n = remaining as usize;
+                reader.read_exact(&mut h[..n])?;
+                let next = seq
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("sequence overflow"))?;
+                let k = n.saturating_sub(8).min(8);
+                if h[..n.min(4)] != b"TX01"[..n.min(4)]
+                    || h[8..8 + k] != next.to_le_bytes()[..k]
+                    || n >= 8 && number(&h[4..8])? as usize > MAX
+                    || n > 16 && h[16..n] != crc32fast::hash(&h[..16]).to_le_bytes()[..n - 16]
+                {
+                    fail!("invalid retained WAL tail")
+                }
+                io.account(n);
+                sweep.builder.take();
+                break;
+            }
             reader.read_exact(&mut h)?;
             let size = number(&h[4..8])? as usize;
             seq = seq
@@ -137,9 +158,17 @@ impl LogCheck<'_> {
                 || number(&h[16..])? != crc32fast::hash(&h[..16])
                 || h[8..16] != seq.to_le_bytes()
                 || size > MAX
-                || remaining < size as u64 + 28
             {
                 fail!("invalid retained WAL frame")
+            }
+            if remaining < size as u64 + 28 {
+                if self.head.is_some() || seq <= self.cut {
+                    fail!("truncated retained WAL frame")
+                }
+                seq -= 1;
+                io.account(20);
+                sweep.builder.take();
+                break;
             }
             sweep.boundary();
             io.account(28);

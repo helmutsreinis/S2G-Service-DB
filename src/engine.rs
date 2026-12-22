@@ -321,6 +321,10 @@ impl Database {
         if !s.users.contains_key("admin") {
             fail!("bootstrap missing")
         }
+        if !readonly {
+            log.seal_recovery()?;
+            log.clean_pending()?;
+        }
         Ok(Self::wrap(log, s))
     }
     fn wrap(log: Log, s: State) -> Self {

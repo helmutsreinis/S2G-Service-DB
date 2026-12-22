@@ -1,5 +1,7 @@
 # Operations and API reference
 
+See the [PC17 format freeze and recovery tests](pc17.md) for compatibility, interrupted checkpoint cleanup and power-loss test limits.
+
 See [tenant access and auditing](security.md) for tenant and column rules, scoped service keys, timed grants, session invalidation, permission previews and audit queries. Upgrade all readers and keep a verified backup before enabling these controls.
 
 ## Listeners and login
