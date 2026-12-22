@@ -4,7 +4,10 @@
 pub mod verification {
     #[cfg(feature = "network")]
     pub use crate::net::check_protocol;
+    #[cfg(feature = "network")]
+    pub use crate::net::session_checks::check_session;
     pub use crate::pages::check_page;
+    pub use crate::sql::check_sql;
     pub use crate::storage::check_segment;
     pub use crate::storage::check_wal;
 }

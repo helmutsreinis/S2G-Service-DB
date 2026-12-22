@@ -10,8 +10,13 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
+arbitrary = "1"
 libfuzzer-sys = "0.4"
 pulsedb = { path = "..", features = ["decoder-checks"] }
+
+# The session harness performs real logins even in the development profile.
+[profile.dev.package.argon2]
+opt-level = 3
 
 [profile.release]
 opt-level = 1
@@ -41,6 +46,20 @@ bench = false
 [[bin]]
 name = "protocol"
 path = "fuzz_targets/protocol.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sql"
+path = "fuzz_targets/sql.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session"
+path = "fuzz_targets/session.rs"
 test = false
 doc = false
 bench = false

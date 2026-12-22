@@ -140,7 +140,13 @@ fn concurrent_checkpoint_benchmark() -> Result<()> {
                             p["initial_wal_us"],
                             p["initial_dir_us"],
                             p["locked_sync_us"],
-                            cp["lock_ns"].as_u64().unwrap() / 1000
+                            cp["lock_ns"].as_u64().unwrap() / 1000,
+                            cp["cut_wait_us"],
+                            cp["copy_wait_us"],
+                            cp["catchup_wait_us"],
+                            cp["handoff_wait_us"],
+                            p["tail_sync_us"],
+                            cp["mirrored_commits"]
                         ]));
                     }
                     checkpoints.push(cp["elapsed_ns"].as_u64().unwrap() / 1000);

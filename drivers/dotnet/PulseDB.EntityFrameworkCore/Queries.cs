@@ -159,12 +159,13 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
         if (!any && select.Projection.Count == 0)
             throw new NotSupportedException("Expected a column projection");
 
+        var sources = ExpandCollections(select);
         Sql.Append(select.IsDistinct ? "SELECT DISTINCT " : "SELECT ");
         if (any) Sql.Append("HAS_ROWS(*) AS p00000");
         for (int i = 0; !any && i < select.Projection.Count; i++)
         {
             if (i > 0) Sql.Append(", ");
-            if (select.Projection[i].Expression is ColumnExpression column) Visit(column);
+            if (select.Projection[i].Expression is ColumnExpression column) Visit(sources.Resolve(column));
             else Aggregate(select.Projection[i].Expression);
             // PulseDB serializes row objects in key order. EF reads by ordinal.
             Sql.Append($" AS p{i:D5}");
@@ -187,15 +188,12 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
         }
         Sql.Append(" FROM ");
         Source(table, root?.Alias);
-        foreach (var join in select.Tables.Skip(1))
+        foreach (var (other, link) in sources.Joins)
         {
-            if (join is not PredicateJoinExpressionBase { Table: TableExpression other } link ||
-                join is not (InnerJoinExpression or LeftJoinExpression))
-                throw new NotSupportedException("Expected an inner or left join on a table");
-            Sql.Append(join is InnerJoinExpression ? " INNER JOIN " : " LEFT JOIN ");
+            Sql.Append(link is InnerJoinExpression ? " INNER JOIN " : " LEFT JOIN ");
             Source(other);
             Sql.Append(" ON ");
-            Join(link.JoinPredicate);
+            Join(link.JoinPredicate, sources);
         }
         if (root != null)
         {
@@ -205,19 +203,32 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
                 root.Orderings.Any(o => o.Expression is not ColumnExpression col || col.Name != pk.Name))
                 throw new NotSupportedException("Order a limited collection Include by its single primary key");
             var key = Identifiers.Name(pk.Name);
-            Sql.Append(" WHERE ").Append(Identifiers.Name(root.Alias!)).Append(".").Append(key)
-                .Append(" IN (SELECT ").Append(key).Append(" AS rootkey FROM ");
-            Source(table);
-            if (root.Predicate != null)
+            Sql.Append(" WHERE ").Append(Identifiers.Name(root.Alias!)).Append(".").Append(key);
+            // First/Single on a primary key can select at most one parent.
+            // Apply the predicate to the joined source without limiting its children.
+            if (root.Offset == null && root.Limit is SqlConstantExpression { Value: 1 or 2 } &&
+                root.Predicate is SqlBinaryExpression { OperatorType: ExpressionType.Equal,
+                    Left: ColumnExpression column, Right: SqlParameterExpression or SqlConstantExpression } eq &&
+                column.TableAlias == table.Alias && column.Name == pk.Name)
             {
-                Sql.Append(" WHERE ");
-                Visit(root.Predicate);
+                Sql.Append(" = ");
+                Visit(eq.Right);
             }
-            if (root.Orderings.Count > 0) Sql.Append(root.Orderings[0].IsAscending ? " ORDER BY rootkey ASC" : " ORDER BY rootkey DESC");
-            Sql.Append(" LIMIT ");
-            Visit(root.Limit);
-            Offset(root);
-            Sql.Append(")");
+            else
+            {
+                Sql.Append(" IN (SELECT ").Append(key).Append(" AS rootkey FROM ");
+                Source(table);
+                if (root.Predicate != null)
+                {
+                    Sql.Append(" WHERE ");
+                    Visit(root.Predicate);
+                }
+                if (root.Orderings.Count > 0) Sql.Append(root.Orderings[0].IsAscending ? " ORDER BY rootkey ASC" : " ORDER BY rootkey DESC");
+                Sql.Append(" LIMIT ");
+                Visit(root.Limit);
+                Offset(root);
+                Sql.Append(")");
+            }
         }
         if (select.Predicate != null)
         {
@@ -385,20 +396,105 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
     private void Source(TableExpression table, string? alias = null) => Sql.Append(Identifiers.Table(table.Name, table.Schema))
         .Append(" AS ").Append(Identifiers.Name(alias ?? table.Alias!));
 
-    private void Join(SqlExpression predicate)
+    private sealed class CollectionSources
+    {
+        internal readonly List<(TableExpression Table, PredicateJoinExpressionBase Join)> Joins = [];
+        internal readonly Dictionary<string, Dictionary<string, ColumnExpression>> Projections = new();
+
+        internal ColumnExpression Resolve(ColumnExpression column) =>
+            !Projections.TryGetValue(column.TableAlias, out var fields) ? column :
+            fields.TryGetValue(column.Name, out var mapped) ? mapped :
+            throw new NotSupportedException("Unknown derived column");
+    }
+
+    // EF groups nested collection Includes as a LEFT JOIN to a derived table.
+    // Flatten only unfiltered chains of left equality joins whose outer link
+    // targets the chain's first table. Filters, inner joins and paging inside
+    // that chain would change the null-extension semantics.
+    private static CollectionSources ExpandCollections(SelectExpression select)
+    {
+        var result = new CollectionSources();
+        var aliases = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { select.Tables[0].Alias! };
+        void Reserve(string alias)
+        {
+            if (!aliases.Add(alias)) throw new NotSupportedException("Ambiguous collection alias");
+        }
+        foreach (var join in select.Tables.Skip(1))
+        {
+            if (join is not PredicateJoinExpressionBase link || join is not (InnerJoinExpression or LeftJoinExpression))
+                throw new NotSupportedException("Expected an inner or left join");
+            if (link.Table is TableExpression table)
+            {
+                Reserve(table.Alias!);
+                result.Joins.Add((table, link));
+                continue;
+            }
+            if (link is not LeftJoinExpression || link.Table is not SelectExpression child ||
+                child.Tables.Count == 0 || child.Tables[0] is not TableExpression parent ||
+                child.Predicate != null || child.Limit != null || child.Offset != null ||
+                child.IsDistinct || child.GroupBy.Count != 0 || child.Having != null ||
+                child.Orderings.Count != 0 || child.Tags.Count != 0 ||
+                select.Predicate != null || select.GroupBy.Count != 0 || select.Having != null ||
+                select.Projection.Any(p => p.Expression is not ColumnExpression))
+                throw new NotSupportedException("Unsupported derived collection");
+            Reserve(child.Alias!);
+            Reserve(parent.Alias!);
+            var local = new HashSet<string> { parent.Alias! };
+            result.Joins.Add((parent, link));
+            foreach (var nested in child.Tables.Skip(1))
+            {
+                if (nested is not LeftJoinExpression { Table: TableExpression next } edge)
+                    throw new NotSupportedException("Nested collection requires left joins");
+                Reserve(next.Alias!);
+                CheckEdge(edge.JoinPredicate, next.Alias!, local.Contains);
+                local.Add(next.Alias!);
+                result.Joins.Add((next, edge));
+            }
+            var fields = new Dictionary<string, ColumnExpression>();
+            foreach (var p in child.Projection)
+            {
+                if (p.Expression is not ColumnExpression c || !local.Contains(c.TableAlias) || !fields.TryAdd(p.Alias, c))
+                    throw new NotSupportedException("Expected unambiguous collection columns");
+            }
+            result.Projections.Add(child.Alias!, fields);
+            CheckEdge(link.JoinPredicate, child.Alias!, a => !local.Contains(a), fields, parent.Alias!);
+        }
+        return result;
+    }
+
+    private static void CheckEdge(SqlExpression expression, string target, Func<string, bool> source,
+        Dictionary<string, ColumnExpression>? fields = null, string? parent = null)
+    {
+        if (expression is SqlBinaryExpression { OperatorType: ExpressionType.AndAlso } and)
+        {
+            CheckEdge(and.Left, target, source, fields, parent);
+            CheckEdge(and.Right, target, source, fields, parent);
+            return;
+        }
+        if (expression is SqlBinaryExpression { OperatorType: ExpressionType.Equal,
+            Left: ColumnExpression l, Right: ColumnExpression r })
+        {
+            if (l.TableAlias == target) (l, r) = (r, l);
+            if (r.TableAlias == target && l.TableAlias != target && source(l.TableAlias) &&
+                (fields == null || fields.TryGetValue(r.Name, out var mapped) && mapped.TableAlias == parent)) return;
+        }
+        throw new NotSupportedException("Expected an equality to the collection root");
+    }
+
+    private void Join(SqlExpression predicate, CollectionSources sources)
     {
         if (predicate is SqlBinaryExpression { OperatorType: ExpressionType.AndAlso } andAlso)
         {
-            Join(andAlso.Left);
+            Join(andAlso.Left, sources);
             Sql.Append(" AND ");
-            Join(andAlso.Right);
+            Join(andAlso.Right, sources);
         }
         else if (predicate is SqlBinaryExpression { OperatorType: ExpressionType.Equal,
             Left: ColumnExpression left, Right: ColumnExpression right })
         {
-            Visit(left);
+            Visit(sources.Resolve(left));
             Sql.Append(" = ");
-            Visit(right);
+            Visit(sources.Resolve(right));
         }
         else throw new NotSupportedException("Expected equality between join columns");
     }

@@ -196,6 +196,17 @@ EXPLAIN ANALYZE SELECT id FROM demo.events WHERE n BETWEEN 10 AND 20;
 
 BETWEEN includes both bounds. LIKE and NOT LIKE match the entire string case-sensitively. A percent matches any sequence and an underscore matches one Unicode scalar. A backslash escapes the next character. Null values match neither form. Use equality for an exact country code. Up to eight patterns of 1,024 bytes each are accepted subject to the regex compilation budget.
 
+ILIKE and NOT ILIKE use Unicode case-insensitive regex matching. Both pattern operators accept an explicit `ESCAPE '\'`. Database-specific collations and other escape characters are unsupported.
+
+### Automation SQL subset
+
+The [automation tests](../tests/automation_sql.rs) cover simple lowercase quoted identifiers in SELECT and basic INSERT, UPDATE and DELETE. The following forms have narrower semantics than PostgreSQL.
+
+* One nonrecursive WITH query can project named columns from one table with a filter. The outer query can reference only projected columns. Specify columns explicitly.
+* One ungrouped COUNT accepts FILTER (WHERE ...). The filter is combined with the statement predicate and applies only to that single aggregate.
+* ROW_NUMBER() OVER (ORDER BY column) supports one sort column with optional ASC or DESC and one window per buffered statement. Use an unambiguous key for reproducible numbering. Output follows rank order. An explicit outer ORDER BY must use the rank alias ascending.
+* `configuration::jsonb ? 'example'` parses up to 1 MiB of JSON text per value. It tests a top-level object key, string array member or scalar string. Malformed JSON raises an error. This operator does not add a JSONB storage type or JSON indexes.
+
 A SELECT can use one single-column IN subquery per level, nested up to three levels. Every level uses the same snapshot with independent access checks. Each inner result must fit 65,536 rows within 8 MiB and the configured result ceiling. Overflow fails the statement. Subqueries and set operations are excluded from read_batch.
 
 EXPLAIN ANALYZE executes a SELECT within its normal result budget and returns the plan with actual_rows. Human administrators also see elapsed_us, outer records visited and join_candidates. Plain EXPLAIN skips execution, using an empty membership set for subquery planning. Mutation analysis is rejected.
@@ -554,6 +565,8 @@ When a nonzero cache ceiling is below 64 KiB, adaptive placement requests small 
 
 Inspect `checkpoint.pages.sync_cost_bytes` for the migration allowance in effect at the cut. The next estimate uses `payload_stage_us` and `staged_payloads` after publication. `file_sync_us` measures the private segment and manifest sync window. These are elapsed times and can include scheduling delays. The `stage_us` clock starts before taking the cut and includes file sync. `continuation_sync_us` includes the first directory barrier and any tail syncs. `publish_us` measures manifest installation, including the final directory barrier. The first WAL and directory syncs overlap on Windows and run sequentially on Linux. They are recorded as `initial_wal_us` and `initial_dir_us`. The online tail sync runs outside the writer lock and reports `tail_sync_us`. The previous `locked_sync_us` field remains zero. Publication reports `manifest_move_us`, `manifest_flush_us` (Windows only) and `manifest_dir_us`. Do not sum overlapping durations. See the [endurance measurements](../benchmarks/checkpoint-endurance.md).
 
+For slow checkpoints, compare `checkpoint.lock_ns` (time holding the writer lock) with the time spent waiting for that lock. The checkpoint reports `cut_wait_us` at the initial snapshot, `copy_wait_us` across log copies, `catchup_wait_us` across checks for outstanding writes and `handoff_wait_us` after publication. The cut wait is included in `stage_us`. See the [concurrent checkpoint measurements](../benchmarks/pc17-stability.md).
+
 When a nonzero shared dirty, transient, decoded or query budget reaches 87.5% occupancy, page loads skip admission and try to evict at most two local cached blocks per load. Automatic pack scans defer while pressure is active. Admission resumes below the threshold. Inspect `pressure` and cumulative `pressure_evictions` in memory group stats. Pinned readers can delay release. This signal describes configured budgets and does not measure OS memory availability.
 
 For a service embedding several stores, clone the same group into each profile. This example allows 64 MiB of retained page data and offsets, 128 MiB of recent row bodies measured as JSON, 32 MiB of charged metadata, 64 MiB of query reservations, 64 MiB of transient buffers, 128 MiB of decoded objects and 1 GiB of live scratch files across the group. Per-store limits still apply independently.
@@ -620,6 +633,9 @@ The CLI response includes `queue_depth` and `peak_queue` for current and maximum
 | PULSE_GROUP_MAX | 32 | 1–128 requests |
 | PULSE_GROUP_BYTES | 4194304 | 1024–16777216 bytes |
 | PULSE_GROUP_WAIT_US | 0 | 0–5000 microseconds |
+| PULSE_GROUP_ADAPTIVE | 0 | Set to 1 to batch overlapping writes after a slow sync |
+
+With adaptive grouping enabled and a zero fixed wait, a sync taking at least 500 µs with multiple writers sets the next group target to the observed number of writers, capped by `PULSE_GROUP_MAX`. The time budget starts at publication and lasts for one third of the sync duration, up to 1 ms. The leader proceeds earlier when enough requests arrive. A single writer in isolation incurs no deliberate wait. A nonzero fixed wait takes precedence. Embedded callers can enable this with `Database::with_adaptive_groups(true)`. Inspect `adaptive_groups`, `writes.frames`, `writes.flushes` and `writes.wait_ns` in `write_stats` to check the tradeoff between latency and throughput.
 
 Embedded callers can use Database::with_commit_options before sharing the handle. Changing the settings never disables sync. The optional wait ends when the requested number of writers has arrived or the oldest queued request has spent its requested time waiting. OS scheduling can extend the actual wait. A single oversize frame can exceed the group byte target. Use [the write experiments](../benchmarks/writes.md) to choose settings.
 

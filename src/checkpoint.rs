@@ -245,6 +245,9 @@ pub(crate) struct CheckpointStats {
     pub final_copy_bytes: u64,
     pub mirrored_commits: u64,
     pub handoff_wait_us: u64,
+    pub cut_wait_us: u64,
+    pub copy_wait_us: u64,
+    pub catchup_wait_us: u64,
 }
 
 pub(crate) struct Published {
@@ -829,7 +832,7 @@ pub fn check_segment(input: &[u8]) {
     IMAGE.with(|(_, path, seed)| {
         let mut bytes = seed.clone();
         let size = bytes.len();
-        for patch in input.chunks_exact(3).take(32) {
+        for patch in input.as_chunks::<3>().0.iter().take(32) {
             let i = u16::from_le_bytes([patch[0], patch[1]]) as usize % size;
             bytes[i] ^= patch[2];
         }

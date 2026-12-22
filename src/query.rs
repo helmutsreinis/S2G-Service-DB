@@ -16,6 +16,7 @@ pub(crate) use planner::PlanCache;
 pub(crate) use window::Cursor;
 
 type Records<'a> = Box<dyn Iterator<Item = Result<Arc<Record>>> + 'a>;
+type Projection<'a> = (&'a str, &'a str, Option<(bool, String)>);
 
 fn scalar(fun: &str) -> bool {
     matches!(fun, "lower" | "upper" | "length" | "octet_length")
@@ -59,7 +60,7 @@ fn logic_program(q: &V, n: usize) -> Result<Vec<u8>> {
     Ok(program)
 }
 
-fn like(pattern: &str) -> Result<regex::Regex> {
+fn like(pattern: &str, insensitive: bool) -> Result<regex::Regex> {
     if pattern.len() > 1024 {
         fail!("LIKE pattern length")
     }
@@ -83,6 +84,7 @@ fn like(pattern: &str) -> Result<regex::Regex> {
     }
     expr.push_str(r"\z");
     regex::RegexBuilder::new(&expr)
+        .case_insensitive(insensitive)
         .dot_matches_new_line(true)
         .size_limit(256 << 10)
         .dfa_size_limit(128 << 10)
@@ -235,6 +237,20 @@ pub(crate) fn test(a: &V, op: &str, b: &V) -> Result<bool> {
             .as_array()
             .is_some_and(|values| values.binary_search_by(|v| cmp(v, a)).is_ok()));
     }
+    if op == "jsonb_has" {
+        let key = b.as_str().ok_or_else(|| invalid("expected JSON key"))?;
+        let text = a.as_str().ok_or_else(|| invalid("expected JSON text"))?;
+        if text.len() > 1 << 20 {
+            fail!("JSON text budget")
+        }
+        let doc: V = serde_json::from_str(text).map_err(|_| invalid("invalid JSON text"))?;
+        return Ok(match doc {
+            V::Object(obj) => obj.contains_key(key),
+            V::Array(values) => values.iter().any(|v| v.as_str() == Some(key)),
+            V::String(s) => s == key,
+            _ => false,
+        });
+    }
     let o = cmp(a, b);
     Ok(match op {
         "=" => o.is_eq(),
@@ -343,15 +359,23 @@ impl Txn {
             }
             Ok((right, field.into()))
         };
-        let field = |r: &Record, other: Option<&Record>, col: &str| -> Result<V> {
-            let (right, c) = resolve(col)?;
-            if right {
+        // Bind aliases, schema and read permissions once per statement,
+        // including wide projections repeated for every joined child.
+        let single_right = graph.as_ref().is_some_and(join_graph::Graph::single_right);
+        let read = |r: &Record, other: Option<&Record>, (right, c): &(bool, String)| -> Result<V> {
+            if *right {
+                let c = if single_right {
+                    c.strip_prefix("1:")
+                        .ok_or_else(|| invalid("joined column"))?
+                } else {
+                    c.as_str()
+                };
                 match other {
-                    Some(x) => self.field(x, &c),
+                    Some(x) => self.field(x, c),
                     None => Ok(V::Null),
                 }
             } else {
-                self.field(r, &c)
+                self.field(r, c)
             }
         };
         let cols = q["cols"]
@@ -359,12 +383,34 @@ impl Txn {
             .cloned()
             .unwrap_or_else(|| vec![json!({"col":"*","as":"*","fn":""})]);
         let mut needed = Vec::new();
+        for col in q["cte_columns"].as_array().into_iter().flatten() {
+            resolve(col.as_str().ok_or_else(|| invalid("CTE column"))?)?;
+        }
+        let number = q
+            .get("row_number")
+            .map(|v| v.as_str().ok_or_else(|| invalid("window alias")))
+            .transpose()?;
+        if number.is_some() && (q.get("page").is_some() || sink.is_some() || q["stream"] == true) {
+            fail!("window requires a buffered query")
+        }
+        let assign_number = |row: &mut V, n: usize| -> Result<()> {
+            if let Some(alias) = number {
+                let rank = offset
+                    .checked_add(n)
+                    .and_then(|i| i.checked_add(1))
+                    .ok_or_else(|| invalid("window offset"))?;
+                *row.get_mut(alias)
+                    .ok_or_else(|| invalid("missing window column"))? = json!(rank);
+            }
+            Ok(())
+        };
         let mut wildcard = false;
         let mut aggregate = false;
+        let mut projection: Vec<Projection<'_>> = Vec::with_capacity(cols.len());
         for c in &cols {
             let k = text(c, "col")?;
             let f = text(c, "fn")?;
-            text(c, "as")?;
+            let alias = text(c, "as")?;
             if !scalar(f)
                 && !matches!(
                     f,
@@ -388,14 +434,20 @@ impl Txn {
             if f == "has_rows" && k != "*" {
                 fail!("HAS_ROWS expects *")
             }
-            if k != "*" {
-                needed.push(resolve(k)?.1);
+            let source = if k != "*" {
+                let source = resolve(k)?;
+                needed.push(source.1.clone());
+                Some(source)
             } else if f.is_empty() {
                 access.projection(&q["select"])?;
                 wildcard = true;
+                None
             } else if !matches!(f, "count" | "has_rows") {
                 fail!("unexpected *")
-            }
+            } else {
+                None
+            };
+            projection.push((alias, f, source));
         }
         if let Some(order) = q["order"].as_array() {
             for term in order {
@@ -413,9 +465,11 @@ impl Txn {
         let mut subquery = false;
         let mut bindings = planner::Bindings::default();
         let mut right_bindings = planner::Bindings::default();
+        let mut filter_columns = Vec::with_capacity(filters.len());
         for (position, pred) in filters.iter_mut().enumerate() {
             let f = pred[0].as_str().ok_or_else(|| invalid("filter"))?;
             let (right, c) = resolve(f)?;
+            filter_columns.push((right, c.clone()));
             needed.push(c.clone());
             if pred[1] == "exists" {
                 if subquery || right || !f.starts_with(&format!("{a}.")) {
@@ -438,7 +492,16 @@ impl Txn {
                 correlated = Some((other, column, permission, ty, inner["not"] == true));
                 continue;
             }
-            if matches!(pred[1].as_str(), Some("like" | "not like")) {
+            if pred[1] == "jsonb_has" {
+                if !pred[2].is_string() {
+                    fail!("expected JSON key")
+                }
+                continue;
+            }
+            if matches!(
+                pred[1].as_str(),
+                Some("like" | "not like" | "ilike" | "not ilike")
+            ) {
                 if patterns.len() >= 8 {
                     fail!("too many LIKE patterns")
                 }
@@ -448,6 +511,7 @@ impl Txn {
                         pred[2]
                             .as_str()
                             .ok_or_else(|| invalid("LIKE expects a text pattern"))?,
+                        matches!(pred[1].as_str(), Some("ilike" | "not ilike")),
                     )?,
                 );
                 continue;
@@ -587,8 +651,11 @@ impl Txn {
             }
             group = cols.iter().map(|c| c["col"].clone()).collect();
         }
+        let mut group_columns = Vec::with_capacity(group.len());
         for g in &group {
-            needed.push(resolve(g.as_str().ok_or_else(|| invalid("group"))?)?.1);
+            let source = resolve(g.as_str().ok_or_else(|| invalid("group"))?)?;
+            needed.push(source.1.clone());
+            group_columns.push(source);
         }
         let having = match q.get("having") {
             None => &[][..],
@@ -831,9 +898,54 @@ impl Txn {
             .filter(|i| i.compact)
             .map(|i| (i.column.clone(), i.covering));
         let indexed = integer_page.is_some() || order_index.is_some() && compact.is_none();
+        // A workflow link may be found from either endpoint. Probe every
+        // membership arm or none, then recheck the complete expression.
+        // Ordered primary keys preserve scan order and remove duplicate hits.
+        let union_keys = if !has_join
+            && !indexed
+            && compact.is_none()
+            && q.get("page").is_none()
+            && q["stream"] != true
+            && !tab.schema.collection
+            && access.scope.is_none()
+            && access.full().is_ok()
+            && (2..=8).contains(&filters.len())
+            && !logic.contains(&2)
+            && logic.contains(&1)
+            && filters.iter().all(|p| p[1] == "in")
+        {
+            let mut keys = std::collections::BTreeSet::new();
+            let mut budget = 1usize << 20;
+            'probe: {
+                for p in &filters {
+                    let (_, c) = resolve(p[0].as_str().ok_or_else(|| invalid("column"))?)?;
+                    if !tab.idx.contains_key(&c) || c == tab.schema.pk {
+                        break 'probe None;
+                    }
+                    for v in p[2].as_array().ok_or_else(|| invalid("list"))? {
+                        self.check_cancel()?;
+                        for item in tab.lookup(&c, v)? {
+                            let pk = item?;
+                            if keys.len() >= 4096 || pk.len() + 64 > budget {
+                                break 'probe None;
+                            }
+                            budget -= pk.len() + 64;
+                            keys.insert(pk);
+                        }
+                    }
+                }
+                charge.add(&self.s.pool, (1usize << 20) - budget)?;
+                Some(keys)
+            }
+        } else {
+            None
+        };
         let mut report = V::Null;
         if q["op"] == "explain" {
             let mut description = plan.describe(self.user().admin && !self.agent);
+            if union_keys.is_some() {
+                description["method"] = json!("index_union");
+            }
             if self.user().admin && !self.agent {
                 description["statistics_available"] = json!(outer_table.stats().is_some());
                 if let Some(cost) = join_cost {
@@ -986,6 +1098,12 @@ impl Txn {
             }
         } else if let Some(index) = order_index {
             index.open(tab, None)?
+        } else if let Some(keys) = union_keys {
+            Box::new(keys.into_iter().map(|pk| {
+                tab.rows
+                    .get(&pk)?
+                    .ok_or_else(|| invalid("missing index row"))
+            }))
         } else {
             plan.open(outer_table, &bindings)?
         };
@@ -995,6 +1113,12 @@ impl Txn {
         }
         let mut distinct_pairs = window::Sorter::new(vec![false, false]);
         let mut groups = window::Groups::default();
+        // Keep shared-memory accounting on the existing charged path.
+        let mut integers = if !has_join && self.s.pool.memory.is_none() {
+            window::IntegerGroups::bind(tab, &group_columns, &projection)
+        } else {
+            None
+        };
         let mut global = if grouped && group.is_empty() {
             vec![(V::Null, 0); cols.len()]
         } else {
@@ -1143,9 +1267,9 @@ impl Txn {
                     }
                     let (l, rhs): (&Record, &Record) = if reversed { (&row, r) } else { (r, &row) };
                     if !test(
-                        &field(l, Some(rhs), text(j, "a")?)?,
+                        &read(l, Some(rhs), &resolve(text(j, "a")?)?)?,
                         "=",
-                        &field(l, Some(rhs), text(j, "b")?)?,
+                        &read(l, Some(rhs), &resolve(text(j, "b")?)?)?,
                     )? {
                         continue;
                     }
@@ -1166,7 +1290,7 @@ impl Txn {
                 };
                 let mut evaluate = |i: usize| -> Result<bool> {
                     let p = &filters[i];
-                    let value = field(r, o, p[0].as_str().unwrap_or(""))?;
+                    let value = read(r, o, &filter_columns[i])?;
                     if p[1] == "exists" {
                         let (other, col, perm, ty, invert) =
                             correlated.as_ref().ok_or_else(|| invalid("correlation"))?;
@@ -1189,9 +1313,9 @@ impl Txn {
                         return Ok(*invert);
                     }
                     if let Some(pattern) = patterns.get(&i) {
-                        return Ok(value
-                            .as_str()
-                            .is_some_and(|v| pattern.is_match(v) == (p[1] == "like")));
+                        return Ok(value.as_str().is_some_and(|v| {
+                            pattern.is_match(v) == matches!(p[1].as_str(), Some("like" | "ilike"))
+                        }));
                     }
                     test(&value, p[1].as_str().unwrap_or(""), &p[2])
                 };
@@ -1219,17 +1343,24 @@ impl Txn {
                     }
                 }
                 if aggregate || !group.is_empty() {
-                    let k = group
+                    if let Some(fast) = &mut integers {
+                        if fast.push(r)? {
+                            continue 'outer;
+                        }
+                        if let Some(prefix) = integers.take() {
+                            prefix.transfer(&mut groups)?;
+                        }
+                    }
+                    let k = group_columns
                         .iter()
-                        .map(|g| field(r, o, g.as_str().unwrap_or("")))
+                        .map(|g| read(r, o, g))
                         .collect::<Result<Vec<_>>>()?;
                     let mut values = Vec::with_capacity(cols.len());
-                    for c in &cols {
-                        let key = text(c, "col")?;
-                        values.push(if key == "*" {
-                            json!(1)
+                    for (_, _, source) in &projection {
+                        values.push(if let Some(bound) = source {
+                            read(r, o, bound)?
                         } else {
-                            field(r, o, key)?
+                            json!(1)
                         });
                     }
                     if let Some(i) = distinct_at {
@@ -1265,12 +1396,11 @@ impl Txn {
                         continue 'outer;
                     }
                     let mut row = json!({});
-                    for c in &cols {
-                        let k = text(c, "col")?;
-                        if k == "*" {
-                            row = access.project(self, r, &q["select"])?
+                    for (alias, fun, source) in &projection {
+                        if let Some(bound) = source {
+                            row[*alias] = project_value(fun, read(r, o, bound)?)?
                         } else {
-                            row[text(c, "as")?] = project_value(text(c, "fn")?, field(r, o, k)?)?
+                            row = access.project(self, r, &q["select"])?
                         }
                     }
                     if !has_join
@@ -1293,11 +1423,12 @@ impl Txn {
                         sorted.push(self, row)?;
                         continue 'outer;
                     }
+                    assign_number(&mut row, output.len())?;
                     if let Some(emit) = sink.as_mut() {
                         emit(row)?;
                         continue 'outer;
                     }
-                    let size = serde_json::to_vec(&row)?.len() + usize::from(!output.is_empty());
+                    let size = result_size(&row)? + usize::from(!output.is_empty());
                     if result_bytes + size > budget {
                         if paged && !output.is_empty() {
                             more = true;
@@ -1361,6 +1492,9 @@ impl Txn {
                     if group.is_empty() {
                         sorted.push(self, window::grouped_row(&cols, &global)?)?;
                     } else {
+                        if let Some(fast) = integers {
+                            fast.transfer(&mut groups)?;
+                        }
                         spills += groups.finish(self, &cols, &mut sorted)?;
                     }
                 }
@@ -1386,12 +1520,14 @@ impl Txn {
             }
             while output.len() < max {
                 self.check_cancel()?;
-                let Some(entry) = cursor.next()? else { break };
+                let Some(mut entry) = cursor.next()? else {
+                    break;
+                };
                 if skip > 0 {
                     skip -= 1;
                     continue;
                 }
-                let projected = if let Some((col, cover)) = &compact {
+                let mut projected = if let Some((col, cover)) = &compact {
                     let pk = key(&entry.1)?;
                     let record = if *cover {
                         let value = entry.0.first().ok_or_else(|| invalid("sort entry"))?;
@@ -1409,22 +1545,23 @@ impl Txn {
                         Some(access.project(self, &record, &q["select"])?)
                     } else {
                         let mut row = json!({});
-                        for c in &cols {
-                            row[text(c, "as")?] = project_value(
-                                text(c, "fn")?,
-                                field(&record, None, text(c, "col")?)?,
-                            )?;
+                        for (alias, fun, source) in &projection {
+                            let bound = source
+                                .as_ref()
+                                .ok_or_else(|| invalid("sorted projection"))?;
+                            row[*alias] = project_value(fun, read(&record, None, bound)?)?;
                         }
                         Some(row)
                     }
                 } else {
                     None
                 };
+                assign_number(projected.as_mut().unwrap_or(&mut entry.1), output.len())?;
                 if let Some(emit) = sink.as_mut() {
                     emit(projected.unwrap_or(entry.1))?;
                     continue;
                 }
-                let size = serde_json::to_vec(projected.as_ref().unwrap_or(&entry.1))?.len()
+                let size = result_size(projected.as_ref().unwrap_or(&entry.1))?
                     + usize::from(!output.is_empty());
                 if stream
                     && (output.len() == page_size
@@ -1478,6 +1615,12 @@ impl Txn {
         }
         Ok(V::Array(output))
     }
+}
+
+fn result_size(row: &V) -> Result<usize> {
+    let mut size = crate::snapshots::Count::default();
+    serde_json::to_writer(&mut size, row)?;
+    Ok(size.0 as usize)
 }
 
 fn result_budget(q: &V, stream: bool) -> Result<usize> {

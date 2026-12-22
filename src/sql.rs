@@ -10,6 +10,39 @@ struct Parser<'a> {
 pub fn parse(sql: &str, args: &V) -> Result<V> {
     compile(sql, Some(args))
 }
+// Compare direct and prepared parsing against whitespace variants of the
+// same input. A parse result is never dispatched to an engine here.
+#[cfg(any(test, feature = "decoder-checks"))]
+pub fn check_sql(sql: &str) -> bool {
+    assert!(sql.len() <= 4096);
+    let args = json!({"id":7,"n":11,"label":"item"});
+    let padded = format!(" \t{sql}\n ");
+    let mut accepted = true;
+    for mode in [Some(&args), None] {
+        let parsed = compile(sql, mode).ok();
+        assert_eq!(parsed, compile(&padded, mode).ok());
+        accepted &= parsed.is_some();
+    }
+    accepted
+}
+
+#[test]
+fn sql_parser_direct_and_prepared_regressions() {
+    for sql in [
+        "select id from d.t where id=@id order by id limit 1",
+        "update d.t set n=@n where id=@id",
+        "insert into d.t(id,label) values(@id,'it''s λ')",
+        "explain select count(*) from d.t",
+        "create table d.t(id int primary key,n int check(n>=0))",
+    ] {
+        assert!(check_sql(sql));
+        for (i, _) in sql.char_indices() {
+            check_sql(&sql[..i]);
+        }
+    }
+    assert!(!check_sql("select id from d.t where label='unterminated"));
+}
+
 pub(crate) fn compile(sql: &str, args: Option<&V>) -> Result<V> {
     if sql.len() > 1048576 {
         fail!("SQL too large")
@@ -33,6 +66,23 @@ pub(crate) fn compile(sql: &str, args: Option<&V>) -> Result<V> {
                     None => fail!("unclosed string"),
                 }
             }
+        } else if c == '"' {
+            // Preserve quotation as a token marker until an identifier is
+            // expected. A quoted word must never become a verb or literal.
+            loop {
+                match it.next() {
+                    Some('"') => break,
+                    Some(ch)
+                        if ch.is_ascii_lowercase()
+                            || ch == '_'
+                            || s.len() > 1 && ch.is_ascii_digit() =>
+                    {
+                        s.push(ch)
+                    }
+                    _ => fail!("expected simple lowercase quoted identifier"),
+                }
+            }
+            name(&s[1..])?;
         } else if c.is_ascii_alphanumeric() || "_@-".contains(c) {
             while it
                 .peek()
@@ -91,6 +141,18 @@ impl Parser<'_> {
         self.pos += 1;
         Ok(s)
     }
+    fn identifier(&mut self) -> Result<String> {
+        let word = self.next()?;
+        let mut id = word.strip_prefix('"').unwrap_or(&word).to_string();
+        if id.ends_with('.') || self.eat(".") {
+            if !id.ends_with('.') {
+                id.push('.');
+            }
+            let part = self.next()?;
+            id.push_str(&name(part.strip_prefix('"').unwrap_or(&part))?);
+        }
+        Ok(id)
+    }
     fn val(&mut self) -> Result<V> {
         let s = self.next()?;
         if let Some(p) = s.strip_prefix('@') {
@@ -120,9 +182,16 @@ impl Parser<'_> {
         }
         Ok(v)
     }
+    fn identifiers(&mut self) -> Result<Vec<String>> {
+        let mut cols = vec![self.identifier()?];
+        while self.eat(",") {
+            cols.push(self.identifier()?);
+        }
+        Ok(cols)
+    }
     fn primary(&mut self) -> Result<(String, V)> {
         self.need("where")?;
-        let k = self.next()?;
+        let k = self.identifier()?;
         self.need("=")?;
         Ok((k, self.val()?))
     }
@@ -131,7 +200,7 @@ impl Parser<'_> {
         let mut by = Row::new();
         while self.peek() == "and" && self.words.get(self.pos + 2).is_some_and(|s| s == "=") {
             self.need("and")?;
-            let col = self.next()?;
+            let col = self.identifier()?;
             self.need("=")?;
             if col == first || by.insert(col, self.val()?).is_some() {
                 fail!("duplicate index field")
@@ -369,13 +438,13 @@ impl Parser<'_> {
                     self.need("insert")?;
                 }
                 self.need("into")?;
-                let t = self.next()?;
+                let t = self.identifier()?;
                 if op == "insert" && self.eat("default") {
                     self.need("values")?;
                     return self.returning(json!({"op":"insert","table":t,"row":{}}));
                 }
                 self.need("(")?;
-                let cols = self.list()?;
+                let cols = self.identifiers()?;
                 self.need(")")?;
                 self.need("values")?;
                 if op == "bulk" {
@@ -464,7 +533,7 @@ impl Parser<'_> {
                 q
             }
             "update" => {
-                let t = self.next()?;
+                let t = self.identifier()?;
                 if self.eat("as") {
                     return self.set_mutation(t, false);
                 }
@@ -512,7 +581,7 @@ impl Parser<'_> {
                 }
                 let mut row = Row::new();
                 loop {
-                    let k = self.next()?;
+                    let k = self.identifier()?;
                     self.need("=")?;
                     if row.insert(k, self.val()?).is_some() {
                         fail!("duplicate column")
@@ -525,6 +594,7 @@ impl Parser<'_> {
             }
             "delete" => return self.delete(false),
             "select" => return self.set_select(0),
+            "with" => return self.cte(),
             "explain" => {
                 if self.eat("analyze") {
                     self.need("select")?;
@@ -580,7 +650,7 @@ impl Parser<'_> {
     }
     fn delete(&mut self, preview: bool) -> Result<V> {
         self.need("from")?;
-        let t = self.next()?;
+        let t = self.identifier()?;
         if !preview && self.eat("as") {
             return self.set_mutation(t, true);
         }
@@ -977,7 +1047,7 @@ impl Parser<'_> {
     }
     fn alias(&mut self) -> Result<Option<String>> {
         if self.eat("as") {
-            return Ok(Some(self.next()?));
+            return Ok(Some(self.identifier()?));
         }
         if matches!(
             self.peek(),
@@ -999,7 +1069,7 @@ impl Parser<'_> {
         ) {
             Ok(None)
         } else {
-            Ok(Some(name(&self.next()?)?))
+            Ok(Some(name(&self.identifier()?)?))
         }
     }
     // Parse a deliberately closed grammar. The catalog checks names, binding,
@@ -1076,6 +1146,9 @@ impl Parser<'_> {
             let all = self.eat("all");
             self.need("select")?;
             let mut right = self.select(false, depth)?;
+            if left.get("row_number").is_some() || right.get("row_number").is_some() {
+                fail!("window over set operation")
+            }
             for field in ["order", "limit", "offset", "set_count"] {
                 if left.get(field).is_some() || (field == "set_count" && right.get(field).is_some())
                 {
@@ -1090,22 +1163,162 @@ impl Parser<'_> {
         }
         Ok(left)
     }
+    // Inline one projection/filter CTE. Keep the source column check even
+    // when the consumer only counts rows, and never leak omitted columns.
+    fn cte(&mut self) -> Result<V> {
+        let label = name(&self.identifier()?)?;
+        self.need("as")?;
+        self.need("(")?;
+        self.need("select")?;
+        let mut source = self.select(false, 1)?;
+        self.need(")")?;
+        self.need("select")?;
+        let mut outer = self.select(false, 0)?;
+        if source["alias"].is_string()
+            || outer["alias"].is_string()
+            || outer["table"] != label
+            || source["table"] == label
+            || [
+                "join",
+                "group",
+                "distinct",
+                "order",
+                "offset",
+                "limit",
+                "set_count",
+                "row_number",
+            ]
+            .iter()
+            .any(|k| source.get(k).is_some())
+            || ["join", "set_count"].iter().any(|k| outer.get(k).is_some())
+        {
+            fail!("expected a single nonrecursive projection CTE")
+        }
+        let mut fields = std::collections::BTreeSet::new();
+        for col in source["cols"]
+            .as_array()
+            .ok_or_else(|| invalid("CTE projection"))?
+        {
+            let field = name(text(col, "col")?)?;
+            if col["fn"] != "" || col["as"] != field || !fields.insert(field) {
+                fail!("expected unique CTE columns")
+            }
+        }
+        for col in outer["cols"]
+            .as_array()
+            .ok_or_else(|| invalid("CTE columns"))?
+        {
+            if !(fields.contains(text(col, "col")?) || col["col"] == "*" && col["fn"] == "count") {
+                fail!("unknown CTE column")
+            }
+        }
+        for pred in outer["where"].as_array().into_iter().flatten() {
+            if !fields.contains(pred[0].as_str().unwrap_or_default()) {
+                fail!("unknown CTE predicate")
+            }
+        }
+        for col in outer["group"].as_array().into_iter().flatten() {
+            if !fields.contains(col.as_str().unwrap_or_default()) {
+                fail!("unknown CTE grouping")
+            }
+        }
+        outer["table"] = source["table"].take();
+        outer["cte_columns"] = json!(fields);
+        Self::conjoin(&mut outer, source)?;
+        Ok(outer)
+    }
+    fn conjoin(q: &mut V, mut extra: V) -> Result<()> {
+        if extra.get("where").is_none() {
+            return Ok(());
+        }
+        if q.get("where").is_none() {
+            q["where"] = extra["where"].take();
+            if extra.get("logic").is_some() {
+                q["logic"] = extra["logic"].take();
+            }
+            return Ok(());
+        }
+        if q.get("logic").is_some() || extra.get("logic").is_some() {
+            let mut program = Vec::new();
+            for part in [&*q, &extra] {
+                if let Some(logic) = part["logic"].as_array() {
+                    program.extend_from_slice(logic);
+                } else {
+                    for (n, _) in part["where"]
+                        .as_array()
+                        .ok_or_else(|| invalid("predicate"))?
+                        .iter()
+                        .enumerate()
+                    {
+                        program.push(json!(0));
+                        if n > 0 {
+                            program.push(json!(2));
+                        }
+                    }
+                }
+            }
+            program.push(json!(2));
+            q["logic"] = V::Array(program);
+        }
+        q["where"]
+            .as_array_mut()
+            .ok_or_else(|| invalid("predicate"))?
+            .append(
+                extra["where"]
+                    .as_array_mut()
+                    .ok_or_else(|| invalid("predicate"))?,
+            );
+        Ok(())
+    }
     fn select(&mut self, explain: bool, depth: u8) -> Result<V> {
         let distinct = self.eat("distinct");
         let mut cols = vec![];
+        let mut filtered = json!({});
+        let mut numbering = None;
         loop {
-            let mut col = self.next()?;
+            let mut col = self.identifier()?;
             let mut fun = String::new();
-            if self.eat("(") {
+            let window = col == "row_number" && self.peek() == "(";
+            if window {
+                if depth != 0 || numbering.is_some() || distinct {
+                    fail!("unsupported window")
+                }
+                self.need("(")?;
+                self.need(")")?;
+                self.need("over")?;
+                self.need("(")?;
+                self.need("order")?;
+                self.need("by")?;
+                col = self.identifier()?;
+                let desc = self.eat("desc");
+                if !desc {
+                    self.eat("asc");
+                }
+                self.need(")")?;
+                numbering = Some((cols.len(), desc));
+            } else if self.eat("(") {
                 fun = col;
                 if fun == "count" && self.eat("distinct") {
                     fun = "count_distinct".into();
                 }
-                col = self.next()?;
+                col = self.identifier()?;
                 self.need(")")?;
+                if self.eat("filter") {
+                    if fun != "count" || !cols.is_empty() || filtered.get("where").is_some() {
+                        fail!("FILTER requires a single COUNT")
+                    }
+                    self.need("(")?;
+                    if self.peek() != "where" {
+                        fail!("expected WHERE in FILTER")
+                    }
+                    self.filter(&mut filtered, depth)?;
+                    self.need(")")?;
+                }
             }
             let alias = if self.eat("as") {
-                self.next()?
+                self.identifier()?
+            } else if window {
+                "row_number".into()
             } else if fun.is_empty() {
                 col.clone()
             } else {
@@ -1118,7 +1331,8 @@ impl Parser<'_> {
         }
         self.need("from")?;
         if self.eat("(") {
-            if depth != 0
+            if filtered.get("where").is_some()
+                || depth != 0
                 || explain
                 || distinct
                 || cols.len() != 1
@@ -1134,7 +1348,7 @@ impl Parser<'_> {
             inner["set_count"] = cols[0]["as"].clone();
             return Ok(inner);
         }
-        let t = self.next()?;
+        let t = self.identifier()?;
         let alias = self.alias()?;
         let mut q =
             json!({"op":if explain{"explain"}else{"select"},"table":t,"cols":cols,"alias":alias});
@@ -1148,12 +1362,12 @@ impl Parser<'_> {
                 self.eat("inner");
             }
             self.need("join")?;
-            let join = self.next()?;
+            let join = self.identifier()?;
             let alias = self.alias()?;
             self.need("on")?;
-            let a = self.next()?;
+            let a = self.identifier()?;
             self.need("=")?;
-            let b = self.next()?;
+            let b = self.identifier()?;
             let mut link = json!({"table":join,"alias":alias,"a":a,"b":b,"left":left});
             let mut terms = Vec::new();
             while self.eat("and") {
@@ -1176,7 +1390,27 @@ impl Parser<'_> {
             q["distinct"] = json!(true);
         }
         self.filter(&mut q, depth)?;
-        self.select_tail(q)
+        let mut q = self.select_tail(q)?;
+        if filtered.get("where").is_some() {
+            if cols.len() != 1 || q.get("group").is_some() {
+                fail!("FILTER requires one ungrouped COUNT")
+            }
+            Self::conjoin(&mut q, filtered)?;
+        }
+        if let Some((index, desc)) = numbering {
+            let alias = text(&cols[index], "as")?;
+            let expected = json!([[alias, false]]);
+            if q.get("group").is_some()
+                || q.get("order").is_some_and(|o| o != &expected)
+                || cols.iter().any(|c| c["fn"] != "" || c["col"] == "*")
+                || cols.iter().filter(|c| c["as"] == alias).count() != 1
+            {
+                fail!("order by the row number ascending")
+            }
+            q["order"] = json!([[alias, desc]]);
+            q["row_number"] = json!(alias);
+        }
+        Ok(q)
     }
     fn returning(&mut self, mut q: V) -> Result<V> {
         if self.eat("returning") {
@@ -1268,19 +1502,29 @@ impl Parser<'_> {
                     predicates
                         .push(json!([outer,"exists",{"table":table,"column":col,"not":invert}]));
                 } else {
-                    let c = self.next()?;
+                    let c = self.identifier()?;
                     let mut op = self.next()?;
                     if matches!(op.as_str(), "in_select" | "exists") {
                         fail!("expected operator")
                     }
-                    let v = if op == "between" {
+                    let v = if op == ":" {
+                        self.need(":")?;
+                        self.need("jsonb")?;
+                        self.need("?")?;
+                        op = "jsonb_has".into();
+                        self.val()?
+                    } else if op == "between" {
                         predicates.push(json!([c, ">=", self.val()?]));
                         self.need("and")?;
                         op = "<=".into();
                         self.val()?
                     } else if op == "not" {
-                        self.need("like")?;
-                        op = "not like".into();
+                        op = if self.eat("ilike") {
+                            "not ilike".into()
+                        } else {
+                            self.need("like")?;
+                            "not like".into()
+                        };
                         self.val()?
                     } else if op == "in" {
                         self.need("(")?;
@@ -1313,6 +1557,11 @@ impl Parser<'_> {
                     } else {
                         self.val()?
                     };
+                    if matches!(op.as_str(), "like" | "ilike" | "not like" | "not ilike")
+                        && self.eat("escape")
+                    {
+                        self.need("'\\")?;
+                    }
                     predicates.push(json!([c, op, v]));
                 }
                 logic.push(0);
@@ -1354,7 +1603,7 @@ impl Parser<'_> {
     fn select_tail(&mut self, mut q: V) -> Result<V> {
         if self.eat("group") {
             self.need("by")?;
-            q["group"] = json!(self.list()?);
+            q["group"] = json!(self.identifiers()?);
             if self.eat("having") {
                 let mut terms = Vec::new();
                 loop {
@@ -1372,7 +1621,7 @@ impl Parser<'_> {
             self.need("by")?;
             let mut order = vec![];
             loop {
-                let c = self.next()?;
+                let c = self.identifier()?;
                 let desc = self.eat("desc");
                 if !desc {
                     self.eat("asc");

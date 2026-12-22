@@ -110,6 +110,24 @@ fn export_compatibility_samples() -> Result<()> {
     Ok(())
 }
 
+fn check_historical_reader(path: &std::path::Path, version: &str) -> Result<()> {
+    if let Some(binary) = std::env::var_os("PULSE_PC17_SERVER") {
+        let out = std::process::Command::new(binary)
+            .env_remove("DATABASE_URL")
+            .env("PULSE_PASSWORD", PW)
+            .arg("check")
+            .arg(path)
+            .output()?;
+        assert!(
+            out.status.success(),
+            "frozen reader failed on {version}: {out:?}"
+        );
+        let report: V = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(report["rows"], 4);
+    }
+    Ok(())
+}
+
 #[test]
 fn frozen_images_replay_checkpoint_and_restore() -> Result<()> {
     use sha2::{Digest, Sha256};
@@ -145,6 +163,9 @@ fn frozen_images_replay_checkpoint_and_restore() -> Result<()> {
         let marker = path.join(marker);
         let head = fs::read_to_string(&marker)?;
         assert!(head.starts_with(&version));
+        // Check the original version before the current writer can select
+        // another format. In particular a PC16 binary must fail on PC17.
+        check_historical_reader(&path, &version)?;
         fs::write(&marker, head.replacen(&version, "PC18", 1))?;
         assert!(Database::open(&path).is_err());
         fs::write(&marker, head)?;
@@ -159,23 +180,8 @@ fn frozen_images_replay_checkpoint_and_restore() -> Result<()> {
         let backup = tmp.path().join("backup");
         s.backup(&backup)?;
         drop(s);
-        if let Some(binary) = std::env::var_os("PULSE_PC17_SERVER") {
-            for copy in [&path, &backup] {
-                let out = std::process::Command::new(&binary)
-                    .env_remove("DATABASE_URL")
-                    .env("PULSE_PASSWORD", PW)
-                    .arg("check")
-                    .arg(copy)
-                    .output()?;
-                assert!(
-                    out.status.success(),
-                    "frozen reader failed on {version}: {out:?}"
-                );
-                let report: V = serde_json::from_slice(&out.stdout)?;
-                assert_eq!(report["rows"], 4);
-            }
-        }
         for copy in [path, backup] {
+            check_historical_reader(&copy, &version)?;
             Database::inspect(&copy)?;
             let mut s = Database::open(&copy)?.login("admin", PW)?;
             assert_eq!(
@@ -213,11 +219,7 @@ fn power_loss_pc17_writeback_matrix() -> Result<()> {
         .keys()
         .filter(|n| n.starts_with("gen-") && n.ends_with(".wal"))
         .collect();
-    let marker = image
-        .keys()
-        .filter(|n| n.ends_with(".active"))
-        .next_back()
-        .unwrap();
+    let marker = image.keys().rfind(|n| n.ends_with(".active")).unwrap();
     let frame = &image[wals[1]][8..];
     assert_eq!(&frame[..4], b"TX01");
     assert_eq!(

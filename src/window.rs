@@ -294,6 +294,15 @@ pub(super) fn accumulate(acc: &mut [(V, u64)], cols: &[V], values: V) -> Result<
                 *cur = json!([next, m2]);
             }
             "sum" | "sum_zero" | "avg" => {
+                // Keep integral sums exact, promoting to checked decimal on
+                // overflow or a non-integer input (including fractional text).
+                if let Some(x) = v.as_i64()
+                    && let Some(old) = if cur.is_null() { Some(0) } else { cur.as_i64() }
+                    && let Some(sum) = old.checked_add(x)
+                {
+                    *cur = V::from(sum);
+                    continue;
+                }
                 let sum = dec(cur)
                     .unwrap_or_default()
                     .checked_add(dec(&v).ok_or_else(|| invalid("numeric input"))?)
@@ -416,6 +425,120 @@ impl<'a> Ordered<'a> {
     }
 }
 
+// Small integer-key reports can aggregate directly from visible records.
+// On an unexpected representation or a growing group set, transfer the
+// prefix to the normal grouping engine before processing the current row.
+enum Input<'a> {
+    Key,
+    Count,
+    Sum(&'a str),
+}
+pub(super) struct IntegerGroups<'a> {
+    key: &'a str,
+    inputs: Vec<Input<'a>>,
+    values: Vec<Option<i64>>,
+    states: BTreeMap<Option<i64>, Vec<(Decimal, u64)>>,
+}
+impl<'a> IntegerGroups<'a> {
+    pub fn bind(
+        tab: &Table,
+        keys: &'a [(bool, String)],
+        projection: &'a [Projection<'_>],
+    ) -> Option<Self> {
+        let [(false, key)] = keys else { return None };
+        let integer = |c: &str| domain(tab.schema.fields.get(c)) == Some(Domain::Integer);
+        if tab.schema.collection || !integer(key) || projection.len() > 16 {
+            return None;
+        }
+        let mut inputs = Vec::new();
+        for (_, fun, field) in projection {
+            inputs.push(match (*fun, field) {
+                ("", Some((false, c))) if c == key => Input::Key,
+                ("count", None) => Input::Count,
+                ("sum" | "sum_zero" | "avg", Some((false, c))) if integer(c) => Input::Sum(c),
+                _ => return None,
+            });
+        }
+        Some(Self {
+            key,
+            values: Vec::with_capacity(inputs.len()),
+            inputs,
+            states: BTreeMap::new(),
+        })
+    }
+
+    pub fn push(&mut self, r: &Record) -> Result<bool> {
+        let number = |name: &str| match r.get(name) {
+            None | Some(V::Null) => Some(None),
+            Some(V::Number(n)) if n.as_str() != "-0" => n.as_i64().map(Some),
+            _ => None,
+        };
+        let Some(key) = number(self.key) else {
+            return Ok(false);
+        };
+        if self.states.len() >= 64 && !self.states.contains_key(&key) {
+            return Ok(false);
+        }
+        self.values.clear();
+        for input in &self.inputs {
+            self.values.push(match input {
+                Input::Key => None,
+                Input::Count => Some(0),
+                Input::Sum(c) => {
+                    let Some(v) = number(c) else { return Ok(false) };
+                    v
+                }
+            });
+        }
+        let acc = self
+            .states
+            .entry(key)
+            .or_insert_with(|| vec![(Decimal::ZERO, 0); self.inputs.len()]);
+        for ((sum, n), v) in acc.iter_mut().zip(&self.values) {
+            if let Some(x) = v {
+                *n += 1;
+                if *x != 0 {
+                    *sum = sum
+                        .checked_add(Decimal::from(*x))
+                        .ok_or_else(|| invalid("overflow"))?;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn transfer(self, groups: &mut Groups) -> Result<()> {
+        for (key, cells) in self.states {
+            let mut state = Vec::with_capacity(cells.len());
+            for (input, (sum, n)) in self.inputs.iter().zip(cells) {
+                state.push(match input {
+                    Input::Key => (json!(key), u64::from(key.is_some())),
+                    Input::Sum(_) if n != 0 => (serde_json::from_str(&sum.to_string())?, n),
+                    _ => (V::Null, n),
+                });
+            }
+            // Use the ordinary serialized group key for stable order and spills.
+            let encoded = serde_json::to_string(&[key])?;
+            groups.bytes +=
+                encoded.len() + 96 + state.len() * size_of::<(V, u64)>() + payload(&state)?;
+            groups.states.insert(encoded, state);
+        }
+        Ok(())
+    }
+}
+
+fn payload(cells: &[(V, u64)]) -> Result<usize> {
+    let mut size = crate::snapshots::Count::default();
+    for (v, _) in cells {
+        match v {
+            V::Null => (),
+            V::Number(n) => size.0 += n.as_str().len() as u64,
+            _ => serde_json::to_writer(&mut size, v)?,
+        }
+    }
+    Ok(size.0 as usize)
+}
+
 // While the aggregate table fits, retain just one state per group. On
 // pressure, seed a stable sort with those states before all later inputs.
 #[derive(Default)]
@@ -430,19 +553,11 @@ impl Groups {
         if let Some(tail) = &mut self.tail {
             return tail.push(tx, vec![V::String(key)], values);
         }
-        let acc = self.states.entry(key.clone()).or_insert_with(|| {
-            self.bytes += key.len() + 96 + cols.len() * size_of::<(V, u64)>();
+        let key_len = key.len();
+        let acc = self.states.entry(key).or_insert_with(|| {
+            self.bytes += key_len + 96 + cols.len() * size_of::<(V, u64)>();
             vec![(V::Null, 0); cols.len()]
         });
-        let payload = |cells: &[(V, u64)]| -> Result<usize> {
-            let mut size = crate::snapshots::Count::default();
-            for (v, _) in cells {
-                if !v.is_null() {
-                    serde_json::to_writer(&mut size, v)?;
-                }
-            }
-            Ok(size.0 as usize)
-        };
         self.bytes -= payload(acc)?;
         accumulate(acc, cols, values)?;
         self.bytes += payload(acc)?;

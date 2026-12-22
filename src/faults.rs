@@ -1193,6 +1193,25 @@ fn group_validation_dedup_and_byte_target() -> Result<()> {
     Ok(())
 }
 #[test]
+fn adaptive_groups_keep_sync_barrier() -> Result<()> {
+    let (_dir, db, admin) = store(Default::default())?;
+    assert_eq!(db.write_stats()?["adaptive_groups"], false);
+    drop(admin);
+    let db = db.with_adaptive_groups(true)?;
+    let [a, b] = together(&db, insert(1, "a"), insert(2, "b"));
+    a?;
+    b?;
+    assert_eq!(db.stats()?["rows"], 2);
+    assert_eq!(db.write_stats()?["writes"]["peak_group"], 2);
+    db.0.log.lock().unwrap().fault = Some(Fault::SyncError);
+    for result in together(&db, insert(3, "c"), insert(4, "d")) {
+        assert!(matches!(result, Err(Error::Unknown)));
+    }
+    assert_eq!(db.stats()?["rows"], 2);
+    Ok(())
+}
+
+#[test]
 fn group_conflict_waits_for_durability() -> Result<()> {
     let (_dir, db, _s) = store(Default::default())?;
     db.0.log.lock().unwrap().fault = Some(Fault::SyncError);
@@ -1905,6 +1924,9 @@ fn lazyfs_power_loss() -> Result<()> {
         let mut file = std::fs::File::create_new(&ack)?;
         file.write_all(&serde_json::to_vec(&(db.snapshot().seq, response))?)?;
         file.sync_all()?;
+        // The guest may lose its kernel cache. Seal the independent oracle's
+        // name before the checkpoint move, never after it.
+        std::fs::File::open(&dir)?.sync_all()?;
         Ok(())
     };
     if phase == "unsynced" {
@@ -1922,3 +1944,85 @@ fn lazyfs_power_loss() -> Result<()> {
     db.rotate_with_authority(|| s.authorized_admin(), || Ok(()), || Ok(()), false, commit)?;
     panic!("expected crash")
 }
+
+#[test]
+fn ambiguous_publication_preserves_wal_and_private_ticket() -> Result<()> {
+    let (dir, db, mut s) = store(Default::default())?;
+    let path = dir.path().join("store");
+    s.run(insert(1, "initial"))?;
+    let seq = s.checkpoint()?;
+    s.run(insert(2, "durable"))?;
+    drop((s, db));
+    let active = path.join(format!("gen-{seq:020}.active"));
+    let text = std::fs::read_to_string(&active)?;
+    let base = path.join(text.split_whitespace().nth(1).unwrap());
+    let pending = base.with_extension("pending");
+    let retired = active.with_extension("retired");
+    let wal = base.with_extension("wal");
+    let bytes = std::fs::read(&wal)?;
+    std::fs::hard_link(&active, &pending)?;
+    std::fs::copy(&active, &retired)?;
+    assert!(Database::open(&path).is_err());
+    assert_eq!(std::fs::read(&wal)?, bytes);
+    assert!(pending.is_file());
+    std::fs::remove_file(retired)?;
+    assert_eq!(Database::inspect(&path)?.stats()?["rows"], 2);
+    assert!(pending.is_file());
+    let db = Database::open(&path)?;
+    assert!(!pending.exists());
+    assert_eq!(std::fs::read_to_string(active)?, text);
+    assert_eq!(std::fs::read(wal)?, bytes);
+    assert_eq!(db.login("admin", PW)?.integrity()?["rows"], 2);
+    Ok(())
+}
+
+#[test]
+fn rejected_markers_do_not_repair_or_replace_the_wal() -> Result<()> {
+    let (dir, db, mut s) = store(Default::default())?;
+    let path = dir.path().join("store");
+    s.run(insert(1, "first"))?;
+    let cut = s.checkpoint()?;
+    s.run(insert(2, "committed"))?;
+    drop((s, db));
+    let marker = path.join(format!("gen-{cut:020}.active"));
+    let head = std::fs::read_to_string(&marker)?;
+    let stem = path.join(head.split_whitespace().nth(1).unwrap());
+    let wal = stem.with_extension("wal");
+    let pending = stem.with_extension("pending");
+    let mut bytes = std::fs::read(&wal)?;
+    bytes.extend(b"TX01");
+    std::fs::write(&wal, &bytes)?;
+    std::fs::write(&pending, "unrelated")?;
+    let reject = || -> Result<()> {
+        assert!(Database::open(&path).is_err());
+        assert_eq!(std::fs::read(&wal)?, bytes);
+        assert_eq!(std::fs::read_to_string(&pending)?, "unrelated");
+        Ok(())
+    };
+    let alias = path.join(format!("gen-{cut}.active"));
+    std::fs::write(&alias, &head)?;
+    reject()?;
+    std::fs::remove_file(alias)?;
+    std::fs::write(&marker, format!("{head:257}"))?;
+    reject()?;
+    std::fs::remove_file(&marker)?;
+    std::fs::create_dir(&marker)?;
+    reject()?;
+    std::fs::remove_dir(&marker)?;
+    #[cfg(unix)]
+    {
+        let target = path.join("other");
+        std::fs::write(&target, &head)?;
+        std::os::unix::fs::symlink(target, &marker)?;
+        reject()?;
+        std::fs::remove_file(&marker)?;
+    }
+    std::fs::write(marker, head)?;
+    assert_eq!(Database::open(&path)?.stats()?["rows"], 2);
+    assert_eq!(std::fs::read_to_string(pending)?, "unrelated");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[path = "loss_tests.rs"]
+mod loss_tests;

@@ -1,0 +1,60 @@
+name: Release checks
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check pinned toolchain and formatting
+        run: |
+          rustup show active-toolchain
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
+      - name: Build historical readers from their original lockfiles
+        run: |
+          set -euo pipefail
+          unset DATABASE_URL
+          suffix=""
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
+          # Both source trees have the same Cargo package name and version.
+          # A shared target directory can silently reuse the first executable.
+          build_reader() {
+            local label=$1 revision=$2
+            local dir="target/reader-$label"
+            mkdir -p "$dir"
+            git archive "$revision" | tar -xf - -C "$dir"
+            cargo build --locked --release --bin pulsedb --manifest-path "$dir/Cargo.toml" --target-dir "target/readers/$label"
+            cp "target/readers/$label/release/pulsedb$suffix" "target/$label$suffix"
+            test -s "target/$label$suffix"
+          }
+          build_reader pc16 f4339663dcf55c6d8607a5e6200167f8a8567549
+          build_reader pc17 92a936d11e575f325f40c7b1082d09905251c134
+          if cmp -s "target/pc16$suffix" "target/pc17$suffix"; then
+            echo "Historical readers are identical" >&2
+            exit 1
+          fi
+          echo "PULSE_PREVIOUS_SERVER=target/pc16$suffix" >> "$GITHUB_ENV"
+          echo "PULSE_PC16_SERVER=target/pc16$suffix" >> "$GITHUB_ENV"
+          echo "PULSE_PC17_SERVER=target/pc17$suffix" >> "$GITHUB_ENV"
+      - name: Release suite including format_contract and frozen readers
+        run: |
+          unset DATABASE_URL
+          test -s "$PULSE_PC16_SERVER" && test -s "$PULSE_PC17_SERVER" || exit 1
+          cargo test --locked --release --workspace --lib --tests
+      - name: Lint the engine and optional verification code
+        run: cargo clippy --locked --workspace --lib --tests --features decoder-checks -- -D warnings

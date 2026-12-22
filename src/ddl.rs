@@ -258,16 +258,15 @@ impl State {
                         {
                             return Err(Error::Conflict);
                         }
-                    } else if let Some(label) = &binding.label {
-                        if cat
+                    } else if let Some(label) = &binding.label
+                        && cat
                             .names
                             .entry(t.clone())
                             .or_default()
                             .insert(label.clone(), c.clone())
                             .is_some()
-                        {
-                            return Err(Error::IndexExists);
-                        }
+                    {
+                        return Err(Error::IndexExists);
                     }
                     cat.constraints
                         .entry(t.clone())

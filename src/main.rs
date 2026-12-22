@@ -238,7 +238,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(v) = env::var_os("PULSE_GROUP_WAIT_US") {
                 cfg.wait_us = v.to_string_lossy().parse()?;
             }
-            let db = db.with_commit_options(cfg)?;
+            let adaptive = matches!(env::var("PULSE_GROUP_ADAPTIVE").as_deref(), Ok("1"));
+            let db = db
+                .with_commit_options(cfg)?
+                .with_adaptive_groups(adaptive)?;
             let tls = net::tls(&dir)?;
             let native = TcpListener::bind((
                 "127.0.0.1",

@@ -1,0 +1,55 @@
+name: Offline regression campaigns
+on:
+  schedule:
+    - cron: '23 2 * * *'
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per target
+        type: choice
+        default: '180'
+        options: ['180', '1800', '7200', '14400']
+
+permissions:
+  contents: read
+
+jobs:
+  campaign:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [wal, segment, page, protocol, sql, session]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: corpus-v1-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: corpus-v1-${{ matrix.target }}-
+      - name: Prepare the locked fuzz workspace
+        run: |
+          rustup toolchain install nightly --profile minimal
+          rustc +nightly -Vv
+          cargo +nightly install cargo-fuzz --version 0.13.2 --locked
+          cargo +nightly fetch --locked --manifest-path fuzz/Cargo.toml
+      - name: Run one synthetic target with AddressSanitizer
+        env:
+          CARGO_NET_OFFLINE: 'true'
+          BUDGET: ${{ inputs.seconds || '180' }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          python3 scripts/fuzz-decoders.py --target "$TARGET" --seconds "$BUDGET" --seed "$GITHUB_RUN_NUMBER" 2>&1 | tee campaign.log
+          git diff --exit-code -- fuzz/Cargo.lock
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: failure()
+        with:
+          name: failure-${{ matrix.target }}-${{ github.run_attempt }}
+          path: |
+            campaign.log
+            fuzz/artifacts/${{ matrix.target }}/
+          retention-days: 7

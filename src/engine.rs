@@ -65,6 +65,8 @@ enum Notice {
 #[derive(Default)]
 struct Queue {
     active: bool,
+    // Number of simultaneous callers observed at the last durable publication.
+    recent: Option<(Instant, usize, u64)>,
     // Preserve a slot for a frame that may be deferred by the byte limit.
     deferred_slot: bool,
     waiting_decisions: usize,
@@ -135,6 +137,7 @@ struct Inner {
     archive: export::Archive,
     snapshots: crate::snapshots::Registry,
     full: Condvar,
+    adaptive_groups: bool,
     space: Condvar,
     options: CommitOptions,
     readonly: bool,
@@ -347,6 +350,7 @@ impl Database {
             snapshots: Default::default(),
             readonly: log.readonly,
             full: Condvar::new(),
+            adaptive_groups: false,
             space: Condvar::new(),
             options: CommitOptions::default(),
             pending: Mutex::default(),
@@ -361,6 +365,14 @@ impl Database {
         Arc::get_mut(&mut self.0)
             .ok_or_else(|| invalid("database already shared"))?
             .options = options;
+        Ok(self)
+    }
+    /// Let overlapping autocommits share the next flush after a slow sync.
+    /// Explicit nonzero group waits take precedence.
+    pub fn with_adaptive_groups(mut self, enabled: bool) -> Result<Self> {
+        Arc::get_mut(&mut self.0)
+            .ok_or_else(|| invalid("database already shared"))?
+            .adaptive_groups = enabled;
         Ok(self)
     }
     /// Coordinate checkpoints and cleanup across stores and processes.
@@ -426,7 +438,7 @@ impl Database {
         let log = self.0.log_or_halt();
         let queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
         Ok(
-            json!({"options":self.0.options,"writes":log.writes,"halted":log.poisoned,"publishing":log.mirror.is_some(),
+            json!({"options":self.0.options,"adaptive_groups":self.0.adaptive_groups,"writes":log.writes,"halted":log.poisoned,"publishing":log.mirror.is_some(),
             "queue_depth":queue.jobs.len(),"peak_queue":queue.peak,"waiting_decisions":queue.waiting_decisions,
             "maintenance":self.0.maintenance.stats(),
             "automatic":self.0.automatic.report(&log),
@@ -658,7 +670,7 @@ impl Database {
     fn admit(&self, mut queue: std::sync::MutexGuard<'_, Queue>) -> bool {
         queue.observe_depth();
         let options = self.0.options;
-        if options.wait_us > 0 && queue.jobs.len() >= options.max_group {
+        if self.0.adaptive_groups || options.wait_us > 0 && queue.jobs.len() >= options.max_group {
             self.0.full.notify_one();
         }
         !std::mem::replace(&mut queue.active, true)
@@ -732,19 +744,31 @@ impl Database {
             return Err(Error::Unknown);
         }
         let mut timing = WriteStats::default();
-        if options.wait_us > 0 && options.max_group > 1 {
+        if (options.wait_us > 0 || self.0.adaptive_groups) && options.max_group > 1 {
             let queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
             if let Some(first) = queue.jobs.front() {
-                let remaining =
-                    Duration::from_micros(options.wait_us).saturating_sub(first.queued.elapsed());
-                if !remaining.is_zero() && queue.jobs.len() < options.max_group {
+                let (target, remaining) = if options.wait_us != 0 {
+                    (
+                        options.max_group,
+                        Duration::from_micros(options.wait_us)
+                            .saturating_sub(first.queued.elapsed()),
+                    )
+                } else if let Some((at, writers, us)) = queue.recent {
+                    // Measure from publication, even for requests queued during
+                    // that sync. Give returning callers at most 1 ms to rejoin.
+                    (
+                        writers.min(options.max_group),
+                        Duration::from_micros(us).saturating_sub(at.elapsed()),
+                    )
+                } else {
+                    (1, Duration::ZERO)
+                };
+                if !remaining.is_zero() && queue.jobs.len() < target {
                     let start = Instant::now();
                     drop(
                         self.0
                             .full
-                            .wait_timeout_while(queue, remaining, |q| {
-                                q.jobs.len() < options.max_group
-                            })
+                            .wait_timeout_while(queue, remaining, |q| q.jobs.len() < target)
                             .map_err(|_| Error::Unknown)?,
                     );
                     let actual = start.elapsed();
@@ -873,6 +897,12 @@ impl Database {
             stats.append_histogram.observe(append);
             stats.sync_histogram.observe(sync);
             stats.prepare_histogram.observe(timing.prepare_ns);
+            if self.0.adaptive_groups {
+                let mut queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
+                let writers = queue.jobs.len() + replies.len();
+                queue.recent = (writers > 1 && sync >= 500_000)
+                    .then(|| (Instant::now(), writers, (sync / 3000).min(1000)));
+            }
         }
         if buf.capacity() <= 1 << 20 {
             log.buffer = buf;
@@ -1101,6 +1131,9 @@ impl Database {
         let started = Instant::now();
         let lock = || inner.log.lock().map_err(|_| Error::Unknown);
         let log = lock()?;
+        let cut_wait_us = started.elapsed().as_micros() as u64;
+        let mut copy_wait = std::time::Duration::ZERO;
+        let mut catchup_wait = std::time::Duration::ZERO;
         let begin = Instant::now();
         if log.readonly || log.poisoned {
             return Err(Error::Unknown);
@@ -1134,7 +1167,9 @@ impl Database {
             if through - offset > 512 << 20 {
                 fail!("checkpoint cannot keep up with writes")
             }
+            let waiting = Instant::now();
             let mut log = lock()?;
+            copy_wait += waiting.elapsed();
             let begin = Instant::now();
             let len = log.read_committed(through, &mut buf)?;
             #[cfg(test)]
@@ -1162,7 +1197,9 @@ impl Database {
             if let Some(f) = hook.take() {
                 f()?;
             }
+            let waiting = Instant::now();
             let log = lock()?;
+            catchup_wait += waiting.elapsed();
             let begin = Instant::now();
             if log.poisoned || log.bytes < through {
                 return Err(Error::Unknown);
@@ -1228,6 +1265,9 @@ impl Database {
             published_seq,
             mirrored_commits: published_seq - latest,
             handoff_wait_us,
+            cut_wait_us,
+            copy_wait_us: copy_wait.as_micros() as u64,
+            catchup_wait_us: catchup_wait.as_micros() as u64,
             elapsed_ns: nanos(started.elapsed()),
             lock_ns: nanos(held + begin.elapsed()),
             segment_bytes,
@@ -2358,7 +2398,18 @@ impl Txn {
     }
     pub fn field(&self, row: &Record, c: &str) -> Result<V> {
         let mut parts = c.split('.');
-        let Some(value) = row.get(&parts.next().unwrap_or_default().to_lowercase()) else {
+        let name = parts.next().unwrap_or_default();
+        let lower;
+        let name = if name
+            .bytes()
+            .any(|b| b.is_ascii_uppercase() || !b.is_ascii())
+        {
+            lower = name.to_lowercase();
+            &lower
+        } else {
+            name
+        };
+        let Some(value) = row.get(name) else {
             return Ok(V::Null);
         };
         let mut value = expand_charged(&self.dir, value, Some(&self.s.pool.transient))?;

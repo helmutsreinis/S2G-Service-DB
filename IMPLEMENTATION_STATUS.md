@@ -51,6 +51,8 @@ The memory-resident catalog, uncheckpointed keys, pending deliveries and single 
 
 ## Latest verification
 
+[PC17 stabilization](benchmarks/pc17-stability.md) covers the frozen readers, concurrent WAL faults, ext4 guest journal recovery, SQL and session checks, and checkpoint timing. [Reproduction steps](docs/pc17.md) include the optional Linux ext4 launcher and local campaigns. A corrupt complete frame still requires operator intervention. Physical power loss remains untested.
+
 [Concurrent checkpoints](benchmarks/concurrent-checkpoints.md) compare publication and request latency with two writers and two readers.
 
 [Longer mixed workloads](benchmarks/packed-storage.md) cover cost-based field placement, immutable batches and shared budgets.

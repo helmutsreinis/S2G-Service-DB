@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <S2GWeb Condition="'$(S2GWeb)' == ''">$(MSBuildProjectDirectory)/../../../../S2G-Pulse-Web/S2GPulseWeb.Web</S2GWeb>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="$(S2GWeb)/Data/WorkflowCanvasAsset.cs" Link="Engine/%(Filename).cs" />
+    <ProjectReference Include="../PulseDB.EntityFrameworkCore/PulseDB.EntityFrameworkCore.csproj" />
+    <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.4" />
+    <Compile Include="$(S2GWeb)/Data/Workflow.cs;$(S2GWeb)/Data/WorkflowNode.cs;$(S2GWeb)/Data/WorkflowExecution.cs;$(S2GWeb)/Data/DistributedLease.cs;$(S2GWeb)/Data/NodeExecutionModels.cs" Link="Engine/%(Filename).cs" />
+    <Compile Include="$(S2GWeb)/Logic/LeaseService.cs;$(S2GWeb)/Logic/NodeExecutionManager.cs;$(S2GWeb)/Logic/Nodes/INodeExecutor.cs;$(S2GWeb)/Logic/Nodes/BaseNodeExecutor.cs" Link="Engine/%(Filename).cs" />
+    <Compile Include="$(S2GWeb)/Logic/Nodes/DatabaseQueryBuilder/*.cs;$(S2GWeb)/Logic/Nodes/Postgres/*.cs;$(S2GWeb)/Logic/Nodes/Mongo/MongoDbConfig.cs" Link="Engine/%(Filename).cs" />
+  </ItemGroup>
+</Project>

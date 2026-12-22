@@ -11,6 +11,7 @@ public sealed class PulseReader : DbDataReader
 {
     private readonly JsonElement[] rows;
     private readonly string[] columns;
+    private readonly JsonElement[]? cells;
     private readonly PulseConnection? close;
     private bool closed;
     private int index = -1;
@@ -22,7 +23,50 @@ public sealed class PulseReader : DbDataReader
         rows = result.ValueKind == JsonValueKind.Array
             ? result.EnumerateArray().Take(behavior.HasFlag(CommandBehavior.SingleRow) ? 1 : int.MaxValue).ToArray()
             : [];
-        columns = rows.SelectMany(row => row.EnumerateObject().Select(field => field.Name)).Distinct(StringComparer.Ordinal).ToArray();
+        if (rows.Length == 0)
+        {
+            columns = [];
+            return;
+        }
+
+        // A SQL projection normally has the same field order in every row.
+        // Validate that shape before using ordinal reads. A sparse document
+        // still exposes the union of names, in first-seen order.
+        columns = rows[0].EnumerateObject().Select(field => field.Name).ToArray();
+        for (int i = 1; i < rows.Length; i++)
+        {
+            int ordinal = 0;
+            foreach (var field in rows[i].EnumerateObject())
+            {
+                if (ordinal >= columns.Length || !field.NameEquals(columns[ordinal]))
+                {
+                    columns = UnionColumns(i);
+                    return;
+                }
+                ordinal++;
+            }
+            if (ordinal != columns.Length)
+            {
+                columns = UnionColumns(i);
+                return;
+            }
+        }
+        // Reuse a single row of element handles. EF commonly reads each
+        // cell twice (IsDBNull, then a typed getter).
+        if (columns.Length >= 4) cells = new JsonElement[columns.Length];
+    }
+
+    private string[] UnionColumns(int start)
+    {
+        var names = new List<string>(columns);
+        var seen = new HashSet<string>(columns, StringComparer.Ordinal);
+        for (int i = start; i < rows.Length; i++)
+        foreach (var field in rows[i].EnumerateObject())
+        {
+            var name = field.Name;
+            if (seen.Add(name)) names.Add(name);
+        }
+        return names.ToArray();
     }
     public override int RecordsAffected { get; }
     public override int Depth => 0;
@@ -33,7 +77,13 @@ public sealed class PulseReader : DbDataReader
     {
         ObjectDisposedException.ThrowIf(closed, this);
         if (index < rows.Length) index++;
-        return index < rows.Length;
+        if (index >= rows.Length) return false;
+        if (cells != null)
+        {
+            int ordinal = 0;
+            foreach (var field in rows[index].EnumerateObject()) cells[ordinal++] = field.Value;
+        }
+        return true;
     }
     public override bool NextResult() { index = rows.Length; return false; }
     public override void Close() { if (!closed) { closed = true; close?.Close(); } }
@@ -50,6 +100,7 @@ public sealed class PulseReader : DbDataReader
     private JsonElement Cell(int ordinal)
     {
         if (closed || index < 0 || index >= rows.Length) throw new InvalidOperationException("Reader is not positioned on a row");
+        if (cells != null) return cells[ordinal];
         return rows[index].TryGetProperty(columns[ordinal], out var value) ? value : default;
     }
     private static object ConvertCell(JsonElement v) => v.ValueKind switch

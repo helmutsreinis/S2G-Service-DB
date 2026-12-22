@@ -566,6 +566,9 @@ impl<'a> Graph<'a> {
             open().unwrap_or_else(|e| Box::new(std::iter::once(Err(e))))
         }))
     }
+    pub fn single_right(&self) -> bool {
+        self.rel.len() == 2
+    }
     pub fn rows<'b>(&'b self, needed: &[String]) -> Result<Pairs<'b>> {
         let r = &self.rel[self.root];
         let (plan, bindings) = self
@@ -597,6 +600,18 @@ impl<'a> Graph<'a> {
             } else {
                 self.partition(tuples, s)?
             };
+        }
+        // A two-table join can pass the actual right row to the bound
+        // projection. No intermediate map of cloned "1:column" values.
+        if self.single_right() {
+            return Ok(Box::new(tuples.map(move |ids| {
+                let ids = ids?;
+                let base = self.rel[0].get(&ids[0])?;
+                let other = (!ids[1].is_null())
+                    .then(|| self.rel[1].get(&ids[1]))
+                    .transpose()?;
+                Ok((base, other))
+            })));
         }
         let mut fields = vec![std::collections::BTreeSet::new(); self.rel.len()];
         for f in needed {

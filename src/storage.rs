@@ -132,7 +132,7 @@ impl Log {
         if create {
             wal.write_all(MAGIC)?;
             wal.sync_all()?;
-            sync_dir(path)?;
+            sync_created_store(path, sync_dir)?;
         }
         let mut magic = [0u8; 8];
         wal.rewind()?;
@@ -189,6 +189,9 @@ impl Log {
                 let seq = seq
                     .parse::<u64>()
                     .map_err(|_| Error::Invalid("manifest name".into()))?;
+                if n != format!("gen-{seq:020}.active") {
+                    fail!("noncanonical manifest name")
+                }
                 last = Some(last.unwrap_or(0u64).max(seq));
             }
         }
@@ -199,7 +202,17 @@ impl Log {
             });
         };
         let mut manifest = String::new();
-        File::open(self.dir.join(format!("gen-{seq:020}.active")))?
+        // Never replay or repair the WAL behind an ambiguous publication.
+        let active = self.dir.join(format!("gen-{seq:020}.active"));
+        let metadata = active.symlink_metadata()?;
+        let retired = active.with_extension("retired");
+        if !metadata.is_file()
+            || metadata.len() > 256
+            || !matches!(retired.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            fail!("invalid or ambiguous active manifest")
+        }
+        File::open(active)?
             .take(256)
             .read_to_string(&mut manifest)?;
         let pieces: Vec<_> = manifest.split_whitespace().collect();
@@ -407,6 +420,17 @@ impl Log {
         Ok((append, sync))
     }
 }
+// A new store (including a backup) adds one name to each directory.
+// Persist pulse.wal inside the store, then the store in its existing parent.
+fn sync_created_store(path: &Path, mut sync: impl FnMut(&Path) -> Result<()>) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    sync(path)?;
+    sync(parent)
+}
+
 #[cfg(unix)]
 pub(crate) fn sync_dir(path: &Path) -> Result<()> {
     File::open(path)?.sync_all()?;
@@ -525,6 +549,24 @@ pub fn read_blob(dir: &Path, id: &str) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+    #[test]
+    fn new_store_checks_both_directory_barriers_in_order() {
+        for (dir, parent) in [("store", "."), ("parent/store", "parent")] {
+            for fail_at in [1, 2, 3] {
+                let mut seen = Vec::new();
+                let result = sync_created_store(Path::new(dir), |p| {
+                    seen.push(p.to_owned());
+                    if seen.len() == fail_at {
+                        return Err(std::io::Error::other("barrier failed").into());
+                    }
+                    Ok(())
+                });
+                assert_eq!(seen, [Path::new(dir), Path::new(parent)][..fail_at.min(2)]);
+                assert_eq!(result.is_ok(), fail_at == 3);
+            }
+        }
+    }
+
     #[test]
     fn directory_barrier_requires_a_real_directory() -> Result<()> {
         let root = tempfile::tempdir()?;

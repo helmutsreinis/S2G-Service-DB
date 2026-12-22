@@ -158,7 +158,13 @@ pub async fn dispatch(h: Handle, q: V) -> Result<V> {
 }
 pub fn response(r: Result<V>) -> V {
     match r {
-        Ok(v) => json!({"ok":v}),
+        // Move large result arrays into the envelope instead of rebuilding
+        // each object through serde_json before encoding the frame.
+        Ok(v) => {
+            let mut reply = json!({});
+            reply["ok"] = v;
+            reply
+        }
         Err(e) => {
             let code = e.code();
             let message = match e {
@@ -213,8 +219,15 @@ pub async fn accept(db: Database, listener: TcpListener, acceptor: TlsAcceptor) 
 }
 
 async fn connection(db: Database, socket: TcpStream, acceptor: TlsAcceptor) {
+    serve_stream(db, acceptor.accept(socket)).await
+}
+
+async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    db: Database,
+    transport: impl Future<Output = std::io::Result<S>>,
+) {
     let handshake = async {
-        let mut io = acceptor.accept(socket).await?;
+        let mut io = transport.await?;
         let auth = read_bounded(&mut io, 4096).await?;
         if auth["version"] != 1 {
             return Err(Error::Denied);
@@ -277,6 +290,10 @@ async fn connection(db: Database, socket: TcpStream, acceptor: TlsAcceptor) {
         }
     }
 }
+#[cfg(any(test, feature = "decoder-checks"))]
+#[path = "session_checks.rs"]
+pub(crate) mod session_checks;
+
 pub struct Client {
     io: tokio_rustls::client::TlsStream<TcpStream>,
     next: u64,

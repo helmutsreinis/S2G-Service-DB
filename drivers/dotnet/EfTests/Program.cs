@@ -836,6 +836,15 @@ static async Task TestRelations(Relations db)
     var roots = await db.Set<Parent>().Include(p => p.Children).OrderBy(p => p.Id).Take(2).ToListAsync();
     Check(roots.Count == 2 && roots[0].Children.Count == 2 && roots[1].Children.Count == 0, "collection include");
     var parents = db.Set<Parent>().AsNoTracking().Include(p => p.Children).OrderBy(p => p.Id);
+    int parentId = 1;
+    var byKey = parents.Where(p => p.Id == parentId);
+    Check((await byKey.FirstAsync()).Children.Count == 2, "first parent includes all children");
+    Check((await byKey.SingleAsync()).Children.Count == 2, "single parent includes all children");
+    Check(await byKey.Skip(1).FirstOrDefaultAsync() == null, "key lookup respects offset");
+    parentId = 2;
+    Check((await byKey.SingleAsync()).Children.Count == 0, "reuse key query for childless parent");
+    parentId = 3;
+    Check(await byKey.SingleOrDefaultAsync() == null, "missing parent");
     Check((await parents.Take(1).ToListAsync()).Single().Children.Count == 2, "parent bound");
     Check((await parents.ToListAsync()).Count == 2, "guarded include");
     Check((await parents.Skip(1).Take(1).ToListAsync()).Single().Id == 2, "skip parent");

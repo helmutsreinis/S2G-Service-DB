@@ -760,7 +760,26 @@ impl Rows {
         })
     }
     pub fn values(&self) -> impl Iterator<Item = Result<Arc<Record>>> + '_ {
-        self.iter().map(|entry| entry.map(|(_, _, r)| r))
+        // With no immutable base there is nothing to merge. A values-only
+        // scan need not copy each primary key or construct a range cursor.
+        let recent = self
+            .base
+            .is_none()
+            .then(|| self.delta.iter())
+            .into_iter()
+            .flatten()
+            .filter_map(|(_, v)| match v.body.as_ref()? {
+                Payload::Record(body) => Some(body.read().map(|row| self.visible(row))),
+                Payload::Member => Some(RowRef::Member.read()),
+            });
+        let merged = self
+            .base
+            .is_some()
+            .then(|| self.iter())
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.map(|(_, _, r)| r));
+        recent.chain(merged)
     }
 
     // Diff committed overlays only within one immutable page generation.

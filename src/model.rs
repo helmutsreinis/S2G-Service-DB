@@ -93,13 +93,12 @@ pub(crate) fn decimal_text(raw: &str) -> Result<String> {
     Ok(out)
 }
 pub fn dec(v: &V) -> Option<Decimal> {
-    Decimal::from_str_exact(
-        v.as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| v.to_string())
-            .as_str(),
-    )
-    .ok()
+    let text = match v {
+        V::String(s) => s.as_str(),
+        V::Number(n) => n.as_str(),
+        _ => return None,
+    };
+    Decimal::from_str_exact(text).ok()
 }
 pub fn now() -> u64 {
     std::time::SystemTime::now()

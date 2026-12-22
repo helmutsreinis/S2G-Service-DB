@@ -127,6 +127,9 @@ try
             await Expect("FRAME_LIMIT", () => db.ExecuteAsync(sql: new string('x', 4 << 20)));
             await Expect("SESSION_CONTROL", () => db.CommandAsync(new { op = "sql", sql = " COMMIT" }));
             await db.ExecuteAsync("create table demo.ids(id bigint primary key,n int)");
+            await db.ExecuteAsync("create collection demo.sparse");
+            await db.CommandAsync(new { op = "insert", table = "demo.sparse", row = new { id = 1, a = 1, b = 2, c = 3 } });
+            await db.CommandAsync(new { op = "insert", table = "demo.sparse", row = new { id = 2, a = 4, c = 5, d = 6 } });
             var rows = Enumerable.Range(0, 257).Select(i => new object?[] { 9007199254740993L + i, i }).ToArray();
             for (int i = 0; i < 2; i++)
                 await db.BulkInsertAsync("demo.ids", ["id", "n"], rows, operationId: "repeat-load");
@@ -210,6 +213,26 @@ static async Task TestProvider(PulsePool pool, string file, string password)
     }
     await using DbConnection connection = new PulseConnection(pool);
     await connection.OpenAsync();
+    using (var probe = connection.CreateCommand())
+    {
+        probe.CommandText = "select id,n,n as copy1,n as copy2 from demo.ids order by n";
+        using (var result = await probe.ExecuteReaderAsync())
+        {
+            int seen = 0;
+            while (await result.ReadAsync())
+            {
+                Check(result.GetInt32("copy2") == seen && result.GetInt64("id") == 9007199254740993L + seen &&
+                    !result.IsDBNull(result.GetOrdinal("n")) && result.GetInt32("copy1") == seen, "wide reader");
+                seen++;
+            }
+            Check(seen == 257, "wide reader count");
+        }
+        probe.CommandText = "select * from demo.sparse order by id";
+        using var docs = await probe.ExecuteReaderAsync();
+        Check(docs.FieldCount == 5 && docs.GetName(4) == "d", "sparse union");
+        Check(docs.Read() && docs.IsDBNull(docs.GetOrdinal("d")) && docs.GetInt32("b") == 2, "first document");
+        Check(docs.Read() && docs.IsDBNull(docs.GetOrdinal("b")) && docs.GetInt32("d") == 6, "second document");
+    }
     using var command = connection.CreateCommand();
     command.CommandText = "select id,label,price,note from demo.products where id=@id";
     var parameter = command.CreateParameter();

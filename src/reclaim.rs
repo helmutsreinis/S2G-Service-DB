@@ -751,6 +751,20 @@ impl Log {
                 continue;
             };
             let Ok(seq) = generation(name) else { continue };
+            // A no-clobber publication may link the new name before unlinking
+            // the private one. Writable recovery has sealed the active name.
+            // Only discard the matching ticket, never the active pair.
+            if seq == self.cut
+                && self.head.is_some()
+                && matches!(regular(&path), Ok(Some(1..=256)))
+                && let Ok(text) = fs::read_to_string(&path)
+                && self.head.as_ref() == Some(&text)
+                && text.split_whitespace().nth(1) == Some(name)
+            {
+                fs::remove_file(path)?;
+                sync_dir(&self.dir)?;
+                continue;
+            }
             if seq <= self.cut
                 || seq > self.seq
                 || !matches!(regular(&path), Ok(Some(1..=256)))
