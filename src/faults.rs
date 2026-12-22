@@ -1817,3 +1817,108 @@ fn foreign_install_rechecks_both_sides_after_eviction() -> Result<()> {
     s.integrity()?;
     Ok(())
 }
+
+// The external runner kills its own disposable LazyFS server after this
+// process exits, then invokes the verifier on the backing directory.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "run via scripts/lazyfs.py"]
+fn lazyfs_power_loss() -> Result<()> {
+    let dir = std::path::PathBuf::from(std::env::var_os("PULSE_LOSS_ROOT").unwrap());
+    let path = dir.join("store");
+    let phase = std::env::var("PULSE_LOSS_PHASE").unwrap();
+    let ack = dir.join("ack");
+    if std::env::var_os("PULSE_LOSS_VERIFY").is_some() {
+        let db = Database::open(&path)?;
+        let mut s = db.login("admin", PW)?;
+        let (seq, response): (u64, V) = serde_json::from_slice(&std::fs::read(ack)?)?;
+        assert_eq!(db.snapshot().seq, seq);
+        assert_eq!(
+            db.snapshot().receipts.get("admin:key-5").unwrap()["response"],
+            response
+        );
+        assert_eq!(s.integrity()?["rows"], 5);
+        assert_eq!(
+            s.sql("select label from test.items where id=5", V::Null)?,
+            json!([{"label":"ack"}])
+        );
+        for id in 1..=4 {
+            assert_eq!(
+                s.sql(
+                    "select body,n from test.items where id=@id",
+                    json!({"id":id})
+                )?,
+                json!([{"body":id.to_string().repeat(8192),"n":1}])
+            );
+        }
+        assert_eq!(db.stats()?["pending"], 1);
+        assert_eq!(s.run(insert(5, "ack"))?, response);
+        assert_eq!(db.snapshot().seq, seq);
+        s.reclaim_with_options(crate::ReclaimOptions {
+            apply: true,
+            blobs: true,
+            ..Default::default()
+        })?;
+        s.run(insert(6, "after"))?;
+        s.checkpoint()?;
+        drop((s, db));
+        assert_eq!(Database::inspect(path)?.stats()?["rows"], 6);
+        return Ok(());
+    }
+    let db = Database::create_with_profile(
+        &path,
+        PW,
+        crate::StorageProfile {
+            layout: crate::RowLayout::Adaptive,
+            ..Default::default()
+        },
+    )?;
+    let mut s = db.login("admin", PW)?;
+    s.sql("create database test", V::Null)?;
+    s.sql(
+        "create table test.items (id int primary key,label text unique,n int,body text)",
+        V::Null,
+    )?;
+    for id in 1..=4 {
+        s.sql(
+            "insert into test.items(id,label,n,body) values(@id,@label,0,@b)",
+            json!({"id":id,"label":format!("row{id}"),"b":id.to_string().repeat(8192)}),
+        )?;
+    }
+    s.checkpoint()?;
+    for id in 1..=4 {
+        s.sql("update test.items set n=1 where id=@id", json!({"id":id}))?;
+    }
+    s.checkpoint()?;
+    assert!(
+        std::fs::read_dir(&path)?.flatten().any(|e| e
+            .path()
+            .extension()
+            .is_some_and(|x| x == "active")
+            && std::fs::read(e.path()).unwrap().starts_with(b"PC17 "))
+    );
+    s.run(json!({"op":"hook","name":"orders","table":"test.items","destination":"fixture"}))?;
+    let mut writer = db.login("admin", PW)?;
+    let mut commit = || -> Result<()> {
+        use std::io::Write;
+        let response = writer.run(insert(5, "ack"))?;
+        let mut file = std::fs::File::create_new(&ack)?;
+        file.write_all(&serde_json::to_vec(&(db.snapshot().seq, response))?)?;
+        file.sync_all()?;
+        Ok(())
+    };
+    if phase == "unsynced" {
+        commit()?;
+        db.0.log.lock().unwrap().fault = Some(Fault::SyncError);
+        assert!(matches!(writer.run(insert(6, "lost")), Err(Error::Unknown)));
+        std::process::exit(89)
+    }
+    db.0.log.lock().unwrap().fault = Some(match phase.as_str() {
+        "before" => Fault::ExitBeforeManifest,
+        "rename" => Fault::ExitAfterRename,
+        "after" => Fault::ExitAfterManifest,
+        _ => panic!("unknown phase"),
+    });
+    db.rotate_with_authority(|| s.authorized_admin(), || Ok(()), || Ok(()), false, commit)?;
+    panic!("expected crash")
+}

@@ -772,8 +772,8 @@ mod tests {
         Ok(())
     }
 }
-#[test]
-fn fuzz_segment_decoder() -> Result<()> {
+#[cfg(any(test, feature = "decoder-checks"))]
+fn pc17_seed() -> Result<(tempfile::TempDir, PathBuf, Vec<u8>)> {
     let dir = tempfile::tempdir()?;
     use base64::{Engine, engine::general_purpose::STANDARD};
     let samples: serde_json::Value =
@@ -795,6 +795,12 @@ fn fuzz_segment_decoder() -> Result<()> {
         }
     }
     let seed = fs::read(&file)?;
+    Ok((dir, file, seed))
+}
+#[test]
+fn fuzz_segment_decoder() -> Result<()> {
+    let (_dir, file, seed) = pc17_seed()?;
+    let version = "PC17";
     for (i, b) in crate::decoder_cases::cases(&seed).enumerate() {
         fs::write(&file, &b)?;
         // Refresh the outer digest to exercise trailer and catalog decoding.
@@ -811,4 +817,33 @@ fn fuzz_segment_decoder() -> Result<()> {
         }
     }
     Ok(())
+}
+
+// Mutations are offsets and XOR masks on the frozen synthetic PC17 image.
+// Preserve a valid outer digest so catalog and directory checks are reached.
+#[cfg(feature = "decoder-checks")]
+pub fn check_segment(input: &[u8]) {
+    thread_local! {
+        static IMAGE:(tempfile::TempDir,PathBuf,Vec<u8>)=pc17_seed().unwrap();
+    }
+    IMAGE.with(|(_, path, seed)| {
+        let mut bytes = seed.clone();
+        let size = bytes.len();
+        for patch in input.chunks_exact(3).take(32) {
+            let i = u16::from_le_bytes([patch[0], patch[1]]) as usize % size;
+            bytes[i] ^= patch[2];
+        }
+        fs::write(path, &bytes).unwrap();
+        let result = read_segment(
+            path,
+            &hex::encode(Sha256::digest(&bytes)),
+            "PC17",
+            Arc::default(),
+        );
+        if bytes == *seed {
+            result.unwrap();
+        } else if !bytes.ends_with(b"PC17") {
+            assert!(result.is_err());
+        }
+    });
 }

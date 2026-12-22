@@ -1033,3 +1033,22 @@ fn fuzz_page_decoder() {
         }
     }
 }
+
+#[cfg(feature = "decoder-checks")]
+pub fn check_page(input: &[u8]) {
+    for (key, index) in [("a", false), ("a\0b", true)] {
+        let page = Page {
+            charge: None,
+            packed: false,
+            file: None,
+            offset: 0,
+            length: input.len() as u32,
+            count: 1,
+            last: HighKey::new(key.into()),
+            crc: crc32fast::hash(input),
+        };
+        if let Ok(block) = Block::parse(input.to_vec(), &page, None, 1, index) {
+            assert_eq!(block.key_bytes(0), key.as_bytes());
+        }
+    }
+}

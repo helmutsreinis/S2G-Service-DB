@@ -1,4 +1,7 @@
 .tools/
+/fuzz/artifacts/
+/fuzz/corpus/
+/fuzz/coverage/
 /PulseDB-*-Prompt*.md
 server.der
 tail-*.bin

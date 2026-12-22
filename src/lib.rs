@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#[cfg(feature = "decoder-checks")]
+#[doc(hidden)]
+pub mod verification {
+    #[cfg(feature = "network")]
+    pub use crate::net::check_protocol;
+    pub use crate::pages::check_page;
+    pub use crate::storage::check_segment;
+    pub use crate::storage::check_wal;
+}
 mod budget;
 #[cfg(test)]
 mod decoder_cases;

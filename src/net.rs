@@ -460,3 +460,29 @@ async fn fuzz_protocol_decoder() {
         assert_eq!(actual, expected, "case {i}");
     }
 }
+
+#[cfg(feature = "decoder-checks")]
+pub fn check_protocol(input: &[u8]) {
+    // The slice reader never waits for a socket or needs a runtime.
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+    let mut stream = input;
+    let actual = std::pin::pin!(read_bounded(&mut stream, 2048))
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()));
+    let Poll::Ready(result) = actual else {
+        panic!("in-memory read blocked")
+    };
+    let expected = input.get(..4).and_then(|h| {
+        let n = u32::from_be_bytes(h.try_into().unwrap()) as usize;
+        if n > 2048 {
+            return None;
+        }
+        let value = serde_json::from_slice::<V>(input.get(4..4 + n)?).ok()?;
+        assert_eq!(stream, &input[4 + n..]);
+        Some(value)
+    });
+    assert_eq!(result.ok(), expected);
+}

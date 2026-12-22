@@ -1,5 +1,7 @@
 #[path = "checkpoint.rs"]
 mod checkpoint;
+#[cfg(feature = "decoder-checks")]
+pub use checkpoint::check_segment;
 #[path = "reclaim.rs"]
 mod reclaim;
 pub(crate) use checkpoint::{CHUNK, Checkpoint, CheckpointStats};
@@ -702,4 +704,46 @@ fn fuzz_wal_decoder() -> Result<()> {
         }
     }
     Ok(())
+}
+
+// Exercise the real read-only replay path without making malformed inputs durable.
+#[cfg(feature = "decoder-checks")]
+pub fn check_wal(input: &[u8]) {
+    use serde_json::Value;
+    thread_local! {
+        static FIXTURE:std::cell::RefCell<(tempfile::TempDir,Log)>={
+            let tmp=tempfile::tempdir().unwrap();
+            let mut log=Log::access(&tmp.path().join("store"),true,false).unwrap();
+            log.readonly=true;
+            std::cell::RefCell::new((tmp,log))
+        };
+    }
+    FIXTURE.with(|cell| {
+        let log = &mut cell.borrow_mut().1;
+        let payload = Value::String(hex::encode(input));
+        let mut frame = Vec::new();
+        Log::encode_into(&mut frame, 1, &payload).unwrap();
+        let mut run = |bytes: &[u8]| {
+            log.wal.set_len(8).unwrap();
+            log.wal.seek(SeekFrom::Start(8)).unwrap();
+            log.wal.write_all(bytes).unwrap();
+            log.wal.seek(SeekFrom::Start(8)).unwrap();
+            log.seq = 0;
+            log.bytes = 8 + bytes.len() as u64;
+            let mut rows = Vec::new();
+            let result = log.replay(|v: Value, n| {
+                rows.push((n, v));
+                Ok(())
+            });
+            assert_eq!(rows.len() as u64, log.seq);
+            (result, rows)
+        };
+        let (ok, rows) = run(&frame);
+        ok.unwrap();
+        assert_eq!(rows, [(1, payload)]);
+        let n = 1 + usize::from(input.first().copied().unwrap_or(0)) % (frame.len() - 1);
+        let (ok, rows) = run(&frame[..n]);
+        assert!(ok.is_err() && rows.is_empty());
+        let _ = run(input);
+    });
 }
