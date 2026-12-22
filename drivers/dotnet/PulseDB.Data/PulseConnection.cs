@@ -41,7 +41,7 @@ public sealed class PulseConnection : DbConnection
     {
         get
         {
-            if (!opened) return settings.ConnectionString;
+            if (!opened || !settings.ContainsKey("Password")) return settings.ConnectionString;
             var copy = new DbConnectionStringBuilder { ConnectionString = settings.ConnectionString };
             copy.Remove("Password");
             return copy.ConnectionString;

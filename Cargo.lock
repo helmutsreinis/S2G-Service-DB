@@ -1490,6 +1490,7 @@ dependencies = [
  "reqwest",
  "rmcp",
  "rust_decimal",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

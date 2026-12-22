@@ -176,6 +176,15 @@ fn frozen_images_replay_checkpoint_and_restore() -> Result<()> {
             "{version}"
         );
         s.sql("update d.t set n=3 where id=4", V::Null)?;
+        // Check the new writer's live generation WAL before a checkpoint
+        // replaces it. An old reader must see only complete TX01 frames.
+        drop(s);
+        check_historical_reader(&path, &version)?;
+        let mut s = Database::open(&path)?.login("admin", PW)?;
+        assert_eq!(
+            s.sql("select n from d.t where id=4", V::Null)?,
+            json!([{"n":3}])
+        );
         s.checkpoint()?;
         let backup = tmp.path().join("backup");
         s.backup(&backup)?;

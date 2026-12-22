@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.EntityFrameworkCore.Update;
 using PulseDB.Data;
 using System.Data.Common;
+using System.Runtime.CompilerServices;
 
 namespace PulseDB.EntityFrameworkCore;
 
@@ -38,10 +39,23 @@ internal sealed class PulseDatabase(DatabaseDependencies dependencies, IRelation
     private async Task<int> SaveCore(IList<IUpdateEntry> entries, CancellationToken cancellationToken)
     {
         var ordered = Ordered(entries).ToArray();
-        bool guarded = ordered.Any(e => e.EntityState != EntityState.Added && e.EntityType.GetProperties().Any(p => p.IsConcurrencyToken));
+        var update = ordered is [{ EntityState: EntityState.Modified } single] &&
+            connection.CurrentTransaction == null &&
+            connection.Context.Database.AutoTransactionBehavior == AutoTransactionBehavior.WhenNeeded
+            ? Updates.GetValue(single.EntityType, static type => new UpdateMap(type)) : null;
+        bool guarded = update?.Key == null && ordered.Any(e => e.EntityState != EntityState.Added &&
+            e.EntityType.GetProperties().Any(p => p.IsConcurrencyToken));
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            if (update?.Key != null)
+            {
+                using var command = (PulseCommand)connection.DbConnection.CreateCommand();
+                update.BindUpdate(command, ordered[0]);
+                if (await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) < 1)
+                    throw new DbUpdateConcurrencyException("The row was removed", ordered);
+                return 1;
+            }
             bool batch = connection.Context.Database.AutoTransactionBehavior == AutoTransactionBehavior.WhenNeeded &&
                 ordered.Length > 0 && ordered.All(CanGroup);
             if (batch && connection.CurrentTransaction == null && ordered.Length <= 64)
@@ -103,6 +117,7 @@ internal sealed class PulseDatabase(DatabaseDependencies dependencies, IRelation
                 // Earlier identity values must propagate before binding dependents.
                 using var command = (PulseCommand)connection.DbConnection.CreateCommand();
                 var generated = Bind(command, entry);
+                command.PrepareSetOnExecute = entry.EntityState is EntityState.Modified or EntityState.Deleted;
                 command.Transaction = connection.CurrentTransaction?.GetDbTransaction();
                 var version = entry.EntityState == EntityState.Deleted ? null :
                     entry.EntityType.GetProperties().SingleOrDefault(Schema.RowVersion);
@@ -135,6 +150,55 @@ internal sealed class PulseDatabase(DatabaseDependencies dependencies, IRelation
             throw new DbUpdateException("PulseDB write failed", error, ordered);
         }
         finally { await connection.CloseAsync().ConfigureAwait(false); }
+    }
+
+    // Keep at most two common column sets per EF model type. Neither a
+    // context nor any entity/parameter values can outlive a save here.
+    private static readonly ConditionalWeakTable<IEntityType, UpdateMap> Updates = new();
+    private sealed class UpdateMap
+    {
+        private sealed record Shape(ulong Mask, string Sql, IProperty[] Fields);
+        private readonly IProperty[] fields = [];
+        private readonly string[] names = [];
+        private readonly string table = "";
+        private Shape? first, second;
+        internal IProperty? Key { get; }
+
+        internal UpdateMap(IEntityType type)
+        {
+            if (type.FindPrimaryKey()?.Properties is not [var key] ||
+                type.BaseType != null || type.IsOwned() || type.GetComplexProperties().Any()) return;
+            var props = type.GetProperties().ToArray();
+            if (props.Length > 65 || !props.Contains(key) || props.Any(p => p.IsConcurrencyToken ||
+                (p.ValueGenerated != ValueGenerated.Never && !Schema.Identity(p)))) return;
+            Key = key;
+            table = Identifiers.Table(type.GetTableName()!, type.GetSchema());
+            fields = props.Where(p => p != key).ToArray();
+            names = Enumerable.Range(0, fields.Length + 1).Select(i => "@v" + i).ToArray();
+        }
+
+        internal void BindUpdate(PulseCommand command, IUpdateEntry entry)
+        {
+            ulong mask = 0;
+            for (int i = 0; i < fields.Length; i++)
+                if (entry.IsModified(fields[i])) mask |= 1UL << i;
+            if (mask == 0) throw new NotSupportedException("Expected modified scalar properties");
+            var shape = Volatile.Read(ref first);
+            if (shape?.Mask != mask) shape = Volatile.Read(ref second);
+            if (shape?.Mask != mask)
+            {
+                var changed = fields.Where((_, i) => (mask & (1UL << i)) != 0).ToArray();
+                var assignments = string.Join(",", changed.Select((p, i) =>
+                    Identifiers.Name(p.GetColumnName()) + "=" + names[i + 1]));
+                shape = new(mask, $"UPDATE {table} SET {assignments} WHERE {Identifiers.Name(Key!.GetColumnName())}=@v0", changed);
+                Volatile.Write(ref second, Interlocked.Exchange(ref first, shape));
+            }
+            command.CommandText = shape.Sql;
+            command.PrepareSetOnExecute = true;
+            command.Parameters.Add(new PulseParameter(names[0], ProviderValue(entry, Key!, true) ?? DBNull.Value));
+            for (int i = 0; i < shape.Fields.Length; i++)
+                command.Parameters.Add(new PulseParameter(names[i + 1], ProviderValue(entry, shape.Fields[i], false) ?? DBNull.Value));
+        }
     }
 
     private static bool CanGroup(IUpdateEntry entry)

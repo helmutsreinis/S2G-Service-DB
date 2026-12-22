@@ -233,6 +233,7 @@ async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin>(
             return Err(Error::Denied);
         }
         let reads = auth["mode"] == read_channel::MODE;
+        let prepare_sets = auth["prepare_sets"] == true;
         let h = match login(db.clone(), auth).await {
             Ok(h) => h,
             Err(Error::LoginBusy) => {
@@ -247,6 +248,8 @@ async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin>(
         let mut ack = json!({"ok":1});
         if reads {
             ack["mode"] = json!(read_channel::MODE);
+        } else if prepare_sets {
+            ack["prepare_sets"] = json!(true);
         }
         send(&mut io, &ack).await?;
         Ok((io, h, reads))

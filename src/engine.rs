@@ -43,6 +43,12 @@ struct Work {
     queued: Instant,
     reply: mpsc::Sender<Notice>,
 }
+#[derive(Default)]
+struct Preparation {
+    apply_ns: u64,
+    events_ns: u64,
+    encode_ns: u64,
+}
 // Only engine code can construct a decision, including for unknown users.
 // A client command always goes through normal session validation.
 enum Item {
@@ -74,6 +80,38 @@ struct Queue {
     jobs: VecDeque<Work>,
 }
 impl Queue {
+    fn adaptive_budget_us(writers: usize, sync_ns: u64) -> u64 {
+        // A straggler that misses a slow sync can cost the group two full
+        // flushes. Give larger Linux cohorts up to one more millisecond,
+        // still capped at one third of the last sync.
+        let cap = if cfg!(target_os = "linux") && writers >= 3 {
+            2000
+        } else {
+            1000
+        };
+        (sync_ns / 3000).min(cap)
+    }
+
+    // On Linux allow for the first client's round trip. Later arrivals
+    // cannot extend the window. Keep publication as the anchor elsewhere:
+    // on Windows shifting it increased tail latency without saving syncs.
+    fn adaptive_wait(&self, first: Instant, now: Instant, max: usize) -> (usize, Duration) {
+        let Some((published, writers, us)) = self.recent else {
+            return (1, Duration::ZERO);
+        };
+        let budget = Duration::from_micros(us);
+        let start = if cfg!(target_os = "linux") {
+            let grace = (budget * 2).min(Duration::from_millis(2));
+            first.max(published).min(published + grace)
+        } else {
+            published
+        };
+        (
+            writers.min(max),
+            budget.saturating_sub(now.saturating_duration_since(start)),
+        )
+    }
+
     fn push(
         &mut self,
         session: &Session,
@@ -744,25 +782,12 @@ impl Database {
             return Err(Error::Unknown);
         }
         let mut timing = WriteStats::default();
-        if (options.wait_us > 0 || self.0.adaptive_groups) && options.max_group > 1 {
+        if options.wait_us > 0 && options.max_group > 1 {
             let queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
             if let Some(first) = queue.jobs.front() {
-                let (target, remaining) = if options.wait_us != 0 {
-                    (
-                        options.max_group,
-                        Duration::from_micros(options.wait_us)
-                            .saturating_sub(first.queued.elapsed()),
-                    )
-                } else if let Some((at, writers, us)) = queue.recent {
-                    // Measure from publication, even for requests queued during
-                    // that sync. Give returning callers at most 1 ms to rejoin.
-                    (
-                        writers.min(options.max_group),
-                        Duration::from_micros(us).saturating_sub(at.elapsed()),
-                    )
-                } else {
-                    (1, Duration::ZERO)
-                };
+                let target = options.max_group;
+                let remaining =
+                    Duration::from_micros(options.wait_us).saturating_sub(first.queued.elapsed());
                 if !remaining.is_zero() && queue.jobs.len() < target {
                     let start = Instant::now();
                     drop(
@@ -781,23 +806,49 @@ impl Database {
         let mut state = self.snapshot();
         let start_seq = state.seq;
         let mut sync_blobs = false;
-        let mut replies = Vec::new();
+        let mut replies = Vec::with_capacity(options.max_group.min(4));
         let mut buf = std::mem::take(&mut log.buffer);
         buf.clear();
+        let adaptive = self.0.adaptive_groups && options.wait_us == 0 && options.max_group > 1;
+        let mut oldest = None;
         for _ in 0..options.max_group {
             let offset = buf.len();
             let job = {
                 let mut queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
+                // Prepare ready work while clients return. Only park on an
+                // empty queue, against the original deadline, and only if
+                // there is already a frame worth sharing a sync with.
+                if adaptive
+                    && queue.jobs.is_empty()
+                    && offset > 0
+                    && let Some(first) = oldest
+                {
+                    let (target, remaining) =
+                        queue.adaptive_wait(first, Instant::now(), options.max_group);
+                    if replies.len() < target && !remaining.is_zero() {
+                        let start = Instant::now();
+                        (queue, _) = self
+                            .0
+                            .full
+                            .wait_timeout_while(queue, remaining, |q| q.jobs.is_empty())
+                            .map_err(|_| Error::Unknown)?;
+                        let actual = start.elapsed();
+                        timing.waits += 1;
+                        timing.wait_ns += nanos(actual);
+                        timing.max_overshoot_ns = timing
+                            .max_overshoot_ns
+                            .max(nanos(actual.saturating_sub(remaining)));
+                    }
+                }
                 let Some(job) = queue.jobs.pop_front() else {
                     break;
                 };
+                oldest.get_or_insert(job.queued);
                 queue.deferred_slot = offset > 0;
                 job
             };
-            let mut times = WriteStats {
-                queue_ns: nanos(job.queued.elapsed()),
-                ..Default::default()
-            };
+            let queued = nanos(job.queued.elapsed());
+            let mut times = Preparation::default();
             let start = Instant::now();
             let prepared = match &job.item {
                 Item::Mutation(w) => self.prepare(w, &state, &mut buf, &mut times),
@@ -831,11 +882,11 @@ impl Database {
                     if buf.len() > offset {
                         if matches!(job.item, Item::Decision(_)) {
                             timing.audit_frames += 1;
-                            timing.audit_queue_ns += times.queue_ns;
+                            timing.audit_queue_ns += queued;
                             timing.audit_bytes += (buf.len() - offset) as u64;
                         }
                         sync_blobs |= external;
-                        timing.queue_ns += times.queue_ns;
+                        timing.queue_ns += queued;
                         timing.prepare_ns += nanos(start.elapsed());
                         timing.apply_ns += times.apply_ns;
                         timing.events_ns += times.events_ns;
@@ -900,8 +951,13 @@ impl Database {
             if self.0.adaptive_groups {
                 let mut queue = self.0.pending.lock().map_err(|_| Error::Unknown)?;
                 let writers = queue.jobs.len() + replies.len();
-                queue.recent = (writers > 1 && sync >= 500_000)
-                    .then(|| (Instant::now(), writers, (sync / 3000).min(1000)));
+                queue.recent = (writers > 1 && sync >= 500_000).then(|| {
+                    (
+                        Instant::now(),
+                        writers,
+                        Queue::adaptive_budget_us(writers, sync),
+                    )
+                });
             }
         }
         if buf.capacity() <= 1 << 20 {
@@ -917,7 +973,7 @@ impl Database {
         w: &Mutation,
         base: &Arc<State>,
         buf: &mut Vec<u8>,
-        times: &mut WriteStats,
+        times: &mut Preparation,
     ) -> Result<(Arc<State>, V, bool)> {
         if let Some(s) = &w.statement {
             s.check()?;

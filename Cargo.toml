@@ -37,11 +37,15 @@ imbl = { version = "7.1.0", features = ["serde"] }
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"], optional = true }
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"], optional = true }
+
 [target.'cfg(windows)'.dependencies]
 pulsedb-winfs = { path = "src/winfs" }
 
 [features]
 decoder-checks = []
+linux-wal-reserve = ["dep:rustix"]
 default = ["network"]
 network = ["dep:futures-util", "dep:form_urlencoded", "dep:httpdate", "dep:hmac", "dep:tokio", "dep:rmcp", "dep:axum", "dep:reqwest", "dep:tokio-rustls", "dep:rcgen", "dep:tower", "dep:sysinfo"]
 ui = ["network"]

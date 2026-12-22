@@ -26,14 +26,15 @@ internal sealed class Identifiers(RelationalSqlGenerationHelperDependencies depe
 
 // EF can cache a parameterized template only when its bounds are checked
 // at execution time. Never capture the first invocation's Take value.
-internal sealed class QueryBinding(string? limit) : IRelationalParameter
+internal sealed class QueryBinding(string? limit, bool setWrite = false) : IRelationalParameter
 {
     public string InvariantName => "$pulse_query";
     public void AddDbParameter(DbCommand command, object? value)
     {
         if (limit != null && value is not (int and >= 1 and <= 10000))
             throw new NotSupportedException("PulseDB Take must be between 1 and 10000");
-        ((PulseCommand)command).PrepareOnExecute = true;
+        if (setWrite) ((PulseCommand)command).PrepareSetOnExecute = true;
+        else ((PulseCommand)command).PrepareOnExecute = true;
     }
     public void AddDbParameter(DbCommand command, IReadOnlyDictionary<string, object?>? values) =>
         AddDbParameter(command, limit == null ? null : values![limit]);
@@ -83,6 +84,7 @@ internal sealed class Generator(QuerySqlGeneratorDependencies dependencies) : Qu
             select.Offset != null || select.Limit != null || select.IsDistinct || select.Orderings.Count > 0 ||
             select.GroupBy.Count != 0 || select.Having != null || select.Tags.Count != 0)
             throw new NotSupportedException("Set writes require a single table with an optional filter");
+        Sql.AddParameter(new QueryBinding(null, setWrite: true));
         Sql.Append(setters == null ? "DELETE FROM " : "UPDATE ");
         Source(table);
         if (setters != null)

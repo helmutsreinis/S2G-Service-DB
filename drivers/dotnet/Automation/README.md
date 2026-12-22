@@ -30,6 +30,31 @@ foreach ($i in 0..5) {
 }
 ```
 
+## WAL durability comparison
+
+The [tracked save and tail latency comparison](../../../benchmarks/automation-tail.md) uses the same five write cases. Each `SAVE` record splits the 100 timed tracked updates into context creation, lookup including materialization and tracking, property edits and `SaveChangesAsync` including automatic change detection. Stage times exclude context disposal. End-to-end `SAMPLE` times include it. Stage percentiles describe different observations and cannot be summed. Use the same instrumented `Automation.dll` with both driver builds.
+
+The [group commit and driver comparison](../../../benchmarks/automation-groups.md) uses this same write-only workload. To repeat the paired controls, keep the previous server and its entire managed output directory separately. Use the previous driver with the previous server and the updated driver with the updated server. Leave `linux-wal-reserve` disabled on both builds. The updated harness captures apply, event, encode, publication and wait counters outside the measured interval.
+
+The [write comparison](../../../benchmarks/automation-wal.md) uses the same service, seed and five write cases on Windows/NTFS and Linux/ext4. Use a fresh shell and set `BENCH_WRITES_ONLY=1` and `BENCH_ADAPTIVE=1`. On Linux set `TMPDIR` to an existing private ext4 directory and confirm it with `findmnt -T "$TMPDIR"`. Run as an ordinary user. Each invocation starts new private stores under the temporary directory.
+
+`BENCH_WAL_SYNC=default` leaves PostgreSQL's method unset. The other accepted values are `fsync_writethrough`, `fdatasync` and `fsync`, subject to platform support. The harness executes `SHOW wal_sync_method;` before and after the main workload and rejects an unexpected setting or a change between checks. It also checks encrypted connections, fsync, synchronous_commit and full_page_writes. The `WAL` lines record the effective method. Only the disposable PostgreSQL server receives the override. Default PulseDB builds use `sync_all` on the primary WAL.
+
+Run the executable twice per pair in the following order. The override is `fsync_writethrough` on Windows and `fsync` for the extra Linux control.
+
+| Pair | PULSE_BENCH_FIRST | First BENCH_WAL_SYNC | Second BENCH_WAL_SYNC |
+|---|---|---|---|
+| 1 | pulse | default | override |
+| 2 | pg | override | default |
+| 3 | pulse | override | default |
+| 4 | pg | default | override |
+
+This mode skips the timed reads and query builder, retains correctness checks and automatically includes the two independent lease cases. Unset `BENCH_WRITES_ONLY` and `BENCH_WAL_SYNC` to restore the usual full workload and platform default.
+
+For a separate tail latency check, set `BENCH_LONG_WRITES=1` with the write-only settings. This raises tracked saves from 100 to 1,000 and both four-writer cases from 240 to 2,400. The single-writer lease cases keep their original counts. The harness verifies all counters and both ownership fences. Unset `BENCH_LONG_WRITES` for standard comparisons.
+
+For the [reserved WAL experiment](../../../benchmarks/automation-wal-space.md), build the Linux server with `cargo build --locked --release --bin pulsedb --features linux-wal-reserve`. Keep the same .NET harness and PostgreSQL settings. The feature changes only the Linux primary WAL path. It reserves zero-initialized blocks beyond EOF and uses fdatasync for appends. Use a separate target directory for an unmodified control binary or copy it before rebuilding.
+
 ## Optional performance probes
 
 Set `$env:BENCH_PROFILE = "1"` before the loop for the [optimization run](../../../benchmarks/automation-perf.md). This adds two experiments after both standard workloads complete. Leave it unset for the original 13 cases.

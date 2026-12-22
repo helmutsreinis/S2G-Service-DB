@@ -787,6 +787,22 @@ static async Task TestSets(Inventory db)
             S = EF.Functions.PopulationStandardDeviation(g.Select(x => x.Site)) }).SingleAsync();
     Check(stats.V == 0.25 && stats.S == 0.5, "population aggregates");
     await db.BulkUpsertAsync(new[] { new FlagSample { Id = 1, Enabled = true }, new FlagSample { Id = 2 } });
+    var flag = await db.Set<FlagSample>().SingleAsync(x => x.Id == 1);
+    var otherFlag = await db.Set<FlagSample>().SingleAsync(x => x.Id == 2);
+    flag.Bucket = 11;
+    Check(await db.SaveChangesAsync() == 1, "first update shape");
+    otherFlag.Enabled = true;
+    Check(db.SaveChanges() == 1, "second update shape");
+    otherFlag.Bucket = 22;
+    Check(await db.SaveChangesAsync() == 1, "rebind update key and value");
+    var changed = await db.Set<FlagSample>().AsNoTracking().OrderBy(x => x.Id).Take(2).ToArrayAsync();
+    Check(changed is [{ Id: 1, Bucket: 11, Enabled: true }, { Id: 2, Bucket: 22, Enabled: true }], "independent columns");
+    otherFlag.Bucket = 0;
+    otherFlag.Enabled = false;
+    Check(await db.SaveChangesAsync() == 1, "both columns");
+    flag.Bucket = 0;
+    Check(await db.SaveChangesAsync() == 1, "rebuild evicted shape");
+    db.ChangeTracker.Clear();
     var flags = await db.Set<FlagSample>().GroupBy(x => x.Bucket)
         .Select(g => new { All = EF.Functions.BoolAnd(g.Select(x => x.Enabled)),
             Any = EF.Functions.BoolOr(g.Select(x => x.Enabled)) }).SingleAsync();

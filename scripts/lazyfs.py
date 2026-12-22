@@ -20,9 +20,11 @@ CONCURRENT = "engine::faults::loss_tests::concurrent_loss"
 PHASES = {"unsynced": 89, "before": 86, "rename": 88, "after": 87}
 
 
-def binary():
+def binary(reserve=False):
     command = ["cargo", "test", "--release", "--locked", "--offline", "--lib",
                "--no-run", "--message-format=json"]
+    if reserve:
+        command.extend(["--features", "linux-wal-reserve"])
     output = subprocess.check_output(command, text=True)
     return next(x["executable"] for x in map(json.loads, output.splitlines())
                 if x.get("executable") and x["target"]["name"] == "pulsedb")
@@ -218,11 +220,12 @@ if __name__ == "__main__":
     parser.add_argument("server", type=Path)
     parser.add_argument("--random", type=int, default=0, help="additional concurrent WAL crashes")
     parser.add_argument("--seed", type=int, default=1701)
+    parser.add_argument("--linux-wal-reserve", action="store_true")
     options = parser.parse_args()
     if not 0 <= options.random <= 100000:
         parser.error("--random must be between 0 and 100000")
     server = str(options.server.resolve(strict=True))
-    executable = binary()
+    executable = binary(options.linux_wal_reserve)
     for name, expected in PHASES.items():
         test_case(server, executable, name, expected)
     if options.random:

@@ -56,5 +56,10 @@ jobs:
           unset DATABASE_URL
           test -s "$PULSE_PC16_SERVER" && test -s "$PULSE_PC17_SERVER" || exit 1
           cargo test --locked --release --workspace --lib --tests
+      - name: Check optional Linux WAL allocation and PC17 compatibility
+        if: runner.os == 'Linux'
+        run: |
+          unset DATABASE_URL
+          cargo test --locked --release --features linux-wal-reserve --lib --test format_contract
       - name: Lint the engine and optional verification code
-        run: cargo clippy --locked --workspace --lib --tests --features decoder-checks -- -D warnings
+        run: cargo clippy --locked --workspace --lib --tests --features decoder-checks,linux-wal-reserve -- -D warnings

@@ -1193,6 +1193,79 @@ fn group_validation_dedup_and_byte_target() -> Result<()> {
     Ok(())
 }
 #[test]
+fn adaptive_wait_is_bounded_even_when_clients_return_late() {
+    let start = Instant::now();
+    let at = |us| start + Duration::from_micros(us);
+    let mut queue = Queue::default();
+    assert_eq!(queue.adaptive_wait(start, start, 8), (1, Duration::ZERO));
+    assert_eq!(Queue::adaptive_budget_us(4, 1_500_000), 500);
+    assert_eq!(Queue::adaptive_budget_us(2, 9_000_000), 1000);
+    let cap = if cfg!(target_os = "linux") {
+        2000
+    } else {
+        1000
+    };
+    assert_eq!(Queue::adaptive_budget_us(4, 9_000_000), cap);
+    queue.recent = Some((start, 4, cap));
+    assert_eq!(
+        queue.adaptive_wait(at(4000), at(4000), 8),
+        (4, Duration::ZERO)
+    );
+    queue.recent = Some((at(500), 4, 800));
+    for (first, now, linux, other) in [
+        (0, 500, 800, 800),
+        (0, 1300, 0, 0),
+        (900, 1000, 700, 300),
+        (1600, 1700, 700, 0),
+        (2400, 2500, 400, 0),
+        (5000, 5000, 0, 0),
+    ] {
+        let remaining = if cfg!(target_os = "linux") {
+            linux
+        } else {
+            other
+        };
+        assert_eq!(
+            queue.adaptive_wait(at(first), at(now), 3),
+            (3, Duration::from_micros(remaining))
+        );
+    }
+}
+
+#[test]
+fn adaptive_leader_prepares_before_waiting_but_does_not_publish() -> Result<()> {
+    let (_dir, db, admin) = store(Default::default())?;
+    drop(admin);
+    let db = db.with_adaptive_groups(true)?;
+    let a = db.login("admin", PW)?;
+    let mut b = db.login("admin", PW)?;
+    let seq = db.snapshot().seq;
+    db.0.log.lock().unwrap().fault = Some(Fault::SyncError);
+    let mut q = db.reserve(1)?;
+    // Stretch the test deadline so the second caller can observe the gap.
+    q.recent = Some((Instant::now(), 2, 5_000_000));
+    let rx = q.push(&a, insert(1, "same"), None);
+    assert!(db.admit(q));
+    let leader = db.clone();
+    let first = thread::spawn(move || leader.finish_write(rx, true));
+    let start = Instant::now();
+    while !db.0.pending.lock().unwrap().jobs.is_empty() {
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "leader waited before dequeue"
+        );
+        thread::yield_now();
+    }
+    assert_eq!(db.snapshot().seq, seq);
+    // The conflict depends on an uncommitted frame. Neither caller can
+    // receive a definitive answer after the failed sync.
+    assert!(matches!(b.run(insert(2, "same")), Err(Error::Unknown)));
+    assert!(matches!(first.join().unwrap(), Err(Error::Unknown)));
+    assert_eq!(db.snapshot().seq, seq);
+    Ok(())
+}
+
+#[test]
 fn adaptive_groups_keep_sync_barrier() -> Result<()> {
     let (_dir, db, admin) = store(Default::default())?;
     assert_eq!(db.write_stats()?["adaptive_groups"], false);

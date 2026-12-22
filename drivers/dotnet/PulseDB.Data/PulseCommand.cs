@@ -15,8 +15,10 @@ public sealed class PulseCommand : DbCommand
     [AllowNull] public override string CommandText { get; set; } = "";
     public override int CommandTimeout { get => timeout; set => timeout = value >= 0 ? value : throw new ArgumentOutOfRangeException(nameof(value)); }
     public override CommandType CommandType { get => CommandType.Text; set { if (value != CommandType.Text) throw new NotSupportedException("Text commands only"); } }
-    /// <summary>Reject buffered results above this size before returning a reader.</summary>
     public bool PrepareOnExecute { get; set; }
+    /// <summary>Automatically prepare generated set writes only on supporting servers.</summary>
+    public bool PrepareSetOnExecute { get; set; }
+    /// <summary>Reject buffered results above this size before returning a reader.</summary>
     public int? MaximumRows { get; set; }
     public override bool DesignTimeVisible { get; set; }
     public override UpdateRowSource UpdatedRowSource { get; set; }
@@ -36,7 +38,7 @@ public sealed class PulseCommand : DbCommand
         var db = connection ?? throw new InvalidOperationException("Set Connection");
         if (db.Transaction != DbTransaction || DbTransaction != null && DbTransaction.Connection != db)
             throw new InvalidOperationException("Assign the active transaction");
-        using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+        using var limit = token.CanBeCanceled ? CancellationTokenSource.CreateLinkedTokenSource(token) : new CancellationTokenSource();
         if (timeout > 0) limit.CancelAfter(TimeSpan.FromSeconds(timeout));
         if (Interlocked.CompareExchange(ref active, limit, null) != null) throw new InvalidOperationException("Command already running");
         try
@@ -48,7 +50,8 @@ public sealed class PulseCommand : DbCommand
                 prepared = sql;
                 return default;
             }
-            return sql == prepared || (PrepareOnExecute && sql.Length <= 8192)
+            bool auto = PrepareOnExecute || (PrepareSetOnExecute && db.Client.SupportsPreparedSets);
+            return sql == prepared || (auto && sql.Length <= 8192)
                 ? await db.Client.ExecutePreparedAsync(sql, args.Bind(), limit.Token).ConfigureAwait(false)
                 : await db.Client.ExecuteAsync(sql, args.Bind(), limit.Token).ConfigureAwait(false);
         }
@@ -58,8 +61,8 @@ public sealed class PulseCommand : DbCommand
     {
         if (result.ValueKind != JsonValueKind.Object) return -1;
         if (result.TryGetProperty("inserted", out var inserts)) return inserts.GetInt32() + result.GetProperty("updated").GetInt32();
-        foreach (var key in new[] { "affected", "deleted" })
-            if (result.TryGetProperty(key, out var count) && count.TryGetInt32(out var n)) return n;
+        if (result.TryGetProperty("affected"u8, out var count) && count.TryGetInt32(out var n)) return n;
+        if (result.TryGetProperty("deleted"u8, out count) && count.TryGetInt32(out n)) return n;
         if (result.TryGetProperty("action", out var action) && action.GetString() == "skip") return 0;
         return result.TryGetProperty("id", out _) ? 1 : -1;
     }

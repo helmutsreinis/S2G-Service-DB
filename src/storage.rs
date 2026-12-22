@@ -4,6 +4,9 @@ mod checkpoint;
 pub use checkpoint::check_segment;
 #[path = "reclaim.rs"]
 mod reclaim;
+#[cfg(all(target_os = "linux", feature = "linux-wal-reserve"))]
+#[path = "wal_space.rs"]
+mod wal_space;
 pub(crate) use checkpoint::{CHUNK, Checkpoint, CheckpointStats};
 pub use reclaim::ReclaimOptions;
 pub(crate) use reclaim::{BlobWriter, Blobs, Reclaim};
@@ -50,6 +53,8 @@ pub(crate) struct Log {
     opener: u32,
     pub readonly: bool,
     wal: File,
+    #[cfg(all(target_os = "linux", feature = "linux-wal-reserve"))]
+    space: wal_space::Reservation,
     // Both recovery paths must contain every acknowledged publication-window write.
     pub(crate) mirror: Option<File>,
     pub(crate) last_sync_us: u64,
@@ -149,6 +154,8 @@ impl Log {
             opener: std::process::id(),
             readonly,
             wal,
+            #[cfg(all(target_os = "linux", feature = "linux-wal-reserve"))]
+            space: Default::default(),
             mirror: None,
             last_sync_us: 0,
             watch: Default::default(),
@@ -171,6 +178,10 @@ impl Log {
         }
         self.seq = seq;
         self.bytes = bytes;
+        #[cfg(all(target_os = "linux", feature = "linux-wal-reserve"))]
+        {
+            self.space = Default::default();
+        }
         self.watch = Default::default();
         Ok(())
     }
@@ -379,6 +390,8 @@ impl Log {
         self.poisoned = true;
         self.watch.before_append(&self.wal);
         let begin = Instant::now();
+        #[cfg(all(target_os = "linux", feature = "linux-wal-reserve"))]
+        self.space.prepare(&self.wal, self.bytes, frame.len())?;
         #[cfg(test)]
         if matches!(self.fault, Some(Fault::PartialFrame)) {
             self.wal.write_all(&frame[..frame.len() - 1])?;
@@ -394,6 +407,11 @@ impl Log {
             return Err(Error::Unknown);
         }
         let begin = Instant::now();
+        // The WAL name and initial contents already passed full barriers.
+        // Linux fdatasync also persists the new length required for replay.
+        #[cfg(all(target_os = "linux", feature = "linux-wal-reserve"))]
+        self.wal.sync_data().map_err(|_| Error::Unknown)?;
+        #[cfg(not(all(target_os = "linux", feature = "linux-wal-reserve")))]
         self.wal.sync_all().map_err(|_| Error::Unknown)?;
         if let Some(other) = &self.mirror {
             #[cfg(test)]

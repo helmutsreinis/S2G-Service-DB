@@ -13,6 +13,7 @@ public sealed class PulseClient : IDisposable, IAsyncDisposable
     private bool disposed, busy;
     public bool InTransaction { get; private set; }
     public bool IsOpen => !disposed && !wire.Broken;
+    public bool SupportsPreparedSets => wire.PreparedSets;
     internal static readonly JsonSerializerOptions Records = new() { PropertyNameCaseInsensitive = true };
 
     internal PulseClient(Wire wire, PulsePool? pool) => (this.wire, this.pool) = (wire, pool);
@@ -68,10 +69,12 @@ public sealed class PulseClient : IDisposable, IAsyncDisposable
     private static void CheckSql(string sql)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sql);
-        var text = sql.TrimStart();
+        var text = sql.AsSpan().TrimStart();
         int n = 0;
         while (n < text.Length && char.IsAsciiLetter(text[n])) n++;
-        if (text[..n].ToLowerInvariant() is "begin" or "commit" or "rollback" or "use")
+        var verb = text[..n];
+        if (verb.Equals("begin", StringComparison.OrdinalIgnoreCase) || verb.Equals("commit", StringComparison.OrdinalIgnoreCase) ||
+            verb.Equals("rollback", StringComparison.OrdinalIgnoreCase) || verb.Equals("use", StringComparison.OrdinalIgnoreCase))
             throw new PulseException("SESSION_CONTROL", "Use transaction methods and qualified table names");
     }
 
@@ -131,9 +134,9 @@ public sealed class PulseClient : IDisposable, IAsyncDisposable
         string name = "stmt_" + (++wire.NextStatement).ToString(System.Globalization.CultureInfo.InvariantCulture);
         if (cache.Count == 16)
         {
-            var oldest = cache.First();
+            var oldest = cache.GetAt(0);
             await wire.Send(new { op = "deallocate", name = oldest.Value }, token).ConfigureAwait(false);
-            cache.Remove(oldest.Key);
+            cache.RemoveAt(0);
         }
         await wire.Send(new { op = "prepare", name, sql }, token).ConfigureAwait(false);
         cache.Add(sql, name);
@@ -144,11 +147,17 @@ public sealed class PulseClient : IDisposable, IAsyncDisposable
         Run(async () => { await Prepare(sql, token).ConfigureAwait(false); return default; });
 
     public Task<JsonElement> ExecutePreparedAsync(string sql, object? parameters = null, CancellationToken token = default) =>
-        Run(async () =>
-        {
-            var name = await Prepare(sql, token).ConfigureAwait(false);
-            return await wire.Send(new { op = "execute_prepared", name, @params = parameters }, token).ConfigureAwait(false);
-        });
+        // Only validated SQL enters the per-wire cache. Look up inside the
+        // exclusive lease and skip both async preparation steps on a hit.
+        Run(() => wire.Statements.TryGetValue(sql, out var name)
+            ? wire.Send(new { op = "execute_prepared", name, @params = parameters }, token)
+            : PrepareAndSend(sql, parameters, token));
+
+    private async Task<JsonElement> PrepareAndSend(string sql, object? parameters, CancellationToken token)
+    {
+        var name = await Prepare(sql, token).ConfigureAwait(false);
+        return await wire.Send(new { op = "execute_prepared", name, @params = parameters }, token).ConfigureAwait(false);
+    }
 
     private void Release()
     {

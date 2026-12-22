@@ -8,6 +8,8 @@ using S2GPulseWeb.Web.Logic;
 internal sealed class Workload(string name, ContextFactory factory, PulsePool? pool)
 {
     internal const int Size = 1000;
+    static readonly bool LongWrites = Environment.GetEnvironmentVariable("BENCH_LONG_WRITES") == "1";
+    static readonly int ConcurrentWrites = LongWrites ? 2400 : 240;
     internal static Guid Key(int i) => new(i, 1, 2, new byte[8]);
     static readonly TimeSpan Ttl = TimeSpan.FromMinutes(5);
     readonly LeaseService first = new(factory, "one");
@@ -62,7 +64,8 @@ internal sealed class Workload(string name, ContextFactory factory, PulsePool? p
             if (profile)
             {
                 var after = await Counters();
-                var delta = new[] { "frames", "flushes", "direct_commits", "prepare_ns", "append_ns", "sync_ns", "wait_ns", "queue_ns" }
+                var delta = new[] { "frames", "flushes", "direct_commits", "prepare_ns", "append_ns", "sync_ns", "wait_ns", "queue_ns",
+                    "apply_ns", "events_ns", "encode_ns", "publish_ns", "waits" }
                     .ToDictionary(key => key, key => after.GetProperty(key).GetInt64() - before.GetProperty(key).GetInt64());
                 Console.WriteLine($"WRITES {label} {JsonSerializer.Serialize(delta)}");
             }
@@ -243,20 +246,47 @@ internal sealed class Workload(string name, ContextFactory factory, PulsePool? p
                 .Select(g => new { g.Key, N = g.Count(), Total = g.Sum(x => x.ExecutionCount) }).ToListAsync();
             Require(rows.Count == 2 && rows.All(x => x.N == 500) && rows.Sum(x => x.Total) == 499500, "status totals");
         });
+        await Writes();
+    }
+
+    internal async Task Writes()
+    {
         await Measure("heartbeat", 100, async i =>
             Require(await first.TryAcquireAsync("wf:heartbeat", Ttl), "renew"));
-        await Measure("save", 100, async i =>
+        // The timed iterations overwrite the warm-up slots. Keep aggregation
+        // outside the timing loop and leave EF's automatic change detection on.
+        var stages = new (double context, double lookup, double edit, double save)[LongWrites ? Size : 100];
+        await Measure("save", stages.Length, async i =>
         {
+            long start = Stopwatch.GetTimestamp();
             await using var db = factory.CreateDbContext();
+            long opened = Stopwatch.GetTimestamp();
             var id = Key(i);
             var row = await db.WorkflowExecutions.FirstAsync(x => x.WorkflowId == id);
+            long loaded = Stopwatch.GetTimestamp();
             row.Status = WorkflowExecutionStatus.Running;
             row.StartedAt = DateTime.UtcNow;
             row.StoppedAt = null;
             row.ExecutionCount++;
+            long edited = Stopwatch.GetTimestamp();
             Require(await db.SaveChangesAsync() == 1, "save execution");
+            stages[i] = (Stopwatch.GetElapsedTime(start, opened).TotalMilliseconds,
+                Stopwatch.GetElapsedTime(opened, loaded).TotalMilliseconds,
+                Stopwatch.GetElapsedTime(loaded, edited).TotalMilliseconds,
+                Stopwatch.GetElapsedTime(edited).TotalMilliseconds);
         });
-        await Measure("increment4", 240, async i =>
+        static object Stage(IEnumerable<double> values)
+        {
+            var sorted = values.Order().ToArray();
+            double At(double q) => Math.Round(sorted[(int)Math.Ceiling(sorted.Length * q) - 1], 4);
+            return new { mean_ms = Math.Round(sorted.Average(), 4), p50_ms = At(.5), p95_ms = At(.95), p99_ms = At(.99) };
+        }
+        Console.WriteLine("SAVE " + JsonSerializer.Serialize(new
+        {
+            provider = name, context = Stage(stages.Select(x => x.context)), lookup = Stage(stages.Select(x => x.lookup)),
+            edit = Stage(stages.Select(x => x.edit)), save = Stage(stages.Select(x => x.save))
+        }));
+        await Measure("increment4", ConcurrentWrites, async i =>
         {
             await using var db = factory.CreateDbContext();
             var id = Key(200 + i % 4);
@@ -272,7 +302,8 @@ internal sealed class Workload(string name, ContextFactory factory, PulsePool? p
             foreach (var row in rows)
             {
                 int i = BitConverter.ToInt32(row.WorkflowId.ToByteArray());
-                int expected = i + (i < 100 ? 1 : 0) + (i < 12 ? 1 : 0) + (i is >= 200 and < 204 ? 63 : 0);
+                int expected = i + (i < stages.Length ? 1 : 0) + (i < 12 ? 1 : 0)
+                    + (i is >= 200 and < 204 ? (12 + ConcurrentWrites) / 4 : 0);
                 Require(row.ExecutionCount == expected, $"counter {i} expected {expected} got {row.ExecutionCount}");
             }
         });
@@ -319,9 +350,10 @@ internal sealed class Workload(string name, ContextFactory factory, PulsePool? p
         long expected = 1;
         foreach (int lanes in new[] { 1, 4 })
         {
-            await Measure(lanes == 1 ? "renewSerial" : "renewParallel", 240, async i =>
+            int count = lanes == 1 ? 240 : ConcurrentWrites;
+            await Measure(lanes == 1 ? "renewSerial" : "renewParallel", count, async i =>
                 Require(await first.TryAcquireAsync(keys[i % keys.Length], Ttl), "independent renewal"), lanes);
-            expected += (12 + 240) / keys.Length;
+            expected += (12 + count) / keys.Length;
             await using var db = factory.CreateDbContext();
             var leases = await db.DistributedLeases.AsNoTracking().Where(l => keys.Contains(l.Key)).ToListAsync();
             Require(leases.Count == keys.Length && leases.All(l => l.OwnerReplicaId == first.ReplicaId &&

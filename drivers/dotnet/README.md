@@ -298,7 +298,11 @@ await db.SaveChangesAsync();
 
 ### Query caching and subqueries
 
-EF caches parameterized query shapes. The provider checks Take on every execution and requests native prepared statements for generated SELECTs of up to 8,192 UTF-16 code units. Each physical session retains at most 16 SQL templates across leases. Values and results are bound separately on each call. Reuse an EF compiled delegate for hot queries against one model.
+EF caches parameterized query shapes. The provider checks Take on every execution and requests native prepared statements for generated SELECTs of up to 8,192 UTF-16 code units. Each physical session retains at most 16 SQL templates across leases. A full cache evicts the earliest inserted template first. Values and results are bound separately on each call. Reuse an EF compiled delegate for hot queries against one model.
+
+Tracked single-row updates can reuse two sets of modified columns per EF entity type. The provider caches only SQL and mapping metadata. It binds the original primary key and converted current values on each call. This optimization covers flat entities with a single key, at most 64 non-key properties, no concurrency tokens and no generated columns other than an optional identity key. It requires the default `WhenNeeded` behavior outside a transaction. Other writes retain their existing handling of concurrency, savepoints and batch ordering.
+
+The .NET client requests `prepare_sets` during login. Servers that confirm support allow EF to prepare generated updates and deletes within the same length and cache limits. Each execution rebinds parameters and checks the current predicates and permissions. An older server that omits the capability receives ordinary SQL for these writes. This choice happens before sending a mutation. It never retries a failed write. ADO.NET users can request the same behavior with `PulseCommand.PrepareSetOnExecute`.
 
 ```csharp
 var lookup = EF.CompileAsyncQuery((Store db, long id) =>

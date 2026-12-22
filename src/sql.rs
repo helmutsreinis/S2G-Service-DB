@@ -1424,8 +1424,8 @@ impl Parser<'_> {
             json!({"op":if delete {"delete_set"} else {"update_set"}, "table":table,"alias":alias});
         if !delete {
             self.need("set")?;
-            let mut row = Row::new();
-            let mut add = Row::new();
+            let mut row = serde_json::Map::new();
+            let mut add = serde_json::Map::new();
             let mut budget = crate::commit::JsonBudget(crate::storage::MAX);
             loop {
                 let col = name(&self.next()?)?;
@@ -1448,8 +1448,8 @@ impl Parser<'_> {
                     break;
                 }
             }
-            q["row"] = json!(row);
-            q["add"] = json!(add);
+            q["row"] = V::Object(row);
+            q["add"] = V::Object(add);
         }
         if self.eat("all") {
             q["all"] = json!(true);

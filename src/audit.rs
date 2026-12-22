@@ -176,7 +176,7 @@ impl Database {
         entry: &V,
         base: &Arc<State>,
         buf: &mut Vec<u8>,
-        times: &mut WriteStats,
+        times: &mut Preparation,
     ) -> Result<(Arc<State>, V, bool)> {
         let seq = base.seq + 1;
         let mut entry = entry.clone();

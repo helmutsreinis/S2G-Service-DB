@@ -69,6 +69,8 @@ impl Session {
                         | "insert"
                         | "insert_many"
                         | "upsert"
+                        | "update_set"
+                        | "delete_set"
                         | "bulk_insert"
                         | "update"
                         | "delete"

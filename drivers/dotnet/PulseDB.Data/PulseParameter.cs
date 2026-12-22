@@ -44,7 +44,7 @@ internal sealed class Parameters : DbParameterCollection
     protected override void SetParameter(string name, DbParameter value) => SetParameter(IndexOf(name), value);
     internal Dictionary<string, object?> Bind()
     {
-        var result = new Dictionary<string, object?>();
+        var result = new Dictionary<string, object?>(items.Count);
         foreach (var p in items)
         {
             var name = p.ParameterName.TrimStart('@');

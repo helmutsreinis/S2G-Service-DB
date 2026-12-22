@@ -60,6 +60,37 @@ fn logic_program(q: &V, n: usize) -> Result<Vec<u8>> {
     Ok(program)
 }
 
+// The validated postfix program has stack depth <= 64. Track one required
+// key equality per subtree. AND preserves either requirement, OR preserves
+// neither. The executor still evaluates every predicate on candidate rows.
+fn required_key<'a>(
+    logic: &[u8],
+    filters: &'a [V],
+    columns: &[(bool, String)],
+    table: &Table,
+) -> Option<&'a V> {
+    let pk = &table.schema.pk;
+    let mut stack = Vec::with_capacity(filters.len().min(64));
+    let mut terms = filters.iter().zip(columns);
+    for op in logic {
+        if *op == 0 {
+            let (pred, (right, column)) = terms.next()?;
+            stack.push(
+                (!*right
+                    && column == pk
+                    && pred[1] == "="
+                    && exact(table.schema.fields.get(pk), &pred[2]))
+                .then_some(&pred[2]),
+            );
+        } else {
+            let right = stack.pop()?;
+            let left = stack.pop()?;
+            stack.push(if *op == 2 { left.or(right) } else { None });
+        }
+    }
+    stack.pop()?
+}
+
 fn like(pattern: &str, insensitive: bool) -> Result<regex::Regex> {
     if pattern.len() > 1024 {
         fail!("LIKE pattern length")
@@ -378,10 +409,14 @@ impl Txn {
                 self.field(r, c)
             }
         };
-        let cols = q["cols"]
-            .as_array()
-            .cloned()
-            .unwrap_or_else(|| vec![json!({"col":"*","as":"*","fn":""})]);
+        let fallback;
+        let cols = match q["cols"].as_array() {
+            Some(cols) => cols,
+            None => {
+                fallback = vec![json!({"col":"*","as":"*","fn":""})];
+                &fallback
+            }
+        };
         let mut needed = Vec::new();
         for col in q["cte_columns"].as_array().into_iter().flatten() {
             resolve(col.as_str().ok_or_else(|| invalid("CTE column"))?)?;
@@ -407,7 +442,7 @@ impl Txn {
         let mut wildcard = false;
         let mut aggregate = false;
         let mut projection: Vec<Projection<'_>> = Vec::with_capacity(cols.len());
-        for c in &cols {
+        for c in cols {
             let k = text(c, "col")?;
             let f = text(c, "fn")?;
             let alias = text(c, "as")?;
@@ -638,6 +673,9 @@ impl Txn {
         if !logic.is_empty() {
             bindings = planner::Bindings::default();
             right_bindings = planner::Bindings::default();
+            if !has_join && let Some(value) = required_key(&logic, &filters, &filter_columns, tab) {
+                bindings.equal.insert(tab.schema.pk.clone(), value.clone());
+            }
         }
         let mut group = q["group"].as_array().cloned().unwrap_or_default();
         if q["distinct"] == true {
@@ -678,7 +716,7 @@ impl Txn {
             }
         }
         if aggregate || !group.is_empty() {
-            for c in &cols {
+            for c in cols {
                 if scalar(text(c, "fn")?) {
                     fail!("scalar functions require an ungrouped projection")
                 }
@@ -1373,12 +1411,12 @@ impl Txn {
                             V::Array(values),
                         )?;
                     } else if group.is_empty() {
-                        window::accumulate(&mut global, &cols, V::Array(values))?;
+                        window::accumulate(&mut global, cols, V::Array(values))?;
                         if existence_only {
                             break 'scan;
                         }
                     } else {
-                        groups.push(self, &cols, serde_json::to_string(&k)?, V::Array(values))?;
+                        groups.push(self, cols, serde_json::to_string(&k)?, V::Array(values))?;
                     }
                 } else {
                     if !materialize && skip > 0 {
@@ -1473,11 +1511,11 @@ impl Txn {
                             continue;
                         }
                         if group.is_empty() {
-                            window::accumulate(&mut global, &cols, row)?;
+                            window::accumulate(&mut global, cols, row)?;
                         } else {
                             groups.push(
                                 self,
-                                &cols,
+                                cols,
                                 keys[0]
                                     .as_str()
                                     .ok_or_else(|| invalid("group key"))?
@@ -1490,12 +1528,12 @@ impl Txn {
                 }
                 if grouped {
                     if group.is_empty() {
-                        sorted.push(self, window::grouped_row(&cols, &global)?)?;
+                        sorted.push(self, window::grouped_row(cols, &global)?)?;
                     } else {
                         if let Some(fast) = integers {
                             fast.transfer(&mut groups)?;
                         }
-                        spills += groups.finish(self, &cols, &mut sorted)?;
+                        spills += groups.finish(self, cols, &mut sorted)?;
                     }
                 }
                 spills += sorted.sorter.spills;

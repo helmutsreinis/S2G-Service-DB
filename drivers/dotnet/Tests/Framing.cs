@@ -76,11 +76,53 @@ internal static class Framing
             var rent = pool.RentAsync(token);
             if (await Task.WhenAny(rent, server) == server) await server;
             using var db = await rent;
+            if (db.SupportsPreparedSets) throw new Exception("Legacy server advertised no set support");
             await db.BeginAsync(token);
             try { await db.CommitAsync(cancel.Token); throw new Exception("Unexpected success " + mode); }
             catch (PulseException e) when (e.OutcomeUnknown && !db.IsOpen) { }
             await server;
         }
         Console.WriteLine("Fragmented frames, broken replies, cancellation and lost COMMIT passed");
+
+        async Task<(int prepared, int removed, int executed)> CountFrames()
+        {
+            using var tcp = await listener.AcceptTcpClientAsync(token);
+            tcp.NoDelay = true;
+            using var io = new SslStream(tcp.GetStream());
+            await io.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = cert }, token);
+            await Read(io, token);
+            await Reply(io, "{\"ok\":1}", token);
+            int prepared = 0, removed = 0, executed = 0;
+            while (true)
+            {
+                var frame = await Read(io, token);
+                var op = frame.GetProperty("command").GetProperty("op").GetString();
+                await Reply(io, JsonSerializer.Serialize(new { request = frame.GetProperty("request"), ok = true }), token);
+                switch (op)
+                {
+                    case "prepare": prepared++; break;
+                    case "deallocate": removed++; break;
+                    case "execute_prepared": executed++; break;
+                    case "begin": return (prepared, removed, executed);
+                    default: throw new Exception("Unexpected operation " + op);
+                }
+            }
+        }
+
+        // A tracked lookup and two update shapes must stay hot after a full
+        // cache turns over. Count real TLS requests, including evictions.
+        var frames = CountFrames();
+        using var session = await pool.RentAsync(token);
+        for (int i = 0; i < 16; i++) await session.PrepareAsync($"select id from demo.rows where id={i}", token);
+        for (int i = 0; i < 10; i++)
+        {
+            await session.ExecutePreparedAsync("select id from demo.rows where id=@id", new { id = i }, token);
+            await session.ExecutePreparedAsync(i % 2 == 0 ? "update demo.rows set n=1 where id=@id"
+                : "update demo.rows set n=2 where id=@id", new { id = i }, token);
+        }
+        await session.BeginAsync(token);
+        var counts = await frames;
+        Console.WriteLine($"Full cache prepares={counts.prepared} evictions={counts.removed} executions={counts.executed}");
+        if (counts != (19, 3, 20)) throw new Exception("Hot statements churned in a full cache");
     }
 }

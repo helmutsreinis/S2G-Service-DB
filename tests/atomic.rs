@@ -310,6 +310,50 @@ fn signed_integer_pages_match_sorted_results() -> Result<()> {
 }
 
 #[test]
+fn prepared_set_rebinds_keys_and_rechecks_disjunctions() -> Result<()> {
+    let (_tmp, _db, mut s) = fixture()?;
+    let plan = s.sql(
+        "explain select n from d.stock where id=1 and (n=1 or n=10)",
+        V::Null,
+    )?;
+    assert_eq!(plan["access"], "id", "{plan}");
+    s.prepare(
+        "adjust",
+        "update d.stock as x set n=x.n+@inc where x.id=@id and (x.n=@expected or x.hub=2)",
+    )?;
+    for (id, expected, inc, affected) in [(1, 10, 5, 1), (1, 10, 2, 0), (2, 10, 7, 1), (3, 1, 1, 0)]
+    {
+        let result =
+            s.execute_prepared("adjust", json!({"id":id,"expected":expected,"inc":inc}))?;
+        assert_eq!(result["affected"], affected);
+    }
+    assert!(
+        s.execute_prepared("adjust", json!({"id":1,"inc":1}))
+            .is_err()
+    );
+    assert_eq!(
+        s.sql(
+            "select n from d.stock where (id=1 and n=15) or (id=2 and n=8) order by n",
+            V::Null
+        )?,
+        json!([{"n":8},{"n":15}])
+    );
+    s.prepare(
+        "remove",
+        "delete from d.stock as x where (x.n=@n or x.hub=1) and x.id=@id",
+    )?;
+    assert_eq!(
+        s.execute_prepared("remove", json!({"id":2,"n":15}))?["affected"],
+        0
+    );
+    assert_eq!(
+        s.execute_prepared("remove", json!({"id":1,"n":8}))?["affected"],
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn guarded_sets_revalidate_and_replay() -> Result<()> {
     let (_tmp, db, mut a) = fixture()?;
     let mut b = db.login("admin", PW)?;

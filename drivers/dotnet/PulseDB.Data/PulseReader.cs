@@ -10,7 +10,8 @@ namespace PulseDB.Data;
 public sealed class PulseReader : DbDataReader
 {
     private readonly JsonElement[] rows;
-    private readonly string[] columns;
+    private string[]? names;
+    private string[] Columns => names ??= rows[0].EnumerateObject().Select(p => p.Name).ToArray();
     private readonly JsonElement[]? cells;
     private readonly PulseConnection? close;
     private bool closed;
@@ -20,19 +21,27 @@ public sealed class PulseReader : DbDataReader
     {
         if (behavior.HasFlag(CommandBehavior.CloseConnection)) close = connection;
         RecordsAffected = PulseCommand.Affected(result);
-        rows = result.ValueKind == JsonValueKind.Array
-            ? result.EnumerateArray().Take(behavior.HasFlag(CommandBehavior.SingleRow) ? 1 : int.MaxValue).ToArray()
-            : [];
-        if (rows.Length == 0)
+        int count = result.ValueKind == JsonValueKind.Array ? result.GetArrayLength() : 0;
+        if (count == 0)
         {
-            columns = [];
+            rows = [];
+            names = [];
             return;
         }
+        // EF reads projections by ordinal. A single row needs no shape
+        // comparison or UTF-8 field name decoding unless metadata is requested.
+        if (count == 1 || behavior.HasFlag(CommandBehavior.SingleRow))
+        {
+            rows = [result[0]];
+            cells = new JsonElement[rows[0].GetPropertyCount()];
+            return;
+        }
+        rows = result.EnumerateArray().ToArray();
 
         // A SQL projection normally has the same field order in every row.
         // Validate that shape before using ordinal reads. A sparse document
         // still exposes the union of names, in first-seen order.
-        columns = rows[0].EnumerateObject().Select(field => field.Name).ToArray();
+        var columns = Columns;
         for (int i = 1; i < rows.Length; i++)
         {
             int ordinal = 0;
@@ -40,14 +49,14 @@ public sealed class PulseReader : DbDataReader
             {
                 if (ordinal >= columns.Length || !field.NameEquals(columns[ordinal]))
                 {
-                    columns = UnionColumns(i);
+                    names = UnionColumns(i);
                     return;
                 }
                 ordinal++;
             }
             if (ordinal != columns.Length)
             {
-                columns = UnionColumns(i);
+                names = UnionColumns(i);
                 return;
             }
         }
@@ -58,8 +67,8 @@ public sealed class PulseReader : DbDataReader
 
     private string[] UnionColumns(int start)
     {
-        var names = new List<string>(columns);
-        var seen = new HashSet<string>(columns, StringComparer.Ordinal);
+        var names = new List<string>(Columns);
+        var seen = new HashSet<string>(Columns, StringComparer.Ordinal);
         for (int i = start; i < rows.Length; i++)
         foreach (var field in rows[i].EnumerateObject())
         {
@@ -70,7 +79,7 @@ public sealed class PulseReader : DbDataReader
     }
     public override int RecordsAffected { get; }
     public override int Depth => 0;
-    public override int FieldCount => columns.Length;
+    public override int FieldCount => cells?.Length ?? Columns.Length;
     public override bool HasRows => rows.Length != 0;
     public override bool IsClosed => closed;
     public override bool Read()
@@ -90,9 +99,10 @@ public sealed class PulseReader : DbDataReader
     public override IEnumerator GetEnumerator() => new DbEnumerator(this, false);
     public override object this[int ordinal] => GetValue(ordinal);
     public override object this[string name] => GetValue(GetOrdinal(name));
-    public override string GetName(int ordinal) => columns[ordinal];
+    public override string GetName(int ordinal) => Columns[ordinal];
     public override int GetOrdinal(string name)
     {
+        var columns = Columns;
         int i = Array.IndexOf(columns, name);
         if (i < 0) i = Array.FindIndex(columns, c => string.Equals(c, name, StringComparison.OrdinalIgnoreCase));
         return i >= 0 ? i : throw new IndexOutOfRangeException(name);
@@ -101,7 +111,7 @@ public sealed class PulseReader : DbDataReader
     {
         if (closed || index < 0 || index >= rows.Length) throw new InvalidOperationException("Reader is not positioned on a row");
         if (cells != null) return cells[ordinal];
-        return rows[index].TryGetProperty(columns[ordinal], out var value) ? value : default;
+        return rows[index].TryGetProperty(Columns[ordinal], out var value) ? value : default;
     }
     private static object ConvertCell(JsonElement v) => v.ValueKind switch
     {
@@ -130,7 +140,7 @@ public sealed class PulseReader : DbDataReader
         Type? type = null;
         foreach (var row in rows)
         {
-            if (!row.TryGetProperty(columns[ordinal], out var v) || v.ValueKind == JsonValueKind.Null) continue;
+            if (!row.TryGetProperty(Columns[ordinal], out var v) || v.ValueKind == JsonValueKind.Null) continue;
             var next = ConvertCell(v).GetType();
             if (type == null || type == next) type = next;
             else if ((type == typeof(long) || type == typeof(decimal)) && (next == typeof(long) || next == typeof(decimal))) type = typeof(decimal);
@@ -144,7 +154,7 @@ public sealed class PulseReader : DbDataReader
         // Use the framework's schema layout, including ColumnSize and
         // provider fields that DataTable.Load expects even on a read-only result.
         using var shape = new DataTable("Result") { Locale = CultureInfo.InvariantCulture };
-        for (int i = 0; i < FieldCount; i++) shape.Columns.Add(columns[i], GetFieldType(i));
+        for (int i = 0; i < FieldCount; i++) shape.Columns.Add(Columns[i], GetFieldType(i));
         using var reader = shape.CreateDataReader();
         return reader.GetSchemaTable();
     }

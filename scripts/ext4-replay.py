@@ -37,13 +37,13 @@ sleep 180
 """
 
 
-def initramfs(work, root):
+def initramfs(work, root, reserve):
     tree = work / "initramfs"
     for subdir in ["bin", "tmp", "dev", "proc", "sys", "mnt"]:
         (tree / subdir).mkdir(parents=True)
     (tree / "init").write_text(INIT.replace("TEST_NAME", TEST))
     (tree / "init").chmod(0o755)
-    suite = Path(binary()).resolve(strict=True)
+    suite = Path(binary(reserve)).resolve(strict=True)
     shutil.copy(suite, tree / "bin/suite")
     shutil.copy(root / "usr/bin/busybox", tree / "bin/busybox")
     libs = subprocess.check_output(["ldd", suite], text=True)
@@ -147,10 +147,11 @@ def main():
     parser.add_argument("--root", type=Path, default=Path("/"), help="optional extracted tool packages")
     parser.add_argument("--kernel", type=Path, required=True, help="x86_64 with built-in virtio and ext4")
     parser.add_argument("--phase", choices=PHASES, action="append")
+    parser.add_argument("--linux-wal-reserve", action="store_true")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="pulse-ext4-") as tmp:
         work = Path(tmp)
-        archive = initramfs(work, options.root)
+        archive = initramfs(work, options.root, options.linux_wal_reserve)
         original = work / "fresh.raw"
         with original.open("xb") as f:
             f.truncate(SIZE)

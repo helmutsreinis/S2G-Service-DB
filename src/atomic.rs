@@ -355,7 +355,8 @@ impl Txn {
             .split(',')
             .map(|c| json!({"col":c,"fn":"","as":c}))
             .collect::<Vec<_>>();
-        let mut select = json!({"op":"select","table":t,"cols":columns,"limit":1025});
+        let mut select = json!({"op":"select","table":t,"limit":1025});
+        select["cols"] = V::Array(columns);
         if let Some(alias) = q.get("alias") {
             select["alias"] = json!(name(alias.as_str().ok_or_else(|| invalid("alias"))?)?);
         }
@@ -428,13 +429,17 @@ impl Txn {
             .map_err(|_| invalid("set assignments exceed the transaction budget"))?;
         }
         let mut result = json!({"affected":keys.len()});
-        for item in keys {
+        for (index, item) in keys.iter().enumerate() {
             self.check_cancel()?;
             let id = tuple(&pk, |c| item.get(c)).ok_or_else(|| invalid("missing set key"))?;
             if delete {
                 self.cascade(&json!({"op":"delete","table":t,"id":id}))?;
             } else {
-                let mut patch = row.clone();
+                let mut patch = if index + 1 == keys.len() {
+                    std::mem::take(&mut row)
+                } else {
+                    row.clone()
+                };
                 for (col, amount) in &add {
                     let delta = amount.as_i64().ok_or_else(|| invalid("amount"))?;
                     let next = item[col]

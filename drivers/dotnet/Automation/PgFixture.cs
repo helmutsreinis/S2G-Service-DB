@@ -9,6 +9,17 @@ using Npgsql;
 internal sealed class PgFixture(string bin, string root) : IAsyncDisposable
 {
     readonly string data = Path.Combine(root, "pg");
+    // Restrict pg_ctl's option string to known constants. Leave the default
+    // unset so SHOW measures the actual selection made by this build.
+    readonly string? requested = Environment.GetEnvironmentVariable("BENCH_WAL_SYNC") switch
+    {
+        null or "" or "default" => null,
+        "fsync_writethrough" => "fsync_writethrough",
+        "fsync" => "fsync",
+        "fdatasync" => "fdatasync",
+        _ => throw new ArgumentException("Unsupported BENCH_WAL_SYNC")
+    };
+    string? observed;
     bool started;
     async Task Run(string tool, string[] arguments)
     {
@@ -72,8 +83,9 @@ internal sealed class PgFixture(string bin, string root) : IAsyncDisposable
         socket.Start();
         var port = ((IPEndPoint)socket.LocalEndpoint).Port;
         socket.Stop();
+        var walOption = requested == null ? "" : $" -c wal_sync_method={requested}";
         await Run("pg_ctl", ["start", "-w", "-D", data, "-l", Path.Combine(root, "pg.log"),
-            "-o", $"-h 127.0.0.1 -p {port} -c ssl=on -c fsync=on -c synchronous_commit=on"]);
+            "-o", $"-h 127.0.0.1 -p {port} -c ssl=on -c fsync=on -c synchronous_commit=on{walOption}"]);
         started = true;
         var cs = new NpgsqlConnectionStringBuilder
         {
@@ -84,13 +96,20 @@ internal sealed class PgFixture(string bin, string root) : IAsyncDisposable
         return cs;
     }
 
-    public static async Task Verify(string cs, string phase)
+    public async Task Verify(string cs, string phase)
     {
         await using var db = new NpgsqlConnection(cs);
         await db.OpenAsync();
+        await using var show = new NpgsqlCommand("SHOW wal_sync_method;", db);
+        var method = await show.ExecuteScalarAsync() as string;
+        if (string.IsNullOrEmpty(method) || requested != null && method != requested ||
+            observed != null && method != observed)
+            throw new InvalidOperationException($"Unexpected wal_sync_method {method}");
+        observed = method;
+        Console.WriteLine($"WAL {phase} requested={requested ?? "default"} wal_sync_method={method}");
         await using var check = new NpgsqlCommand("""
             select current_setting('fsync'), current_setting('synchronous_commit'),
-                   s.ssl, s.version, s.cipher
+                   s.ssl, s.version, s.cipher, current_setting('full_page_writes')
             from pg_stat_activity a left join pg_stat_ssl s using (pid)
             where a.backend_type = 'client backend' and a.datname = current_database()
             """, db);
@@ -100,13 +119,13 @@ internal sealed class PgFixture(string bin, string root) : IAsyncDisposable
         while (await reader.ReadAsync())
         {
             if (reader.GetString(0) != "on" || reader.GetString(1) != "on" ||
-                reader.IsDBNull(2) || !reader.GetBoolean(2))
+                reader.IsDBNull(2) || !reader.GetBoolean(2) || reader.GetString(5) != "on")
                 throw new InvalidOperationException("Expected synchronous PostgreSQL over TLS");
             protocols.Add($"{reader.GetString(3)} {reader.GetString(4)}");
             sessions++;
         }
         if (sessions == 0) throw new InvalidOperationException("No PostgreSQL clients found");
-        Console.WriteLine($"PostgreSQL {db.PostgreSqlVersion} {phase} sessions={sessions} fsync=on synchronous_commit=on {string.Join(", ", protocols)}");
+        Console.WriteLine($"PostgreSQL {db.PostgreSqlVersion} {phase} sessions={sessions} fsync=on synchronous_commit=on full_page_writes=on {string.Join(", ", protocols)}");
     }
 
     public async ValueTask DisposeAsync()

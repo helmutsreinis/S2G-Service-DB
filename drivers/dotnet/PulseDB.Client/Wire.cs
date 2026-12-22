@@ -120,8 +120,11 @@ internal sealed class Wire : IDisposable
     private readonly Utf8JsonWriter writer;
     private long next;
     internal long NextStatement;
-    internal readonly Dictionary<string, string> Statements = new();
+    // Eviction depends on insertion order. Dictionary can reuse the first
+    // removed slot and repeatedly evict the statement we just prepared.
+    internal readonly OrderedDictionary<string, string> Statements = new();
     internal bool Broken { get; private set; }
+    internal bool PreparedSets { get; private set; }
     internal long Created { get; } = Environment.TickCount64;
     internal long LastUsed { get; private set; } = Environment.TickCount64;
 
@@ -152,7 +155,7 @@ internal sealed class Wire : IDisposable
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                 AllowTlsResume = false
             }, limit.Token).ConfigureAwait(false);
-            var auth = new { version = 1, user = options.User, password = options.Password };
+            var auth = new { version = 1, user = options.User, password = options.Password, prepare_sets = true };
             var reply = await wire.Exchange(auth, null, limit.Token).ConfigureAwait(false);
             if (reply.GetInt32() != 1) throw new PulseException("VERSION", "Protocol version mismatch");
             return wire;
@@ -219,6 +222,8 @@ internal sealed class Wire : IDisposable
             LastUsed = Environment.TickCount64;
             if (success)
             {
+                if (!request.HasValue)
+                    PreparedSets = root.TryGetProperty("prepare_sets", out var sets) && sets.ValueKind == JsonValueKind.True;
                 if (probe != null) probe.Validated = Stopwatch.GetTimestamp();
                 return ok;
             }

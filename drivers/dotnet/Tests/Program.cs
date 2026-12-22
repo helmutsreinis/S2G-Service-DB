@@ -106,6 +106,15 @@ try
         using (var db = await pool.RentAsync())
         {
             const string sql = "select price from demo.products where id=@id";
+            Check(db.SupportsPreparedSets, "set preparation negotiation");
+            const string adjust = "update demo.products as p set price=@price where p.id=@id";
+            await db.BeginAsync();
+            foreach (var id in new[] { 42, 99, 42 })
+            {
+                var result = await db.ExecutePreparedAsync(adjust, new { id, price = 3.75m });
+                Check(result.GetProperty("affected").GetInt32() == (id == 42 ? 1 : 0), "set rebind");
+            }
+            await db.RollbackAsync();
             for (int i = 0; i < 16; i++) await db.PrepareAsync($"select price from demo.products where id={i}");
             try { await db.PrepareAsync("select bad syntax"); throw new Exception("Expected prepare error"); }
             catch (PulseException) { }
@@ -226,6 +235,13 @@ static async Task TestProvider(PulsePool pool, string file, string password)
                 seen++;
             }
             Check(seen == 257, "wide reader count");
+        }
+        using (var single = await probe.ExecuteReaderAsync(CommandBehavior.SingleRow))
+        {
+            Check(single.HasRows && single.FieldCount == 4 && single.Read(), "single row");
+            var value = single.GetInt64(0);
+            Check(single.GetInt64(single.GetName(0)) == value && single.GetInt32(single.GetOrdinal("COPY1")) == 0 &&
+                single.GetFieldType(single.GetOrdinal("id")) == typeof(long) && !single.Read(), "single row metadata");
         }
         probe.CommandText = "select * from demo.sparse order by id";
         using var docs = await probe.ExecuteReaderAsync();

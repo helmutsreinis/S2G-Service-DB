@@ -49,27 +49,37 @@ try
         using var pool = new PulsePool(new PulseOptions(port, "admin", secret, cert), 4);
         var pulse = new ContextFactory(new DbContextOptionsBuilder<ApplicationDbContext>().UsePulseDB(pool).Options);
         var local = new ContextFactory(new DbContextOptionsBuilder<ApplicationDbContext>().UseNpgsql(postgres).Options);
+        bool writesOnly = Environment.GetEnvironmentVariable("BENCH_WRITES_ONLY") == "1";
+        var host = OperatingSystem.IsWindows() ? "Windows" : OperatingSystem.IsLinux() ? "Linux" : "other";
+        var volume = DriveInfo.GetDrives()
+            .Where(d => temp.FullName.StartsWith(d.RootDirectory.FullName, StringComparison.Ordinal))
+            .MaxBy(d => d.Name.Length);
+        Console.WriteLine($"HOST {host} runtime={Environment.Version} filesystem={volume?.DriveFormat} writes_only={writesOnly}");
         var order = Environment.GetEnvironmentVariable("PULSE_BENCH_FIRST") == "pulse" ? new[] { pulse, local } : new[] { local, pulse };
         foreach (var factory in order)
         {
             var suite = new Workload(factory == local ? "pg" : "pulse", factory, factory == local ? null : pool);
             await suite.Seed();
-            await using (var db = factory.CreateDbContext())
-                await db.Database.ExecuteSqlRawAsync("create table flow.items(id text primary key,label text,qty int)");
-            await new NodePath(pool, factory == local ? postgres : null).Run(suite);
+            if (!writesOnly)
+            {
+                await using (var db = factory.CreateDbContext())
+                    await db.Database.ExecuteSqlRawAsync("create table flow.items(id text primary key,label text,qty int)");
+                await new NodePath(pool, factory == local ? postgres : null).Run(suite);
+            }
             await suite.Checks();
-            await suite.Runs();
-            if (factory == local) await PgFixture.Verify(postgres, "after");
+            if (writesOnly) await suite.Writes();
+            else await suite.Runs();
+            if (factory == local) await pg.Verify(postgres, "after");
             if (suite.Failures > 0) Environment.ExitCode = 1;
         }
         // Keep optional experiments after both standard workloads.
-        if (Environment.GetEnvironmentVariable("BENCH_PROFILE") == "1")
+        if (writesOnly || Environment.GetEnvironmentVariable("BENCH_PROFILE") == "1")
         {
             foreach (var factory in order)
             {
                 var suite = new Workload(factory == local ? "pg" : "pulse", factory, factory == local ? null : pool);
                 await suite.ProfileRenewals();
-                if (factory == pulse) await suite.ProfileReads();
+                if (factory == pulse && !writesOnly) await suite.ProfileReads();
                 if (suite.Failures > 0) Environment.ExitCode = 1;
             }
         }
