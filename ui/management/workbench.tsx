@@ -353,8 +353,16 @@ export const Workbench = React.forwardRef<StudioHandle, Props>(
     const next = useRef(2),
       editors = useRef(new Map<number, EditorHandle>()),
       file = useRef<HTMLInputElement>(null);
+    const [findHistory, filterHistory] = useState(""),
+      [scope, chooseScope] = useState("All statements");
     const [history, remember] = useState<Execution[]>([]),
       [panel, setPanel] = useState("Results");
+    const matches = history.filter(
+      (h) =>
+        (scope !== "Failed only" || h.error) &&
+        h.sql.toLowerCase().includes(findHistory.trim().toLowerCase()),
+    );
+    if (scope === "Slowest first") matches.sort((a, b) => b.ms - a.ms);
     const [params, showParams] = useState(false),
       [inspect, showInspector] = useState(true);
     const [size, resize] = useState(250),
@@ -958,14 +966,46 @@ export const Workbench = React.forwardRef<StudioHandle, Props>(
             {panel === "History" && (
               <div className="output log">
                 <div className="nav-head">
-                  Session history
+                  Session history · {matches.length}/{history.length}
                   <div className="spacer" />
-                  <button className="quiet" onClick={() => remember([])}>
+                  <button
+                    className="quiet"
+                    onClick={() => {
+                      remember([]);
+                      filterHistory("");
+                      chooseScope("All statements");
+                    }}
+                  >
                     Clear history
                   </button>
                 </div>
                 {!history.length && <p>No statements in this session.</p>}
-                {history.map((h) => (
+                {history.length > 0 && (
+                  <div className="finder-actions">
+                    <input
+                      type="search"
+                      aria-label="Filter SQL history"
+                      placeholder="Search statement text…"
+                      value={findHistory}
+                      onChange={(e) => filterHistory(e.target.value)}
+                    />
+                    <select
+                      aria-label="History view"
+                      value={scope}
+                      onChange={(e) => chooseScope(e.target.value)}
+                    >
+                      {["All statements", "Failed only", "Slowest first"].map(
+                        (value) => (
+                          <option key={value}>{value}</option>
+                        ),
+                      )}
+                    </select>
+                  </div>
+                )}
+                {history.length > 0 && !matches.length && (
+                  <p>No matching statements.</p>
+                )}
+                {matches.map((h) => (
                   <button
                     key={h.id}
                     title="Open SQL in a new tab"

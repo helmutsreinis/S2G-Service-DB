@@ -95,7 +95,34 @@ try {
     .getByRole("button", { name: "orders", exact: true });
   await orders.waitFor();
   await shot("catalog");
-  await orders.click();
+  await button("Compare schemas").click();
+  const target = page.getByLabel("Table to compare");
+  await target.selectOption("retail.customers");
+  await button("Save baseline").click();
+  await button("Compare now").click();
+  await page.getByText("0 differences", { exact: true }).waitFor();
+  await page.keyboard.press("Escape");
+  await button("Compare schemas").click();
+  await target.selectOption("retail.orders");
+  await button("Compare now").click();
+  await page
+    .locator(".finder")
+    .getByText("Column · customerid", { exact: true })
+    .first()
+    .waitFor();
+  await page.getByText("varchar(250) NOT NULL", { exact: true }).waitFor();
+  await shot("schema-compare");
+  await button("Clear baseline").click();
+  await button("Close finder").click();
+  await page.keyboard.press("Control+k");
+  const search = page.getByLabel("Search tables and tools");
+  await search.fill("retail orders");
+  await button("Pin retail.orders").click();
+  await page.keyboard.press("Escape");
+  await button("Find tables and tools").click();
+  await page.getByText("Pinned", { exact: true }).waitFor();
+  await shot("finder");
+  await search.press("Enter");
   await page.getByText("Rows 1–16").waitFor();
   await page.getByText("Object Inspector").waitFor();
   await shot("orders");
@@ -203,6 +230,11 @@ try {
   await button("Grid").click();
   await button("History").click();
   await page.locator(".log button").last().waitFor();
+  await page.getByLabel("Filter SQL history").fill("missing_test_marker");
+  await page.getByText("No matching statements.").waitFor();
+  await page.getByLabel("Filter SQL history").fill("orders");
+  await page.getByLabel("History view").selectOption("Slowest first");
+  await page.locator(".log code").first().waitFor();
   await button("Results").click();
   await button("UPDATE").click();
   assert.match(await input.innerText(), /WHERE id = @id/);

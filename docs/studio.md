@@ -2,7 +2,7 @@
 
 Use this guide to set up a workspace, investigate a slow query, transfer PostgreSQL data or recover a local store. The screenshots use disposable sample data. Your ports, row counts and permissions will differ.
 
-[Connect](#connect) · [Back up and restore](#back-up-and-restore) · [Import PostgreSQL](#import-postgresql) · [Investigate a slow query](#investigate-a-slow-query) · [Explore and edit rows](#explore-and-edit-rows) · [Review a cascade](#review-a-cascade) · [Manage access](#manage-access)
+[Connect](#connect) · [Back up and restore](#back-up-and-restore) · [Import PostgreSQL](#import-postgresql) · [Investigate a slow query](#investigate-a-slow-query) · [Find](#find-tables-and-tools) · [Compare schemas](#compare-table-schemas) · [Explore and edit rows](#explore-and-edit-rows) · [Review a cascade](#review-a-cascade) · [Manage access](#manage-access)
 
 ## Connect
 
@@ -92,6 +92,24 @@ The report covers up to 512 valid logins. Polling can miss short statements. The
 
 Open **Monitor** to correlate wait spikes with queued writers and sync time. If the oldest snapshot is growing, check **Writes** and compare it with the age of idle transactions.
 
+## Find tables and tools
+
+Press **Ctrl+K** or choose **Find**. Type part of a table, database or tool name. For example, `retail orders` finds the orders table and `sessions` finds the activity inspector. Move through matches with the arrow keys and press Enter to open one. Press Escape to return without opening anything.
+
+![Quick finder with a pinned orders table](studio/finder.png)
+
+Pin frequently used tables with the pin button. Pinned tables appear first, followed by recently selected tables. The finder lists up to 80 matches at a time. Narrow the search to see others. Pins and recent selections are local to the current workspace session.
+
+## Compare table schemas
+
+1. Open **Compare schemas** in the top bar and select a table. Choose **Save baseline** before making changes.
+2. After a migration, reopen the dialog and choose **Compare now**. For a side-by-side comparison, choose another readable table in the same workspace first.
+3. Review added, removed and changed definitions. Clear **Differences only** to show unchanged entries. **Replace baseline** captures the selected table again. **Clear baseline** removes the snapshot.
+
+![Schema comparison highlighting column and key differences](studio/schema-compare.png)
+
+This check reads visible schema metadata only. It covers column types, sizes, nullability, generated flags, primary keys, unique keys and foreign key destinations and delete actions. Permissions can change what appears. It does not compare data, defaults, check expressions, index definitions or grants. A baseline lasts until cleared, replaced or the workspace session ends.
+
 ## Explore and edit rows
 
 Select **retail.orders** in the navigator. Right-click a linked **customerid** or press Shift+F10, then choose **Follow foreign key**. The parent opens in a parameterized tab. Choose **Back** to return to the original filter and page.
@@ -101,6 +119,10 @@ Select **retail.orders** in the navigator. Right-click a linked **customerid** o
 Use a simple single-table query with complete keys for row actions. Finish staged edits before following a reference. Null keys, ambiguous joins and missing composite key columns can prevent navigation.
 
 Double-click an editable cell or press F2. Enter stages a change. **Rollback** discards the local draft. **Commit** lets you review up to 64 changes before they are sent atomically. If a row has changed since loading, refresh it and reapply the intended edit. SQL tabs in one workspace share a transaction.
+
+### Find a previous statement
+
+Open **History** below the SQL editor to search the last 100 statements by SQL text. Choose **Failed only** to investigate errors or **Slowest first** to review execution time. Selecting an entry opens its SQL in a new tab without running it. Check parameters before execution. **Clear history** removes the in-memory statement list and resets the filters.
 
 ### Watch the result of a query
 
@@ -143,6 +165,7 @@ Choose **Users → New operator** to create a login without table grants. Grant 
 | Shortcut | Action |
 | --- | --- |
 | Ctrl+1 | Open Connections |
+| Ctrl+K | Find a table or workspace tool |
 | Ctrl+N | New connection |
 | Ctrl+Tab | Switch workspaces |
 | Ctrl+W | Disconnect the workspace |

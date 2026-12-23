@@ -1,4 +1,6 @@
 import React, { useState, useRef } from "react";
+import { Finder } from "./finder";
+import { Api } from "./schema";
 import { Designer } from "./designer";
 import {
   Activity,
@@ -212,6 +214,10 @@ const tools = {
   MCP: Network,
 };
 export function Header({
+  api,
+  tables,
+  selected,
+  browse,
   dock,
   toggleDock,
   locked,
@@ -222,6 +228,10 @@ export function Header({
   sidebar,
   toggle,
 }: {
+  api: Api;
+  tables: string[];
+  selected: string;
+  browse: (name: string) => void;
   dock: boolean;
   toggleDock: () => void;
   locked: boolean;
@@ -250,6 +260,15 @@ export function Header({
           <i className="dot" /> {location.host}
         </span>
         <div className="spacer" />
+        <Finder
+          api={api}
+          tools={Object.keys(tools)}
+          tables={tables}
+          selected={selected}
+          browse={browse}
+          open={open}
+          locked={locked}
+        />
         {page !== "Sessions" && (
           <button
             className="quiet session-toggle"
@@ -311,6 +330,7 @@ export function Header({
         <Brand />
         <h3>SQL editor</h3>
         {Object.entries({
+          "Find tables and tools": "Ctrl + K",
           "Run selection or editor": "Ctrl + Enter",
           "New SQL tab": "Alt + N",
           "Complete SQL": "Ctrl + Space",
@@ -439,7 +459,7 @@ export function Navigator({
         {branch(
           "#server",
           <Server className="mint" />,
-          "Local server",
+          location.protocol === "https:" ? location.host : "Local server",
           groups.size,
           [...groups].map(([db, names]) =>
             branch(

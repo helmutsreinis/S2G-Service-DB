@@ -536,6 +536,13 @@ function App() {
       if (next !== "Monitor") await refresh();
     });
   }
+  function browseTable(name:string) {
+    if (busy || locked) return;
+    show("Query");
+    error("");
+    studio.current?.browse(name);
+    if (innerWidth <= 740) toggle(false);
+  }
   function action(q: Data) {
     work(async () => {
       await api(q);
@@ -563,7 +570,7 @@ function App() {
   const entries = Object.entries((result || {}) as Record<string, Data>);
   return (
     <div className={"studio"+(dock?" has-dock":"")}>
-      <Header
+      <Header api={api} tables={tables} selected={table} browse={browseTable}
         dock={dock}
         toggleDock={()=>showDock(!dock)}
         locked={locked||busy}
@@ -588,13 +595,7 @@ function App() {
                 tables={tables}
                 selected={table}
                 busy={busy||locked}
-                browse={(name) => {
-                  if (busy) return;
-                  show("Query");
-                  error("");
-                  studio.current?.browse(name);
-                  if (innerWidth <= 740) toggle(false);
-                }}
+                browse={browseTable}
                 prepare={(text) => {
                   show("Query");
                   error("");

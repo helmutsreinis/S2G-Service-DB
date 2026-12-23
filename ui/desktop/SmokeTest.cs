@@ -104,6 +104,13 @@ public partial class MainWindow
         if (active == null) throw new Exception(Feedback.Text);
         var first = active!;
         await SignIn(first, password);
+        await Until(first, "document.querySelector('.tree [title=\"retail.orders\"]:enabled')");
+        await first.View.ExecuteScriptAsync("document.querySelector('[aria-label=\"Find tables and tools\"]').click()");
+        await Until(first, "document.querySelector('.finder[open] .finder-list')?.textContent.includes('retail.orders')");
+        await first.View.ExecuteScriptAsync("document.querySelector('.finder[open]').close()");
+        await first.View.ExecuteScriptAsync("document.querySelector('[aria-label=\"Compare schemas\"]').click()");
+        await Until(first, "document.querySelector('.finder[open] select')?.options.length>0");
+        await first.View.ExecuteScriptAsync("document.querySelector('.finder[open]').close()");
         if (!ImportPg.IsVisible) throw new Exception("Missing transfer action.");
         _ = Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.ApplicationIdle, new Action(() =>
         {
