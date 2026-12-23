@@ -1,6 +1,6 @@
 import { chromium } from "playwright-core";
 import { spawn, execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { randomBytes } from "node:crypto";
@@ -259,7 +259,31 @@ try {
     await page.getByRole("combobox", {name:/Interval/}).selectOption("1");
     await page.waitForFunction(() => document.querySelectorAll(".trend:last-child circle").length >= 3);
     await page.getByRole("button",{name:"Pause",exact:true}).click();
+    const timeline = page.getByRole("slider", {name:"Inspect monitor sample"});
+    await page.locator(".trend:last-child svg").click({position:{x:1,y:40}});
+    assert.equal(await timeline.inputValue(),"0");
+    const stamp = await timeline.getAttribute("aria-valuetext");
+    assert.deepEqual(await page.locator(".trend > div:first-child span").allTextContents(),Array(6).fill(stamp));
+    await timeline.press("ArrowRight");
+    assert.equal(await timeline.inputValue(),"1");
+    await page.getByRole("button",{name:"Unpin",exact:true}).click();
+    assert.equal(await timeline.inputValue(),await timeline.getAttribute("max"));
+    const pendingDownload = page.waitForEvent("download");
+    await page.getByTitle("Download visible monitor samples").click();
+    const file = await pendingDownload;
+    const [header,...samples] = readFileSync(await file.path(),"utf8").trim().split("\r\n");
+    assert.equal(header,"timestamp_utc,series_start,frames_per_second,flushes_per_second,mean_sync_ms,waiting_writers,active_wal_mib,pending_webhooks,writes_halted");
+    assert.equal(samples.length,Number(await timeline.getAttribute("max"))+1);
+    assert.match(samples[0],/^\d{4}-.*Z,1,,,,/);
+    for (const row of samples) {
+      const [utc,...values] = row.split(",");
+      assert.equal(new Date(utc).toISOString(),utc);
+      assert.equal(values.length,8);
+      assert.ok(values.every(value => value === "" || Number.isFinite(Number(value))));
+    }
+    await timeline.press("Home");
     await page.getByRole("button",{name:"Clear chart history"}).click();
+    assert.equal(await page.getByRole("button",{name:"Unpin",exact:true}).count(),0);
     assert.equal(await page.locator(".trend:last-child circle").count(), 1);
     await page.getByRole("button",{name:"Resume",exact:true}).click();
     await page.waitForFunction(() => document.querySelectorAll(".trend:last-child circle").length >= 2);

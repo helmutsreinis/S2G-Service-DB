@@ -91,6 +91,30 @@ SELECT id, metadata FROM shop_copy.pulse_manifest WHERE id = 'complete';
 
 PostgreSQL roles, row security policies, views and trigger behavior need separate review. Check [type conversions, unsupported features and verification](../tools/postgresql/README.md) before allowing application traffic.
 
+## Configure alerts
+
+Select the bell in the top toolbar. In **Rules**, tick the checks you want, enter whole-number thresholds and select **Save rules**. All checks start disabled. Windows saves the rules locally per connection profile and login. The browser stores them per site and login. **Reset defaults** followed by **Save rules** turns all checks off.
+
+![Alert center with session and performance rules](studio/alert-rules.png)
+
+| Rule | Initial threshold | What Studio measures |
+|---|---:|---|
+| Slow query | 30 s | Elapsed time of a running request |
+| Blocked request | 5 s | Time waiting for an identified blocker |
+| Idle transaction | 60 s | Idle time within an open transaction |
+| Mean sync time | 10 ms | Added sync time divided by new flushes between checks |
+| Writer queue | 5 | Writers waiting |
+| Active WAL | 512 MiB | Active write-ahead log size |
+| Webhook backlog | 100 | Pending deliveries |
+
+Studio checks enabled sources every five seconds while signed in with the workspace visible. Session rules need administrator access. Monitoring rules need access to Monitor. Studio may miss short events between samples. A mean needs two consecutive readings and at least one flush. Blocker detection has the same coverage as Live Sessions. For unattended monitoring, use a separate monitoring service.
+
+![Simulated threshold breaches with blocker IDs and an acknowledged slow request](studio/alerts.png)
+
+At or above a threshold, **Incidents** shows the largest current value for each rule, the peak and the time Studio first observed it. **Open Sessions** or **Open Monitor** takes you to the relevant tool. **Acknowledge** silences that rule for the current incident. **Mute 15 min** suppresses notifications while checks continue. An access error leaves the last readings visible with a warning. Fix permissions and save the rules again to retry.
+
+**History** holds the last 50 cleared incidents in memory until you reload or leave the workspace. It contains no SQL text. Alerts appear inside Studio and never cancel a request or disconnect a user.
+
 ## Investigate a slow query
 
 Open **Operations → Sessions** as a human administrator. **Live sessions** docks the same inspector beside an editor. Each row represents a login. The same account can have multiple sessions, and a session can have multiple requests.
@@ -108,6 +132,10 @@ The report covers up to 512 valid logins. Polling can miss short statements. The
 ![Monitor displaying write, flush, queue and webhook trends](studio/monitor.png)
 
 Open **Operations → Monitor** to correlate wait spikes with queued writers and sync time. If the oldest snapshot is growing, check **Writes** and compare it with the age of idle transactions.
+
+Hover over a chart to inspect the same instant across all six charts. Click to pin it, or focus the timeline and use the arrow keys to step through samples. Polling continues while pinned. **Unpin** returns to the latest values. A pin expires as its sample leaves the selected history window. Use **Pause** to keep an incident in view. The server details below the charts always show the last successful poll.
+
+**Export CSV** downloads every sample in the visible history window, including UTC timestamps, the six chart measurements and the write halt flag. A `series_start` of 1 marks a new measurement series. Unavailable rates and intervals without a measured sync time have blank fields. The file excludes SQL text, user names and connection details.
 
 ## Find tables and tools
 

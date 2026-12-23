@@ -20,9 +20,11 @@ internal sealed class Workspace(Connection profile, Server server, bool light) :
     public WebView2 View { get; } = new() { DefaultBackgroundColor = System.Drawing.Color.FromArgb(16, 20, 27) };
     public System.Windows.Controls.Button Tab { get; } = new() { Content = profile.Name, ToolTip = profile.Endpoint };
     readonly string nonce = Convert.ToBase64String(RandomNumberGenerator.GetBytes(24));
+    string settingsRoot = "";
 
     public async Task Initialize(string root)
     {
+        settingsRoot = Path.Combine(root, "Alerts");
         View.CreationProperties = new CoreWebView2CreationProperties
         {
             UserDataFolder = Path.Combine(root, "Runtime"),
@@ -63,6 +65,36 @@ internal sealed class Workspace(Connection profile, Server server, bool light) :
         var url = new Uri(e.Request.Uri);
         var path = url.PathAndQuery;
         bool same = url.Scheme == Address.Scheme && url.Authority == Address.Authority;
+        if (same && path == "/studio-alerts" && e.Request.Method == "POST")
+        {
+            // Private WebView profiles discard browser storage on exit. Keep only
+            // the numeric rule settings locally, even for remote connections.
+            try
+            {
+                var account = e.Request.Headers.GetHeader("X-Studio-Account");
+                var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(account)));
+                var file = Path.Combine(settingsRoot, $"{profile.Id:N}-{key}.json");
+                if (e.Request.Headers.Contains("X-Studio-Rules"))
+                {
+                    var raw = e.Request.Headers.GetHeader("X-Studio-Rules");
+                    if (raw.Length > 1024) throw new InvalidDataException();
+                    var numbers = System.Text.Json.JsonSerializer.Deserialize<int[]>(raw);
+                    if (numbers == null || numbers.Any(n => n < 0)) throw new InvalidDataException();
+                    Directory.CreateDirectory(settingsRoot);
+                    var temp = file + ".tmp";
+                    File.WriteAllText(temp, System.Text.Json.JsonSerializer.Serialize(numbers));
+                    File.Move(temp, file, true);
+                }
+                var dataBytes = File.Exists(file) ? File.ReadAllBytes(file) : "null"u8.ToArray();
+                e.Response = core.Environment.CreateWebResourceResponse(new MemoryStream(dataBytes), 200, "OK",
+                    "Content-Type: application/json\r\nCache-Control: no-store");
+            }
+            catch (Exception)
+            {
+                e.Response = core.Environment.CreateWebResourceResponse(null, 500, "Settings unavailable", "");
+            }
+            return;
+        }
         if (same && e.Request.Method == "POST" && path is "/login" or "/api" or "/export") return;
         var type = path switch
         {

@@ -159,6 +159,8 @@ cargo test --locked --workspace --features ui
 
 Select **Query**, **Data flow**, **Access** or **Operations** to reveal the tools in that group. Use **Ctrl+K** to jump directly to a tool or table. The desktop toolbar switches all workspaces between light and dark mode. The browser uses its own sun and moon control.
 
+Use the bell to [configure Studio alerts](docs/studio.md#configure-alerts) for slow requests, blockers, idle transactions, sync latency, queued writers, WAL size and pending webhooks. Checks are opt-in and run while the signed-in workspace is visible. Under **Operations → Monitor**, click a chart to pin a sample across all six charts or export the visible history to CSV.
+
 Extract **PulseDB-Studio-win-x64.zip** and double-click **PulseDB Studio.exe**. Keep the bundled `pulsedb.exe` beside it. Studio runs in its own WPF window with a native connection manager, independent workspaces and an embedded WebView2 editor. The package includes .NET and the editor assets. Windows needs the Microsoft Edge WebView2 Runtime.
 
 * **Open retail sample** opens the local demo or offers to initialize it under `%LOCALAPPDATA%\PulseDB\Studio\demo.db`. Choose an admin password, then sign in as `admin`. **Create database** also supports an empty database in a new folder.

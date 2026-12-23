@@ -22,7 +22,7 @@ type Query = {
   cancellable?: boolean;
   wait?: { kind: string; ms: number; blocker?: [number, number] };
 };
-type Session = {
+export type Session = {
   id: number;
   user: string;
   database: string;

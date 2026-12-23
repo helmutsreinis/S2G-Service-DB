@@ -270,6 +270,26 @@ b {
 .telemetry strong {color: var(--green)}
 .telemetry button, .telemetry select {padding: 5px 9px}
 .telemetry svg {width: 15px; height: 15px}
+.timeline {color:var(--dim); min-height:30px}
+.timeline input {flex:1; min-width:70px; padding:0; accent-color:var(--green)}
+.alert-bell {position:relative}
+.alert-bell.attention svg,.alert-center article b {color:var(--amber,#ffc783)}
+.alert-bell b {position:absolute;top:-3px;right:-2px;border-radius:10px;font:700 10px/15px var(--mono);width:15px;color:white;background:#bf354b}
+.alert-toast {position:fixed;right:14px;bottom:36px;z-index:30;display:flex;align-items:center;gap:8px;padding:7px 10px;border-radius:6px;border:1px solid var(--amber,#ffc783);background:var(--panel);box-shadow:0 6px 24px #0003;max-width:92vw}
+.alert-toast button {background:none;border:0;padding:4px}
+.alert-center.visual-dialog {width:min(580px,95vw);font-size:12px;font-weight:400;text-align:left}
+.alert-line,.alert-rule label,.alert-center article {display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.alert-line {margin-bottom:12px}
+.alert-center h3 {margin:14px 0 4px;font-size:12px;color:var(--green)}
+.alert-center .alert-rule {display:grid;grid-template-columns:1fr 90px 64px;gap:9px;align-items:center;border-bottom:1px solid var(--line);padding:5px 0}
+.alert-rule input[type=number] {padding:4px 7px;text-align:right;font-family:var(--mono)}
+.alert-rule input[type=checkbox] {margin:0;accent-color:var(--green)}
+.alert-center form .alert-line {margin-top:16px}
+.alert-center article {flex:initial;flex-direction:row;overflow:visible;padding:10px 0;border-top:1px solid var(--line)}
+.alert-center article>div {flex:1;min-width:145px}
+.alert-center small,.alert-center span {font-size:12px;color:var(--dim)}
+.alert-center [role=status] {color:var(--green);margin-top:10px}
+.alert-center button:not(.icon) {padding:5px 9px}
 .dashboard {font-variant-numeric: tabular-nums}
 .telemetry, .trend, .dashboard > p:not([role]) {color: var(--dim); font-size:12px}
 .trends {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,305px),1fr)); gap:12px}

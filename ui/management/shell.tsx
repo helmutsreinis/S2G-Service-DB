@@ -1,5 +1,6 @@
 import React, { useState, useRef } from "react";
 import { Finder } from "./finder";
+import { Alerts } from "./alerts";
 import { Api } from "./schema";
 import { Designer } from "./designer";
 import {
@@ -329,6 +330,7 @@ export function Header({
           locked={locked}
         />
         <ThemeButton />
+        <Alerts api={api} username={username} navigate={open} locked={locked} />
         {page !== "Sessions" && (
           <button
             className="quiet session-toggle"

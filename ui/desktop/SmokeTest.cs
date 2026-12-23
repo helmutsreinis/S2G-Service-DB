@@ -222,6 +222,15 @@ public partial class MainWindow
         await Until(first, "document.querySelector('.telemetry strong').textContent==='Paused'");
         await first.View.ExecuteScriptAsync("document.querySelector('.telemetry button').click()");
         await Until(first, "document.querySelector('.telemetry strong').textContent==='Live'");
+        await first.View.ExecuteScriptAsync("document.querySelector('.alert-bell').click()");
+        await Until(first, "document.querySelector('.alert-center[open] button[type=submit]:enabled')");
+        await first.View.ExecuteScriptAsync("document.querySelector('.alert-rule input').click()");
+        await first.View.ExecuteScriptAsync("document.querySelector('.alert-center button[type=submit]').click()");
+        await Until(first, "document.querySelector('.alert-center').textContent.includes('Sessions checked')");
+        var rules = Directory.GetFiles(Path.Combine(root,"Alerts"),"*.json").Single();
+        if (JsonSerializer.Deserialize<int[]>(File.ReadAllText(rules))?[0] != 1)
+            throw new Exception("Alert rule was not saved locally.");
+        await first.View.ExecuteScriptAsync("document.querySelector('.alert-center').close()");
         await CloseWorkspace(second);
         await CloseWorkspace(first);
         var backup = Path.Combine(root, "verified-backup");

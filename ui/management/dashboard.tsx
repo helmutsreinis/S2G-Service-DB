@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { Activity, Pause, Play, RotateCcw } from "lucide-react";
+import { Activity, Download, Pause, Play, RotateCcw } from "lucide-react";
+import { download } from "./editor";
 
 type Report = Record<string, any>;
 const metrics = [
@@ -21,9 +22,11 @@ function sample(report: Report, previous?: Sample): Sample {
     w.sync_ns < p.sync_ns;
   const elapsed = gap ? 0 : (time - previous!.time) / 1000;
   const flushes = gap ? 0 : w.flushes - p.flushes;
+  const date = new Date();
   return {
     time,
-    stamp: new Date().toLocaleTimeString(),
+    stamp: date.toLocaleTimeString(),
+    utc: date.toISOString(),
     report,
     gap,
     values: [
@@ -38,21 +41,40 @@ function sample(report: Report, previous?: Sample): Sample {
 }
 type Sample = {
   time: number;
+  utc: string;
   stamp: string;
   report: Report;
   gap: boolean;
   values: (number | null)[];
 };
+function exportSamples(points: Sample[]) {
+  const rows = points.map((p) =>
+    [p.utc, Number(p.gap), ...p.values, Number(!!p.report.halted)].join(","),
+  );
+  const header =
+    "timestamp_utc,series_start,frames_per_second,flushes_per_second,mean_sync_ms,waiting_writers,active_wal_mib,pending_webhooks,writes_halted";
+  download(
+    [header, ...rows, ""].join("\r\n"),
+    "monitor-" + points.at(-1)!.utc.replace(/[:.]/g, "-") + ".csv",
+    "text/csv;charset=utf-8",
+  );
+}
 const fmt = (n: number | null) =>
   n === null ? "—" : n.toLocaleString(undefined, { maximumFractionDigits: 3 });
 function Chart({
   points,
   index,
   span,
+  cursor,
+  preview,
+  pin,
 }: {
   points: Sample[];
   index: number;
   span: number;
+  cursor?: Sample;
+  preview: (p?: Sample) => void;
+  pin: (p: Sample) => void;
 }) {
   const [label, unit, color] = metrics[index];
   const last = points.at(-1)!;
@@ -60,13 +82,14 @@ function Chart({
     p.values[index] === null ? [] : [p.values[index]],
   );
   const max = measured.length ? Math.max(...measured) : null;
-  const [hover, inspect] = useState<number>();
-  const selected =
-    hover === undefined
-      ? last
-      : points.reduce((a, b) =>
-          Math.abs(a.time - hover) < Math.abs(b.time - hover) ? a : b,
-        );
+  const selected = cursor ?? last;
+  function nearest(e: React.MouseEvent<SVGSVGElement>) {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const time = last.time - (span * (rect.right - e.clientX)) / rect.width;
+    return points.reduce((a, b) =>
+      Math.abs(a.time - time) < Math.abs(b.time - time) ? a : b,
+    );
+  }
   const x = (p: Sample) => 600 * (1 - (last.time - p.time) / span);
   const y = (n: number) => 80 - (70 * n) / (max || 1);
   let path = "",
@@ -75,7 +98,7 @@ function Chart({
     <div className="trend" aria-label={label}>
       <div>
         <strong>{label}</strong>
-        <span>{hover === undefined ? "Peak " + fmt(max) : selected.stamp}</span>
+        <span>{cursor ? selected.stamp : "Peak " + fmt(max)}</span>
       </div>
       <div>
         <output style={{ color }}>{fmt(selected.values[index])}</output> {unit}
@@ -83,11 +106,9 @@ function Chart({
       <svg
         viewBox="0 0 600 86"
         preserveAspectRatio="none"
-        onMouseLeave={() => inspect(undefined)}
-        onMouseMove={(e) => {
-          const rect = e.currentTarget.getBoundingClientRect();
-          inspect(last.time - (span * (rect.right - e.clientX)) / rect.width);
-        }}
+        onMouseLeave={() => preview()}
+        onMouseMove={(e) => preview(nearest(e))}
+        onClick={(e) => pin(nearest(e))}
       >
         <path
           d="M0 6H600M0 43H600M0 80H600M150 0V80M300 0V80M450 0V80"
@@ -193,6 +214,12 @@ export function Dashboard({
     };
   }, [paused, hidden, interval]);
   const visible = points.filter((p) => latest.time - p.time <= span);
+  const [hover, preview] = useState<Sample>();
+  const [pinned, pin] = useState<Sample>();
+  useEffect(() => {
+    if (pinned && latest.time - pinned.time > span) pin(undefined);
+  }, [latest, pinned, span]);
+  const cursor = visible.find((p) => p === (pinned ?? hover));
   // Grow the time axis as samples arrive, up to the selected history window.
   const range = Math.min(
     span,
@@ -234,9 +261,19 @@ export function Dashboard({
         <button
           title="Clear chart history"
           aria-label="Clear chart history"
-          onClick={() => record([latest])}
+          onClick={() => {
+            record([latest]);
+            pin(undefined);
+            preview(undefined);
+          }}
         >
           <RotateCcw />
+        </button>
+        <button
+          title="Download visible monitor samples"
+          onClick={() => exportSamples(visible)}
+        >
+          <Download /> Export CSV
         </button>
       </div>
       {error && <p role="alert">Showing the last successful sample. {error}</p>}
@@ -245,9 +282,44 @@ export function Dashboard({
           Writes halted. Verify uncertain commits before retrying.
         </p>
       )}
+      <div className="telemetry timeline">
+        <span>
+          {pinned ? "Pinned" : "Inspect"} · {(cursor ?? latest).stamp}
+        </span>
+        <input
+          type="range"
+          aria-label="Inspect monitor sample"
+          min={0}
+          max={visible.length - 1}
+          disabled={visible.length < 2}
+          value={visible.indexOf(cursor ?? latest)}
+          aria-valuetext={(cursor ?? latest).stamp}
+          onChange={(e) => pin(visible[e.target.valueAsNumber])}
+        />
+        {pinned ? (
+          <button
+            onClick={() => {
+              pin(undefined);
+              preview(undefined);
+            }}
+          >
+            Unpin
+          </button>
+        ) : (
+          <span>Click a chart to pin</span>
+        )}
+      </div>
       <div className="trends">
         {metrics.map(([label], i) => (
-          <Chart key={label} points={visible} index={i} span={range} />
+          <Chart
+            key={label}
+            points={visible}
+            index={i}
+            span={range}
+            cursor={cursor}
+            preview={preview}
+            pin={pin}
+          />
         ))}
       </div>
       <p>

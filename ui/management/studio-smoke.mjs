@@ -103,6 +103,106 @@ try {
     ["Query", "Data flow", "Access", "Operations"],
   );
   await shot("catalog");
+  // Synthetic spikes keep alert timing independent of disk speed and scheduling.
+  let probes = 0,
+    healthy = false,
+    denied = false;
+  const alerts = async (route) => {
+    const { op } = route.request().postDataJSON();
+    if (op === "sessions") {
+      if (denied)
+        return route.fulfill({ json: { error: "DENIED", message: "Denied" } });
+      return route.fulfill({
+        json: {
+          ok: {
+            sessions: healthy
+              ? []
+              : [
+                  {
+                    id: 42,
+                    requests: [
+                      {
+                        id: 7,
+                        elapsed_ms: 31200,
+                        sql: "private text",
+                        wait: { ms: 6000, blocker: [23, 8] },
+                      },
+                    ],
+                  },
+                  {
+                    id: 23,
+                    requests: [],
+                    transaction_ms: 90000,
+                    idle_ms: 64000,
+                  },
+                ],
+          },
+        },
+      });
+    }
+    if (op === "monitor") {
+      probes++;
+      return route.fulfill({
+        json: {
+          ok: {
+            writes: {
+              flushes: probes,
+              sync_ns: healthy ? probes * 1000000 : probes * 12000000,
+            },
+            queue_depth: healthy ? 0 : 4,
+            automatic: { wal_bytes: healthy ? 0 : 600 * 1048576 },
+            deliveries: { pending: healthy ? 0 : 101 },
+          },
+        },
+      });
+    }
+    return route.continue();
+  };
+  await page.route("**/api", alerts);
+  const center = page.getByRole("dialog", { name: "Alert center" });
+  await button("Alert center").click();
+  const checks = center.getByRole("checkbox");
+  assert.equal(await checks.count(), 7);
+  for (const c of await checks.all()) await c.check();
+  await center.getByLabel("Writer queue threshold").fill("4");
+  await shot("alert-rules");
+  await button("Save rules").click();
+  await center
+    .getByText("Mean sync time", { exact: true })
+    .waitFor({ timeout: 12000 });
+  assert.equal(await center.locator("article").count(), 7);
+  assert.match(await center.innerText(), /#23 blocking #42/);
+  assert.doesNotMatch(await center.innerText(), /private text/);
+  await button("Acknowledge").first().click();
+  await shot("alerts");
+  await button("Mute 15 min").click();
+  await button("Close alerts").click();
+  assert.equal(await page.locator(".alert-toast").count(), 0);
+  denied = true;
+  await button("Alert center").click();
+  await button("Unmute").click();
+  await button("Close alerts").click();
+  await page.locator(".alert-toast button").first().click();
+  await center.getByText(/Access unavailable/).waitFor({ timeout: 12000 });
+  assert.equal(await center.locator("article").count(), 7);
+  healthy = true;
+  denied = false;
+  await button("Rules").click();
+  assert.equal(
+    await center.getByLabel("Writer queue threshold").inputValue(),
+    "4",
+  );
+  await button("Save rules").click();
+  await center.getByText(/awaiting a flush/).waitFor();
+  await center.getByText("No active incidents").waitFor({ timeout: 12000 });
+  await center.getByRole("button", { name: "History" }).click();
+  assert.equal(await center.locator("article").count(), 7);
+  await button("Rules").click();
+  await button("Reset defaults").click();
+  await button("Save rules").click();
+  await center.getByText("Off", { exact: true }).waitFor();
+  await button("Close alerts").click();
+  await page.unroute("**/api", alerts);
   await button("Switch to light mode").click();
   assert.equal(await page.locator("html").getAttribute("data-theme"), "light");
   await button("Compare schemas").click();
@@ -210,7 +310,26 @@ try {
   await page.getByTitle("Pause sessions").click();
   await page.getByLabel("Session state").selectOption("Transactions");
   assert.equal(await sessions.count(), 1);
+  // The alert poll is independent of the paused session inspector.
+  await button("Alert center").click();
+  await center.getByRole("checkbox", { name: "Idle transaction" }).check();
+  await center.getByLabel("Idle transaction threshold").fill("1");
+  await button("Save rules").click();
+  await center
+    .locator("article")
+    .getByText("Idle transaction")
+    .waitFor({ timeout: 12000 });
+  assert.doesNotMatch(
+    await center.innerText(),
+    /private literal|retail.customers/,
+  );
   await api({ op: "rollback" });
+  await center.getByText("No active incidents").waitFor({ timeout: 12000 });
+  await button("Rules").click();
+  await button("Reset defaults").click();
+  await button("Save rules").click();
+  await center.getByText("Off", { exact: true }).waitFor();
+  await button("Close alerts").click();
   await page.getByTitle("Resume sessions").click();
   await page.getByText("No matching sessions").waitFor();
   await button("Query").click();
