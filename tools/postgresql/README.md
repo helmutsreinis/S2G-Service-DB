@@ -1,6 +1,6 @@
 # PostgreSQL snapshot transfer
 
-The Node.js 22+ client reads a PostgreSQL source and can populate a **new** database on a local PulseDB server. It works independently of the Rust engine build. The test-only PostgreSQL runtime is excluded from a production install.
+The Node.js 22+ client reads a PostgreSQL source and can populate a **new** database or add tables to an existing database on a local PulseDB server. It works independently of the Rust engine build. The test-only PostgreSQL runtime is excluded from a production install.
 
 ## Inspect and scan
 
@@ -44,7 +44,7 @@ node tools/postgresql/import.mjs imported_snapshot --verify
 
 Use an idle target. This checks format 2 manifests, mapped fields and sizes, required columns, defaults, translated checks, generators, enum labels, primary, unique and foreign keys, secondary index coverage and row counts. It reads up to 10,000 manifest records and rejects incomplete totals. It does not reconnect to PostgreSQL, compare individual values again, or detect edits that leave counts and schema unchanged.
 
-The importer refuses an existing database or a source with inaccessible tables or active row filtering. It streams ordinary tables through a cursor, using ONLY for each physical table to avoid double counting inheritance or partition descendants. The target must support compact bulk inserts. Each write batch has at most 1,024 rows and 3 MiB of encoded row content. Ordered verification reads remain capped at 128 keys. A larger row stops the import. Source fetch size adapts between 1 and 128 rows. Large values can still require substantial memory. The read-only transaction stays open throughout the transfer. Plan for source snapshot retention, statement timeouts and target disk space.
+By default the importer refuses an existing database. To add new tables only, use `node tools/postgresql/import.mjs existing_name --existing`. All mapped table names and pulse_manifest must be unused. Existing grants may make imported records visible. Back up before starting. Neither mode merges rows or overwrites tables. Both refuse a source with inaccessible tables or active row filtering. It streams ordinary tables through a cursor, using ONLY for each physical table to avoid double counting inheritance or partition descendants. The target must support compact bulk inserts. Each write batch has at most 1,024 rows and 3 MiB of encoded row content. Ordered verification reads remain capped at 128 keys. A larger row stops the import. Source fetch size adapts between 1 and 128 rows. Large values can still require substantial memory. The read-only transaction stays open throughout the transfer. Plan for source snapshot retention, statement timeouts and target disk space.
 
 Every batch is read back in key order and compared field by field. Each table count is checked separately. Inspect `SELECT id,metadata FROM imported_snapshot.pulse_manifest WHERE id='complete'` before using the database. Per-table manifest entries record original names, type names, key positions, mapped column names and counts. A missing completion entry means **incomplete**. After a lost reply check for that entry before retrying. Partial target writes persist and there is no automatic deletion or resume. Use another fresh database for a retry.
 

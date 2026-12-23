@@ -96,6 +96,68 @@ fn hooks_and_rollback() -> Result<()> {
     Ok(())
 }
 #[test]
+fn studio_read_only_cascade_and_exact_approval() -> Result<()> {
+    let (_t, db, mut admin) = fixture()?;
+    admin.sql("create table retail.watchers(id bigint primary key, customer bigint, foreign key(customer) references retail.customers(id) on delete set null)", V::Null)?;
+    admin.sql(
+        "insert into retail.watchers(id,customer) values(1,1)",
+        V::Null,
+    )?;
+    for who in ["operator", "bystander"] {
+        admin.run(json!({"op":"user","user":who,"password":PASS}))?;
+    }
+    admin.sql("grant rw on retail.* to 'operator'", V::Null)?;
+    let mut operator = db.login("operator", PASS)?;
+    let mut bystander = db.login("bystander", PASS)?;
+    let preview = json!({"op":"cascade_preview","table":"retail.customers","id":1});
+    assert!(bystander.run(preview.clone()).is_err());
+    let before = db.stats()?;
+    let details = operator.run(preview.clone())?;
+    assert_eq!(before["rows"], db.stats()?["rows"]);
+    assert_eq!(details["deleted"], 9);
+    assert_eq!(details["updated"], 1);
+    let rows = details["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 10);
+    assert!(rows.iter().any(|r| r["row"]["name"] == "Jānis"));
+    assert!(
+        rows.iter()
+            .any(|r| r["table"] == "retail.watchers" && r["patch"] == json!({"customer":null}))
+    );
+    let submit = json!({"op":"submit","table":"retail.customers","id":1,"expected_fingerprint":details["fingerprint"]});
+    let p = operator.run(submit.clone())?;
+    assert!(p.get("rows").is_none());
+    assert_eq!(operator.run(preview.clone())?["plan"]["plan"], p["plan"]);
+    let review = json!({"op":"cascade_preview","plan":p["plan"]});
+    assert!(bystander.run(review.clone()).is_err());
+    assert_eq!(
+        bystander.run(json!({"op":"cascade_plans"}))?["plans"],
+        json!([])
+    );
+    assert_eq!(admin.run(review.clone())?["rows"], details["rows"]);
+    let approve = json!({"op":"approve","plan":p["plan"],"expected_fingerprint":p["fingerprint"]});
+    let execute = json!({"op":"execute","plan":p["plan"]});
+    assert!(operator.run(approve.clone()).is_err());
+    assert!(operator.run(execute.clone()).is_err());
+    admin.sql(
+        "update retail.customers set name='Changed' where id=1",
+        V::Null,
+    )?;
+    assert!(operator.run(submit).is_err());
+    assert!(admin.run(approve).is_err());
+    assert!(operator.run(review).is_err());
+    let fresh = operator.run(preview)?;
+    let res=operator.run(json!({"op":"submit","table":"retail.customers","id":1,"expected_fingerprint":fresh["fingerprint"]}))?;
+    admin.run(
+        json!({"op":"approve","plan":res["plan"],"expected_fingerprint":fresh["fingerprint"]}),
+    )?;
+    let run = json!({"op":"execute","plan":res["plan"]});
+    assert!(admin.run(run.clone()).is_err());
+    assert_eq!(operator.run(run.clone())?["deleted"], 9);
+    assert!(operator.run(run).is_err());
+    assert!(admin.run(json!({"op":"get","table":"retail.watchers","id":1}))?["customer"].is_null());
+    Ok(())
+}
+#[test]
 fn approval() -> Result<()> {
     let (_t, db, mut s) = fixture()?;
     s.run(json!({"op":"user","user":"agent","ai":true,"password":PASS}))?;

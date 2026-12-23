@@ -130,8 +130,14 @@ pub async fn dispatch(h: Handle, q: V) -> Result<V> {
     // A disconnected receiver must not release the permit while its blocking
     // task is still running. Leave capacity to interrupt busy statements.
     static COMMANDS: Semaphore = Semaphore::const_new(128);
+    static OBSERVERS: Semaphore = Semaphore::const_new(4);
     static CONTROLS: Semaphore = Semaphore::const_new(8);
-    let pool = if q["op"] == "cancel" {
+    let pool = if matches!(
+        q["op"].as_str(),
+        Some("sessions" | "disconnect_session" | "kill_query")
+    ) {
+        &OBSERVERS
+    } else if q["op"] == "cancel" {
         &CONTROLS
     } else {
         &COMMANDS
@@ -245,6 +251,11 @@ async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 return Err(Error::Denied);
             }
         };
+        h.lock().map_err(|_| Error::Unknown)?.set_source(if reads {
+            "TLS reads"
+        } else {
+            "Native TLS"
+        });
         let mut ack = json!({"ok":1});
         if reads {
             ack["mode"] = json!(read_channel::MODE);
@@ -261,10 +272,15 @@ async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin>(
             _=>return,
         }
     };
+    let mut stop = match h.lock() {
+        Ok(s) => s.disconnect_signal(),
+        Err(_) => return,
+    };
     loop {
         let mut request = tokio::select! {
             biased;
             _=db.stopping()=>break,
+            _=stop.wait_for(|x|*x)=>break,
             r=timeout(Duration::from_secs(300),read(&mut io))=>match r {
                 Ok(Ok(q))=>q,
                 _=>break,

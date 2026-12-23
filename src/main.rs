@@ -7,12 +7,18 @@ async fn stop_signal() -> std::io::Result<()> {
     // Optional private control pipe for a parent process without a console.
     // Never block a Tokio worker on stdin or expose a shutdown HTTP route.
     let pipe = async {
-        if env::var("PULSE_SHUTDOWN_STDIN").as_deref() == Ok("1") {
+        let mode = env::var("PULSE_SHUTDOWN_STDIN").unwrap_or_default();
+        if mode == "1" || mode == "parent" {
             let (send, receive) = tokio::sync::oneshot::channel();
             std::thread::spawn(move || {
                 use std::io::Read;
                 let mut line = [0; 9];
-                if std::io::stdin().read_exact(&mut line).is_ok() && &line == b"shutdown\n" {
+                let stop = match std::io::stdin().read_exact(&mut line) {
+                    Ok(()) => &line == b"shutdown\n",
+                    // A desktop-owned server must also drain if its parent exits.
+                    Err(_) => mode == "parent",
+                };
+                if stop {
                     let _ = send.send(());
                 }
             });

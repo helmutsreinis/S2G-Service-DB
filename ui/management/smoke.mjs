@@ -38,11 +38,22 @@ try {
     return data;
   };
   const {token} = await post({user:"admin", password:pw});
+  // An archive acknowledgement can commit while a debug build hashes the
+  // next password. Drain setup records before changing the catalog again.
+  async function drainSetupAudit() {
+    const deadline = Date.now() + 10000;
+    while ((await post({op:"write_stats"}, token)).ok.audit_export.pending) {
+      assert.ok(Date.now() < deadline, "Setup audit export stalled");
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  }
   const monitorPassword = randomBytes(24).toString("hex");
+  await drainSetupAudit();
   await post({op:"user",user:"observer",password:monitorPassword}, token);
+  await drainSetupAudit();
   await post({op:"user",user:"audittest",password:randomBytes(24).toString("hex")}, token);
+  await drainSetupAudit();
   await post({op:"grant",user:"audittest",scope:"retail.*",level:"rw"}, token);
-  await post({op:"logout"}, token);
   browser = await chromium.launch({
     channel: process.env.BROWSER_CHANNEL || "chrome",
     headless: true,
@@ -55,7 +66,7 @@ try {
     await page.goto(url);
     await page.getByLabel("Password").fill(pw);
     await page.getByRole("button", { name: /Sign in/ }).click();
-    await page.getByRole("button", { name: /products/ }).click();
+    await page.locator(".tree").getByRole("button", { name: /products/ }).click();
     await page.getByText("Atlas", { exact: true }).waitFor();
     await page.getByText(/1 row ·/).waitFor();
     // Buttons could shrink below their text width without overflowing the page.
@@ -63,15 +74,24 @@ try {
       buttons.filter((b) => b.scrollWidth > b.clientWidth).map((b) => b.textContent)
     );
     assert.deepEqual(clipped, []);
-    await page
-      .getByLabel("SQL", { exact: true })
-      .fill("select count(*) as total from retail.orders");
+    const sql = page.getByRole("textbox", { name: "SQL", exact: true });
+    // Paste through CodeMirror's event handler so editor state and the
+    // rendered syntax spans are updated together, including long INSERTs.
+    async function fillSQL(text) {
+      await sql.press("Control+a");
+      await sql.evaluate((el, text) => {
+        const data = new DataTransfer();
+        data.setData("text/plain", text);
+        el.dispatchEvent(new ClipboardEvent("paste", {
+          clipboardData: data, bubbles: true, cancelable: true,
+        }));
+      }, text);
+    }
+    await fillSQL("select count(*) as total from retail.orders");
     await page.getByRole("button", { name: /Run SQL/ }).click();
     await page.getByRole("cell", { name: "3", exact: true }).waitFor();
     await page.getByRole("button", { name: "Refresh", exact: true }).waitFor();
-    await page
-      .getByLabel("SQL", { exact: true })
-      .fill(`update retail.inventory set quantity=${width} where id=1`);
+    await fillSQL(`update retail.inventory set quantity=${width} where id=1`);
     await page.getByRole("button", { name: /Run SQL/ }).click();
     await page.getByRole("columnheader", { name: "id", exact: true }).waitFor();
     await page.getByRole("button", { name: "Refresh", exact: true }).waitFor();
@@ -170,10 +190,9 @@ try {
     await page.getByRole("button",{name:"Filter activity"}).click();
     await page.getByRole("cell",{name:"apply_access",exact:true}).first().waitFor();
     await page.getByRole("button", { name: "Query", exact: true }).click();
-    const sql = page.getByLabel("SQL", { exact: true });
     const run = page.getByRole("button", { name: /Run SQL/ });
     if (width === 1340) {
-      await sql.fill("CREATE PROCEDURE retail.find(@item) AS BEGIN SELECT id,name FROM retail.products WHERE id=@item; END");
+      await fillSQL("CREATE PROCEDURE retail.find(@item) AS BEGIN SELECT id,name FROM retail.products WHERE id=@item; END");
       await run.click();
       await page.getByText("true", {exact:true}).waitFor();
     }
@@ -182,7 +201,7 @@ try {
     await page.getByText("id, name WHERE id = @item").waitFor();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     await page.getByRole("button", { name: "Prepare call" }).click();
-    assert.equal(await sql.inputValue(), "CALL retail.find(@item)");
+    assert.equal(await sql.innerText(), "CALL retail.find(@item)");
     await page.getByLabel("Parameters").fill('{"item":42}');
     await run.click();
     await page.getByRole("cell", {name:"Atlas",exact:true}).waitFor();
@@ -193,31 +212,38 @@ try {
       false,
     );
     if (width === 390) {
-      await sql.fill("create table retail.canceltest (id int primary key, tag int)");
+      // The audited CALL can still be waiting for its archive acknowledgement.
+      // Avoid racing that publication against the next schema operation.
+      await drainSetupAudit();
+      await fillSQL("create table retail.canceltest (id int primary key, tag int)");
       await run.click();
       await page.getByText("true", { exact: true }).waitFor();
-      await sql.fill("insert into retail.canceltest(id,tag) values " +
+      await fillSQL("insert into retail.canceltest(id,tag) values " +
         Array.from({length: 990}, (_, i) => "(" + i + ",1)").join(","));
       await run.click();
       await page.getByRole("columnheader", { name: "ids", exact: true }).waitFor();
-      await sql.fill("select count(*) as n from retail.canceltest a join retail.canceltest b on a.tag=b.tag");
+      await fillSQL("select count(*) as n from retail.canceltest a join retail.canceltest b on a.tag=b.tag");
       await run.click();
       await page.getByRole("button", { name: "Cancel statement" }).click();
       await page.getByRole("alert").filter({hasText: /statement cancelled/}).waitFor();
-      await sql.fill("select count(*) as n from retail.canceltest");
+      await fillSQL("select count(*) as n from retail.canceltest");
       await run.click();
       await page.getByRole("cell", { name: "990", exact: true }).waitFor();
     }
     if (width === 390) {
       await page.getByRole("button", {name:"Users",exact:true}).click();
       await policy.getByRole("combobox", {name:"Change",exact:true}).selectOption("set_tenant");
+      // The observer has store-wide monitoring rights and cannot be tenant-bound.
+      await policy.getByRole("combobox", {name:"Account",exact:true}).selectOption("audittest");
       await policy.getByLabel("Tenant ID").fill("east");
+      await drainSetupAudit();
       await policy.getByRole("button",{name:"Review change"}).click();
       await policy.getByText("Unassigned → east").waitFor();
       await policy.getByRole("button",{name:"Confirm change"}).click();
       await policy.getByText(/Saved · Assign a tenant/).waitFor();
     }
     assert.deepEqual(errors, []);
+    page.once("dialog", dialog => dialog.accept());
     await page.getByRole("button", { name: "Sign out" }).click();
     await page.getByLabel("Password").waitFor();
     await page.getByLabel("Database user").fill("observer");
@@ -227,12 +253,21 @@ try {
     await page.getByRole("button",{name:"Monitor",exact:true}).click();
     await page.getByText("Webhook queue",{exact:true}).waitFor();
     await page.getByText("Retained history",{exact:true}).waitFor();
+    assert.equal(await page.locator(".trend").count(), 6);
+    await page.getByRole("combobox", {name:/Interval/}).selectOption("1");
+    await page.waitForFunction(() => document.querySelectorAll(".trend:last-child circle").length >= 3);
+    await page.getByRole("button",{name:"Pause",exact:true}).click();
+    await page.getByRole("button",{name:"Clear chart history"}).click();
+    assert.equal(await page.locator(".trend:last-child circle").count(), 1);
+    await page.getByRole("button",{name:"Resume",exact:true}).click();
+    await page.waitForFunction(() => document.querySelectorAll(".trend:last-child circle").length >= 2);
     assert.equal(await page.getByRole("button",{name:"Checkpoint",exact:true}).count(),0);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth),false);
     assert.deepEqual(errors,[]);
     await page.close();
     console.log("Browser smoke passed at " + width + "px");
   }
+  await post({op:"logout"}, token);
 } finally {
   if (browser) await browser.close();
   if (server && server.exitCode === null) {

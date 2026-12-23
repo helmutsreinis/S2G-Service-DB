@@ -21,6 +21,8 @@ gen-*.retired
 *.db/
 .run/
 ui/management/dist/
+ui/desktop/bin/
+ui/desktop/obj/
 .env*
 /data/
 /bench-tmp/

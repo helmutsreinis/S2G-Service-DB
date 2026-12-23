@@ -1,25 +1,20 @@
 import React, { useState, useEffect, FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { Webhooks, Deliveries } from "./webhooks";
-import { Paged, VirtualGrid, ExportTable } from "./results";
+import { VirtualGrid } from "./results";
 import { Security } from "./security";
+import { Header, Footer, Login, Navigator, Splitter } from "./shell";
+import { Workbench, StudioHandle } from "./workbench";
+import { Dashboard } from "./dashboard";
+import { Sessions } from "./sessions";
+import { Approvals } from "./cascade";
+import { Accounts } from "./accounts";
+import {Visual,visualPage} from "./visual";
 type Data = Record<string, any>;
-const pages = [
-  "Query",
-  "Procedures",
-  "Users",
-  "Approvals",
-  "Webhooks",
-  "Deliveries",
-  "Activity",
-  "Monitor",
-  "Writes",
-  "MCP",
-];
 const ops: Record<string, string> = {
   Procedures: "procedures",
   Users: "users",
-  Approvals: "plans",
+  Approvals: "cascade_plans",
   Webhooks: "webhook_workspace",
   Deliveries: "delivery_history",
   Activity: "audit",
@@ -38,7 +33,6 @@ function Monitor({ report }: { report: Data }) {
   ];
   return (
     <div className="writes">
-      <p>Read-only totals across all tenants. Select Refresh for a new snapshot.</p>
       {groups.map(([title, values]) => (
         <React.Fragment key={title}>
           <h3>{title}</h3>
@@ -53,14 +47,6 @@ function Monitor({ report }: { report: Data }) {
 function count(n: number, unit: string) {
   return `${n.toLocaleString()} ${unit}${n === 1 ? "" : "s"}`;
 }
-const Brand = () => (
-  <h1>
-    <svg viewBox="0 0 34 28" aria-hidden="true">
-      <path d="M1 15h7l5-12 7 22 5-15 3 5h5" />
-    </svg>{" "}
-    PulseDB
-  </h1>
-);
 function WriteReport({ report, busy, checkpoint, reclaim, inspect, retainAudit }: {
   report: Data;
   busy: boolean;
@@ -457,40 +443,34 @@ async function request(path: string, body: Data, token = "",signal?:AbortSignal)
     body: JSON.stringify(body),
   });
   if (!r.ok)
-    throw Error(
+    throw Object.assign(Error(
       r.status === 401
         ? "Sign in again or verify your credentials."
+        : r.status===413?"The request exceeds the HTTP size limit."
         : "Request failed (" + r.status + ")",
-    );
+    ),{code:r.status>=400&&r.status<500?"HTTP_"+r.status:undefined});
   const v = await r.json();
-  if (v.error) throw Error(v.message);
+  if (v.error) throw Object.assign(Error(v.message),{code:v.error,step:v.step});
   return v;
 }
 function App() {
   const [token, setToken] = useState(""),
-    [username, user] = useState("admin"),
+    [username, user] = useState(() => document.querySelector<HTMLMetaElement>("meta[name=studio-user]")?.content || "admin"),
     [err, error] = useState(""),
     [busy, loading] = useState(false);
   const [page, show] = useState("Query"),
     [tables, list] = useState<string[]>([]),
     [table, select] = useState(""),
-    [Filter, filter] = useState("");
-  const [sql, edit] = useState("SHOW TABLES"),
-    [running, setRunning] = useState(""),
-    [cancelStatus, setCancelStatus] = useState(""),
-    [params, bind] = useState("{}"),
     [result, set] = useState<any>(null),
-    [stats, metrics] = useState<Data>({}),
-    [time, timing] = useState(0),
-    [schema, describe] = useState<Data>({});
-  const [size,resize]=useState(250),[budget,limit]=useState(1024);
-  const api = async (q: Data,signal?:AbortSignal) => (await request("/api", q, token,signal)).ok;
-  async function execute(text:string,values:Data,statement_id:string){
-    const query={op:"sql",sql:text,params:values,page:{size},result_bytes:budget*1024};
-    const value=await api({...query,statement_id});
-    if(value?.budget&&Array.isArray(value.rows))set({first:value,query,key:statement_id});
-    else set(value);
-  }
+    [stats, metrics] = useState<Data>({});
+  const [sidebar, toggle] = useState(true),
+    [width, resize] = useState(268),
+    [cursor, position] = useState("");
+  const studio = React.useRef<StudioHandle>(null);
+  const [locked,lock]=useState(false)
+  const [dock, showDock] = useState(false);
+  const api = async (q: Data, signal?: AbortSignal) =>
+    (await request("/api", q, token, signal)).ok;
   async function work(f: () => Promise<void>) {
     if (busy) return;
     loading(true);
@@ -515,66 +495,45 @@ function App() {
     list(await api({ op: "list" }));
     metrics(await api({ op: "stats" }).catch(() => ({})));
   }
+
   useEffect(() => {
-    if (token)
-      work(async () => {
-        await refresh();
-        set(await api({ op: "list" }));
+    if (token) work(refresh);
+    if (!token || !document.querySelector("meta[name=studio-user]")) return;
+    const disconnect = () => {
+      document.body.dataset.disconnect = "pending";
+      api({ op: "logout" }).catch(() => {}).finally(() => {
+        document.body.dataset.disconnect = "done";
       });
+    };
+    window.addEventListener("studio-disconnect", disconnect);
+    return () => window.removeEventListener("studio-disconnect", disconnect);
   }, [token]);
-  function run(text = sql, op = "sql") {
-    work(async () => {
-      const start = performance.now();
-      set(null);
-      const statement_id = crypto.randomUUID();
-      setRunning(statement_id);
-      setCancelStatus("");
-      try {
-        if(op==="sql")await execute(text,JSON.parse(params),statement_id);
-        else set(await api({op,sql:text,params:JSON.parse(params),statement_id}));
-        timing(performance.now() - start);
-      } finally {
-        setRunning("");
-      }
-      await refresh();
-    });
-  }
-  async function cancelQuery() {
-    setCancelStatus("Requesting cancellation…");
-    try {
-      const reply = await api({ op: "cancel", statement_id: running });
-      setCancelStatus(reply.cancelled ? "Cancelling…" : "Waiting for statement outcome");
-    } catch (e) {
-      setCancelStatus((e as Error).message);
-    }
-  }
   function open(next: string) {
-    if (busy) return;
+    if (busy||locked) return;
     show(next);
     set(null);
+    if(next==="Sessions"){
+      showDock(false)
+      error("")
+      return
+    }
+    if(visualPage(next)){
+      error("")
+      if(innerWidth<=740)toggle(false)
+      return
+    }
     if (next === "Query") {
       work(refresh);
       return;
     }
     work(async () => {
-      set(await api({ op: ops[next], details: next === "Procedures" || undefined }));
+      set(
+        await api({
+          op: ops[next],
+          details: next === "Procedures" || undefined,
+        }),
+      );
       if (next !== "Monitor") await refresh();
-    });
-  }
-  function browse(t: string) {
-    if (busy) return;
-    select(t);
-    show("Query");
-    const q = "SELECT * FROM " + t + " LIMIT 10000";
-    edit(q);
-    bind("{}");
-    set(null);
-    describe({});
-    work(async () => {
-      describe(await api({ op: "describe", table: t }));
-      const start = performance.now();
-      await execute(q,{},crypto.randomUUID());
-      timing(performance.now() - start);
     });
   }
   function action(q: Data) {
@@ -590,309 +549,326 @@ function App() {
     action(f);
     e.currentTarget.reset();
   }
+
   if (!token)
     return (
-      <main className="login">
-        <form onSubmit={login}>
-          <Brand />
-          <h2>Local console</h2>
-          <p>{location.host}</p>
-          <label>
-            Database user
-            <input
-              autoComplete="username"
-              value={username}
-              required
-              onChange={(e) => user(e.target.value)}
-            />
-          </label>
-          <label>
-            Password
-            <input
-              required
-              autoFocus
-              type="password"
-              autoComplete="current-password"
-              name="password"
-            />
-          </label>
-          {err && <p role="alert">{err}</p>}
-          <button disabled={busy} className="primary">
-            {busy ? "Connecting…" : "Sign in →"}
-          </button>
-        </form>
-      </main>
+      <Login
+        submit={login}
+        username={username}
+        user={user}
+        busy={busy}
+        err={err}
+      />
     );
   const entries = Object.entries((result || {}) as Record<string, Data>);
   return (
-    <>
-      <header>
-        <Brand />
-        <span className="connection">● &nbsp; {location.host}</span>
-        <div className="spacer" />
-        <span>{username}</span>
-        <button
-          onClick={() => {
-            api({ op: "logout" })
-              .catch(() => {})
-              .finally(() => location.reload());
-          }}
-        >
-          Sign out
-        </button>
-      </header>
+    <div className={"studio"+(dock?" has-dock":"")}>
+      <Header
+        dock={dock}
+        toggleDock={()=>showDock(!dock)}
+        locked={locked||busy}
+        page={page}
+        open={open}
+        username={username}
+        sidebar={sidebar}
+        toggle={() => toggle(!sidebar)}
+        logout={() => {
+          const dirty = studio.current?.unsaved() ?? 0;
+          if (dirty && !confirm(`Sign out and discard unsaved SQL in ${dirty} tab(s)?`)) return;
+          void api({ op: "logout" })
+            .catch(() => {})
+            .finally(() => location.reload());
+        }}
+      />
       <main className="workspace">
-        <aside>
-          <div className="label">
-            Explorer
-            <button onClick={() => work(refresh)} aria-label="Refresh tables">
-              ↻
-            </button>
-          </div>
-          <input
-            placeholder="Filter tables"
-            value={Filter}
-            onChange={(e) => filter(e.target.value)}
-          />
-          {[...new Set(tables.map((t) => t.split(".")[0]))].map((db) => (
-            <details open key={db}>
-              <summary>{db}</summary>
-              {tables
-                .filter(
-                  (t) =>
-                    t.startsWith(db + ".") && t.includes(Filter.toLowerCase()),
-                )
-                .map((t) => (
-                  <button
-                    key={t}
-                    className={t === table ? "active" : ""}
-                    onClick={() => browse(t)}
-                  >
-                    <i>⊞</i>
-                    {t.split(".")[1]}
-                  </button>
-                ))}
-            </details>
-          ))}
-        </aside>
-        <article>
-          <nav>
-            {pages.map((p) => (
-              <button
-                key={p}
-                className={page === p ? "active" : ""}
-                onClick={() => open(p)}
-              >
-                {p}
-              </button>
-            ))}
-          </nav>
-          <section>
-            <div className="bar">
-              <h2>{page === "Query" ? table || "SQL workspace" : page}</h2>
-              <div className="spacer" />
-              {page==="Query"&&table&&<ExportTable key={table} table={table} token={token} busy={busy}/>}
-              {busy ? (
-                <span>Working…</span>
-              ) : (
-                <button onClick={() => open(page)}>Refresh</button>
-              )}
+        {sidebar && (
+          <>
+            <div className="left" style={{ width }}>
+              <Navigator
+                tables={tables}
+                selected={table}
+                busy={busy||locked}
+                browse={(name) => {
+                  if (busy) return;
+                  show("Query");
+                  error("");
+                  studio.current?.browse(name);
+                  if (innerWidth <= 740) toggle(false);
+                }}
+                prepare={(text) => {
+                  show("Query");
+                  error("");
+                  studio.current?.prepare(text, "{}");
+                  if (innerWidth <= 740) toggle(false);
+                }}
+                refresh={() => work(refresh)}
+              />
             </div>
-            {page === "Query" && (
-              <>
-                <textarea
-                  aria-label="SQL"
-                  spellCheck={false}
-                  value={sql}
-                  onChange={(e) => edit(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (!busy && e.ctrlKey && e.key === "Enter") run();
+            <Splitter
+              vertical
+              value={width}
+              change={resize}
+              min={195}
+              max={Math.min(520, innerWidth / 2)}
+            />
+          </>
+        )}
+        <article>
+          {err && <p role="alert">{err}</p>}
+          <Workbench
+            lock={lock} locked={locked}
+            ref={studio}
+            api={api}
+            tables={tables}
+            busy={busy}
+            work={work}
+            token={token}
+            refresh={refresh}
+            visible={page === "Query"}
+            select={select}
+            cursor={position}
+          />
+          <Visual page={page} navigate={open} selected={table} tables={tables} api={api} browse={name=>{
+            show("Query");studio.current?.browse(name)
+          }} prepare={(sql,params,execute)=>{
+            show("Query");studio.current?.prepare(sql,params,execute)
+          }}/>
+          {page==="Sessions"&&<section><Sessions api={api}/></section>}
+          {page !== "Query" && page!=="Sessions" && !visualPage(page)&&(
+            <section>
+              <div className="bar">
+                <h2>{page}</h2>
+                <div className="spacer" />
+                {busy ? (
+                  <span>Working…</span>
+                ) : (
+                  <button onClick={() => open(page)}>Refresh</button>
+                )}
+              </div>
+              {page === "MCP" && (
+                <>
+                  <p>Streamable HTTP</p>
+                  <code>{location.origin}/mcp</code>
+                  <p>
+                    Authenticate via /login and send the returned bearer token.
+                    Use a scoped database identity. Destructive actions require
+                    independent approval.
+                  </p>
+                  <h3>Visible tables</h3>
+                </>
+              )}
+              {page === "Activity" && (
+                <form
+                  className="bar"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const filters = Object.fromEntries(
+                      [...new FormData(e.currentTarget).entries()].filter(
+                        ([, v]) => v,
+                      ),
+                    );
+                    work(async () =>
+                      set(await api({ op: "audit", ...filters })),
+                    );
+                  }}
+                >
+                  <input
+                    name="user"
+                    aria-label="Audit account"
+                    placeholder="Account"
+                  />
+                  <input
+                    name="tenant"
+                    aria-label="Audit tenant"
+                    placeholder="Tenant ID"
+                  />
+                  <input
+                    name="action"
+                    aria-label="Audit action"
+                    placeholder="Action"
+                  />
+                  <select name="outcome" aria-label="Audit outcome">
+                    <option value="">All outcomes</option>
+                    {[
+                      "committed",
+                      "read",
+                      "denied",
+                      "revoked",
+                      "rejected",
+                      "authenticated",
+                      "contains_denial",
+                    ].map((o) => (
+                      <option key={o}>{o}</option>
+                    ))}
+                  </select>
+                  <button disabled={busy}>Filter activity</button>
+                </form>
+              )}
+              {page === "Users" && result && (
+                <Accounts users={result} api={api} busy={busy} work={work} reload={async()=>{set(await api({op:"users"}));await refresh()}}/>
+              )}
+              {page === "Users" && result && (
+                <Security
+                  key={result.length}
+                  users={result}
+                  tables={tables}
+                  api={api}
+                  busy={busy}
+                  work={work}
+                  reload={async () => {
+                    set(await api({ op: "users" }));
+                    await refresh();
                   }}
                 />
-                <div className="bar">
-                  <input
-                    aria-label="Parameters"
-                    value={params}
-                    onChange={(e) => bind(e.target.value)}
-                    title="JSON parameters"
-                  />
-                  <label>Rows per page <select value={size} onChange={e=>resize(Number(e.target.value))}>{[25,100,250,500,1000].map(n=><option key={n}>{n}</option>)}</select></label>
-                  <label>Result budget <select value={budget} onChange={e=>limit(Number(e.target.value))}>{[64,256,1024,4096,16384].map(n=><option key={n} value={n}>{n<1024?n+" KiB":n/1024+" MiB"}</option>)}</select></label>
-                  <button disabled={busy} onClick={() => run("EXPLAIN " + sql)}>
-                    Explain
-                  </button>
-                  <button
-                    disabled={busy}
-                    className="primary"
-                    onClick={() => run()}
-                  >
-                    ▶ &nbsp; Run SQL
-                  </button>
-                  {running && (
-                    <button onClick={cancelQuery} disabled={cancelStatus === "Cancelling…"}
-                      title="Cancelling also discards the current transaction">
-                      Cancel statement
-                    </button>
+              )}
+              {page === "Users" && (
+                <form className="bar" onSubmit={submit}>
+                  <select name="op">
+                    <option>grant</option>
+                    <option>deny</option>
+                    <option>revoke</option>
+                  </select>
+                  <input name="user" placeholder="User" required />
+                  <input name="scope" placeholder="retail.*" required />
+                  <select name="level">
+                    <option>R</option>
+                    <option>RW</option>
+                    <option>WRITE</option>
+                  </select>
+                  <button className="primary">Apply</button>
+                </form>
+              )}
+              {page === "Webhooks" && result && (
+                <Webhooks
+                  initial={result}
+                  api={api}
+                  tables={tables}
+                  history={() => open("Deliveries")}
+                />
+              )}
+              {page === "Deliveries" && result && (
+                <Deliveries initial={result} api={api} />
+              )}
+
+              {page === "Procedures" && result && (
+                <>
+                  <p>
+                    Calls use the caller’s table permissions. Each call commits
+                    all steps together.
+                  </p>
+                  {entries.length === 0 && (
+                    <p>
+                      No procedures yet. Use CREATE PROCEDURE in Query to add
+                      one.
+                    </p>
                   )}
-                </div>
-                {running && <p role="status">{cancelStatus || "Cancelling discards the current transaction."}</p>}
-                {schema.pk && (
-                  <details>
-                    <summary>Schema and relationships</summary>
-                    <pre>{JSON.stringify(schema, null, 2)}</pre>
-                  </details>
-                )}
-                <div className="label">
-                  Results{" "}
-                  <span>
-                    {result?.first?.rows ? count(result.first.rows.length, "row")+" · first page · " :Array.isArray(result) ? count(result.length, "row") + " · " : ""}
-                    {time.toFixed(1)} ms
-                  </span>
-                </div>
-              </>
-            )}
-            {page === "MCP" && (
-              <>
-                <p>Streamable HTTP</p>
-                <code>{location.origin}/mcp</code>
-                <p>
-                  Authenticate via /login and send the returned bearer token.
-                  Use a scoped database identity. Destructive actions require
-                  independent approval.
-                </p>
-                <h3>Visible tables</h3>
-              </>
-            )}
-            {page === "Activity" && (
-              <form className="bar" onSubmit={e => {
-                e.preventDefault();
-                const filters = Object.fromEntries([...new FormData(e.currentTarget).entries()].filter(([,v]) => v));
-                work(async () => set(await api({op:"audit", ...filters})));
-              }}>
-                <input name="user" aria-label="Audit account" placeholder="Account" />
-                <input name="tenant" aria-label="Audit tenant" placeholder="Tenant ID" />
-                <input name="action" aria-label="Audit action" placeholder="Action" />
-                <select name="outcome" aria-label="Audit outcome">
-                  <option value="">All outcomes</option>
-                  {["committed","read","denied","revoked","rejected","authenticated","contains_denial"].map(o=><option key={o}>{o}</option>)}
-                </select>
-                <button disabled={busy}>Filter activity</button>
-              </form>
-            )}
-            {page === "Users" && result && <Security users={result} tables={tables} api={api} busy={busy} work={work}
-              reload={async()=>{set(await api({op:"users"}));await refresh();}}/>}
-            {page === "Users" && (
-              <form className="bar" onSubmit={submit}>
-                <select name="op">
-                  <option>grant</option>
-                  <option>deny</option>
-                  <option>revoke</option>
-                </select>
-                <input name="user" placeholder="User" required />
-                <input name="scope" placeholder="retail.*" required />
-                <select name="level">
-                  <option>R</option>
-                  <option>RW</option>
-                  <option>WRITE</option>
-                </select>
-                <button className="primary">Apply</button>
-              </form>
-            )}
-            {page === "Webhooks" && result && <Webhooks initial={result} api={api} tables={tables} history={() => open("Deliveries")}/>}
-            {page === "Deliveries" && result && <Deliveries initial={result} api={api}/>}
-            {err && <p role="alert">{err}</p>}
-            {page === "Procedures" && result && (
-              <>
-                <p>Calls use the caller’s table permissions. Each call commits all steps together.</p>
-                {entries.length === 0 && <p>No procedures yet. Use CREATE PROCEDURE in Query to add one.</p>}
-                {entries.map(([key, p]) => {
-                  const params: string[] = p.definition.params;
-                  const call = `CALL ${key}(${params.join(", ")})`;
-                  return (
-                    <div className="entry procedure" key={key}>
-                      <div className="bar">
-                        <h3>{key}</h3>
-                        <div className="spacer" />
-                        <button disabled={busy} onClick={() => {
-                          select("");
-                          describe({});
-                          edit(call);
-                          bind(JSON.stringify(Object.fromEntries(params.map(k => [k.slice(1), null]))));
-                          open("Query");
-                        }}>Prepare call</button>
-                      </div>
-                      <code>{call}</code>
-                      <ol>
-                        {p.definition.steps.map((s: Data, i: number) => (
-                          <li key={i}>
-                            <strong>{s.kind.toUpperCase()}</strong> {s.table}
-                            <div>{s.columns.map((c: string, j: number) =>
-                              s.values[j] ? `${c} = ${s.values[j]}` : c).join(", ")}
-                              {s.key && ` WHERE ${s.key[0]} = ${s.key[1]}`}</div>
-                          </li>
-                        ))}
-                      </ol>
-                      <p>Execution grants · {p.accounts.join(", ") || "Admin only"}</p>
-                    </div>
-                  );
-                })}
-              </>
-            )}
-            {page === "Monitor" && result && <Monitor report={result} />}
-            {page === "Writes" && result && (
-              <WriteReport report={result} busy={busy}
-                checkpoint={() => action({ op: "checkpoint" })}
-                retainAudit={q => work(async () => {
-                  await api(q);
-                  set(await api({op:"write_stats"}));
-                })}
-                reclaim={cleanup => work(async () => {
-                  const reclamation = await api({ op: "reclaim", ...cleanup });
-                  set({ ...(await api({ op: "write_stats" })), reclamation, cleanup });
-                })}
-                inspect={() => work(async () => {
-                  const memory = await api({ op: "memory_stats" });
-                  set({ ...(await api({ op: "write_stats" })), memory });
-                })}
-              />
-            )}
-            {page !== "Monitor" && page !== "Writes" && page !== "Procedures" && page !== "Webhooks" && page !== "Deliveries" &&
-              result !== null &&
-              (page === "Approvals" ? (
-                entries.length === 0 ? (
-                  <p>No entries</p>
-                ) : (
-                  entries.map(([key, v]) => (
-                    <div className="entry" key={key}>
-                      <h3>{key}</h3>
-                      <Grid value={v} />
-                      {page === "Approvals" &&
-                        !v.used &&
-                        !v.approved &&
-                        v.requester !== username && (
+                  {entries.map(([key, p]) => {
+                    const params: string[] = p.definition.params;
+                    const call = `CALL ${key}(${params.join(", ")})`;
+                    return (
+                      <div className="entry procedure" key={key}>
+                        <div className="bar">
+                          <h3>{key}</h3>
+                          <div className="spacer" />
                           <button
-                            onClick={() => action({ op: "approve", plan: key })}
+                            disabled={busy}
+                            onClick={() => {
+                              studio.current?.prepare(
+                                call,
+                                JSON.stringify(
+                                  Object.fromEntries(
+                                    params.map((k) => [k.slice(1), null]),
+                                  ),
+                                ),
+                              );
+                              open("Query");
+                            }}
                           >
-                            Approve exact plan
+                            Prepare call
                           </button>
-                        )}
-                    </div>
-                  ))
-                )
-              ) : (
-                page==="Query"&&result?.first?.rows&&result.query ? <Paged key={result.key} first={result.first} query={result.query} busy={busy} api={api}/> : <Grid value={result} />
-              ))}
-          </section>
+                        </div>
+                        <code>{call}</code>
+                        <ol>
+                          {p.definition.steps.map((s: Data, i: number) => (
+                            <li key={i}>
+                              <strong>{s.kind.toUpperCase()}</strong> {s.table}
+                              <div>
+                                {s.columns
+                                  .map((c: string, j: number) =>
+                                    s.values[j] ? `${c} = ${s.values[j]}` : c,
+                                  )
+                                  .join(", ")}
+                                {s.key && ` WHERE ${s.key[0]} = ${s.key[1]}`}
+                              </div>
+                            </li>
+                          ))}
+                        </ol>
+                        <p>
+                          Execution grants ·{" "}
+                          {p.accounts.join(", ") || "Admin only"}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </>
+              )}
+              {page === "Monitor" && result && (
+                <Dashboard initial={result} api={api} details={report => <Monitor report={report} />} />
+              )}
+              {page === "Writes" && result && (
+                <WriteReport
+                  report={result}
+                  busy={busy}
+                  checkpoint={() => action({ op: "checkpoint" })}
+                  retainAudit={(q) =>
+                    work(async () => {
+                      await api(q);
+                      set(await api({ op: "write_stats" }));
+                    })
+                  }
+                  reclaim={(cleanup) =>
+                    work(async () => {
+                      const reclamation = await api({
+                        op: "reclaim",
+                        ...cleanup,
+                      });
+                      set({
+                        ...(await api({ op: "write_stats" })),
+                        reclamation,
+                        cleanup,
+                      });
+                    })
+                  }
+                  inspect={() =>
+                    work(async () => {
+                      const memory = await api({ op: "memory_stats" });
+                      set({ ...(await api({ op: "write_stats" })), memory });
+                    })
+                  }
+                />
+              )}
+              {page !== "Monitor" &&
+                page !== "Writes" &&
+                page !== "Procedures" &&
+                page !== "Webhooks" &&
+                page !== "Deliveries" &&
+                result !== null &&
+                (page === "Approvals" ? (
+                  <Approvals report={result} api={api} reload={()=>open("Approvals")}/>
+                ) : (
+                  <Grid value={result} />
+                ))}
+            </section>
+          )}
         </article>
+        {dock&&<Sessions api={api} close={()=>showDock(false)}/>}
       </main>
-      <footer>
-        {Object.entries(stats).map(([k, v]) => (
-          <span key={k}>
-            {k.replace("_", " ")} <b>{v.toLocaleString()}</b>
-          </span>
-        ))}
-      </footer>
-    </>
+      <Footer
+        busy={busy}
+        stats={stats}
+        cursor={page === "Query" ? cursor : ""}
+      />
+    </div>
   );
 }
 createRoot(document.getElementById("root")!).render(<App />);

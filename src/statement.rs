@@ -120,10 +120,29 @@ impl Session {
 
     pub fn run(&mut self, mut q: V) -> Result<V> {
         let _permit = self.db.enter()?;
+        if self.disconnected() {
+            self.tx = None;
+            return Err(Error::Denied);
+        }
         if q["op"] == "cancel" {
             return Ok(json!({"cancelled":self.cancel_statement(text(&q,"statement_id")?)?}));
         }
         if q.get("statement_id").is_none() && q.get("statement_timeout_ms").is_none() {
+            if self.live.is_some()
+                && matches!(
+                    q["op"].as_str(),
+                    Some(
+                        "sql"
+                            | "select"
+                            | "execute_prepared"
+                            | "stream_page"
+                            | "explain"
+                            | "read_batch"
+                    )
+                )
+            {
+                return self.controlled(q, &Statement::new());
+            }
             return self.run_inner(q, None);
         }
         let fields = q
@@ -170,6 +189,9 @@ impl Session {
             .and_then(|_| self.run_inner(q, Some(statement)));
         if statement.seal().is_err() {
             self.tx = None;
+            if let Some(c) = &self.live {
+                c.transaction(self);
+            }
             return Err(Error::Cancelled);
         }
         result

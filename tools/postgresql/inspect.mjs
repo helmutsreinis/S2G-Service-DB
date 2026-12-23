@@ -1,5 +1,6 @@
 import { connectSource, snapshot } from "./source.mjs";
-export async function inspect(source, readRows = false) {
+import { mapping } from "./copy.mjs";
+export async function inspect(source, readRows = false, preview = false) {
   return snapshot(source, async (tables, pages, relations) => {
     const stats = {
       relations: {},
@@ -11,6 +12,19 @@ export async function inspect(source, readRows = false) {
       restricted: 0,
       unreadable: 0,
     };
+    if (preview)
+      stats.mapping = mapping(tables).map((t) => ({
+        source: t.namespace + "." + t.relation,
+        target: t.target,
+        columns: t.columns.length,
+        key: t.pk,
+        readable: t.readable && !t.restricted,
+        asText: t.columns.filter(
+          (c) =>
+            c.storage === "text" &&
+            !(c.origin === "pg_catalog" && c.type === "text"),
+        ).length,
+      }));
     for (const t of relations)
       stats.relations[t.kind] = (stats.relations[t.kind] || 0) + 1;
     if (readRows)

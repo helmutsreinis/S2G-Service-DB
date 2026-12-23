@@ -1,4 +1,19 @@
 import React, { useEffect, useRef, useState } from "react";
+import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  Download,
+  Search,
+  Braces,
+  Table2,
+  X,
+} from "lucide-react";
+import { download } from "./editor";
+import { GridConfig, useGridEdits } from "./grid-edit";
+import { Context, ForeignMenu, links, Relations } from "./relations";
+import { Link2 } from "lucide-react";
+import { CascadeReview } from "./cascade";
 type Data = Record<string, any>;
 type Batch = { rows: Data[]; next: Data | null; bytes: number; budget: number };
 type Props = {
@@ -6,8 +21,21 @@ type Props = {
   query: Data;
   api: (q: Data, signal?: AbortSignal) => Promise<any>;
   busy: boolean;
+  studio?: boolean;
+  grid?: GridConfig;
+  relations?: Relations;
+  locked?: boolean;
 };
-export function Paged({ first, query, api, busy }: Props) {
+export function Paged({
+  first,
+  query,
+  api,
+  busy,
+  studio,
+  grid,
+  relations,
+  locked,
+}: Props) {
   const [batch, show] = useState(first);
   const [history, remember] = useState<(Data | null)[]>([null]);
   const [pending, wait] = useState(false);
@@ -67,112 +95,454 @@ export function Paged({ first, query, api, busy }: Props) {
         </span>
         <div className="spacer" />
         <button
-          disabled={pending || busy || history.length === 1}
+          disabled={locked || pending || busy || history.length === 1}
           onClick={() => go(false)}
         >
           Previous
         </button>
         <button
-          disabled={pending || busy || !batch.next}
+          disabled={locked || pending || busy || !batch.next}
           onClick={() => go(true)}
         >
           Next
         </button>
       </div>
       {error && <p role="alert">{error}</p>}
-      {batch.rows.length > 0 && (
-        <VirtualGrid key={history.length} rows={batch.rows} start={start} />
+      {(grid || batch.rows.length > 0) && (
+        <VirtualGrid
+          relations={
+            relations && { ...relations, busy: relations.busy || pending }
+          }
+          grid={grid && { ...grid, busy: grid.busy || pending }}
+          studio={studio}
+          key={history.length}
+          rows={batch.rows}
+          start={start}
+        />
       )}
     </>
   );
 }
+
+function display(v: any): string {
+  return v == null
+    ? "NULL"
+    : typeof v === "object"
+      ? JSON.stringify(v)
+      : String(v);
+}
+
+function csvCell(value: any) {
+  let s = value == null ? "" : display(value);
+  // Keep untrusted text from turning into spreadsheet formulas.
+  if (typeof value === "string" && /^[\s]*[=+@\-]|^[\t\r\n]/.test(s))
+    s = "'" + s;
+  return '"' + s.replaceAll('"', '""') + '"';
+}
+
 export function VirtualGrid({
-  rows,
+  rows: source,
+  grid,
+  relations,
   start = 0,
+  studio = false,
+  browse,
 }: {
   rows: Data[];
+  relations?: Relations;
+  grid?: GridConfig;
   start?: number;
+  studio?: boolean;
+  browse?: (name: string) => void;
 }) {
+  const edits = useGridEdits(source, grid);
+  const rows = edits.rows;
   const ref = useRef<HTMLDivElement>(null);
-  const [top, scroll] = useState(0);
+  const [top, scroll] = useState(0),
+    [needle, filter] = useState(""),
+    [json, toggle] = useState(false);
   const [cell, inspect] = useState<{
     field: string;
     value: any;
     index: number;
   } | null>(null);
+  const [sort, order] = useState<{ field: string; dir: number } | null>(null);
+  const [copy, setCopy] = useState("Copy value");
+  const [context, menu] = useState<Context | null>(null);
+  const [cascade, review] = useState<Data>();
   const fields = React.useMemo(
-    () => Array.from(new Set(rows.flatMap((r) => Object.keys(r)))),
-    [rows],
+    () =>
+      Array.from(
+        new Set([
+          ...Object.keys(grid?.schema.fields ?? {}),
+          ...rows.flatMap((r) => Object.keys(r)),
+        ]),
+      ),
+    [rows, grid?.schema],
   );
-  const height = 38,
-    from = Math.max(0, Math.floor(top / height) - 5),
-    to = Math.min(rows.length, from + 32);
+  const shown = React.useMemo(() => {
+    let output = rows.map((row, i) => ({ row, index: i + start + 1 }));
+    const query = needle.trim().toLowerCase();
+    if (query)
+      output = output.filter(({ row }) =>
+        Object.values(row).some((v) =>
+          display(v).toLowerCase().includes(query),
+        ),
+      );
+    if (sort) {
+      const { field, dir } = sort;
+      output.sort(({ row: a }, { row: b }) => {
+        const x = a[field],
+          y = b[field];
+        return (
+          dir *
+          (typeof x === "number" && typeof y === "number"
+            ? x - y
+            : display(x).localeCompare(display(y), undefined, {
+                numeric: true,
+              }))
+        );
+      });
+    }
+    return output;
+  }, [rows, start, needle, sort]);
+  const height = studio ? 32 : 38;
+  const from = Math.min(
+    shown.length,
+    Math.max(0, Math.floor(top / height) - 5),
+  );
+  const to = Math.min(
+    shown.length,
+    from +
+      Math.max(32, Math.ceil((ref.current?.clientHeight ?? 0) / height) + 10),
+  );
+  const reset = () => {
+    scroll(0);
+    ref.current?.scrollTo(0, 0);
+    inspect(null);
+  };
   const spacer = (n: number) =>
     n > 0 ? (
       <tr aria-hidden="true">
         <td
-          colSpan={fields.length}
+          colSpan={fields.length + Number(studio) + Number(!!grid)}
           style={{ height: n * height, padding: 0, border: 0 }}
         />
       </tr>
     ) : null;
+  function save() {
+    const data = [
+      fields.map(csvCell).join(","),
+      ...shown.map(({ row }) => fields.map((k) => csvCell(row[k])).join(",")),
+    ];
+    download(data.join("\r\n"), "results.csv", "text/csv;charset=utf-8");
+  }
+  async function copyValue(value: unknown) {
+    try {
+      await navigator.clipboard.writeText(display(value));
+      setCopy("Copied");
+    } catch {
+      setCopy("Copy failed");
+    }
+  }
   return (
     <>
-      <div
-        ref={ref}
-        className="scroll virtual"
-        onScroll={(e) => scroll(e.currentTarget.scrollTop)}
-      >
-        <table aria-rowcount={rows.length + 1}>
-          <thead>
-            <tr>
-              {fields.map((f) => (
-                <th key={f}>{f}</th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {spacer(from)}
-            {rows.slice(from, to).map((row, i) => (
-              <tr key={from + i} aria-rowindex={from + i + 2}>
-                {fields.map((field) => {
-                  const v = row[field];
+      {cascade && relations && (
+        <CascadeReview
+          target={cascade}
+          api={relations.api}
+          close={(_, executed) => {
+            review(undefined);
+            if (executed) relations.reload();
+          }}
+        />
+      )}
+      {context && relations && (
+        <ForeignMenu
+          cascade={(id) => review({ table: relations.table, id })}
+          context={context}
+          relations={relations}
+          blocked={edits.pending}
+          close={() => menu(null)}
+          inspect={() => {
+            inspect({ ...context, value: context.row[context.field] });
+            setCopy("Copy value");
+          }}
+          copy={() => {
+            inspect({ ...context, value: context.row[context.field] });
+            void copyValue(context.row[context.field]);
+          }}
+        />
+      )}
+      {edits.controls}
+      {edits.error && <p role="alert">{edits.error}</p>}
+      {studio && (
+        <div className="grid-tools">
+          <div className="searchbox">
+            <Search />
+            <input
+              placeholder="Filter this page"
+              aria-label="Filter this page"
+              disabled={!!edits.cell}
+              value={needle}
+              onChange={(e) => {
+                filter(e.target.value);
+                reset();
+              }}
+            />
+            {needle && (
+              <button
+                className="icon"
+                title="Clear page filter"
+                onClick={() => {
+                  filter("");
+                  reset();
+                }}
+              >
+                <X />
+              </button>
+            )}
+          </div>
+          <span>
+            {needle
+              ? shown.length + " matches"
+              : fields.length + (fields.length === 1 ? " column" : " columns")}
+          </span>
+          <div className="spacer" />
+          <button
+            className="quiet"
+            disabled={!!edits.cell}
+            onClick={() => {
+              toggle(!json);
+              reset();
+            }}
+          >
+            {json ? (
+              <>
+                <Table2 />
+                Grid
+              </>
+            ) : (
+              <>
+                <Braces />
+                JSON
+              </>
+            )}
+          </button>
+          <button
+            className="quiet"
+            onClick={save}
+            disabled={edits.pending}
+            title="Save visible rows from this page as CSV"
+          >
+            <Download />
+            CSV
+          </button>
+        </div>
+      )}
+      {json ? (
+        <pre className="raw">
+          {JSON.stringify(
+            shown.map((x) => x.row),
+            null,
+            2,
+          )}
+        </pre>
+      ) : (
+        <div
+          ref={ref}
+          className="scroll virtual"
+          onScroll={(e) => scroll(e.currentTarget.scrollTop)}
+        >
+          <table aria-rowcount={shown.length + 1}>
+            <thead>
+              <tr>
+                {studio && <th className="rownum">#</th>}
+                {grid && <th className="row-action" aria-label="Row actions" />}
+                {fields.map((f) => {
+                  const sample = rows.find((row) => row[f] != null)?.[f];
+                  const type = typeof sample;
+                  const current = sort?.field === f;
                   return (
-                    <td key={field}>
-                      <button
-                        className="cell"
-                        onClick={() =>
-                          inspect({
-                            field,
-                            value: v,
-                            index: start + from + i + 1,
-                          })
-                        }
-                      >
-                        {v == null ? (
-                          <em>NULL</em>
-                        ) : typeof v === "object" ? (
-                          Array.isArray(v) ? (
-                            "Array · " + v.length
+                    <th
+                      key={f}
+                      aria-sort={
+                        current
+                          ? sort.dir === 1
+                            ? "ascending"
+                            : "descending"
+                          : "none"
+                      }
+                    >
+                      {studio ? (
+                        <button
+                          aria-label={f}
+                          disabled={!!edits.cell}
+                          title={"Sort this page by " + f}
+                          onClick={() => {
+                            order(
+                              !current
+                                ? { field: f, dir: 1 }
+                                : sort.dir === 1
+                                  ? { field: f, dir: -1 }
+                                  : null,
+                            );
+                            reset();
+                          }}
+                        >
+                          <span
+                            aria-hidden="true"
+                            className={"datatype " + type}
+                          >
+                            {type === "number"
+                              ? "123"
+                              : type === "boolean"
+                                ? "T/F"
+                                : type === "object"
+                                  ? "{}"
+                                  : sample == null
+                                    ? "—"
+                                    : "ABC"}
+                          </span>
+                          {links(relations?.schema, f).length > 0 && (
+                            <Link2 className="mint" aria-hidden="true" />
+                          )}
+                          {f}
+                          {current ? (
+                            sort.dir === 1 ? (
+                              <ArrowUp />
+                            ) : (
+                              <ArrowDown />
+                            )
                           ) : (
-                            "JSON"
-                          )
-                        ) : (
-                          String(v).slice(0, 240)
-                        )}
-                      </button>
-                    </td>
+                            <ArrowUpDown />
+                          )}
+                        </button>
+                      ) : (
+                        f
+                      )}
+                    </th>
                   );
                 })}
               </tr>
-            ))}
-            {spacer(rows.length - to)}
-          </tbody>
-        </table>
-      </div>
+            </thead>
+            <tbody>
+              {spacer(from)}
+              {shown.slice(from, to).map(({ row, index }, i) => (
+                <tr
+                  key={index}
+                  aria-rowindex={from + i + 2}
+                  className={
+                    edits.changes.get(index - start - 1)?.kind ??
+                    (cell?.index === index ? "highlight" : "")
+                  }
+                >
+                  {studio && <td className="rownum">{index}</td>}
+                  {grid && (
+                    <td className="row-action">
+                      {edits.action?.(index - start - 1)}
+                    </td>
+                  )}
+                  {fields.map((field) => {
+                    const i = index - start - 1;
+                    const v = row[field],
+                      link = browse && field === "qualified_name";
+                    const foreign = links(relations?.schema, field).length > 0;
+                    const actions = (el: HTMLElement, x: number, y: number) =>
+                      menu({ field, row, index, x, y, origin: el });
+                    return (
+                      <td
+                        key={field}
+                        className={
+                          Object.hasOwn(edits.changes.get(i)?.row ?? {}, field)
+                            ? "changed"
+                            : ""
+                        }
+                      >
+                        {edits.cell?.i === i && edits.cell.key === field ? (
+                          edits.editor
+                        ) : (
+                          <button
+                            title={
+                              foreign
+                                ? "Follow foreign key · Right-click or Shift+F10"
+                                : undefined
+                            }
+                            aria-haspopup={foreign ? "menu" : undefined}
+                            onContextMenu={(e) => {
+                              if (!relations) return;
+                              e.preventDefault();
+                              actions(e.currentTarget, e.clientX, e.clientY);
+                            }}
+                            onDoubleClick={() => {
+                              inspect(null);
+                              edits.start?.(i, field);
+                            }}
+                            onKeyDown={(e) => {
+                              if (
+                                relations &&
+                                (e.key === "ContextMenu" ||
+                                  (e.shiftKey && e.key === "F10"))
+                              ) {
+                                e.preventDefault();
+                                const box =
+                                  e.currentTarget.getBoundingClientRect();
+                                actions(e.currentTarget, box.left, box.bottom);
+                              }
+                              if (e.key === "F2") {
+                                e.preventDefault();
+                                inspect(null);
+                                edits.start?.(i, field);
+                              }
+                            }}
+                            className={
+                              "cell " +
+                              (link ? "link" : typeof v) +
+                              (foreign ? " fk-value" : "")
+                            }
+                            onClick={() => {
+                              if (link) {
+                                browse(v);
+                                return;
+                              }
+                              inspect({ field, value: v, index });
+                              setCopy("Copy value");
+                            }}
+                          >
+                            {v == null ? (
+                              <em>NULL</em>
+                            ) : (
+                              display(v).slice(0, 240)
+                            )}
+                          </button>
+                        )}
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
+              {spacer(shown.length - to)}
+            </tbody>
+          </table>
+          {!shown.length && (
+            <p>{needle ? "No matching rows" : "No rows returned"}</p>
+          )}
+        </div>
+      )}
       {cell && (
         <div className="detail">
           <button onClick={() => inspect(null)}>Close</button>
+          <button onClick={() => copyValue(cell.value)}>{copy}</button>
+          {edits.editable?.(cell.index - start - 1, cell.field) && (
+            <button
+              onClick={() => {
+                edits.start?.(cell.index - start - 1, cell.field);
+                inspect(null);
+              }}
+            >
+              Edit value
+            </button>
+          )}
           <strong>
             Row {cell.index} · {cell.field}
           </strong>

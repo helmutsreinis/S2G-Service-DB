@@ -129,7 +129,7 @@ try {
   await page.goto(url);
   await page.getByLabel("Password").fill(password);
   await page.getByRole("button", { name: /Sign in/ }).click();
-  await page.getByRole("button", { name: /items/ }).click();
+  await page.locator(".tree").getByRole("button", { name: /items/ }).click();
   await page.getByText("Rows 1–250", { exact: true }).waitFor();
   assert.ok((await page.locator(".virtual tbody tr").count()) <= 34);
   await page

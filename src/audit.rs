@@ -3,7 +3,7 @@
 //! Rejected attempts and protected reads survive a later user rollback.
 use super::*;
 
-fn action(op: &str) -> &str {
+pub(super) fn action(op: &str) -> &str {
     match op {
         "create_sequence"
         | "install_rules"
@@ -49,6 +49,9 @@ fn action(op: &str) -> &str {
         | "set_auditor"
         | "set_monitor"
         | "monitor"
+        | "sessions"
+        | "kill_query"
+        | "disconnect_session"
         | "atomic"
         | "set_expiry"
         | "security_policy"
@@ -76,6 +79,8 @@ fn action(op: &str) -> &str {
         | "execute"
         | "submit"
         | "preview"
+        | "cascade_preview"
+        | "cascade_plans"
         | "tree"
         | "delete"
         | "get"
@@ -194,10 +199,18 @@ impl Database {
 }
 
 impl Session {
-    pub(super) fn run_inner(&mut self, q: V, statement: Option<&Statement>) -> Result<V> {
+    pub(super) fn run_logged(
+        &mut self,
+        q: V,
+        statement: Option<&Statement>,
+        request: Option<&activity::Request>,
+    ) -> Result<V> {
         let owner = self.db.clone();
         let _migration = if q["op"] == "migrate" {
-            Some(owner.0.migration.lock().map_err(|_| Error::Unknown)?)
+            let waiting = owner.0.activity.migrations.wait();
+            let guard = owner.0.migration.lock().map_err(|_| Error::Unknown)?;
+            drop(waiting);
+            Some((owner.0.activity.migrations.hold(), guard))
         } else {
             None
         };
@@ -216,26 +229,33 @@ impl Session {
             return Err(Error::Denied);
         }
         let mut prepared = None;
+        let mut preview = None;
         let stream = q["op"] == "stream_page";
         let q = if q["op"] == "execute_prepared" || q["op"] == "sql" || stream {
             let parsed = if q["op"] == "execute_prepared" {
                 self.bind_prepared(&q).map(|(id, cmd)| {
+                    preview = self.prepared.get(&id).and_then(|p| p.preview.clone());
                     prepared = Some(id);
                     cmd
                 })
             } else {
-                crate::sql::parse(text(&q, "sql")?, &q["params"]).and_then(|mut cmd| {
-                    if stream {
-                        if cmd["op"] != "select" || self.tx.is_none() || !q["page"].is_object() {
-                            fail!("stream_page requires SELECT, a page and an active transaction")
+                crate::sql::observed(text(&q, "sql")?, Some(&q["params"]), &mut preview).and_then(
+                    |mut cmd| {
+                        if stream {
+                            if cmd["op"] != "select" || self.tx.is_none() || !q["page"].is_object()
+                            {
+                                fail!(
+                                    "stream_page requires SELECT, a page and an active transaction"
+                                )
+                            }
+                            cmd["stream"] = json!(true);
+                            cmd["stream_query"] =
+                                json!(crate::storage::digest(&serde_json::to_vec(&cmd)?));
+                            cmd["result_bytes"] = json!(3 << 20);
                         }
-                        cmd["stream"] = json!(true);
-                        cmd["stream_query"] =
-                            json!(crate::storage::digest(&serde_json::to_vec(&cmd)?));
-                        cmd["result_bytes"] = json!(3 << 20);
-                    }
-                    Ok(cmd)
-                })
+                        Ok(cmd)
+                    },
+                )
             };
             match parsed {
                 Ok(mut bound) => {
@@ -266,6 +286,11 @@ impl Session {
             q
         };
         let op = action(text(&q, "op")?).to_owned();
+        if let Some(request) = request
+            && (preview.is_some() || stream || prepared.is_some())
+        {
+            request.describe(&op, preview);
+        }
         let read = (matches!(
             op.as_str(),
             "decrement" | "increment" | "update_set" | "delete_set"
@@ -277,12 +302,17 @@ impl Session {
                     | "get_many"
                     | "read_batch"
                     | "monitor"
+                    | "sessions"
+                    | "kill_query"
+                    | "disconnect_session"
                     | "select"
                     | "explain"
                     | "changes"
                     | "consumer_status"
                     | "tree"
                     | "preview"
+                    | "cascade_preview"
+                    | "cascade_plans"
                     | "describe"
                     | "delivery_history"
                     | "webhook_workspace"

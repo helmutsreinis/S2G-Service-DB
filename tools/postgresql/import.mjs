@@ -5,7 +5,8 @@ import { verify } from "./verify.mjs";
 import { copy } from "./copy.mjs";
 
 const verifyOnly = process.argv.length === 4 && process.argv[3] === "--verify";
-if (!verifyOnly && process.argv.length !== 3)
+const existing = process.argv.length === 4 && process.argv[3] === "--existing";
+if (!verifyOnly && !existing && process.argv.length !== 3)
   throw new Error("Supply one target database name and optional --verify");
 function pool() {
   return createPool({
@@ -33,14 +34,19 @@ if (verifyOnly) {
   await main("copy", async (source) => {
     const target = pool();
     try {
-      return await copy(
+      const result = await copy(
         source,
         target,
         process.argv[2],
         process.env.PULSE_PROGRESS === "1"
           ? (s) => console.error(JSON.stringify(s))
           : undefined,
+        existing,
       );
+      if (process.env.PULSE_PROGRESS === "1")
+        console.error(JSON.stringify({ stage: "verify", rows: result.rows }));
+      await verify(target, process.argv[2]);
+      return result;
     } finally {
       target.close();
     }

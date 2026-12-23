@@ -130,7 +130,13 @@ function convert(t, values, n) {
   });
   return row;
 }
-export async function copy(source, target, database, progress = () => {}) {
+export async function copy(
+  source,
+  target,
+  database,
+  progress = () => {},
+  existing = false,
+) {
   if (!/^[a-z][a-z0-9_]{0,63}$/.test(database))
     throw new Error("invalid target database");
   return snapshot(source, async (tables, pages, relations) => {
@@ -164,8 +170,18 @@ export async function copy(source, target, database, progress = () => {}) {
     }
     progress({ stage: "catalog", ...stats });
     const manifest = database + ".pulse_manifest";
-    // Deliberately refuse to append to, resume or replace an existing database.
-    await target.sql("create database " + database);
+    if (existing) {
+      // CREATE remains exclusive if another writer races this preflight.
+      const names = new Set(await target.run({ op: "list" }));
+      if (
+        [manifest, ...plan.map((t) => database + "." + t.target)].some((name) =>
+          names.has(name),
+        )
+      )
+        throw Object.assign(new Error("destination table conflict"), {
+          code: "TABLE_CONFLICT",
+        });
+    } else await target.sql("create database " + database);
     await target.sql(
       "create table " +
         manifest +
@@ -215,6 +231,8 @@ export async function copy(source, target, database, progress = () => {}) {
             throw new Error("readback mismatch");
         }
         batches++;
+        if (batches % 8 === 0)
+          progress({ stage: "readback", rows: total + n, batches });
         rows = [];
         bytes = 0;
       };

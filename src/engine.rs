@@ -1,3 +1,5 @@
+#[path = "activity.rs"]
+mod activity;
 #[path = "atomic.rs"]
 mod atomic;
 #[path = "automation.rs"]
@@ -163,6 +165,7 @@ impl Drop for Handoff<'_> {
     }
 }
 struct Inner {
+    activity: activity::Registry,
     drain: drain::Drain,
     statements: statement::Registry,
     jobs: Mutex<jobs::Jobs>,
@@ -209,6 +212,7 @@ impl Inner {
 #[derive(Clone)]
 pub struct Database(Arc<Inner>);
 pub struct Session {
+    live: Option<activity::Client>,
     worker: Option<u64>,
     prepared: prepared::Statements,
     pub(crate) db: Database,
@@ -376,6 +380,7 @@ impl Database {
         }
         Self(Arc::new(Inner {
             drain: Default::default(),
+            activity: Default::default(),
             statements: Default::default(),
             jobs: Default::default(),
             webhooks: Default::default(),
@@ -538,7 +543,9 @@ impl Database {
         {
             return Err(Error::Denied);
         }
+        let expires = now() + 3600;
         Ok(Session {
+            live: Some(activity::Client::new(self, &user, u.generation, expires)),
             worker: None,
             prepared: Default::default(),
             db: self.clone(),
@@ -546,7 +553,7 @@ impl Database {
             generation: u.generation,
             selected: String::new(),
             tx: None,
-            expires: now() + 3600,
+            expires,
             agent: u.ai,
         })
     }
@@ -752,13 +759,17 @@ impl Database {
     }
     fn finish_write(&self, rx: mpsc::Receiver<Notice>, lead: bool) -> Result<V> {
         if !lead {
+            let _waiting = self.0.activity.commits.wait();
             match rx.recv().map_err(|_| Error::Unknown)? {
                 Notice::Done(result) => return result,
                 Notice::Lead => {}
             }
         }
         let handoff = Handoff(&self.0);
-        self.drain_group()?;
+        {
+            let _holder = self.0.activity.commits.hold();
+            self.drain_group()?;
+        }
         drop(handoff);
         match rx.recv().map_err(|_| Error::Unknown)? {
             Notice::Done(result) => result,
@@ -1073,6 +1084,7 @@ impl Session {
     }
     pub(crate) fn fork_session(&self) -> Self {
         Self {
+            live: self.live.as_ref().map(activity::Client::fork),
             worker: None,
             prepared: Default::default(),
             db: self.db.clone(),
@@ -1615,6 +1627,8 @@ impl Session {
             && matches!(
                 op,
                 "approve"
+                    | "cascade_preview"
+                    | "cascade_plans"
                     | "install_rules"
                     | "bind_foreign_keys"
                     | "migrate"
@@ -1761,6 +1775,10 @@ impl Session {
                         .map_err(|_| invalid("invalid reclaim options"))?,
                 )
             }
+            "kill_query" | "disconnect_session" if u.admin && !self.agent && !u.ai => {
+                self.session_control(&q)
+            }
+            "sessions" if u.admin && !self.agent && !u.ai => Ok(self.session_report(&current)),
             "monitor" if !self.agent && !u.ai && (u.admin || current.monitor(&self.actor)) => {
                 self.db.monitor_stats()
             }
@@ -2068,6 +2086,8 @@ impl Txn {
                 self.write(&json!({"op":"update","table":t,"id":q["id"],"row":{(column):value}}))
             }
             "delete" | "tree" | "preview" | "submit" | "execute" | "approve" => self.cascade(q),
+            "cascade_preview" if !self.agent => self.cascade(q),
+            "cascade_plans" if !self.agent => self.cascade_plans(),
             "changes" | "consumer_status" | "ack_changes" => self.stream(q),
             "plans" if admin && !self.agent => Ok(json!(self.s.plans)),
             "audit" if !self.agent && (admin || self.base.auditor(&self.actor)) => {

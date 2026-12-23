@@ -3,6 +3,28 @@ use serde_json::{Value as V, json};
 use std::collections::{BTreeMap as Map, BTreeSet as Set, VecDeque};
 
 impl Txn {
+    // The operator can reopen their own review without gaining the admin plan list.
+    pub(crate) fn cascade_plans(&self) -> Result<V> {
+        let admin = self.user().admin;
+        let mut plans = Vec::new();
+        for (code, p) in &self.s.plans {
+            if !admin
+                && (p["requester"] != self.actor
+                    || !self
+                        .access(text(p, "table")?, READ | DELETE)
+                        .is_ok_and(|access| access.full().is_ok()))
+            {
+                continue;
+            }
+            plans.push(
+                json!({"plan":code,"table":p["table"],"id":p["id"],"requester":p["requester"],
+                "approved":p["approved"],"used":p["used"],"expires":p["expires"],
+                "deleted":p["deleted"],"updated":p["updated"]}),
+            );
+        }
+        Ok(json!({"actor":self.actor,"admin":admin,"plans":plans,"now":now()}))
+    }
+
     pub fn cascade(&mut self, q: &V) -> Result<V> {
         let op = text(q, "op")?;
         if op == "approve" {
@@ -18,13 +40,34 @@ impl Txn {
             {
                 return Err(Error::Denied);
             }
+            if let Some(expected) = q.get("expected_fingerprint") {
+                let review = self.cascade(&json!({"op":"cascade_preview","plan":id}))?;
+                if expected != &review["fingerprint"] {
+                    fail!("stale approval")
+                }
+            }
             p["approved"] = json!(self.actor);
             self.put(Change::Plan(id.into(), p))?;
             self.audit(op)?;
             return Ok(json!(true));
         }
+        let details = op == "cascade_preview";
+        let mut review = None;
         let mut approved = None;
-        let (t, id) = if op == "execute" {
+        let (t, id) = if details && q.get("plan").is_some() {
+            let code = text(q, "plan")?;
+            let plan = self.s.plans.get(code).ok_or(Error::Denied)?;
+            if !self.user().admin && plan["requester"] != self.actor {
+                return Err(Error::Denied);
+            }
+            if plan["used"] == true || plan["expires"].as_u64().unwrap_or_default() < now() {
+                fail!("plan already used or expired")
+            }
+            let mut view = plan.clone();
+            view["plan"] = json!(code);
+            review = Some(view);
+            (text(plan, "table")?.to_owned(), plan["id"].clone())
+        } else if op == "execute" {
             let code = text(q, "plan")?;
             let p = self.s.plans.get(code).ok_or(Error::Denied)?;
             if p["requester"] != self.actor
@@ -161,15 +204,66 @@ impl Txn {
             ))?));
         }
         let schemas: Map<_, _> = self.s.tables.iter().map(|(k, v)| (k, &v.schema)).collect();
+        // A reviewer reads with their own rights but verifies the original
+        // requester's fingerprint. Never put row images in a stored plan.
+        let requester = match &review {
+            Some(p) => text(p, "requester")?,
+            None => &self.actor,
+        };
         let fp = digest(&serde_json::to_vec(&(
             self.base.revision(),
-            &self.actor,
+            requester,
             &footprint,
             schemas,
-            self.user(),
+            self.base.users.get(requester).ok_or(Error::Denied)?,
         ))?);
+        if details {
+            if review.as_ref().is_some_and(|p| p["fingerprint"] != fp) {
+                fail!("stale approval: affected data or permissions changed")
+            }
+            if seen.len() + updates.len() > 500 {
+                fail!("more than 500 affected rows: Studio requires a complete preview")
+            }
+            let mut rows = Vec::new();
+            let mut bytes = crate::commit::JsonBudget(2 << 20);
+            for (table, key) in seen.iter().chain(updates.keys()) {
+                self.check_cancel()?;
+                let row = self.s.get(table)?.rows.get(key)?.ok_or(Error::Conflict)?;
+                let patch = updates.get(&(table.clone(), key.clone()));
+                let item = json!({"table":table,"row":self.project(&row,&V::Null)?,"patch":patch});
+                serde_json::to_writer(&mut bytes, &item)
+                    .map_err(|_| invalid("complete cascade preview exceeds 2 MiB"))?;
+                rows.push(item);
+            }
+            let pending = review.or_else(|| {
+                self.s
+                    .plans
+                    .iter()
+                    .find(|(_, p)| {
+                        p["requester"] == self.actor
+                            && p["fingerprint"] == fp
+                            && p["used"] != true
+                            && p["expires"].as_u64().unwrap_or_default() >= now()
+                    })
+                    .map(|(code, p)| {
+                        let mut view = p.clone();
+                        view["plan"] = json!(code);
+                        view
+                    })
+            });
+            return Ok(
+                json!({"table":t,"id":id,"deleted":seen.len(),"updated":updates.len(),
+                "rows":rows,"fingerprint":fp,"plan":pending,"actor":self.actor,
+                "admin":self.user().admin,"now":now()}),
+            );
+        }
         let mut result = json!({"table":t,"id":id,"counts":counts,"deleted":seen.len(),"updated":updates.len(),"sample":sample,"fingerprint":fp});
         if op == "submit" {
+            if q.get("expected_fingerprint")
+                .is_some_and(|expected| expected != &result["fingerprint"])
+            {
+                fail!("preview changed: review the current data before submitting")
+            }
             if self.s.at_plan_limit() {
                 self.put(Change::PrunePlans(now()))?;
             }

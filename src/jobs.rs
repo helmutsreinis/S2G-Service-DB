@@ -50,6 +50,7 @@ impl Database {
             // Resume only the persisted operation as its original principal.
             // No client session or reusable credentials are exposed.
             let session = Session {
+                live: None,
                 worker: None,
                 prepared: Default::default(),
                 db: self.clone(),
@@ -303,6 +304,7 @@ impl Session {
         let statement = Statement::new();
         let control = statement.clone();
         let mut session = self.fork_session();
+        session.live = None;
         session.worker = Some(id);
         let permit = self.db.enter()?;
         std::thread::Builder::new()

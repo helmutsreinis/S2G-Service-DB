@@ -117,6 +117,9 @@ impl Tools {
 impl ServerHandler for Tools {}
 pub async fn stdio(db: Database, user: &str, pw: &str) -> crate::Result<()> {
     let h = Arc::new(Mutex::new(db.login(user, pw)?.as_agent()));
+    h.lock()
+        .map_err(|_| crate::Error::Unknown)?
+        .set_source("MCP stdio");
     Tools::new(h)
         .serve(rmcp::transport::stdio())
         .await
@@ -131,9 +134,9 @@ pub async fn stdio(db: Database, user: &str, pw: &str) -> crate::Result<()> {
 struct Login {
     until: u64,
     session: Handle,
-    // Independent lock so a long HTTP query can cancel through its own
-    // bearer. Only the cancel operation can use this fork.
+    // A long HTTP query must not block cancellation or activity snapshots.
     control: Handle,
+    stop: tokio::sync::watch::Receiver<bool>,
 }
 #[derive(Clone)]
 struct Web {
@@ -151,7 +154,7 @@ impl Web {
             .lock()
             .ok()?
             .get(key)
-            .filter(|login| login.until > now())
+            .filter(|login| login.until > now() && !*login.stop.borrow())
             .cloned()
     }
 }
@@ -171,17 +174,33 @@ async fn signin(State(web): State<Web>, Json(v): Json<V>) -> Response {
     let Ok(mut map) = web.tokens.lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    map.retain(|_, login| login.until > now());
+    map.retain(|_, login| login.until > now() && !*login.stop.borrow());
     if map.len() >= 256 {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
-    let Ok(control) = h.lock().map(|s| Arc::new(Mutex::new(s.fork_session()))) else {
+    let Ok(control) = h.lock().map(|s| {
+        s.set_source("HTTP");
+        Arc::new(Mutex::new(s.fork_session()))
+    }) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    let stop = control.lock().unwrap().disconnect_signal();
+    let mut signal = stop.clone();
+    let tokens = Arc::downgrade(&web.tokens);
+    let name = key.clone();
+    tokio::spawn(async move {
+        if signal.wait_for(|x| *x).await.is_ok()
+            && let Some(map) = tokens.upgrade()
+            && let Ok(mut map) = map.lock()
+        {
+            map.remove(&name);
+        }
+    });
     map.insert(
         key.clone(),
         Login {
             until: now() + 3600,
+            stop,
             session: h,
             control,
         },
@@ -203,7 +222,10 @@ async fn api(State(web): State<Web>, headers: HeaderMap, Json(q): Json<V>) -> Re
         }
         return Json(json!({"ok":true})).into_response();
     }
-    let session = if q["op"] == "cancel" {
+    let session = if matches!(
+        q["op"].as_str(),
+        Some("cancel" | "sessions" | "kill_query" | "disconnect_session")
+    ) {
         h.control
     } else {
         h.session
@@ -316,11 +338,17 @@ async fn local(req: Request, next: axum::middleware::Next) -> Response {
         .get("host")
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
-    if !matches!(host.split(':').next(), Some("localhost" | "127.0.0.1"))
+    let local = matches!(host.split(':').next(), Some("localhost" | "127.0.0.1"));
+    let expected = format!("{}://{host}", if local { "http" } else { "https" });
+    // An opt-in TLS reverse proxy must preserve the configured authority.
+    if (!local
+        && (host.is_empty()
+            || std::env::var("PULSE_STUDIO_ORIGIN").as_deref() != Ok(expected.as_str())
+            || !matches!(req.uri().path(), "/api" | "/login" | "/health" | "/export")))
         || req
             .headers()
             .get("origin")
-            .is_some_and(|o| o != format!("http://{host}").as_str())
+            .is_some_and(|o| o != expected.as_str())
     {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -329,13 +357,27 @@ async fn local(req: Request, next: axum::middleware::Next) -> Response {
         "cache-control",
         axum::http::HeaderValue::from_static("no-store"),
     );
-    r.headers_mut().insert(
-        "content-security-policy",
+    r.headers_mut().entry("content-security-policy").or_insert(
         axum::http::HeaderValue::from_static(
             "default-src 'self'; frame-ancestors 'none'; base-uri 'none'",
         ),
     );
     r
+}
+#[cfg(feature = "ui")]
+async fn studio() -> impl IntoResponse {
+    // CodeMirror mounts its own styles. Authorize only this document's style elements.
+    let nonce = token();
+    let policy = format!(
+        "default-src 'self'; style-src 'self' 'nonce-{nonce}'; frame-ancestors 'none'; base-uri 'none'"
+    );
+    let html = include_str!("../ui/management/index.html")
+        .replace("{{version}}", env!("CARGO_PKG_VERSION"))
+        .replace("{{nonce}}", &nonce);
+    (
+        [("content-security-policy", policy)],
+        axum::response::Html(html),
+    )
 }
 pub fn router(db: Database) -> Router {
     let app = Router::new()
@@ -349,9 +391,15 @@ pub fn router(db: Database) -> Router {
         .route("/health", get(|| async { "ready" }));
     #[cfg(feature = "ui")]
     let app = app
+        .route("/", get(studio))
         .route(
-            "/",
-            get(|| async { axum::response::Html(include_str!("../ui/management/index.html")) }),
+            "/flash.svg",
+            get(|| async {
+                (
+                    [("content-type", "image/svg+xml")],
+                    include_str!("../ui/management/flash.svg"),
+                )
+            }),
         )
         .route(
             "/app.js",

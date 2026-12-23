@@ -1,0 +1,570 @@
+import React, { useState, useRef } from "react";
+import { Designer } from "./designer";
+import {
+  Activity,
+  ArrowRight,
+  BellRing,
+  CheckCheck,
+  ChevronDown,
+  ChevronRight,
+  ChevronsDownUp,
+  CircleHelp,
+  Database,
+  Eye,
+  EyeOff,
+  Folder,
+  FolderOpen,
+  Gauge,
+  HardDrive,
+  History,
+  LockKeyhole,
+  LogOut,
+  Network,
+  Workflow,
+  ListFilter,
+  PanelLeft,
+  RefreshCw,
+  Search,
+  Server,
+  SquareFunction,
+  SquareTerminal,
+  Table2,
+  UserRound,
+  Users,
+  Webhook,
+  X,
+} from "lucide-react";
+
+const version =
+  document.querySelector<HTMLMetaElement>("meta[name=version]")!.content;
+function Brand() {
+  return (
+    <h1>
+      <img src="/flash.svg" alt="" width="31" height="34" />
+      PulseDB <span>Studio</span>
+      <small>v{version}</small>
+    </h1>
+  );
+}
+
+function Artwork() {
+  return (
+    <svg viewBox="0 0 480 356" className="artwork" aria-hidden="true">
+      <defs>
+        <linearGradient id="glass">
+          <stop stopColor="#0d514d" />
+          <stop offset=".24" stopColor="#163833" />
+          <stop offset=".55" stopColor="#0a2227" />
+          <stop offset=".95" stopColor="#0c4545" />
+          <stop offset="1" stopColor="#18736a" />
+        </linearGradient>
+        <radialGradient id="glow">
+          <stop stopColor="#44ffce" stopOpacity=".34" />
+          <stop offset="1" stopColor="#09afac" stopOpacity="0" />
+        </radialGradient>
+        <pattern id="grid" width="64" height="32" patternUnits="userSpaceOnUse">
+          <path
+            d="M0 16 32 0 64 16 32 32Z"
+            fill="none"
+            stroke="#296866"
+            strokeWidth=".7"
+          />
+        </pattern>
+      </defs>
+      <rect width="480" height="356" fill="url(#grid)" opacity=".42" />
+      <ellipse cx="240" cy="210" rx="234" ry="146" fill="url(#glow)" />
+      <g stroke="#52dbb8" fill="none">
+        <path
+          opacity=".6"
+          d="m0 112 112 56 48-24M320 192l64 32 96-48M0 288l128-64 32 16M320 144l96-48 64 32"
+        />
+        {[
+          [112, 168],
+          [384, 224],
+          [128, 224],
+          [416, 96],
+        ].map(([x, y]) => (
+          <circle key={x} cx={x} cy={y} r="3" fill="#7cf9cf" />
+        ))}
+        {[202, 181, 154].map((r) => (
+          <ellipse key={r} opacity=".35" cx="240" cy="214" rx={r} ry={r / 2} />
+        ))}
+      </g>
+      {[214, 169, 124].map((y) => (
+        <g key={y} transform={"translate(240 " + y + ")"}>
+          <path
+            d="M-112 0v30a112 45 0 0 0 224 0V0"
+            fill="url(#glass)"
+            stroke="#47b398"
+          />
+          <ellipse rx="112" ry="45" fill="#103336" stroke="#81eed2" />
+          <ellipse rx="97" ry="37" fill="url(#glow)" stroke="#44af98" />
+          <path
+            d="M-103 29Q-94 36 -82 40"
+            stroke="#67ffd9"
+            strokeWidth="3"
+            strokeLinecap="round"
+          />
+          {[76, 85, 94].map((x, i) => (
+            <circle key={x} cx={x} cy={47 - i * 5} r="2" fill="#6ef5c8" />
+          ))}
+        </g>
+      ))}
+      <ellipse cx="240" cy="98" rx="126" ry="97" fill="url(#glow)" />
+      <image href="/flash.svg" x="183" y="12" width="114" height="127" />
+    </svg>
+  );
+}
+
+export function Login({
+  submit,
+  username,
+  user,
+  err,
+  busy,
+}: {
+  submit: React.FormEventHandler<HTMLFormElement>;
+  username: string;
+  user: (s: string) => void;
+  err: string;
+  busy: boolean;
+}) {
+  const [visible, toggle] = useState(false);
+  return (
+    <main className="signin">
+      <div className="login-window">
+        <div className="splash">
+          <Brand />
+          <Artwork />
+          <div className="splash-caption">
+            <span>
+              <Server /> Local server
+            </span>
+            <code>{location.host}</code>
+          </div>
+        </div>
+        <form onSubmit={submit}>
+          <Brand />
+          <div className="login-icon">
+            <Database />
+          </div>
+          <h2>Connect to PulseDB</h2>
+          <p>Sign in with your database account.</p>
+          <label htmlFor="account">Database user</label>
+          <div className="login-field">
+            <UserRound />
+            <input
+              id="account"
+              autoComplete="username"
+              value={username}
+              required
+              onChange={(e) => user(e.target.value)}
+            />
+          </div>
+          <label htmlFor="password">Password</label>
+          <div className="login-field">
+            <LockKeyhole />
+            <input
+              id="password"
+              placeholder="Enter password"
+              required
+              autoFocus
+              type={visible ? "text" : "password"}
+              autoComplete="current-password"
+              name="password"
+            />
+            <button
+              type="button"
+              className="icon"
+              title={visible ? "Hide password" : "Show password"}
+              onClick={() => toggle(!visible)}
+            >
+              {visible ? <EyeOff /> : <Eye />}
+            </button>
+          </div>
+          {err && <p role="alert">{err}</p>}
+          <button disabled={busy} className="primary">
+            {busy ? "Connecting…" : "Sign in"}
+            <ArrowRight />
+          </button>
+          <small>
+            <Server /> {location.host}
+          </small>
+        </form>
+      </div>
+    </main>
+  );
+}
+
+const tools = {
+  Query: SquareTerminal,
+  "ER Diagram": Workflow,
+  "Query Builder": ListFilter,
+  Procedures: SquareFunction,
+  Users,
+  Approvals: CheckCheck,
+  Webhooks: Webhook,
+  Deliveries: BellRing,
+  Activity: History,
+  Sessions: Activity,
+  Monitor: Gauge,
+  Writes: HardDrive,
+  MCP: Network,
+};
+export function Header({
+  dock,
+  toggleDock,
+  locked,
+  page,
+  open,
+  username,
+  logout,
+  sidebar,
+  toggle,
+}: {
+  dock: boolean;
+  toggleDock: () => void;
+  locked: boolean;
+  page: string;
+  open: (p: string) => void;
+  username: string;
+  logout: () => void;
+  sidebar: boolean;
+  toggle: () => void;
+}) {
+  const help = useRef<HTMLDialogElement>(null);
+  return (
+    <>
+      <header className="top">
+        <Brand />
+        <div className="divider" />
+        <button
+          className="icon"
+          onClick={toggle}
+          title="Toggle database navigator"
+          aria-pressed={sidebar}
+        >
+          <PanelLeft />
+        </button>
+        <span className="host">
+          <i className="dot" /> {location.host}
+        </span>
+        <div className="spacer" />
+        {page !== "Sessions" && (
+          <button
+            className="quiet session-toggle"
+            title="Watch sessions alongside the editor"
+            aria-label="Toggle live sessions"
+            aria-pressed={dock}
+            onClick={toggleDock}
+          >
+            <Activity />
+            <span>Live sessions</span>
+          </button>
+        )}
+        <button
+          className="icon"
+          title="Studio help"
+          onClick={() => help.current?.showModal()}
+        >
+          <CircleHelp />
+        </button>
+        <div className="divider" />
+        <span className="account">
+          <UserRound />
+          {username}
+        </span>
+        <button
+          className="icon"
+          title="Sign out"
+          aria-label="Sign out"
+          disabled={locked}
+          onClick={logout}
+        >
+          <LogOut />
+        </button>
+      </header>
+      <nav aria-label="Studio tools">
+        {Object.entries(tools).map(([name, Icon]) => (
+          <button
+            key={name}
+            disabled={locked}
+            aria-label={name}
+            title={name}
+            aria-current={page === name ? "page" : undefined}
+            className={page === name ? "active" : ""}
+            onClick={() => open(name)}
+          >
+            <Icon />
+            {name === "Query" ? "SQL Editor" : name}
+          </button>
+        ))}
+      </nav>
+      <dialog ref={help} className="help">
+        <button
+          className="icon"
+          title="Close help"
+          onClick={() => help.current?.close()}
+        >
+          <X />
+        </button>
+        <Brand />
+        <h3>SQL editor</h3>
+        {Object.entries({
+          "Run selection or editor": "Ctrl + Enter",
+          "New SQL tab": "Alt + N",
+          "Complete SQL": "Ctrl + Space",
+          "Find and replace": "Ctrl + F",
+          "Undo edit": "Ctrl + Z",
+          "Close this window": "Esc",
+        }).map(([label, key]) => (
+          <p key={label}>
+            {label}
+            <kbd>{key}</kbd>
+          </p>
+        ))}
+        <h3>Connection</h3>
+        <p>
+          All tabs share one database session, including the current
+          transaction. Run one statement at a time. Cancelling discards the
+          current transaction.
+        </p>
+        <p>
+          Tabs and history stay in this window until reload or sign-out. Save
+          SQL files to keep your work.
+        </p>
+      </dialog>
+    </>
+  );
+}
+
+export function Navigator({
+  tables,
+  selected,
+  browse,
+  refresh,
+  busy,
+  prepare,
+}: {
+  tables: string[];
+  selected: string;
+  browse: (name: string) => void;
+  refresh: () => void;
+  busy: boolean;
+  prepare: (text: string) => void;
+}) {
+  const [filter, search] = useState(""),
+    [collapsed, set] = useState<string[]>([]);
+  const groups = new Map<string, string[]>();
+  for (const name of tables) {
+    if (!name.toLowerCase().includes(filter.trim().toLowerCase())) continue;
+    const db = name.split(".")[0];
+    if (!groups.has(db)) groups.set(db, []);
+    groups.get(db)!.push(name);
+  }
+  function branch(
+    id: string,
+    icon: React.ReactNode,
+    label: string,
+    total: number,
+    children: React.ReactNode,
+  ) {
+    const expanded = !!filter || !collapsed.includes(id);
+    return (
+      <div key={id}>
+        <button
+          className="node"
+          aria-expanded={expanded}
+          onClick={() => {
+            search("");
+            set(
+              expanded ? [...collapsed, id] : collapsed.filter((x) => x !== id),
+            );
+          }}
+        >
+          {expanded ? <ChevronDown /> : <ChevronRight />}
+          {icon}
+          <span>{label}</span>
+          <small>{total}</small>
+        </button>
+        {expanded && <div className="branch">{children}</div>}
+      </div>
+    );
+  }
+  return (
+    <aside className="navigator">
+      <div className="nav-head">
+        Database Navigator
+        <div className="spacer" />
+        <Designer tables={tables} busy={busy} prepare={prepare} />
+        <button
+          className="icon"
+          title="Collapse databases"
+          onClick={() => {
+            search("");
+            set(tables.map((t) => t.split(".")[0]));
+          }}
+        >
+          <ChevronsDownUp />
+        </button>
+        <button
+          className="icon"
+          aria-label="Refresh tables"
+          title="Refresh tables"
+          disabled={busy}
+          onClick={refresh}
+        >
+          <RefreshCw />
+        </button>
+      </div>
+      <div className="searchbox">
+        <Search />
+        <input
+          placeholder="Filter objects"
+          aria-label="Filter tables"
+          value={filter}
+          onChange={(e) => search(e.target.value)}
+        />
+        {filter && (
+          <button
+            className="icon"
+            title="Clear filter"
+            onClick={() => search("")}
+          >
+            <X />
+          </button>
+        )}
+      </div>
+      <div className="tree">
+        {branch(
+          "#server",
+          <Server className="mint" />,
+          "Local server",
+          groups.size,
+          [...groups].map(([db, names]) =>
+            branch(
+              db,
+              <Database className="gold" />,
+              db,
+              names.length,
+              branch(
+                db + ".",
+                collapsed.includes(db + ".") && !filter ? (
+                  <Folder className="gold" />
+                ) : (
+                  <FolderOpen className="gold" />
+                ),
+                "Tables",
+                names.length,
+                names.map((t) => (
+                  <button
+                    key={t}
+                    disabled={busy}
+                    className={
+                      "node leaf " + (selected === t ? "selected" : "")
+                    }
+                    title={t}
+                    onClick={() => browse(t)}
+                  >
+                    <Table2 />
+                    <span>{t.slice(db.length + 1)}</span>
+                  </button>
+                )),
+              ),
+            ),
+          ),
+        )}
+        {!groups.size && !busy && (
+          <p>{filter ? "No matching objects" : "No visible tables"}</p>
+        )}
+      </div>
+      <div className="nav-foot">
+        <Database />
+        {new Set(tables.map((t) => t.split(".")[0])).size} databases{" "}
+        <span>·</span> {tables.length} tables
+      </div>
+    </aside>
+  );
+}
+
+export function Footer({
+  stats,
+  busy,
+  cursor,
+}: {
+  stats: Record<string, number>;
+  busy: boolean;
+  cursor: string;
+}) {
+  return (
+    <footer>
+      <span className="mint">
+        <Activity /> {busy ? "Working…" : "Ready"}
+      </span>
+      {Object.entries(stats).map(([k, v]) => (
+        <span key={k}>
+          {k === "wal_bytes" ? "WAL bytes" : k}
+          <b>{v.toLocaleString()}</b>
+        </span>
+      ))}
+      <div className="spacer" />
+      {cursor && (
+        <>
+          <span>{cursor}</span>
+          <span>UTF-8</span>
+          <span>SQL</span>
+        </>
+      )}
+    </footer>
+  );
+}
+
+// Keep drag changes local to the panel. Keyboard arrows provide the same control.
+export function Splitter({
+  vertical = false,
+  value,
+  change,
+  min,
+  max,
+}: {
+  vertical?: boolean;
+  value: number;
+  change: (n: number) => void;
+  min: number;
+  max: number;
+}) {
+  const start = useRef({ pos: 0, value: 0 });
+  const resize = (n: number) => change(Math.max(min, Math.min(max, n)));
+  return (
+    <div
+      className={"splitter " + (vertical ? "vertical" : "horizontal")}
+      role="separator"
+      aria-label={vertical ? "Navigator width" : "Editor height"}
+      aria-orientation={vertical ? "vertical" : "horizontal"}
+      aria-valuemin={min}
+      aria-valuemax={max}
+      aria-valuenow={value}
+      tabIndex={0}
+      onPointerDown={(e) => {
+        start.current = { pos: vertical ? e.clientX : e.clientY, value };
+        e.currentTarget.setPointerCapture(e.pointerId);
+      }}
+      onPointerMove={(e) => {
+        if (e.currentTarget.hasPointerCapture(e.pointerId))
+          resize(
+            start.current.value +
+              (vertical ? e.clientX : e.clientY) -
+              start.current.pos,
+          );
+      }}
+      onKeyDown={(e) => {
+        if (
+          ["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp"].includes(e.key)
+        ) {
+          e.preventDefault();
+          resize(value + (["ArrowUp", "ArrowLeft"].includes(e.key) ? -12 : 12));
+        }
+      }}
+    />
+  );
+}

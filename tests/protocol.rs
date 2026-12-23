@@ -940,27 +940,59 @@ async fn authenticated_cancellation_releases_the_connection_and_transaction() ->
     let mut writer = Client::connect(addr, cert.clone(), "admin", PW).await?;
     let mut control = Client::connect(addr, cert.clone(), "admin", PW).await?;
     let mut other = Client::connect(addr, cert, "reader", PW).await?;
+    assert!(matches!(
+        other.run(json!({"op":"sessions"})).await,
+        Err(pulsedb::Error::Denied)
+    ));
     let sql = "select count(*) as n from retail.work a join retail.work b on a.tag=b.tag";
     let query = json!({"op":"sql","sql":sql,"statement_timeout_ms":1});
     assert!(matches!(
         writer.run(query).await,
         Err(pulsedb::Error::Cancelled)
     ));
-    writer.sql("begin", V::Null).await?;
-    writer
-        .sql("insert into retail.work(id,tag) values(999,2)", V::Null)
-        .await?;
-    let id = "cancel-at-the-right-principal";
-    let waiter = tokio::spawn(async move {
-        let result = writer
-            .run(json!({"op":"sql","sql":sql,"statement_id":id}))
-            .await;
-        (result, writer)
-    });
-    timeout(Duration::from_secs(5), async {
+    for admin_command in [false, true] {
+        writer.sql("begin", V::Null).await?;
+        writer
+            .sql("insert into retail.work(id,tag) values(999,2)", V::Null)
+            .await?;
+        let id = "cancel-at-the-right-principal";
+        let waiter = tokio::spawn(async move {
+            let result = writer
+                .run(if admin_command {
+                    json!({"op":"sql","sql":sql})
+                } else {
+                    json!({"op":"sql","sql":sql,"statement_id":id})
+                })
+                .await;
+            (result, writer)
+        });
+        timeout(Duration::from_secs(5), async {
         loop {
+            let report = control.run(json!({"op":"sessions"})).await?;
+            let sessions = report["sessions"].as_array().unwrap();
+            assert_eq!(sessions.len(), 3);
+            let target = sessions
+                .iter()
+                .find(|r| r["transaction_ms"].is_number())
+                .unwrap();
+            assert_eq!(target["source"], "Native TLS");
+            if target["requests"][0]["sql"]
+                .as_str()
+                .is_none_or(|sql| !sql.contains("retail.work a join retail.work"))
+            {
+                assert!(!waiter.is_finished(), "did not observe running SQL");
+                tokio::task::yield_now().await;
+                continue;
+            }
             assert!(!other.cancel_statement(id).await?);
-            if control.cancel_statement(id).await? {
+            let kill=json!({"op":"kill_query","session":target["id"],"query":target["requests"][0]["id"]});
+            assert!(other.run(kill.clone()).await.is_err());
+            let cancelled = if admin_command {
+                control.run(kill).await?["cancelled"] == true
+            } else {
+                control.cancel_statement(id).await?
+            };
+            if cancelled {
                 break;
             }
             assert!(
@@ -972,21 +1004,113 @@ async fn authenticated_cancellation_releases_the_connection_and_transaction() ->
         pulsedb::Result::Ok(())
     })
     .await??;
-    let (result, mut writer) = timeout(Duration::from_secs(5), waiter).await??;
-    assert!(matches!(result, Err(pulsedb::Error::Cancelled)));
-    assert!(!control.cancel_statement(id).await?);
-    assert!(writer.sql("commit", V::Null).await.is_err());
+        let (result, returned) = timeout(Duration::from_secs(5), waiter).await??;
+        writer = returned;
+        assert!(matches!(result, Err(pulsedb::Error::Cancelled)));
+        assert!(!control.cancel_statement(id).await?);
+        let report = control.run(json!({"op":"sessions"})).await?;
+        assert!(
+            report["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["requests"] == json!([]) && r["transaction_ms"].is_null())
+        );
+        assert!(writer.sql("commit", V::Null).await.is_err());
+        assert_eq!(
+            writer
+                .sql("select count(*) as n from retail.work", V::Null)
+                .await?,
+            json!([{"n":990}])
+        );
+        assert_eq!(
+            control.run(json!({"op":"write_stats"})).await?["snapshots"]["transactions"],
+            0
+        );
+    }
+    let report = control.run(json!({"op":"sessions"})).await?;
+    let reader = report["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["user"] == "reader")
+        .unwrap();
     assert_eq!(
-        writer
-            .sql("select count(*) as n from retail.work", V::Null)
-            .await?,
-        json!([{"n":990}])
+        control
+            .run(json!({"op":"disconnect_session","session":reader["id"]}))
+            .await?["disconnected"],
+        true
     );
-    assert_eq!(
-        control.run(json!({"op":"write_stats"})).await?["snapshots"]["transactions"],
-        0
+    assert!(
+        timeout(Duration::from_secs(3), other.run(json!({"op":"list"})))
+            .await?
+            .is_err()
     );
     child.kill().await?;
+    Ok(())
+}
+
+#[test]
+fn session_activity_is_local_redacted_and_revocable() -> R<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("store");
+    fixture(&dir)?;
+    let db = Database::open(&dir)?;
+    let mut admin = db.login("admin", PW)?;
+    let mut reader = db.login("reader", PW)?;
+    let mut agent = db.login("admin", PW)?.as_agent();
+    assert!(matches!(
+        agent.run(json!({"op":"sessions"})),
+        Err(pulsedb::Error::Denied)
+    ));
+    drop(agent);
+    let mut victim = db.login("reader", PW)?;
+    let report = admin.run(json!({"op":"sessions"}))?;
+    let id = report["sessions"][2]["id"].clone();
+    assert!(id.is_number());
+    let close = json!({"op":"disconnect_session","session":id});
+    assert!(reader.run(close.clone()).is_err());
+    assert!(
+        admin
+            .run(json!({"op":"disconnect_session","session":report["sessions"][0]["id"]}))
+            .is_err()
+    );
+    assert_eq!(admin.run(close)?["disconnected"], true);
+    assert!(victim.run(json!({"op":"list"})).is_err());
+    reader.sql("use retail", V::Null)?;
+    reader.sql(
+        "select id from retail.customers where name='secret''s value' and id=978321",
+        V::Null,
+    )?;
+    let report = admin.run(json!({"op":"sessions"}))?;
+    let rows = report["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["self"], true);
+    assert_eq!(rows[1]["database"], "retail");
+    assert_eq!(
+        rows[1]["last_query"]["sql"],
+        "select id from retail.customers where name = ? and id = ?"
+    );
+    reader.prepare(
+        "find",
+        "select id from retail.customers where name=@sensitive",
+    )?;
+    reader.execute_prepared("find", json!({"sensitive":"private value"}))?;
+    reader.run(json!({"op":"list"}))?;
+    let report = admin.run(json!({"op":"sessions"}))?;
+    assert_eq!(
+        report["sessions"][1]["last_query"]["sql"],
+        "select id from retail.customers where name = ?"
+    );
+    assert!(!report.to_string().contains("private value"));
+    admin.run(json!({"op":"revoke_sessions","user":"reader"}))?;
+    assert_eq!(
+        admin.run(json!({"op":"sessions"}))?["sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     Ok(())
 }
 

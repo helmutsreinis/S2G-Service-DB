@@ -44,6 +44,22 @@ fn sql_parser_direct_and_prepared_regressions() {
 }
 
 pub(crate) fn compile(sql: &str, args: Option<&V>) -> Result<V> {
+    compile_inner(sql, args, None)
+}
+
+pub(crate) fn observed(
+    sql: &str,
+    args: Option<&V>,
+    preview: &mut Option<std::sync::Arc<str>>,
+) -> Result<V> {
+    compile_inner(sql, args, Some(preview))
+}
+
+fn compile_inner(
+    sql: &str,
+    args: Option<&V>,
+    preview: Option<&mut Option<std::sync::Arc<str>>>,
+) -> Result<V> {
     if sql.len() > 1048576 {
         fail!("SQL too large")
     }
@@ -112,6 +128,51 @@ pub(crate) fn compile(sql: &str, args: Option<&V>) -> Result<V> {
     p.eat(";");
     if p.pos != p.words.len() {
         fail!("trailing SQL at token {}", p.pos + 1)
+    }
+    // Use validated lexer tokens, never the input buffer or bound values.
+    // Exclude security commands, procedure definitions and rejected input.
+    if let Some(out) = preview
+        && matches!(
+            q["op"].as_str(),
+            Some(
+                "select"
+                    | "explain"
+                    | "insert"
+                    | "insert_many"
+                    | "upsert"
+                    | "bulk_insert"
+                    | "update"
+                    | "delete"
+                    | "update_set"
+                    | "delete_set"
+                    | "increment"
+                    | "decrement"
+                    | "call"
+            )
+        )
+    {
+        let mut shape = String::new();
+        for token in &p.words {
+            let word = match token.as_bytes().first() {
+                Some(b'\'' | b'@' | b'-' | b'0'..=b'9') => "?",
+                Some(b'"') => &token[1..],
+                _ if matches!(token.as_str(), "true" | "false" | "null") => "?",
+                _ => token.as_str(),
+            };
+            // Reserve a separator and the three UTF-8 bytes of the ellipsis.
+            if shape.len() + word.len() > 508 {
+                shape.push('…');
+                break;
+            }
+            if !shape.is_empty()
+                && !shape.ends_with(['(', '.'])
+                && !matches!(word, ")" | "." | "," | ";")
+            {
+                shape.push(' ');
+            }
+            shape.push_str(word);
+        }
+        *out = Some(shape.into());
     }
     Ok(q)
 }

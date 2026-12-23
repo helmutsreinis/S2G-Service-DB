@@ -4,6 +4,7 @@ use super::*;
 use std::collections::BTreeMap;
 
 pub(super) struct Template {
+    pub(super) preview: Option<Arc<str>>,
     command: V,
     database: String,
     pub plan: crate::query::PlanCache,
@@ -62,7 +63,8 @@ impl Session {
                 {
                     fail!("statement name in use or prepared statement limit")
                 }
-                let command = crate::sql::compile(sql, None)?;
+                let mut preview = None;
+                let command = crate::sql::observed(sql, None, &mut preview)?;
                 if !matches!(
                     text(&command, "op")?,
                     "select"
@@ -84,6 +86,7 @@ impl Session {
                 self.prepared.insert(
                     id,
                     Template {
+                        preview,
                         command,
                         database: self.selected.clone(),
                         plan: Default::default(),

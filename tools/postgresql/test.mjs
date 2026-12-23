@@ -85,7 +85,10 @@ try {
     `);
     await pool.sql("create database api");
     await pool.sql("create table api.x(id int primary key,n int check(n>=0))");
-    const batch = [[1, 2], [2, 3]];
+    const batch = [
+      [1, 2],
+      [2, 3],
+    ];
     const counts = await pool.bulkInsert("api.x", ["id", "n"], batch);
     assert.equal(counts.inserted, 2);
     await pool.transaction(async (tx) => {
@@ -113,6 +116,22 @@ try {
     await assert.rejects(pool.run({ op: "execute_prepared", name: "stmt_1" }), {
       code: "SESSION_CONTROL",
     });
+    const preview = await inspect(source, false, true);
+    assert.ok(
+      preview.mapping.some((t) => t.target === "public_child" && t.readable),
+    );
+    await pool.sql("create database populated");
+    await pool.sql("create table populated.original(id int primary key)");
+    await pool.sql("insert into populated.original(id) values(17)");
+    await copy(source, pool, "populated", undefined, true);
+    assert.equal((await verify(pool, "populated")).rows, 277);
+    await assert.rejects(copy(source, pool, "populated", undefined, true), {
+      code: "TABLE_CONFLICT",
+    });
+    assert.equal(
+      (await pool.sql("select id from populated.original"))[0].id,
+      17,
+    );
     const result = await copy(source, pool, "imported");
     assert.equal(result.rows, 277);
     assert.equal((await verify(pool, "imported")).rows, result.rows);
