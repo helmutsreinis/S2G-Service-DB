@@ -6,6 +6,7 @@ import { Security } from "./security";
 import { Header, Footer, Login, Navigator, Splitter } from "./shell";
 import { Workbench, StudioHandle } from "./workbench";
 import { Dashboard } from "./dashboard";
+import { TraceProvider } from "./trace-task";
 import { Sessions } from "./sessions";
 import { Approvals } from "./cascade";
 import { Accounts } from "./accounts";
@@ -453,6 +454,8 @@ async function request(path: string, body: Data, token = "",signal?:AbortSignal)
   if (v.error) throw Object.assign(Error(v.message),{code:v.error,step:v.step});
   return v;
 }
+import { credentials, profileUser } from "./desktop";
+
 function App() {
   const [token, setToken] = useState(""),
     [username, user] = useState(() => document.querySelector<HTMLMetaElement>("meta[name=studio-user]")?.content || "admin"),
@@ -467,10 +470,30 @@ function App() {
     [width, resize] = useState(268),
     [cursor, position] = useState("");
   const studio = React.useRef<StudioHandle>(null);
+  const [diagramTarget, focusDiagram] = useState<{table:string}>();
   const [locked,lock]=useState(false)
   const [dock, showDock] = useState(false);
-  const api = async (q: Data, signal?: AbortSignal) =>
-    (await request("/api", q, token, signal)).ok;
+  // The SQL editor and the trace share a login. Avoid sampling the editor's
+  // uncommitted changes or issuing a read that could abort its transaction.
+  const transaction = React.useRef(false);
+  const api = async (q: Data, signal?: AbortSignal) => {
+    const command = q.op === "sql" ? q.sql.trim().replace(/;$/, "").trim().toLowerCase() : q.op;
+    const opening = command === "begin";
+    const wasOpen = transaction.current;
+    if (opening) transaction.current = true;
+    try {
+      const result = (await request("/api", q, token, signal)).ok;
+      if (command === "commit" || command === "rollback") transaction.current = false;
+      return result;
+    } catch (e) {
+      if (opening) transaction.current = wasOpen;
+      throw e;
+    }
+  };
+  const traceApi = async (q: Data, signal?: AbortSignal) => {
+    if (transaction.current) throw Object.assign(new Error("Waiting for the editor transaction to finish."), {code:"TRACE_WAIT"});
+    return api(q, signal);
+  };
   async function work(f: () => Promise<void>) {
     if (busy) return;
     loading(true);
@@ -485,9 +508,14 @@ function App() {
   }
   function login(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    const password = new FormData(e.currentTarget).get("password");
+    const form = new FormData(e.currentTarget);
+    const password = String(form.get("password") ?? "");
     work(async () => {
       const v = await request("/login", { user: username, password });
+      if (v.token && form.has("remember") && username === profileUser) {
+        try { await credentials("remember",password); }
+        catch { window.alert("Signed in, but Windows could not save the password."); }
+      }
       setToken(v.token);
     });
   }
@@ -561,6 +589,10 @@ function App() {
     return (
       <Login
         submit={login}
+        savedLogin={()=>work(async()=>{
+          const reply=await credentials("login");
+          if(reply.token)setToken(reply.token);
+        })}
         username={username}
         user={user}
         busy={busy}
@@ -569,7 +601,7 @@ function App() {
     );
   const entries = Object.entries((result || {}) as Record<string, Data>);
   return (
-    <div className={"studio"+(dock?" has-dock":"")}>
+    <TraceProvider api={traceApi} username={username}><div className={"studio"+(dock?" has-dock":"")}>
       <Header api={api} tables={tables} selected={table} browse={browseTable}
         dock={dock}
         toggleDock={()=>showDock(!dock)}
@@ -592,6 +624,11 @@ function App() {
           <>
             <div className="left" style={{ width }}>
               <Navigator
+                api={traceApi}
+                diagram={name => {
+                  focusDiagram({table:name});
+                  open("ER Diagram");
+                }}
                 tables={tables}
                 selected={table}
                 busy={busy||locked}
@@ -629,7 +666,7 @@ function App() {
             select={select}
             cursor={position}
           />
-          <Visual page={page} navigate={open} selected={table} tables={tables} api={api} browse={name=>{
+          <Visual diagramTarget={diagramTarget} page={page} navigate={open} selected={table} tables={tables} api={api} browse={name=>{
             show("Query");studio.current?.browse(name)
           }} prepare={(sql,params,execute)=>{
             show("Query");studio.current?.prepare(sql,params,execute)
@@ -869,7 +906,7 @@ function App() {
         stats={stats}
         cursor={page === "Query" ? cursor : ""}
       />
-    </div>
+    </div></TraceProvider>
   );
 }
 createRoot(document.getElementById("root")!).render(<App />);

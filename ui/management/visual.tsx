@@ -9,6 +9,7 @@ export function visualPage(page: string) {
 }
 
 export function Visual({
+  diagramTarget,
   tables,
   page,
   api,
@@ -17,6 +18,7 @@ export function Visual({
   navigate,
   prepare,
 }: {
+  diagramTarget?: { table: string };
   tables: string[];
   page: string;
   api: Api;
@@ -42,18 +44,30 @@ export function Visual({
     [loading, wait] = useState(false),
     [revision, reload] = useState(0);
   const prev = useRef("");
+  const lastTarget = useRef<typeof diagramTarget>(undefined);
+  const [related, setRelated] = useState(false);
   const [instance, reset] = useState(0);
   const current = databases.includes(db) ? db : (databases[0] ?? "");
   useEffect(() => {
     if (!active) return;
-    if (selected && prev.current !== selected) {
+    if (diagramTarget && lastTarget.current !== diagramTarget) {
+      lastTarget.current = diagramTarget;
+      const name = diagramTarget.table;
+      choose(name.split(".")[0]);
+      select(name);
+      build(name);
+      setRelated(true);
+      reload((v) => v + 1);
+      reset((v) => v + 1);
+    } else if (selected && prev.current !== selected) {
+      setRelated(false);
       choose(selected.split(".")[0]);
       select(selected);
       build(selected);
       reset((v) => v + 1);
     }
     prev.current = selected;
-  }, [active, selected]);
+  }, [active, selected, diagramTarget]);
   const list = tables.filter((t) => t.startsWith(current + ".")).join(",");
   // The server filters both tables and foreign keys by caller permissions.
   // Issue descriptions serially to avoid competing with the session lock.
@@ -94,6 +108,7 @@ export function Visual({
           value={current}
           aria-label="Diagram or builder database"
           onChange={(e) => {
+            setRelated(false);
             choose(e.target.value);
             select("");
             build("");
@@ -128,6 +143,7 @@ export function Visual({
           <div className="visual-body" key={list + "-" + revision}>
             <Diagram
               active={diagram}
+              related={related}
               schema={schema}
               focus={focus}
               select={select}

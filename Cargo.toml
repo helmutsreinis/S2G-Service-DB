@@ -56,6 +56,11 @@ path = "src/main.rs"
 required-features = ["network"]
 
 [[bin]]
+name = "studio-migrations"
+path = "ui/desktop/migrations.rs"
+required-features = ["ui"]
+
+[[bin]]
 name = "pulsedb-cli"
 path = "src/cli.rs"
 required-features = ["network"]

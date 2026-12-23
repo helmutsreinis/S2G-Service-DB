@@ -31,7 +31,7 @@ function rulesOf(schema) {
 
 // For a quiescent target after copying or restoring a checkpoint. Only read
 // the target and never execute any source expressions stored in the manifest.
-export async function verify(target, database) {
+export async function verify(target, database, progress = () => {}) {
   if (!/^[a-z][a-z0-9_]{0,63}$/.test(database))
     throw new Error("invalid target database");
   const manifest = database + ".pulse_manifest";
@@ -62,6 +62,10 @@ export async function verify(target, database) {
     if (id === "started" || id === "complete") continue;
     if (!/^[a-z][a-z0-9_]{0,99}$/.test(id))
       throw new Error("invalid manifest identifier");
+    progress({
+      stage: "verify", table: counts.tables + 1, tables: summary.tables,
+      target: id, rows: counts.rows,
+    });
     const t = await read(id);
     const table = database + "." + id;
     const schema = await target.run({ op: "describe", table });

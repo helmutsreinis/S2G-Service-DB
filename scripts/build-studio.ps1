@@ -11,13 +11,19 @@ try {
     if ($LASTEXITCODE) { throw 'PostgreSQL transfer dependency restore failed.' }
     npm run build --prefix ui/management
     if ($LASTEXITCODE) { throw 'Editor build failed.' }
-    cargo build --locked --release --features ui --bin pulsedb
+    cargo build --locked --release --features ui --bin pulsedb --bin studio-migrations
     if ($LASTEXITCODE) { throw 'Server build failed.' }
     $version = (Get-Content Cargo.toml | Select-String '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
     dotnet publish ui/desktop -c Release "-p:Version=$version" -o $out
     if ($LASTEXITCODE) { throw 'Desktop build failed.' }
+    dotnet publish drivers/dotnet/StudioDiscovery -c Release -o (Join-Path $out 'EF')
+    if ($LASTEXITCODE) { throw 'EF discovery worker build failed.' }
     $exe = Join-Path $out 'PulseDB Studio.exe'
     if ($Test) {
+        dotnet run -c Release --project drivers/dotnet/StudioDiscoveryTests -- $out
+        if ($LASTEXITCODE) { throw 'EF discovery and provider checks failed.' }
+        node ui/desktop/migrations-smoke.mjs $out
+        if ($LASTEXITCODE) { throw 'Migration Manager checks failed.' }
         $app = Start-Process -FilePath $exe -ArgumentList '--smoke-test' -PassThru -Wait -WindowStyle Hidden
         if ($app.ExitCode) { throw 'Studio desktop smoke test failed.' }
     }

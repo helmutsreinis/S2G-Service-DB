@@ -1,3 +1,6 @@
+import { RowReferences } from "./row-references";
+import { useSelection } from "./grid-selection";
+import { generateSql, Statement } from "./copy-sql";
 import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowDown,
@@ -11,12 +14,26 @@ import {
 } from "lucide-react";
 import { download } from "./editor";
 import { GridConfig, useGridEdits } from "./grid-edit";
-import { Context, ForeignMenu, links, Relations } from "./relations";
+import {
+  Context,
+  ForeignMenu,
+  links,
+  Relations,
+  sourceTable,
+} from "./relations";
 import { Link2 } from "lucide-react";
 import { CascadeReview } from "./cascade";
 type Data = Record<string, any>;
+import {
+  Format,
+  serialize,
+  writeSelection,
+  display,
+  csvCell,
+} from "./selection";
 type Batch = { rows: Data[]; next: Data | null; bytes: number; budget: number };
 type Props = {
+  sql?: string;
   first: Batch;
   query: Data;
   api: (q: Data, signal?: AbortSignal) => Promise<any>;
@@ -27,6 +44,7 @@ type Props = {
   locked?: boolean;
 };
 export function Paged({
+  sql,
   first,
   query,
   api,
@@ -110,6 +128,7 @@ export function Paged({
       {error && <p role="alert">{error}</p>}
       {(grid || batch.rows.length > 0) && (
         <VirtualGrid
+          sql={sql}
           relations={
             relations && { ...relations, busy: relations.busy || pending }
           }
@@ -124,23 +143,8 @@ export function Paged({
   );
 }
 
-function display(v: any): string {
-  return v == null
-    ? "NULL"
-    : typeof v === "object"
-      ? JSON.stringify(v)
-      : String(v);
-}
-
-function csvCell(value: any) {
-  let s = value == null ? "" : display(value);
-  // Keep untrusted text from turning into spreadsheet formulas.
-  if (typeof value === "string" && /^[\s]*[=+@\-]|^[\t\r\n]/.test(s))
-    s = "'" + s;
-  return '"' + s.replaceAll('"', '""') + '"';
-}
-
 export function VirtualGrid({
+  sql = "",
   rows: source,
   grid,
   relations,
@@ -149,6 +153,7 @@ export function VirtualGrid({
   browse,
 }: {
   rows: Data[];
+  sql?: string;
   relations?: Relations;
   grid?: GridConfig;
   start?: number;
@@ -169,6 +174,7 @@ export function VirtualGrid({
   const [sort, order] = useState<{ field: string; dir: number } | null>(null);
   const [copy, setCopy] = useState("Copy value");
   const [context, menu] = useState<Context | null>(null);
+  const [record, lookup] = useState<Context>();
   const [cascade, review] = useState<Data>();
   const fields = React.useMemo(
     () =>
@@ -206,6 +212,85 @@ export function VirtualGrid({
     }
     return output;
   }, [rows, start, needle, sort]);
+  const selection = useSelection(shown, fields, source, needle);
+  const {
+    choose,
+    selected,
+    picked,
+    notice,
+    notify,
+    all,
+    clear,
+    columns,
+    partial,
+    count,
+    has,
+  } = selection;
+  const [copyError, failCopy] = useState("");
+  const [bindings, bind] = useState("");
+  useEffect(() => {
+    menu(null);
+    failCopy("");
+    bind("");
+  }, [source, needle]);
+  const summary =
+    count + " " + (partial ? "cell" : "row") + (count === 1 ? "" : "s");
+  async function copyRows(format: Format | Statement, shortcut = false) {
+    failCopy("");
+    bind("");
+    notify("");
+    let data: string;
+    try {
+      const items = selection.items();
+      if (format === "SQL INSERT" || format === "SQL UPDATE") {
+        if (!relations) throw Error("SQL copy needs a single source table.");
+        const generated = generateSql(
+          format,
+          relations.table,
+          relations.schema,
+          items,
+          (index) => source[index - start - 1],
+        );
+        data = generated.sql;
+        if (Object.keys(generated.params).length)
+          bind(JSON.stringify(generated.params, null, 2));
+      } else if (shortcut && partial && count === 1)
+        data = display(items[0].row[columns[0]]);
+      else
+        data = serialize(
+          format,
+          columns,
+          items,
+          sql,
+          relations?.table ?? sourceTable(sql) ?? "",
+          shortcut && partial,
+        );
+    } catch (e) {
+      failCopy((e as Error).message);
+      return;
+    }
+    try {
+      if (format === "HTML") await writeSelection(format, data);
+      else await navigator.clipboard.writeText(data);
+      notify("Copied " + summary + " · " + format);
+    } catch {
+      failCopy("Clipboard unavailable");
+      bind("");
+    }
+  }
+  function advanced(origin: HTMLElement) {
+    const first = selected[0];
+    if (!first) return;
+    const box = origin.getBoundingClientRect();
+    menu({
+      ...first,
+      field: columns[0],
+      x: box.left,
+      y: box.bottom,
+      origin,
+      advanced: true,
+    });
+  }
   const height = studio ? 28 : 38;
   const from = Math.min(
     shown.length,
@@ -257,13 +342,24 @@ export function VirtualGrid({
           }}
         />
       )}
-      {context && relations && (
+      {record && relations && <RowReferences relations={relations} context={record} close={() => lookup(undefined)} />}
+      {context && (
         <ForeignMenu
-          cascade={(id) => review({ table: relations.table, id })}
+          count={count}
+          partial={partial}
+          copyRows={copyRows}
+          referencing={() => lookup(context)}
+          cascade={(id) => relations && review({ table: relations.table, id })}
           context={context}
           relations={relations}
           blocked={edits.pending}
           close={() => menu(null)}
+          edit={edits.editable?.(context.index - start - 1, context.field)
+            ? () => {
+                inspect(null);
+                edits.start?.(context.index - start - 1, context.field);
+              }
+            : undefined}
           inspect={() => {
             inspect({ ...context, value: context.row[context.field] });
             setCopy("Copy value");
@@ -275,6 +371,30 @@ export function VirtualGrid({
         />
       )}
       {edits.controls}
+      {copyError && (
+        <div role="alert" className="copy-info">
+          {copyError}
+          <button onClick={() => failCopy("")}>Dismiss</button>
+        </div>
+      )}
+      {bindings && (
+        <div className="copy-info" role="status">
+          This SQL requires bound values. Paste them into JSON parameters.
+          <button
+            onClick={async () => {
+              try {
+                await navigator.clipboard.writeText(bindings);
+                notify("Parameters copied");
+              } catch {
+                failCopy("Clipboard unavailable");
+              }
+            }}
+          >
+            Copy parameters
+          </button>
+          <button onClick={() => bind("")}>Dismiss</button>
+        </div>
+      )}
       {edits.error && <p role="alert">{edits.error}</p>}
       {studio && (
         <div className="grid-tools">
@@ -308,6 +428,16 @@ export function VirtualGrid({
               ? shown.length + " matches"
               : fields.length + (fields.length === 1 ? " column" : " columns")}
           </span>
+          {selected.length > 0 && !json && (
+            <button
+              className="quiet copy-selection"
+              title="Advanced Copy · Ctrl+Shift+C"
+              onClick={(e) => advanced(e.currentTarget)}
+            >
+              Copy {summary} ▾
+            </button>
+          )}
+          {notice && <span role="status">{notice}</span>}
           <div className="spacer" />
           <button
             className="quiet"
@@ -352,12 +482,41 @@ export function VirtualGrid({
         <div
           ref={ref}
           className="scroll virtual"
+          onKeyDown={(e) => {
+            if (!studio || edits.cell) return;
+            if (e.key === "Escape") {
+              clear();
+            }
+            if (!e.ctrlKey && !e.metaKey) return;
+            if (e.key.toLowerCase() === "a") {
+              e.preventDefault();
+              all();
+            }
+            if (e.key.toLowerCase() === "c" && selected.length) {
+              e.preventDefault();
+              if (e.shiftKey) advanced(e.target as HTMLElement);
+              else void copyRows("Tab-separated", true);
+            }
+          }}
           onScroll={(e) => scroll(e.currentTarget.scrollTop)}
         >
           <table aria-rowcount={shown.length + 1}>
             <thead>
               <tr>
-                {studio && <th className="rownum">#</th>}
+                {studio && (
+                  <th className="rownum">
+                    <button
+                      title="Select all filtered rows on this page"
+                      onClick={() => {
+                        if (!partial && selected.length === shown.length)
+                          clear();
+                        else all();
+                      }}
+                    >
+                      #
+                    </button>
+                  </th>
+                )}
                 {grid && <th className="row-action" aria-label="Row actions" />}
                 {fields.map((f) => {
                   const sample = rows.find((row) => row[f] != null)?.[f];
@@ -432,12 +591,41 @@ export function VirtualGrid({
                 <tr
                   key={index}
                   aria-rowindex={from + i + 2}
+                  aria-selected={
+                    studio ? picked.get(index) === null : undefined
+                  }
                   className={
                     edits.changes.get(index - start - 1)?.kind ??
-                    (cell?.index === index ? "highlight" : "")
+                    (!studio && cell?.index === index ? "highlight" : "")
                   }
                 >
-                  {studio && <td className="rownum">{index}</td>}
+                  {studio && (
+                    <td className="rownum">
+                      <button
+                        title="Select row · Ctrl to toggle · Shift for range"
+                        onClick={(e) => choose(index, e)}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          if (!picked.has(index))
+                            choose(index, {
+                              shiftKey: false,
+                              ctrlKey: false,
+                              metaKey: false,
+                            });
+                          menu({
+                            field: fields[0],
+                            row,
+                            index,
+                            x: e.clientX,
+                            y: e.clientY,
+                            origin: e.currentTarget,
+                          });
+                        }}
+                      >
+                        {index}
+                      </button>
+                    </td>
+                  )}
                   {grid && (
                     <td className="row-action">
                       {edits.action?.(index - start - 1)}
@@ -448,11 +636,23 @@ export function VirtualGrid({
                     const v = row[field],
                       link = browse && field === "qualified_name";
                     const foreign = links(relations?.schema, field).length > 0;
-                    const actions = (el: HTMLElement, x: number, y: number) =>
+                    const actions = (el: HTMLElement, x: number, y: number) => {
+                      if (!has(index, field))
+                        choose(
+                          index,
+                          {
+                            shiftKey: false,
+                            ctrlKey: false,
+                            metaKey: false,
+                          },
+                          partial ? field : undefined,
+                        );
                       menu({ field, row, index, x, y, origin: el });
+                    };
                     return (
                       <td
                         key={field}
+                        aria-selected={studio ? has(index, field) : undefined}
                         className={
                           Object.hasOwn(edits.changes.get(i)?.row ?? {}, field)
                             ? "changed"
@@ -468,9 +668,15 @@ export function VirtualGrid({
                                 ? "Follow foreign key · Right-click or Shift+F10"
                                 : undefined
                             }
-                            aria-haspopup={foreign ? "menu" : undefined}
+                            aria-haspopup={studio ? "menu" : undefined}
+                            onMouseDown={(e) => {
+                              if (studio) selection.startDrag(index, field, e);
+                            }}
+                            onMouseEnter={(e) => {
+                              if (studio) selection.enter(index, field, e);
+                            }}
                             onContextMenu={(e) => {
-                              if (!relations) return;
+                              if (!studio) return;
                               e.preventDefault();
                               actions(e.currentTarget, e.clientX, e.clientY);
                             }}
@@ -480,7 +686,46 @@ export function VirtualGrid({
                             }}
                             onKeyDown={(e) => {
                               if (
-                                relations &&
+                                studio &&
+                                [
+                                  "ArrowUp",
+                                  "ArrowDown",
+                                  "ArrowLeft",
+                                  "ArrowRight",
+                                ].includes(e.key) &&
+                                !e.altKey &&
+                                !e.ctrlKey &&
+                                !e.metaKey
+                              ) {
+                                e.preventDefault();
+                                const targetRow =
+                                  from +
+                                  i +
+                                  Number(e.key === "ArrowDown") -
+                                  Number(e.key === "ArrowUp");
+                                const targetCol =
+                                  fields.indexOf(field) +
+                                  Number(e.key === "ArrowRight") -
+                                  Number(e.key === "ArrowLeft");
+                                const row = shown[targetRow],
+                                  key = fields[targetCol];
+                                if (!row || !key) return;
+                                choose(row.index, e, key);
+                                const target =
+                                  ref.current?.querySelectorAll<HTMLButtonElement>(
+                                    'tr[aria-rowindex="' +
+                                      (targetRow + 2) +
+                                      '"] .cell',
+                                  )[targetCol];
+                                target?.focus({ preventScroll: true });
+                                target?.scrollIntoView({
+                                  block: "nearest",
+                                  inline: "nearest",
+                                });
+                                return;
+                              }
+                              if (
+                                studio &&
                                 (e.key === "ContextMenu" ||
                                   (e.shiftKey && e.key === "F10"))
                               ) {
@@ -489,10 +734,14 @@ export function VirtualGrid({
                                   e.currentTarget.getBoundingClientRect();
                                 actions(e.currentTarget, box.left, box.bottom);
                               }
-                              if (e.key === "F2") {
+                              const typing = studio && partial && count === 1 &&
+                                has(index, field) && !e.nativeEvent.isComposing &&
+                                !e.ctrlKey && !e.metaKey && !e.altKey &&
+                                e.key.length === 1 && e.key !== " ";
+                              if ((e.key === "F2" || typing) && edits.editable?.(i, field)) {
                                 e.preventDefault();
                                 inspect(null);
-                                edits.start?.(i, field);
+                                edits.start?.(i, field, typing ? e.key : undefined);
                               }
                             }}
                             className={
@@ -500,7 +749,13 @@ export function VirtualGrid({
                               (link ? "link" : typeof v) +
                               (foreign ? " fk-value" : "")
                             }
-                            onClick={() => {
+                            onClick={(e) => {
+                              if (studio) {
+                                if (selection.dragged()) return;
+                                choose(index, e, field);
+                                if (e.ctrlKey || e.shiftKey || e.metaKey)
+                                  return;
+                              }
                               if (link) {
                                 browse(v);
                                 return;

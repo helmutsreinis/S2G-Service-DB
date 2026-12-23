@@ -1,8 +1,11 @@
 import React, { useState, useRef } from "react";
 import { Finder } from "./finder";
 import { Alerts } from "./alerts";
+import { TraceButton } from "./trace-task";
+import { credentials, profileUser } from "./desktop";
 import { Api } from "./schema";
 import { Designer } from "./designer";
+import { TablePoint, TableMenu, TableRelations } from "./table-relations";
 import {
   Activity,
   ArrowRight,
@@ -124,18 +127,28 @@ function Artwork() {
 
 export function Login({
   submit,
+  savedLogin,
   username,
   user,
   err,
   busy,
 }: {
   submit: React.FormEventHandler<HTMLFormElement>;
+  savedLogin: () => void;
   username: string;
   user: (s: string) => void;
   err: string;
   busy: boolean;
 }) {
   const [visible, toggle] = useState(false);
+  const [stored, remember] = useState(false);
+  const [warning, warn] = useState("");
+  React.useEffect(() => {
+    if (profileUser)
+      credentials("status")
+        .then((r) => remember(r.saved))
+        .catch((e) => warn(e.message));
+  }, []);
   return (
     <main className="signin">
       <div className="login-window">
@@ -162,12 +175,41 @@ export function Login({
             <UserRound />
             <input
               id="account"
+              disabled={busy}
               autoComplete="username"
               value={username}
               required
               onChange={(e) => user(e.target.value)}
             />
           </div>
+          {stored && profileUser === username && (
+            <div className="saved-password">
+              <button
+                type="button"
+                onClick={savedLogin}
+                id="use-saved"
+                disabled={busy}
+              >
+                Use saved password
+              </button>
+              <button
+                type="button"
+                className="quiet"
+                disabled={busy}
+                onClick={async () => {
+                  try {
+                    await credentials("forget");
+                    remember(false);
+                    warn("");
+                  } catch (e) {
+                    warn((e as Error).message);
+                  }
+                }}
+              >
+                Forget
+              </button>
+            </div>
+          )}
           <label htmlFor="password">Password</label>
           <div className="login-field">
             <LockKeyhole />
@@ -189,7 +231,15 @@ export function Login({
               {visible ? <EyeOff /> : <Eye />}
             </button>
           </div>
-          {err && <p role="alert">{err}</p>}
+          {profileUser === username && (
+            <label className="remember">
+              <input type="checkbox" name="remember" />
+              {stored
+                ? "Update saved password"
+                : "Remember password on this PC"}
+            </label>
+          )}
+          {(err || warning) && <p role="alert">{err || warning}</p>}
           <button disabled={busy} className="primary">
             {busy ? "Connecting…" : "Sign in"}
             <ArrowRight />
@@ -331,6 +381,7 @@ export function Header({
         />
         <ThemeButton />
         <Alerts api={api} username={username} navigate={open} locked={locked} />
+        <TraceButton />
         {page !== "Sessions" && (
           <button
             className="quiet session-toggle"
@@ -444,6 +495,8 @@ export function Header({
 }
 
 export function Navigator({
+  api,
+  diagram,
   tables,
   selected,
   browse,
@@ -457,7 +510,11 @@ export function Navigator({
   refresh: () => void;
   busy: boolean;
   prepare: (text: string) => void;
+  api: Api;
+  diagram: (name: string) => void;
 }) {
+  const [menu, point] = useState<TablePoint>();
+  const [inspect, view] = useState("");
   const [filter, search] = useState(""),
     [collapsed, set] = useState<string[]>([]);
   const groups = new Map<string, string[]>();
@@ -498,6 +555,26 @@ export function Navigator({
   }
   return (
     <aside className="navigator">
+      {menu && !busy && (
+        <TableMenu
+          point={menu}
+          close={() => point(undefined)}
+          inspect={() => view(menu.table)}
+          browse={browse}
+          diagram={diagram}
+          prepare={prepare}
+        />
+      )}
+      {inspect && (
+        <TableRelations
+          table={inspect}
+          api={api}
+          browse={browse}
+          diagram={diagram}
+          close={() => view("")}
+        />
+      )}
+
       <div className="nav-head">
         Database Navigator
         <div className="spacer" />
@@ -569,6 +646,31 @@ export function Navigator({
                       "node leaf " + (selected === t ? "selected" : "")
                     }
                     title={t}
+                    aria-haspopup="menu"
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      point({
+                        table: t,
+                        origin: e.currentTarget,
+                        x: e.clientX,
+                        y: e.clientY,
+                      });
+                    }}
+                    onKeyDown={(e) => {
+                      if (
+                        e.key === "ContextMenu" ||
+                        (e.shiftKey && e.key === "F10")
+                      ) {
+                        e.preventDefault();
+                        const box = e.currentTarget.getBoundingClientRect();
+                        point({
+                          table: t,
+                          origin: e.currentTarget,
+                          x: box.left + 24,
+                          y: box.bottom,
+                        });
+                      }
+                    }}
                     onClick={() => browse(t)}
                   >
                     <Table2 />

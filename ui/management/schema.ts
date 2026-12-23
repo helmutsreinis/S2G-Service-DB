@@ -10,6 +10,7 @@ export type Schema = {
     parent: string;
     target: string;
     action: string;
+    update_cascade?: boolean;
     name?: string;
   }[];
   collection: boolean;

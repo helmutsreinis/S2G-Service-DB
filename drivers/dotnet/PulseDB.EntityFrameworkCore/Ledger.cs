@@ -7,6 +7,16 @@ using Microsoft.EntityFrameworkCore.Storage;
 
 namespace PulseDB.EntityFrameworkCore;
 
+// Maintain inline key mappings across Up operations in both EF and Studio.
+internal sealed class MigrationSeries
+{
+    private readonly Dictionary<(string Table, string Label), string> foreign = new();
+    private readonly Dictionary<(string Table, string Label), string?> unique = new();
+
+    internal (string name, string[] statements) Append(string id, Migration migration) =>
+        (Ledger.Label(id), Schema.Translate(migration.UpOperations, unique: unique, foreign: foreign));
+}
+
 // The engine serializes migrations, checks each DDL checksum and commits the
 // history row in the same WAL transaction. Never maintain a second SQL ledger.
 internal sealed class Ledger(IMigrationsAssembly assembly, IRelationalConnection connection, IDbContextOptions options) : IMigrator
@@ -25,10 +35,9 @@ internal sealed class Ledger(IMigrationsAssembly assembly, IRelationalConnection
             var id = assembly.FindMigrationId(target) ?? throw new InvalidOperationException("Unknown target migration");
             ids = ids.Take(ids.IndexOf(id) + 1).ToList();
         }
-        var foreign = new Dictionary<(string Table, string Label), string>();
-        var unique = new Dictionary<(string Table, string Label), string?>();
-        return ids.Select(id => (Label(id), Schema.Translate(
-            assembly.CreateMigration(assembly.Migrations[id], "PulseDB.EntityFrameworkCore").UpOperations, unique: unique, foreign: foreign))).ToArray();
+        var series = new MigrationSeries();
+        return ids.Select(id => series.Append(id,
+            assembly.CreateMigration(assembly.Migrations[id], "PulseDB.EntityFrameworkCore"))).ToArray();
     }
 
     // The engine hashes the compact JSON array of SQL strings. A positive

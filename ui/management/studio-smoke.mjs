@@ -103,6 +103,30 @@ try {
     ["Query", "Data flow", "Access", "Operations"],
   );
   await shot("catalog");
+  const dependencyMenu = page.getByRole("menuitem", { name: "Dependencies & relations" });
+  const deps = page.getByRole("dialog", { name: "Dependencies and relations" });
+  await orders.click({button:"right"});
+  await dependencyMenu.waitFor();
+  await shot("table-menu");
+  await dependencyMenu.click();
+  await deps.getByText("orders.customerid → customers.id", {exact:true}).waitFor();
+  assert.equal(await deps.locator(".relation-card").count(), 3);
+  assert.equal(await deps.getByText("CASCADE",{exact:true}).count(), 3);
+  await shot("table-dependencies");
+  await deps.getByLabel("Filter relationships").fill("orderitems");
+  assert.equal(await deps.locator(".relation-card").count(), 1);
+  await deps.getByTitle("Explore retail.orderitems").click();
+  await deps.getByText("orderitems.productid → products.id").waitFor();
+  await deps.getByTitle("Back to retail.orders").click();
+  await page.keyboard.press("Escape");
+  await deps.waitFor({state:"detached"});
+  await orders.press("Shift+F10");
+  await page.getByRole("menuitem", {name:"Show in ER diagram"}).click();
+  await page.locator(".diagram-info h3").filter({hasText:"retail.orders"}).waitFor();
+  assert.equal(await button("Related only").getAttribute("aria-pressed"), "true");
+  assert.equal(await page.locator(".entity").count(), 4);
+  await button("Related only").click();
+  await button("Query").click();
   // Synthetic spikes keep alert timing independent of disk speed and scheduling.
   let probes = 0,
     healthy = false,
@@ -246,6 +270,132 @@ try {
     editorText,
   );
   await shot("orders");
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        async writeText(text) {
+          window.testCopy = text;
+        },
+        async write([item]) {
+          window.testHtml = await (await item.getType("text/html")).text();
+          window.testCopy = await (await item.getType("text/plain")).text();
+        },
+      },
+    });
+  });
+  const rowButtons = page.locator(".output:not([hidden]) tbody .rownum button");
+  await rowButtons.nth(0).click();
+  await rowButtons.nth(2).click({ modifiers: ["Shift"] });
+  await rowButtons.nth(1).click({ modifiers: ["Control"] });
+  for (const name of ["JSON", "CSV", "XML", "HTML"]) {
+    await page.evaluate(() => (window.testCopy = null));
+    await page
+      .locator(".output:not([hidden]) .fk-value")
+      .first()
+      .click({ button: "right" });
+    await page
+      .getByRole("menuitem", { name: /Advanced Copy · 2 rows/ })
+      .click();
+    if (name === "HTML") await shot("advanced-copy");
+    await page
+      .getByRole("menuitem", { name: new RegExp("Copy as " + name) })
+      .click();
+    await page.waitForFunction(() => window.testCopy);
+    const text = await page.evaluate(() => window.testCopy);
+    if (name === "JSON")
+      assert.deepEqual(
+        JSON.parse(text).map((row) => row.id),
+        [11, 13],
+      );
+    if (name === "CSV") assert.equal(text.split("\r\n").length, 3);
+    if (name === "XML")
+      assert.equal(
+        await page.evaluate(
+          () =>
+            new DOMParser()
+              .parseFromString(window.testCopy, "application/xml")
+              .querySelectorAll("row").length,
+        ),
+        2,
+      );
+    if (name === "HTML") {
+      assert.equal(text, await page.evaluate(() => window.testHtml));
+      assert.match(text, /FROM retail\.orders/);
+      assert.equal(
+        await page.evaluate(
+          () =>
+            new DOMParser()
+              .parseFromString(window.testHtml, "text/html")
+              .querySelectorAll("tbody tr").length,
+        ),
+        2,
+      );
+    }
+  }
+  const cells = (n) =>
+    page
+      .locator(".output:not([hidden]) tbody tr[aria-rowindex]")
+      .nth(n)
+      .locator("button.cell");
+  const readCopy = async (label) => {
+    await page.evaluate(() => (window.testCopy = null));
+    await page
+      .getByRole("menuitem", { name: "Copy as " + label, exact: true })
+      .click();
+    await page.waitForFunction(() => window.testCopy);
+    return page.evaluate(() => window.testCopy);
+  };
+  await cells(0).nth(4).click();
+  await cells(1)
+    .nth(5)
+    .click({ modifiers: ["Shift"] });
+  await button("Copy 4 cells ▾").click();
+  await shot("cell-range");
+  assert.deepEqual(JSON.parse(await readCopy("JSON")), [
+    { status: "Completed", total: 29.99 },
+    { status: "Completed", total: 10 },
+  ]);
+  await cells(1).nth(5).click({ button: "right" });
+  await page.getByRole("menuitem", { name: /Advanced Copy · 4 cells/ }).click();
+  const updates = await readCopy("SQL UPDATE");
+  assert.match(
+    updates,
+    /UPDATE retail\.orders\s+SET status = 'Completed',\s+total = 29\.99\s+WHERE id = 11;/,
+  );
+  assert.match(updates, /WHERE id = 12;/);
+  await cells(0)
+    .nth(4)
+    .click({ modifiers: ["Control"] });
+  await button("Copy 3 cells ▾").click();
+  assert.deepEqual(JSON.parse(await readCopy("JSON")), [
+    { total: 29.99 },
+    { status: "Completed", total: 10 },
+  ]);
+  await cells(0).nth(4).dragTo(cells(1).nth(5));
+  await button("Copy 4 cells ▾").waitFor();
+  await cells(0).nth(4).click();
+  await cells(0).nth(4).press("Shift+ArrowDown");
+  await page.keyboard.press("Shift+ArrowRight");
+  await button("Copy 4 cells ▾").waitFor();
+  await rowButtons.nth(1).click();
+  await rowButtons.nth(1).click({ button: "right" });
+  await page.getByRole("menuitem", {name:/Advanced Copy/}).click();
+  const insert = await readCopy("SQL INSERT");
+  assert.match(insert, /INSERT INTO retail\.orders/);
+  await api({ op: "begin" });
+  try {
+    for (const sql of updates.split("\n\n")) await api({ op: "sql", sql });
+    await api({ op: "sql", sql: "DELETE FROM retail.orders WHERE id=12" });
+    await api({ op: "sql", sql: insert });
+    assert.equal(
+      (await api({ op: "get", table: "retail.orders", id: 12 })).status,
+      "Completed",
+    );
+  } finally {
+    await api({ op: "rollback" });
+  }
+  await page.evaluate(() => delete navigator.clipboard);
   await page.getByLabel("Filter this page").fill("Completed");
   const keyCell = page.locator(".output:not([hidden]) .fk-value").first();
   await keyCell.click({ button: "right" });
@@ -552,6 +702,37 @@ try {
         () => !document.querySelector("nav button").disabled,
       );
     };
+    await statement("CREATE TABLE retail.celltest(id int primary key, snapshot json, note text)");
+    const cellRow = { table: "retail.celltest", id: 1 };
+    await api({
+      op: "insert", table: cellRow.table,
+      row: { id: 1, snapshot: { units: 2 }, note: "Original" },
+    });
+    await statement("SELECT * FROM retail.celltest");
+    const note = grid.getByText("Original", { exact: true });
+    await note.click();
+    await page.keyboard.type("Updated");
+    const inline = grid.getByLabel("Edit note");
+    assert.equal(await inline.inputValue(), "Updated");
+    await inline.press("Escape");
+    await note.press("F2");
+    assert.equal(await inline.inputValue(), "Original");
+    await inline.fill("First line\nSecond line");
+    await inline.press("Enter");
+    await grid.getByText(/units/).click({ button: "right" });
+    await page.getByRole("menuitem", { name: "Edit in cell" }).click();
+    const snapshot = grid.getByLabel("Edit snapshot");
+    await snapshot.fill("{");
+    await snapshot.press("Enter");
+    await page.getByRole("alert").first().waitFor();
+    await snapshot.fill('{"units":3}');
+    await snapshot.press("Enter");
+    assert.equal((await api({ op: "get", ...cellRow })).snapshot.units, 2);
+    await commit();
+    await grid.getByText(/"units":3/).waitFor();
+    const saved = await api({ op: "get", ...cellRow });
+    assert.equal(saved.snapshot.units, 3);
+    assert.equal(saved.note, "First line\nSecond line");
     await statement(
       "CREATE TABLE retail.pairs(site int, code text, n int, v bigint generated always as rowversion, primary key(site,code))",
     );
@@ -667,7 +848,23 @@ try {
       .click();
     await button("East").waitFor();
     assert.equal(await button("West").count(), 0);
+    const refs = page.getByRole("dialog",{name:"Referencing rows"});
+    const inspectRefs = async (target) => {
+      await target.click({button:"right"});
+      await page.getByRole("menuitem",{name:"View referencing rows"}).click();
+      await refs.getByTitle("Refresh counts").filter({visible:true}).waitFor();
+      await refs.locator('button[title="Refresh counts"]:enabled').waitFor();
+    };
+    await inspectRefs(button("East"));
+    await refs.getByText("1 row",{exact:true}).waitFor();
+    await refs.getByText(/area → region.*product → code/).waitFor();
+    await page.keyboard.press("Escape");
     await button("Back to retail.items").click();
+    await page.locator(".tree").getByRole("button",{name:"items",exact:true}).click({button:"right"});
+    await dependencyMenu.click();
+    await deps.getByText("items.area → composite.region").waitFor();
+    await deps.getByText("items.product → composite.code").waitFor();
+    await deps.getByTitle("Close dependencies").click();
     await page
       .locator(".tree")
       .getByRole("button", { name: "orderitems", exact: true })
@@ -681,6 +878,32 @@ try {
       .getByRole("menuitem", { name: /Follow foreign key.*retail.orders/i })
       .click();
     await button("Back to retail.orderitems").waitFor();
+    await inspectRefs(rowButtons.first());
+    for(const table of ["orderitems","payments"]){
+      const [{n}]=await api({op:"sql",sql:"SELECT COUNT(*) AS n FROM retail."+table+" WHERE orderid=11"});
+      await refs.locator(".relation-card").filter({hasText:"retail."+table}).getByText(n+" row"+(n===1?"":"s"),{exact:true}).waitFor();
+    }
+    await shot("row-references");
+    await refs.getByLabel("Filter referencing tables").fill("orderitems");
+    assert.equal(await refs.locator(".relation-card").count(),1);
+    await button("Open filtered retail.orderitems").click();
+    await button("Back to retail.orders · reference").waitFor();
+    assert.equal(await page.getByLabel("Parameters",{exact:true}).inputValue(),'{"ref0":11}');
+    await button("Back to retail.orders · reference").click();
+    await page.getByTitle("Close retail.orderitems · reference").click();
+    for(const sql of [
+      "create table retail.dualref (id int primary key, firstid bigint, secondid bigint, foreign key(firstid) references retail.orders(id), foreign key(secondid) references retail.orders(id))",
+      "insert into retail.dualref(id,firstid,secondid) values(1,11,11),(2,11,12),(3,12,11),(4,12,12)"
+    ]) await api({op:"sql",sql});
+    await inspectRefs(keyCell);
+    const dual=refs.locator(".relation-card").filter({hasText:"retail.dualref"});
+    await dual.getByText("3 rows",{exact:true}).waitFor();
+    for (const id of [1,2,3,4]) await api({op:"sql",sql:"DELETE FROM retail.dualref WHERE id="+id});
+    await refs.getByTitle("Refresh counts").click();
+    await dual.getByText("0 rows",{exact:true}).waitFor();
+    assert.ok(await button("Open filtered retail.dualref").isDisabled());
+    await page.keyboard.press("Escape");
+
     await keyCell.click({ button: "right" });
     await follow.click();
     await button("Jānis").waitFor();
@@ -712,6 +935,15 @@ try {
     await orders.click();
     await page.getByText("Rows 1–16").waitFor();
     assert.equal(await page.locator(".fk-value").count(), 0);
+    await inspectRefs(rowButtons.first());
+    await refs.getByText("No visible foreign keys reference this table.").waitFor();
+    await page.keyboard.press("Escape");
+    await orders.click({button:"right"});
+    await dependencyMenu.click();
+    await deps.locator(".relation-columns").waitFor();
+    assert.equal(await deps.locator(".relation-card").count(), 0);
+    assert.equal(await deps.locator(".relation-empty").count(), 2);
+    await page.keyboard.press("Escape");
     await button("Toggle live sessions").click();
     await page
       .locator(".dock")

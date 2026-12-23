@@ -142,7 +142,7 @@ public partial class MainWindow : Window
         Disk.Visibility = ShowIf(!remote);
         Setup.Visibility = ShowIf(create);
         MaintenanceKey.Clear();
-        Offline.Visibility = ShowIf(!remote && !create);
+        Offline.Visibility = Migrations.Visibility = ShowIf(!remote && !create);
         Test.Visibility = ShowIf(remote);
         Save.Visibility = ShowIf(!create);
         Connect.Content = create ? "Create and connect" : "Save and connect";
@@ -197,6 +197,8 @@ public partial class MainWindow : Window
 
     void Persist(Connection? p)
     {
+        if (profiles.Find(item => item.Id == editing) is { } old &&
+            (p == null || Vault.Key(p) != Vault.Key(old))) Vault.Forget(old);
         var next = profiles.Where(item => item.Id != editing).ToList();
         if (p != null) next.Add(p);
         catalog.Write(next);
@@ -320,6 +322,7 @@ public partial class MainWindow : Window
     async Task CloseWorkspace(Workspace tab)
     {
         workspaces.Remove(tab);
+        announced.Remove(tab);
         Tabs.Children.Remove(tab.Tab);
         Display(workspaces.LastOrDefault());
         try { await tab.DisposeAsync(); }
@@ -333,6 +336,12 @@ public partial class MainWindow : Window
     {
         if (finished) return;
         if (busy) { args.Cancel = true; return; }
+        if (tray != null && !exiting && workspaces.Count > 0)
+        {
+            args.Cancel = true;
+            Hide();
+            return;
+        }
         if (workspaces.Count == 0) return;
         args.Cancel = true;
         if (!ConfirmClose("Close all workspaces and stop managed servers?")) return;

@@ -56,6 +56,14 @@ jobs:
           unset DATABASE_URL
           test -s "$PULSE_PC16_SERVER" && test -s "$PULSE_PC17_SERVER" || exit 1
           cargo test --locked --release --workspace --lib --tests
+      - name: Rehearse schema deployment and restore on disposable stores
+        run: |
+          set -euo pipefail
+          unset DATABASE_URL
+          suffix=""
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
+          cargo build --locked --release --bin pulsedb
+          node tests/deployment-migrations.mjs "target/release/pulsedb$suffix"
       - name: Check optional Linux WAL allocation and PC17 compatibility
         if: runner.os == 'Linux'
         run: |

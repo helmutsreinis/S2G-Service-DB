@@ -1,0 +1,136 @@
+<Window x:Class="PulseDB.Studio.MigrationManager"
+ xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ Title="Migration Manager   ·   PulseDB Studio" Width="1080" Height="780" MinWidth="830" MinHeight="620"
+ WindowStartupLocation="CenterOwner" Background="{DynamicResource Canvas}" Foreground="{DynamicResource Ink}"
+ FontSize="12" FontFamily="Segoe UI Variable Text, Segoe UI" TextOptions.TextFormattingMode="Display">
+ <Window.Resources>
+  <Style TargetType="ComboBox">
+   <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+   <Setter Property="Template"><Setter.Value>
+    <ControlTemplate TargetType="ComboBox">
+     <Grid>
+      <ToggleButton Focusable="False" ClickMode="Press" IsChecked="{Binding IsDropDownOpen,Mode=TwoWay,RelativeSource={RelativeSource TemplatedParent}}">
+       <ToggleButton.Template><ControlTemplate TargetType="ToggleButton">
+        <Border x:Name="Box" Background="{DynamicResource FieldFill}" BorderBrush="{DynamicResource Edge}" BorderThickness="1" CornerRadius="3">
+         <TextBlock Text="⌄" Margin="0,1,8,2" Foreground="{DynamicResource Dim}" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+        </Border>
+        <ControlTemplate.Triggers>
+         <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Box" Property="BorderBrush" Value="{DynamicResource Mint}"/></Trigger>
+        </ControlTemplate.Triggers>
+       </ControlTemplate></ToggleButton.Template>
+      </ToggleButton>
+      <ContentPresenter Margin="9,0,24,0" VerticalAlignment="Center" IsHitTestVisible="False"
+       Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+       ContentTemplateSelector="{TemplateBinding ItemTemplateSelector}"/>
+      <Popup x:Name="PART_Popup" IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom" AllowsTransparency="True">
+       <Border Background="{DynamicResource FieldFill}" BorderBrush="{DynamicResource Edge}" BorderThickness="1"
+         MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}">
+        <ScrollViewer MaxHeight="270" CanContentScroll="True"><ItemsPresenter/></ScrollViewer>
+       </Border>
+      </Popup>
+     </Grid>
+    </ControlTemplate>
+   </Setter.Value></Setter>
+  </Style>
+  <Style TargetType="ComboBoxItem">
+   <Setter Property="Foreground" Value="{DynamicResource Ink}"/>
+   <Setter Property="Template"><Setter.Value>
+    <ControlTemplate TargetType="ComboBoxItem">
+     <Border x:Name="Item" Padding="10,6" Background="Transparent"><ContentPresenter/></Border>
+     <ControlTemplate.Triggers>
+      <Trigger Property="IsSelected" Value="True"><Setter TargetName="Item" Property="Background" Value="{DynamicResource Selection}"/></Trigger>
+      <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="Item" Property="Background" Value="{DynamicResource Hover}"/></Trigger>
+     </ControlTemplate.Triggers>
+    </ControlTemplate>
+   </Setter.Value></Setter>
+  </Style>
+ </Window.Resources>
+ <Border Padding="22,18"><DockPanel>
+  <DockPanel DockPanel.Dock="Top" Margin="0,0,0,16">
+   <StackPanel DockPanel.Dock="Right" VerticalAlignment="Center">
+    <TextBlock Text="STORE ADMIN PASSWORD" Foreground="{DynamicResource Dim}" FontSize="10" Margin="0,0,0,4"/>
+    <StackPanel Orientation="Horizontal">
+     <PasswordBox x:Name="Password" Width="166" PasswordChanged="Invalidate"/>
+     <Button Content="Load history" Click="HistoryClick" Margin="8,0,0,0"/>
+    </StackPanel>
+   </StackPanel>
+   <StackPanel Margin="0,0,14,0">
+    <TextBlock Text="OPERATIONS    /    OFFLINE STORE" Foreground="{DynamicResource Mint}" FontSize="10"/>
+    <TextBlock Text="Migration Manager" FontSize="21" FontWeight="SemiBold" Margin="0,2,0,4"/>
+    <TextBlock x:Name="LocationText" Foreground="{DynamicResource Dim}" TextTrimming="CharacterEllipsis"/>
+   </StackPanel>
+  </DockPanel>
+  <Border DockPanel.Dock="Top" BorderBrush="{DynamicResource Edge}" BorderThickness="1" CornerRadius="5"
+          Background="{DynamicResource Panel}" Padding="12,9" Margin="0,0,0,12">
+   <DockPanel>
+    <Button DockPanel.Dock="Left" Content="Discover EF Core 10…" Click="DiscoverClick" Margin="0,0,12,0"
+      ToolTip="Build a trusted net10.0 project or select its compiled migration assembly"/>
+    <TextBlock x:Name="EfHint" Text="Choose a trusted migrations project (.csproj) or assembly (.dll)." VerticalAlignment="Center" Foreground="{DynamicResource Dim}"/>
+    <Grid x:Name="EfPanel" Visibility="Collapsed">
+     <Grid.ColumnDefinitions><ColumnDefinition Width="3*"/><ColumnDefinition Width="4*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+     <StackPanel Margin="0,0,12,0">
+      <TextBlock x:Name="EfFile" TextTrimming="CharacterEllipsis" Foreground="{DynamicResource Dim}" Margin="0,0,0,4"/>
+      <ComboBox x:Name="Contexts" DisplayMemberPath="Name" SelectionChanged="ContextChanged" Height="26" ToolTip="Migration DbContext"/>
+     </StackPanel>
+     <StackPanel Grid.Column="1">
+      <TextBlock Text="Apply through" Foreground="{DynamicResource Dim}" Margin="0,0,0,4"/>
+      <ComboBox x:Name="Targets" SelectionChanged="TargetChanged" Height="26" ToolTip="Include all versions up to this migration"/>
+     </StackPanel>
+     <Button Grid.Column="2" Content="Close EF" Click="CloseEf" Margin="12,0,0,0" VerticalAlignment="Bottom"/>
+    </Grid>
+   </DockPanel>
+  </Border>
+  <StackPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
+   <ProgressBar x:Name="Progress" Height="3" IsIndeterminate="True" Visibility="Collapsed" Foreground="{DynamicResource Mint}"/>
+   <TextBlock x:Name="Status" Margin="0,7" TextWrapping="Wrap" Text="Disconnect this store first. Load its history or paste a native migration plan to preview."/>
+   <DockPanel>
+    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+     <Button Content="1   Preview" Click="PreviewClick"/>
+     <Button x:Name="Simulate" Content="2   Simulate on copy" Click="SimulateClick" Margin="8,0" IsEnabled="False"/>
+     <Button x:Name="Approve" Content="3   Approve and apply…" Click="ApproveClick" IsEnabled="False"
+       BorderBrush="{DynamicResource Mint}" Foreground="{DynamicResource Mint}"/>
+    </StackPanel>
+    <TextBlock VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,14,0" Foreground="{DynamicResource Dim}"
+     Text="Each version commits separately. Approval requires a verified backup."/>
+   </DockPanel>
+  </StackPanel>
+  <Grid>
+   <Grid.ColumnDefinitions><ColumnDefinition Width="265"/><ColumnDefinition Width="14"/><ColumnDefinition/></Grid.ColumnDefinitions>
+   <Border BorderBrush="{DynamicResource Edge}" BorderThickness="1" Background="{DynamicResource Panel}" CornerRadius="5">
+    <DockPanel>
+     <StackPanel DockPanel.Dock="Top" Margin="14">
+      <TextBlock Text="Applied history" FontWeight="SemiBold" FontSize="14"/>
+      <TextBlock x:Name="Stats" Text="No history loaded" TextWrapping="Wrap" Margin="0,6,0,0" Foreground="{DynamicResource Dim}"/>
+     </StackPanel>
+     <TextBox x:Name="Details" DockPanel.Dock="Bottom" IsReadOnly="True" TextWrapping="Wrap" FontFamily="Consolas" FontSize="11" BorderThickness="0,1,0,0" Padding="12" Text="Select a version to inspect its checksum and commit."/>
+     <ListBox x:Name="History" SelectionChanged="SelectVersion" Background="Transparent" BorderThickness="0" Foreground="{DynamicResource Ink}" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+      <ListBox.ItemTemplate><DataTemplate>
+       <StackPanel>
+        <TextBlock Text="{Binding Heading}" TextTrimming="CharacterEllipsis" FontWeight="SemiBold"/>
+        <TextBlock Text="{Binding Subtitle}" Foreground="{DynamicResource Dim}" Margin="0,4,0,0" FontSize="11"/>
+       </StackPanel>
+      </DataTemplate></ListBox.ItemTemplate>
+     </ListBox>
+    </DockPanel>
+   </Border>
+   <Grid Grid.Column="2">
+    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="4*"/><RowDefinition Height="Auto"/><RowDefinition Height="5*"/></Grid.RowDefinitions>
+    <DockPanel Margin="0,0,0,8">
+     <Button DockPanel.Dock="Right" Content="Save as…" Click="SaveClick" Margin="8,0,0,0" Padding="10,5"/>
+     <Button DockPanel.Dock="Right" x:Name="OpenPlan" Content="Open JSON…" Click="OpenClick" Padding="10,5"/>
+     <Button DockPanel.Dock="Right" Content="New version" Click="NewClick" Margin="0,0,8,0" Padding="10,5" x:Name="NewVersion" IsEnabled="False"/>
+     <TextBlock x:Name="PlanTitle" VerticalAlignment="Center" Text="Migration plan   /   JSON" FontWeight="SemiBold" FontSize="14"/>
+    </DockPanel>
+    <TextBox Grid.Row="1" x:Name="Plan" FontFamily="Consolas" FontSize="13" AcceptsReturn="True" AcceptsTab="True"
+      VerticalContentAlignment="Top" VerticalScrollBarVisibility="Auto" TextWrapping="Wrap" TextChanged="Invalidate"/>
+    <DockPanel Grid.Row="2" Margin="0,14,0,8">
+     <TextBlock x:Name="Badge" DockPanel.Dock="Right" VerticalAlignment="Center" Foreground="{DynamicResource Mint}"/>
+     <TextBlock Text="Pending changes" FontWeight="SemiBold" FontSize="14"/>
+    </DockPanel>
+    <TextBox Grid.Row="3" x:Name="Review" FontFamily="Consolas" FontSize="13" IsReadOnly="True" TextWrapping="Wrap"
+      VerticalContentAlignment="Top" VerticalScrollBarVisibility="Auto" Text="Open or paste a migrate command or an ordered JSON array. Preview compares versions and checksums. Simulation applies pending SQL to a temporary copy and checks integrity."/>
+   </Grid>
+  </Grid>
+ </DockPanel></Border>
+</Window>

@@ -226,7 +226,7 @@ export function useGridEdits(source: Row[], config?: GridConfig) {
       (!keys.includes(key) || i >= source.length)
     );
   }
-  function start(i: number, key: string) {
+  function start(i: number, key: string, initial?: string) {
     if (!editable(i, key)) return;
     if (!changes.has(i) && changes.size >= 64) {
       warn("Commit or roll back these 64 rows before editing more.");
@@ -237,10 +237,9 @@ export function useGridEdits(source: Row[], config?: GridConfig) {
     edit({
       i,
       key,
-      text:
-        schema.fields[key] === "json" && value != null
+      text: initial ?? (schema.fields[key] === "json" && value != null
           ? JSON.stringify(value)
-          : valueText(value),
+          : valueText(value)),
     });
   }
   function accept(isNull = false) {
@@ -323,13 +322,23 @@ export function useGridEdits(source: Row[], config?: GridConfig) {
   }
   const editor = cell && (
     <div className="inline-edit">
-      <input
+      <textarea
+        key={cell.i + ":" + cell.key}
+        rows={1}
+        wrap="off"
+        spellCheck={false}
         autoFocus
+        onFocus={(e) => {
+          const el = e.currentTarget;
+          el.setSelectionRange(el.value.length, el.value.length);
+          el.scrollIntoView({ block: "nearest", inline: "nearest" });
+        }}
         aria-label={"Edit " + cell.key}
         value={cell.text}
         onChange={(e) => edit({ ...cell, text: e.target.value })}
         onKeyDown={(e) => {
-          if (e.key === "Enter") {
+          if (e.nativeEvent.isComposing) return;
+          if (e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
             accept();
           }
@@ -380,7 +389,7 @@ export function useGridEdits(source: Row[], config?: GridConfig) {
       <span>
         {changes.size
           ? changes.size + " staged"
-          : "Double-click a cell to edit"}
+          : cell ? "Enter to stage · Esc to cancel" : "Double-click, F2 or type to edit"}
       </span>
       <div className="spacer" />
       <button

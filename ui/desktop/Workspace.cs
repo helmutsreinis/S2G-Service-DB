@@ -2,6 +2,9 @@ using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
 using System.IO;
 using System.Net;
+using System.Net.Http;
+using System.Net.Http.Json;
+using System.Text.Json;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -21,10 +24,12 @@ internal sealed class Workspace(Connection profile, Server server, bool light) :
     public System.Windows.Controls.Button Tab { get; } = new() { Content = profile.Name, ToolTip = profile.Endpoint };
     readonly string nonce = Convert.ToBase64String(RandomNumberGenerator.GetBytes(24));
     string settingsRoot = "";
+    string traceRoot = "";
 
     public async Task Initialize(string root)
     {
         settingsRoot = Path.Combine(root, "Alerts");
+        traceRoot = Path.Combine(root, "Traces");
         View.CreationProperties = new CoreWebView2CreationProperties
         {
             UserDataFolder = Path.Combine(root, "Runtime"),
@@ -34,7 +39,8 @@ internal sealed class Workspace(Connection profile, Server server, bool light) :
         var core = View.CoreWebView2;
         var settings = core.Settings;
         settings.AreHostObjectsAllowed = false;
-        settings.IsWebMessageEnabled = false;
+        settings.IsWebMessageEnabled = true;
+        core.WebMessageReceived += CredentialMessage;
         settings.AreDevToolsEnabled = false;
         settings.IsGeneralAutofillEnabled = false;
         settings.IsPasswordAutosaveEnabled = false;
@@ -48,6 +54,62 @@ internal sealed class Workspace(Connection profile, Server server, bool light) :
             CoreWebView2WebResourceRequestSourceKinds.All);
         core.WebResourceRequested += (_, e) => Resource(core, e);
         core.Navigate(Address.AbsoluteUri);
+    }
+
+    static readonly HttpClient LoginClient = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
+        { Timeout = TimeSpan.FromSeconds(15), MaxResponseContentBufferSize = 65536 };
+
+    async void CredentialMessage(object? sender, CoreWebView2WebMessageReceivedEventArgs args)
+    {
+        if (sender is not CoreWebView2 core || args.Source != Address.AbsoluteUri || core.Source != Address.AbsoluteUri) return;
+        string? id = null, token = null, error = null;
+        bool saved = false;
+        try
+        {
+            using var data = JsonDocument.Parse(args.WebMessageAsJson);
+            var message = data.RootElement;
+            id = message.GetProperty("id").GetString();
+            if (!Guid.TryParse(id, out _)) return;
+            if (message.GetProperty("action").GetString() == "traces")
+            {
+                var result = await Task.Run(() => TraceStorage.Apply(traceRoot, profile, message));
+                if (View.CoreWebView2 == core && core.Source == Address.AbsoluteUri)
+                    core.PostWebMessageAsJson(JsonSerializer.Serialize(new { id, result }));
+                return;
+            }
+            switch (message.GetProperty("action").GetString())
+            {
+                case "status": saved = Vault.Read(profile, true) != null; break;
+                case "forget": Vault.Forget(profile); break;
+                case "remember":
+                    if (message.GetProperty("password").GetString() is not {Length: > 0} entered) return;
+                    Vault.Save(profile, entered);
+                    saved = true;
+                    break;
+                case "login":
+                    // Send the stored secret only to this profile's fixed endpoint.
+                    // The WebView receives the same short-lived token as manual login.
+                    if (Vault.Read(profile) is not string password) { error = "No saved password. Enter it again."; break; }
+                    using (var response = await LoginClient.PostAsJsonAsync(new Uri(Address, "/login"), new { user = profile.User, password }))
+                    {
+                        if (response.IsSuccessStatusCode &&
+                            (await response.Content.ReadFromJsonAsync<JsonElement>()).TryGetProperty("token", out var value))
+                            token = value.GetString();
+                        if (string.IsNullOrEmpty(token)) error = "Saved sign-in failed. Check the connection or enter a new password.";
+                    }
+                    break;
+                default: return;
+            }
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        { error = "Unable to reach the saved server."; }
+        catch (Exception) { error = "Windows credentials unavailable. Use manual sign-in."; }
+        try
+        {
+            if (View.CoreWebView2 == core && core.Source == Address.AbsoluteUri)
+                core.PostWebMessageAsJson(JsonSerializer.Serialize(new { id, saved, token, error }));
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException) { }
     }
 
     public async Task ApplyTheme(bool useLight)
@@ -126,6 +188,7 @@ internal sealed class Workspace(Connection profile, Server server, bool light) :
         {
             if (View.CoreWebView2 != null)
             {
+                View.CoreWebView2.WebMessageReceived -= CredentialMessage;
                 // Invalidate the login on attached servers too. Bound the wait if offline.
                 using var limit = new CancellationTokenSource(2000);
                 await View.ExecuteScriptAsync("window.dispatchEvent(new Event('studio-disconnect'))").WaitAsync(limit.Token);

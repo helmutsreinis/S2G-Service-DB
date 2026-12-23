@@ -4,6 +4,31 @@ Use this guide to set up a workspace, investigate a slow query, transfer Postgre
 
 [Connect](#connect) · [Back up and restore](#back-up-and-restore) · [Import PostgreSQL](#import-postgresql) · [Investigate a slow query](#investigate-a-slow-query) · [Find](#find-tables-and-tools) · [Compare schemas](#compare-table-schemas) · [Explore and edit rows](#explore-and-edit-rows) · [Review a cascade](#review-a-cascade) · [Manage access](#manage-access)
 
+## Install the signed Windows release
+
+1. Download **PulseDB-Studio-win-x64.zip** and **SHA256SUMS.txt** from the [Studio 0.1.0 release](https://github.com/helmutsreinis/S2G-Service-DB/releases/tag/studio-v0.1.0). Choose the portable ZIP under **Assets**. The source archives require a build.
+2. In PowerShell, open the download directory and run the checks below. Use a fresh extraction folder. The ZIP checksum covers the whole package. Windows Authenticode verifies the publisher and timestamp on the Studio executable.
+
+```powershell
+$expected = ((Get-Content .\SHA256SUMS.txt -First 1) -split '\s+')[0]
+if ((Get-FileHash .\PulseDB-Studio-win-x64.zip -Algorithm SHA256).Hash -ne $expected) {
+    throw 'Archive checksum mismatch'
+}
+Expand-Archive .\PulseDB-Studio-win-x64.zip -DestinationPath .\Studio-0.1.0
+$app = '.\Studio-0.1.0\PulseDB-Studio\PulseDB Studio.exe'
+$sig = Get-AuthenticodeSignature -LiteralPath $app
+if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or
+    $sig.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'SIA S2G') {
+    throw 'Check the Studio signature before opening the app'
+}
+$sig | Format-List Status, SignerCertificate, TimeStamperCertificate
+```
+
+3. Keep the entire extracted folder together. Open **PulseDB Studio.exe** on Windows x64 with the Microsoft Edge WebView2 Runtime installed. The desktop runtime is bundled. PostgreSQL import requires Node.js 22+ on PATH. Building a migration project requires the .NET 10 SDK and restored dependencies.
+4. Choose **Open retail sample** to try the editor. Open **retail.orders**, right-click order 11 and choose [View referencing rows](#find-rows-that-reference-a-record). Use **Open filtered** to inspect its items or payments.
+
+When upgrading, back up your store, finish outstanding edits and exit Studio from the tray before switching folders. Keep the previous folder until you verify the new version. The [deployment guide](deployment-migrations.md) covers schema changes and recovery.
+
 ## Navigation and appearance
 
 Use the four groups across the top of the workspace. Choosing a group opens its first tool. The other tools in that group appear beside it or underneath on smaller screens. **Ctrl+K** jumps directly to a tool in any group.
@@ -25,7 +50,13 @@ Choose **Light mode** in the top-right corner of the Windows toolbar. Choose **D
 
 Extract the entire Windows x64 package and run **PulseDB Studio.exe**. Keep the bundled server and **Transfer** directory alongside the application. Windows needs the Microsoft Edge WebView2 Runtime. PostgreSQL transfer also needs Node.js 22 or newer on PATH.
 
-For a first run, choose **Open retail sample**, set an admin password and sign in as `admin`. The exercises below use that store. Studio saves connection metadata locally. It does not save database passwords.
+For a first run, choose **Open retail sample**, set an admin password and sign in as `admin`. The exercises below use that store.
+
+On Windows, select **Remember password on this PC** before signing in with the profile's database user. After a successful login Studio saves the password in Windows Credential Manager. Next time choose **Use saved password**. To replace it, enter the new password, select **Update saved password** and sign in. Choose **Forget** on the sign-in screen to remove it. Only enable this on a trusted Windows account.
+
+![Desktop sign-in with a saved credential](studio/saved-login.png)
+
+Each credential belongs to one profile, endpoint or local folder, and user. Duplicating a connection does not copy its credential. Changing the endpoint or user, or removing the profile, removes the old credential. Studio never writes passwords to the connection catalog. Verify the destination before using a saved password, especially when reusing local forwarded ports.
 
 ![Connections with an example public HTTPS server profile](studio/https.png)
 
@@ -64,6 +95,47 @@ Save open SQL files, commit or discard drafts, then disconnect the store. In **C
 
 If a check fails, keep the original and inspect the error before retrying. An interrupted copy can leave a partial directory. See [operations and recovery](operations.md).
 
+## Migration Manager
+
+From **Connections**, choose **Local folder**, select the existing store and open **Migration Manager**. Disconnect the store first, including any other server using it. The manager takes exclusive access during each operation. It works with a whole local store, including every logical database in the folder. Attached HTTP servers and public URLs have no offline file access.
+
+![Migration Manager showing applied history, pending SQL and a simulated schema comparison](studio/migrations.png)
+
+1. Enter the store's **admin** password and choose **Load history**. The latest version appears first. Select any entry to see the migration name, operator, local time, commit sequence, preparation time and checksum. The ledger contains checksums rather than the original SQL. Keep your release files.
+2. Choose **New version** for the next number, paste a native migration command, or use **Open JSON** for one command or an ordered array. **Save as** saves the plan alone. Keep files outside the store and protect SQL that contains sensitive defaults. For a .NET project, use **Discover EF Core 10** below. Studio does not infer schema changes from application models or translate PostgreSQL migration history.
+3. **Preview** lists pending SQL. The manager compares supplied historical versions with the ledger, skips exact matches and rejects changed history or a gap before a pending version. Preview does not validate SQL or examine every row. Read every statement, including defaults and destructive changes.
+4. **Simulate on copy** runs the pending versions on a full temporary backup. Studio compares table definitions and indexes after each version, reports total rows and tables, verifies integrity, reopens the copy and rechecks its catalog and ledger. A plus indicates an addition, a minus a removal and a tilde a changed value. The comparison is a summary. Read the SQL for effects such as sequence creation or data truncation. No web server, webhook dispatcher or automatic job recovery runs on the copy. Resolve interrupted schema jobs before migrating.
+5. **Approve and apply** becomes available only after successful simulation. Choose a private backup parent outside the store, review the target folder and version range, then explicitly confirm. Cancelling leaves the store unchanged. Editing the plan or password clears approval. The worker repeats the simulation under the store lock, checks the plan, location, sequence, history and schema results, then creates and verifies a fresh backup before submitting any approved migration. A stale result requires another simulation.
+6. Verify history and the backup path. Test representative reads and writes before reopening traffic. Each version commits separately. If a later version fails or the worker stops, reload history and inspect the backup before deciding how to proceed. A warning after an integrity check can mean changes already committed. Restoring a backup loses later writes unless reconciled separately.
+
+For example, the following plan assumes version 1 already created shop.orders. Replace names and version numbers with those for your own release.
+
+```json
+{
+  "version": 2,
+  "name": "order_delivery",
+  "statements": [
+    "ALTER TABLE shop.orders ADD COLUMN delivery TEXT NOT NULL DEFAULT 'standard'",
+    "CREATE INDEX by_delivery ON shop.orders(delivery)"
+  ]
+}
+```
+
+Allow space for a full copy in the current user's temporary directory, schema rewrites and the retained backup. Both copies contain account records and user data. Temporary copies are removed after normal completion. An abrupt termination can leave a private `pulse-rehearsal-*` directory. Simulation checks engine behavior on the current data. It cannot certify application compatibility, available disk during actual execution or migration timing under load. See the [deployment and rollback runbook](deployment-migrations.md).
+
+### Discover EF Core 10 migrations
+
+![Studio comparing a discovered EF Core project with the local store and rehearsing two pending versions](studio/ef-migrations.png)
+
+1. Select the disconnected local store and open **Migration Manager**. Enter the admin password to preview automatically. You can discover the plan without the password and choose **Preview** after entering it.
+2. Select **Discover EF Core 10…** and choose the **project containing the migrations**. This may be a separate class library from the startup project. Choose a trusted local `.csproj` targeting `net10.0`, or select a compiled .NET 10 migrations DLL with its dependencies beside it. Project discovery requires a compatible SDK and restored packages. The helper uses the x64 ASP.NET Core 10 runtime, including for DLLs.
+3. Review the trust prompt. Project builds use Release configuration without package restore and can update bin and obj. Studio loads migration types in a separate process. It does not launch your application, construct the context, or pass its database password or store path to discovery. **Only open code you trust.** Build targets, module initializers, constructors and Up methods can execute with your Windows permissions. The worker is not a security sandbox. Discovery can evaluate migrations for multiple contexts and versions before you select a target.
+4. Choose the **DbContext** when several are available, then select **Apply through**. Studio orders migration IDs, translates Up operations with the PulseDB provider and compares that series with the store-wide ledger. The upper panel shows the read-only plan through the selected version. The lower panel shows only pending SQL. Selecting an earlier version than the applied head cannot downgrade the store.
+5. For example, with v1 and v2 applied, selecting v4 previews v3 and v4. **Simulate on copy** verifies both pending versions. Inspect the changes, choose **Approve and apply**, select a private backup parent and confirm. Changing the context or target clears prior approval. The approved SQL is a snapshot. Rediscover after editing project files. Studio does not rebuild during approval.
+6. **Save as** exports the selected native plan without credentials. **Close EF** returns to the editable JSON workflow. Reload history after applying and verify that the application sees the expected versions.
+
+Discovery reads standard EF Core 10 Migration classes with Migration and DbContext attributes. PulseDB supports a subset of schema operations. Unsupported SQL steps, foreign provider annotations, missing dependencies or changed ledger checksums can block the plan. A blocked migration also blocks later versions. Inspect the first error and select an earlier compatible target if appropriate. Use a reviewed PulseDB migration series for imported PostgreSQL data. An Npgsql project or an existing PostgreSQL history table alone cannot establish a matching PulseDB ledger.
+
 ## Import PostgreSQL
 
 Start from a managed **Local folder** or **Create database** workspace. Choose **Import PostgreSQL** in the Windows toolbar. A store can contain several named databases. The wizard creates a database inside the open store or adds new tables to an existing one. It requires access to the managed server's native TLS port and certificate.
@@ -72,9 +144,13 @@ Start from a managed **Local folder** or **Create database** workspace. Choose *
 
 1. Use a read-only PostgreSQL account. Paste a URL or .NET connection string into the masked input and choose **Fill connection fields**, or enter the fields separately. Review the parsed host, port, database and login before connecting.
 2. Keep TLS verification enabled. Supply a local PEM trust file for a private certificate authority. Studio preserves required SCRAM channel binding and ignores other driver options.
-3. Choose **Inspect source** to review proposed table names, primary keys, column counts and conversions to text. **Scan all rows** reads the source to estimate row counts and projected bytes. A scan can take time. Neither action writes to PulseDB.
-4. Back up the destination, pause other writers and review existing grants. Use a lowercase destination name beginning with a letter. Choose **Create new database** or **Add tables to existing database**. The second mode rejects collisions, including an existing `pulse_manifest`. It never merges matching rows.
-5. Enter the destination PulseDB password, choose **Import and verify** and confirm the source and destination. Watch the copy, constraint and verification phases. Refresh the navigator when verification finishes.
+3. Choose **Inspect source** to review proposed table names, primary keys, column counts and conversions to text. Inspection reads only the PostgreSQL catalog and makes no destination changes.
+4. Back up the destination, pause other writers and review existing grants. Start the destination name with a lowercase letter and use up to 64 lowercase letters, digits and underscores. Studio converts uppercase letters to lowercase and replaces hyphens and spaces with underscores as you type or paste. Other invalid edits are rejected. Check the resulting name in the confirmation dialog. Choose **Create new database** or **Add tables to existing database**. The second mode rejects collisions, including an existing `pulse_manifest`. It never merges matching rows.
+5. Enter the destination PulseDB password, choose **Import and verify** and confirm the source and destination. Studio scans each source table once during the copy. Progress shows rows scanned, rows checked by reading back committed batches, and the volume of mapped rows in MiB. Studio then applies constraints and indexes and verifies the destination. For a separate read-only size estimate, use the [optional CLI scan](../tools/postgresql/README.md#inspect-and-scan). Refresh the navigator when verification finishes.
+
+![Example import progress with simulated order data](studio/import-progress.png)
+
+Each phase has its own progress bar. Tables have equal weight. During copy, Studio uses PostgreSQL planner statistics to estimate progress within the current table. The speed is the average number of rows checked per second since copying started. The time remaining covers the current phase only. Missing or stale estimates and uneven table sizes can affect accuracy. When row estimates are unavailable, Studio uses elapsed time per completed table, or displays **Estimating…** until it has enough information.
 
 Example input formats using fictitious credentials
 
@@ -115,6 +191,16 @@ At or above a threshold, **Incidents** shows the largest current value for each 
 
 **History** holds the last 50 cleared incidents in memory until you reload or leave the workspace. It contains no SQL text. Alerts appear inside Studio and never cancel a request or disconnect a user.
 
+### Keep alerts running on Windows
+
+1. Sign in, enable rules under the bell and verify the checks are succeeding.
+2. Select **Tray alerts** on the Windows toolbar and confirm. This applies to all open workspaces for this launch. Inactive workspaces continue checking every five seconds.
+3. Close the window with **X**. The Studio process, signed-in sessions, open transactions and managed local servers stay running. Commit or roll back pending transactions before leaving. Disconnect any workspaces you don't need.
+4. Right-click the tray icon and choose **Send test notification** to check Windows notification settings. Alerts include the profile and rule names, which may appear on the lock screen. Windows settings and Do Not Disturb can suppress banners.
+5. Double-click the icon or launch Studio again to return. **Stop monitoring and open Studio** restores normal foreground checks. Choose **Exit PulseDB Studio** to disconnect and stop managed servers.
+
+The monitor stops after full exit or Windows sign-out. It does not install a service or automatically sign in again. If a check fails, reopen Studio and check the bell for details. Sign in again if the login expired.
+
 ## Investigate a slow query
 
 Open **Operations → Sessions** as a human administrator. **Live sessions** docks the same inspector beside an editor. Each row represents a login. The same account can have multiple sessions, and a session can have multiple requests.
@@ -145,6 +231,33 @@ Press **Ctrl+K** or choose **Find**. Type part of a table, database or tool name
 
 Pin frequently used tables with the pin button. Pinned tables appear first, followed by recently selected tables. The finder lists up to 80 matches at a time. Narrow the search to see others. Pins and recent selections are local to the current workspace session.
 
+## Explore table dependencies
+
+Right-click a table in **Database Navigator** or focus it and press **Shift+F10**. Select **Dependencies & relations**. You can also choose **Show in ER diagram**, **View data** or **Generate SELECT**. Generating SQL opens an editor without executing it.
+
+![Table context menu in the database navigator](studio/table-menu.png)
+
+- **References** shows the parent tables this table depends on. For example, orders.customerid points to customers.id.
+- **Referenced by** shows child tables that depend on this table. In the retail sample, order items and payments reference orders.
+- The arrow follows each child column to its parent column. Composite keys show the column pairs together. Delete and update rules describe what happens when the referenced parent key is removed or changed.
+
+![Foreign key relationships and cascade rules for retail orders](studio/table-dependencies.png)
+
+Select a related table name to follow another level. Use the back arrow to return. Filter by table, column or constraint, use the arrow beside a related table to view its rows, or choose **ER diagram** for a focused view within the database. Toggle **Related only** to show the rest of the diagram.
+
+Studio reads schema metadata for the current account, independent of the navigator filter. It does not scan table rows. Refresh after schema changes. The list includes declared foreign keys visible to your account. It cannot infer dependencies in application code or ad hoc SQL. Finish an open editor transaction before inspecting dependencies.
+
+### Find rows that reference a record
+
+Right-click a row number or any cell and choose **View referencing rows**. Use a single-table result that includes the full primary key. Finish pending edits first. Even with several rows selected, Studio looks up just the record you right-clicked.
+
+![Referencing tables and matching counts for one order](studio/row-references.png)
+
+- Studio reads the current record by primary key, then counts matching rows in each visible table with a direct foreign key to it. A zero means no current matches. An unavailable count indicates a lookup error.
+- Search by table, column or constraint. Composite keys must match in full. If several keys in one table reference the record, a matching row counts once.
+- Choose **Open filtered** to run the matching parameterized query in a new tab. Use **Back** to return to the original result. To follow another level, right-click a row in the new tab.
+- Counts respect account access and are separate queries. Refresh counts after writes. Large tables may take time to count.
+
 ## Compare table schemas
 
 1. Open **Compare schemas** in the top bar and select a table. Choose **Save baseline** before making changes.
@@ -163,7 +276,78 @@ Select **retail.orders** in the navigator. Right-click a linked **customerid** o
 
 Use a simple single-table query with complete keys for row actions. Finish staged edits before following a reference. Null keys, ambiguous joins and missing composite key columns can prevent navigation.
 
-Double-click an editable cell or press F2. Enter stages a change. **Rollback** discards the local draft. **Commit** lets you review up to 64 changes before they are sent atomically. If a row has changed since loading, refresh it and reapply the intended edit. SQL tabs in one workspace share a transaction.
+Double-click an editable cell, press F2 or right-click and choose **Edit in cell**. To replace a value, click one editable cell and start typing. Enter stages a change, Shift+Enter inserts a line break and Escape cancels the current edit. **Rollback** discards the local draft. **Commit** lets you review up to 64 changes before they are sent atomically. If a row has changed since loading, refresh it and reapply the intended edit. SQL tabs in one workspace share a transaction.
+
+### Trace related changes
+
+1. Open a row in a simple single-table result, for example `SELECT * FROM retail.customers`. Include the full primary key. Finish any pending grid edits first.
+2. Right-click a cell and choose **Trace related changes**. Wait for **Ready** before starting your test. Open **Baseline** to inspect the starting records, grouped by table.
+3. Use **Return to Studio** or minimize the dialog. Run the workflow from your application or Studio. The toolbar trace button reopens the last view. Choose **All traces** to switch between runs.
+4. Expand a timeline entry to compare fields before and after the change. Search by table, key, operation or sequence. Open **Current** to inspect the latest related rows.
+5. **Stop trace** makes a final check. **Export JSON** saves both snapshots and the timeline, including row values. Treat the export as sensitive. The close button discards the trace after confirmation.
+
+![Starting snapshot of a customer with two orders and their related records](studio/trace-baseline.png)
+
+The trace follows incoming foreign keys recursively across accessible tables. Starting from a customer includes orders, their items and payments. Shared parent records such as the product catalog stay outside the trace. Studio discovers relationships at startup. Restart the trace after schema changes.
+
+![A status update with before and after values followed by a new order, item and payment in one commit](studio/trace-timeline.png)
+
+Studio reads the existing change feed without registering or acknowledging a consumer. It checks every two seconds while the workspace is active and pauses during an explicit editor transaction. Checks can be delayed in an inactive window. Studio retries a snapshot if monitored tables change during capture. If history expires or the read cannot be verified, the trace shows an interruption. Do not treat a gap as proof that no changes occurred.
+
+Sequences show commit order. Entries in the same commit share a sequence and do not establish SQL execution order. Times show when Studio observed a change. The feed contains keys and operations. If a row changes twice between checks, Studio marks missing intermediate values **Incomplete**. A child created and deleted between checks may never be linked to the root. Relationship changes observed without a direct row event are marked **Linked** or **Unlinked**. The trace cannot attribute changes to a particular application request or capture rolled-back writes.
+
+Unsaved runs stay in memory until discarded or the workspace closes. Per run, snapshot limits are 10,000 rows and 16 million serialized characters. History limits are 2,000 entries and 16 million serialized characters. Studio interrupts the trace at a limit so you can export the last verified state.
+
+### Save and run trace tasks
+
+Enter a descriptive name such as **Checkout workflow** in the timeline and choose **Save task**. Studio remembers the name, table and primary key. Open **Traces** on the toolbar or **All traces** from a timeline, then choose **Run task**. Each execution discovers the current relationships and captures a fresh baseline.
+
+![Trace manager with two customers being monitored simultaneously and a saved checkout task](studio/trace-manager.png)
+
+Start another task or right-click a different row while the first trace runs. Each run has an independent baseline, timeline and stop control. Studio queues reads on the shared connection. Large graphs or many simultaneous traces may increase the interval between samples. **Stop** finishes one run and leaves the others running.
+
+**Save execution** is available after stopping a run. Confirm to keep the snapshots and timeline with all captured values. Give each run a distinct name. **Review** reopens the saved results. **Run again** starts a fresh execution. Closing a workspace ends active traces. Saved tasks do not start automatically.
+
+Windows stores these files under `%LOCALAPPDATA%\PulseDB\Studio\Traces` using Windows data protection for the current Windows user. The library is scoped to the connection profile, endpoint or folder, and database login. In a browser the library uses IndexedDB for the current site and login. Clearing site data removes those browser copies. Use **Delete** in the manager to remove saved tasks or executions independently. Delete sensitive saved executions before removing a connection. Deleting a saved copy leaves any open workspace copy in memory.
+
+### Compare executions
+
+Stop two runs or use saved executions. In **All traces**, choose **Execution A** and **Execution B**, then **Compare executions**. Expand a record to see the values side by side. Use the filter to narrow the results or clear **Differences only** to show matching records too.
+
+![Two checkout executions showing different changes to the same order status](studio/trace-compare.png)
+
+| View | What it compares |
+| --- | --- |
+| **Events** | Operation, observed values, order and relative commit grouping. Repeated changes to one key are paired by occurrence. |
+| **Net changes** | How each record changed between the start and end of each run. Temporary changes that were fully reversed disappear here. |
+| **Baseline** | Starting rows and values. |
+| **Final** | Rows and values remaining at the last verified check. |
+
+Records match by table and primary key. Two orders created with different IDs appear on separate sides. An incomplete event cannot establish what happened between samples.
+
+### Copy selected rows
+
+Click a cell to select a single value. Drag across cells or **Shift-click** the opposite corner to select a rectangle. **Shift+Arrow** extends the selection. **Ctrl-click** adds or removes individual cells. Click row numbers to select entire rows, using Ctrl for separate rows or Shift for a range.
+
+With grid focus, **Ctrl+A** selects the current filtered page, including rows outside the viewport. **Esc** clears selection. Changing the filter or page resets it.
+
+Right-click a selected cell or row number and choose **Advanced Copy**, use the **Copy** button above the grid or press **Ctrl+Shift+C**. **Ctrl+C** copies a single value or tab-separated cells. Whole-row copies include headers. **Copy value** still copies a single cell.
+
+![Two selected rows and the Advanced Copy menu](studio/advanced-copy.png)
+
+Choose JSON, CSV, XML, HTML, Markdown or tab-separated text. You can also copy column names or row numbers. Copies follow the displayed sort order and include the displayed draft values. CSV and tab-separated output protect formula-like text with a leading apostrophe.
+
+HTML includes column headers, the table name when known, row count, time and the executed SQL. Check SQL literals for sensitive values before sharing. Rich-text destinations receive a formatted table and text editors receive the HTML source.
+
+### Copy as SQL
+
+![A rectangular selection of order statuses and totals with the SQL copy commands](studio/cell-range.png)
+
+Use a simple query such as `SELECT * FROM retail.orders`. Select the desired cells and choose **Copy as SQL INSERT** or **Copy as SQL UPDATE**. Studio copies one statement per selected row, in display order. Nothing runs automatically. Review each statement before executing it.
+
+* **INSERT** includes the selected writable fields. Include all required columns without defaults. A copied primary key may already exist in the destination.
+* **UPDATE** sets only selected non-key fields. Its `WHERE` uses all original primary-key values, including keys outside the selection. The result must contain every key column. A query with ambiguous origins, such as a join, cannot generate SQL. Generated and row-version columns are omitted.
+* When the result includes a JSON object or array, paste the SQL first, then choose **Copy parameters** and paste the object into **JSON parameters**. This preserves nested values. For multiple statements, run one statement at a time with the same parameters.
 
 ### Find a previous statement
 

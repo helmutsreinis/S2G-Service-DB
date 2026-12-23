@@ -121,6 +121,7 @@ function line(start: Point, end: Point, offset: number, top: number) {
 }
 
 export function Diagram({
+  related = false,
   schema,
   active,
   focus,
@@ -129,6 +130,7 @@ export function Diagram({
   build,
 }: {
   schema: Catalog;
+  related?: boolean;
   active: boolean;
   focus: string;
   select: (name: string) => void;
@@ -151,11 +153,13 @@ export function Diagram({
     return [...names].sort((a, b) => degree.get(b)! - degree.get(a)!)[0];
   }, [schema]);
   const selected = schema[focus] ? focus : root;
-  const [positions, set] = useState(() => layout(schema, root)),
+  const [positions, set] = useState(() =>
+      layout(schema, related ? selected : root),
+    ),
     [scale, zoom] = useState(1),
     [pan, move] = useState({ x: 28, y: 28 });
   const [search, filter] = useState(""),
-    [neighbors, local] = useState(false),
+    [neighbors, local] = useState(related),
     [edge, pick] = useState(-1);
   const relation = edges[edge];
   const area = useRef<HTMLDivElement>(null);

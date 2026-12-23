@@ -6,7 +6,7 @@ using System.Text.Json;
 
 namespace PulseDB.Studio;
 
-// Only connection metadata belongs here. Sessions and passwords stay in memory.
+// Only connection metadata belongs here. Optional credentials live in Windows Credential Manager.
 internal sealed record Connection(Guid Id, string Name, string User, string Folder, ushort Port, string Color, string Host = "127.0.0.1")
 {
     public bool Local => Port == 0;

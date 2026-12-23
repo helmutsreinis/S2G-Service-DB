@@ -299,6 +299,7 @@ function Results({
   if (query && value?.budget && Array.isArray(value.rows))
     return (
       <Paged
+        sql={result.sql}
         relations={relations}
         grid={grid}
         locked={locked}
@@ -315,7 +316,12 @@ function Results({
     /^show\s+tables\b/i.test(result.sql)
   )
     return value.length ? (
-      <VirtualGrid studio rows={catalogRows(value)} browse={browse} />
+      <VirtualGrid
+        studio
+        rows={catalogRows(value)}
+        browse={browse}
+        sql={result.sql}
+      />
     ) : (
       <p className="empty">No visible tables</p>
     );
@@ -326,7 +332,15 @@ function Results({
     /^explain\b/i.test(result.sql)
   )
     return <pre className="raw">{JSON.stringify(value, null, 2)}</pre>;
-  return <VirtualGrid grid={grid} relations={relations} studio rows={rows} />;
+  return (
+    <VirtualGrid
+      grid={grid}
+      relations={relations}
+      studio
+      rows={rows}
+      sql={result.sql}
+    />
+  );
 }
 
 export const Workbench = React.forwardRef<StudioHandle, Props>(

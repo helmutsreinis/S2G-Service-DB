@@ -34,18 +34,19 @@ if (verifyOnly) {
   await main("copy", async (source) => {
     const target = pool();
     try {
+      const progress = ({ source, target, ...counts }) => {
+        if (process.env.PULSE_PROGRESS !== "1") return;
+        const names = process.env.PULSE_PROGRESS_NAMES === "1";
+        console.error(JSON.stringify(names ? { ...counts, source, target } : counts));
+      };
       const result = await copy(
         source,
         target,
         process.argv[2],
-        process.env.PULSE_PROGRESS === "1"
-          ? (s) => console.error(JSON.stringify(s))
-          : undefined,
+        progress,
         existing,
       );
-      if (process.env.PULSE_PROGRESS === "1")
-        console.error(JSON.stringify({ stage: "verify", rows: result.rows }));
-      await verify(target, process.argv[2]);
+      await verify(target, process.argv[2], progress);
       return result;
     } finally {
       target.close();

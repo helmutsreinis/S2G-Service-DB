@@ -14,6 +14,7 @@ public partial class MainWindow
 {
     internal void ConfigureSmokeTest()
     {
+        smokeMode = true;
         WindowStartupLocation = WindowStartupLocation.Manual;
         Left = -8000;
         Top = -8000;
@@ -30,12 +31,15 @@ public partial class MainWindow
             finally
             {
                 finished = true;
+                DisposeTray();
+                if (testProfile != null) Vault.Forget(testProfile);
                 foreach (var tab in workspaces.ToList()) await CloseWorkspace(tab);
                 Application.Current.Shutdown(code);
             }
         };
     }
 
+    Connection? testProfile;
     static async Task Until(Workspace tab, string condition)
     {
         for (int i = 0; i < 120; i++)
@@ -106,7 +110,12 @@ public partial class MainWindow
         await Run("Connecting…", () => Apply(true));
         if (active == null) throw new Exception(Feedback.Text);
         var first = active!;
+        testProfile = first.Profile;
+        await Until(first,"document.querySelector('[name=remember]')");
+        await first.View.ExecuteScriptAsync("document.querySelector('[name=remember]').click()");
         await SignIn(first, password);
+        if (Vault.Read(first.Profile) != password || Vault.Read(first.Profile with {User="other"}) != null)
+            throw new Exception("Saved credential scope mismatch.");
         await Until(first, "document.querySelector('.tree [title=\"retail.orders\"]:enabled')");
         await first.View.ExecuteScriptAsync("document.querySelector('[aria-label=\"Find tables and tools\"]').click()");
         await Until(first, "document.querySelector('.finder[open] .finder-list')?.textContent.includes('retail.orders')");
@@ -119,7 +128,32 @@ public partial class MainWindow
         {
             var dialog = OwnedWindows.OfType<Window>().Single();
             dialog.Height = 970;
+            var destination = (System.Windows.Controls.TextBox)dialog.FindName("ImportDestination");
+            destination.Text = "Demo-store";
+            if (destination.Text != "demo_store") throw new Exception("Invalid import name correction.");
+            foreach (var invalid in new[] { "9invalid", "_test", "x$bad", new string('a', 65) })
+            {
+                destination.Text = invalid;
+                if (destination.Text != "demo_store") throw new Exception("Invalid destination accepted.");
+            }
+            destination.Text = new string('a', 64);
+            if (destination.Text.Length != 64) throw new Exception("Valid destination rejected.");
+            destination.Text = "demo_store";
             Capture(dialog, "import");
+            var meter = (ImportProgress)dialog.FindName("ImportProgress");
+            meter.Begin();
+            var sample = new { stage = "copy", table = 4, tables = 7, source = "public.Orders", target = "public_orders",
+                batches = 80, rows = 81920, scanned = 81920, tableRows = 32768, estimate = 65536, remaining = 25500, bytes = 95143312 };
+            meter.Update(JsonSerializer.SerializeToElement(sample));
+            System.Threading.Thread.Sleep(1100);
+            meter.Update(JsonSerializer.SerializeToElement(sample with { stage = "readback" }));
+            if (meter.Children.OfType<System.Windows.Controls.ProgressBar>().Single().Value != 50 ||
+                !meter.Children.OfType<System.Windows.Controls.TextBlock>().Any(x => x.Text.Contains("left in phase")))
+                throw new Exception("Import progress or ETA missing.");
+            dialog.UpdateLayout();
+            destination.BringIntoView();
+            Capture(dialog, "import-progress");
+            meter.Finish(true);
             dialog.Close();
         }));
         ImportClick(this, new RoutedEventArgs());
@@ -225,6 +259,13 @@ public partial class MainWindow
         await first.View.ExecuteScriptAsync("document.querySelector('.alert-bell').click()");
         await Until(first, "document.querySelector('.alert-center[open] button[type=submit]:enabled')");
         await first.View.ExecuteScriptAsync("document.querySelector('.alert-rule input').click()");
+        await first.View.ExecuteScriptAsync("""
+            const idle=document.querySelectorAll('.alert-rule')[2];
+            idle.querySelector('input').click();
+            const field=idle.querySelector('input[type=number]');
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(field,'1');
+            field.dispatchEvent(new Event('input',{bubbles:true}));
+            """);
         await first.View.ExecuteScriptAsync("document.querySelector('.alert-center button[type=submit]').click()");
         await Until(first, "document.querySelector('.alert-center').textContent.includes('Sessions checked')");
         var rules = Directory.GetFiles(Path.Combine(root,"Alerts"),"*.json").Single();
@@ -232,18 +273,144 @@ public partial class MainWindow
             throw new Exception("Alert rule was not saved locally.");
         await first.View.ExecuteScriptAsync("document.querySelector('.alert-center').close()");
         await CloseWorkspace(second);
+        StartTray();
+        Close();
+        if (IsVisible) throw new Exception("Tray close failed.");
+        await client.PostAsJsonAsync("/api", new { op = "begin" });
+        await Task.Delay(1300);
+        for (int i=0; i<12 && testNotices.Count==0; i++) { await SampleTray(); await Task.Delay(300); }
+        await SampleTray();
+        if (testNotices.Count!=1 || !testNotices[0].Contains("Idle transaction"))
+            throw new Exception("Expected a single background idle transaction notification.");
+        await client.PostAsJsonAsync("/api", new { op = "rollback" });
+        RestoreStudio();
+        await StopTray();
         await CloseWorkspace(first);
         var backup = Path.Combine(root, "verified-backup");
         var restore = Path.Combine(root, "verified-restore");
         var compact = Path.Combine(root, "verified-compact");
+        var migrationStore = Path.Combine(root, "migration-store");
+        await Server.Create(migrationStore, password, false);
+        var manager = new MigrationManager(this, migrationStore);
+        manager.Show();
+        manager.Password.Password = password;
+        async Task RunMigration(string action, string? location = null)
+        {
+            if (!await manager.Run(action, location)) throw new Exception(action + " failed: " + manager.Status.Text);
+        }
+        try
+        {
+            await RunMigration("history");
+            manager.Plan.Text = """
+                {"version":1,"name":"orders","statements":["CREATE DATABASE shop","CREATE TABLE shop.orders(id INT PRIMARY KEY, ref TEXT)"]}
+                """;
+            await RunMigration("preview");
+            if (manager.Approve.IsEnabled) throw new Exception("Preview enabled approval.");
+            await RunMigration("simulate");
+            await RunMigration("apply", Path.Combine(root, "before-orders"));
+            if (manager.History.Items.Count != 1) throw new Exception("Migration missing.");
+            manager.Plan.Text = """
+                {
+                  "version": 2,
+                  "name": "order_delivery",
+                  "statements": [
+                    "ALTER TABLE shop.orders ADD COLUMN delivery TEXT NOT NULL DEFAULT 'standard'",
+                    "CREATE INDEX by_delivery ON shop.orders(delivery)"
+                  ]
+                }
+                """;
+            await RunMigration("preview");
+            await RunMigration("simulate");
+            if (!manager.Approve.IsEnabled || !manager.Review.Text.Contains("delivery")) throw new Exception("Simulation result missing.");
+            manager.LocationText.Text = @"C:\PulseDB\Retail";
+            Capture(manager, "migrations");
+            manager.Plan.AppendText(" ");
+            if (manager.Approve.IsEnabled) throw new Exception("Stale approval.");
+            manager.Plan.Text = """{"version":2,"name":"broken","statements":["ALTER TABLE shop.missing ADD COLUMN z INT"]}""";
+            if (await manager.Run("simulate") || manager.Approve.IsEnabled) throw new Exception("Bad simulation accepted.");
+            await RunMigration("history");
+            if (manager.History.Items.Count != 1) throw new Exception("Simulation changed the store.");
+        }
+        finally { manager.Close(); }
+        if (Environment.GetEnvironmentVariable("PULSE_STUDIO_EF_TEST_PROJECT") is string project)
+        {
+            var efStore = Path.Combine(root, "ef-store");
+            await Server.Create(efStore, password, false);
+            var ef = new MigrationManager(this, efStore);
+            ef.Show();
+            ef.Password.Password = password;
+            async Task SelectTarget(int index)
+            {
+                ef.Targets.SelectedIndex = index;
+                for (int i = 0; i < 300 && !ef.IsEnabled; i++) await Task.Delay(50);
+                if (ef.Approve.IsEnabled || !ef.IsEnabled) throw new Exception("Stale EF target approval.");
+            }
+            try
+            {
+                await ef.Discover(project);
+                if (ef.Targets.Items.Count != 9 || !ef.Simulate.IsEnabled || !ef.Plan.IsReadOnly)
+                    throw new Exception("EF discovery failed: " + ef.Status.Text);
+                await SelectTarget(1);
+                if (!await ef.Run("simulate") || !await ef.Run("apply", Path.Combine(root, "ef-before")))
+                    throw new Exception("EF target failed: " + ef.Status.Text);
+                if (ef.History.Items.Count != 2) throw new Exception("EF target ignored.");
+                await SelectTarget(3);
+                if (!await ef.Run("simulate") || !ef.Badge.Text.StartsWith("2 pending"))
+                    throw new Exception("EF pending preview failed: " + ef.Status.Text);
+                ef.LocationText.Text = @"C:\PulseDB\History";
+                Capture(ef, "ef-migrations");
+                await SelectTarget(0);
+                if (ef.Simulate.IsEnabled || !ef.Status.Text.Contains("ahead")) throw new Exception("EF downgrade offered.");
+                await SelectTarget(8);
+                if (!await ef.Run("simulate") || !await ef.Run("apply", Path.Combine(root, "ef-after-two")))
+                    throw new Exception("EF upgrade failed: " + ef.Status.Text);
+                if (ef.History.Items.Count != 9 || !await ef.Run("preview") || ef.Simulate.IsEnabled)
+                    throw new Exception("Expected all EF migrations applied.");
+            }
+            finally { ef.Close(); }
+        }
         await Server.Maintain("check", first.Profile.Folder, password);
         await Server.Maintain("backup", first.Profile.Folder, password, backup);
         await Server.Maintain("restore", backup, password, restore);
         await Server.Maintain("compact", restore, password, compact);
         try { await Server.Maintain("restore", backup, password, restore); throw new Exception("Existing destination accepted."); }
         catch (ArgumentException) { }
-        await Open(saved[0]);
-        await SignIn(active!, password);
+        await Open(first.Profile);
+        await Until(active!, "document.querySelector('#use-saved')");
+        if (shots != null)
+        {
+            using var file = File.Create(Path.Combine(shots, "saved-login.png"));
+            await active!.View.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, file);
+        }
+        await active!.View.ExecuteScriptAsync("document.querySelector('#use-saved').click()");
+        await Until(active!, "document.querySelector('nav')");
+        await Until(active!, "document.querySelector('.tree [title=\"retail.customers\"]:enabled')");
+        await active!.View.ExecuteScriptAsync("document.querySelector('.tree [title=\"retail.customers\"]').click()");
+        await Until(active!, "document.querySelector('.output:not([hidden]) .cell')");
+        await active!.View.ExecuteScriptAsync("document.querySelector('.output:not([hidden]) .cell').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true}))");
+        await Until(active!, "Array.from(document.querySelectorAll('.fk-menu button')).some(b=>b.textContent.includes('Trace related changes'))");
+        await active!.View.ExecuteScriptAsync("Array.from(document.querySelectorAll('.fk-menu button')).find(b=>b.textContent.includes('Trace related changes')).click()");
+        await Until(active!, "document.querySelector('.trace-dialog[open] .trace-head strong')?.textContent==='Ready'");
+        await active!.View.ExecuteScriptAsync("Array.from(document.querySelectorAll('.trace-dialog button')).find(b=>b.textContent.includes('Stop trace')).click()");
+        await Until(active!, "document.querySelector('.trace-dialog .trace-head strong')?.textContent==='Stopped'");
+        await active!.View.ExecuteScriptAsync("document.querySelector('.trace-actions button').click()");
+        await Until(active!, "document.querySelector('.trace-message')?.textContent==='Task saved locally'");
+        // Confirm only this disposable workspace's save prompt.
+        await active!.View.ExecuteScriptAsync("window.confirm=()=>true;Array.from(document.querySelectorAll('.trace-actions button')).find(b=>b.textContent.includes('Save execution')).click()");
+        await Until(active!, "document.querySelector('.trace-message')?.textContent==='Execution saved locally'");
+        await active!.View.ExecuteScriptAsync("location.reload()");
+        await Until(active!, "document.querySelector('#use-saved')");
+        await active!.View.ExecuteScriptAsync("document.querySelector('#use-saved').click()");
+        await Until(active!, "document.querySelector('.trace-toggle')");
+        await active!.View.ExecuteScriptAsync("document.querySelector('.trace-toggle').click()");
+        await Until(active!, "document.querySelectorAll('.trace-library .trace-item').length===2");
+        await active!.View.ExecuteScriptAsync("Array.from(document.querySelectorAll('.trace-library button')).find(b=>b.textContent.includes('Review')).click()");
+        await Until(active!, "document.querySelector('.trace-dialog .trace-head strong')?.textContent==='Stopped'");
+        await active!.View.ExecuteScriptAsync("location.reload()");
+        await Until(active!, "document.querySelector('#use-saved')");
+        await active!.View.ExecuteScriptAsync("document.querySelector('.saved-password .quiet').click()");
+        await Until(active!, "!document.querySelector('#use-saved')");
+        if (Vault.Read(first.Profile) != null) throw new Exception("Credential was not removed.");
         await CloseWorkspace(active!);
         foreach (var copy in new[] { backup, restore, compact })
             if (Path.GetDirectoryName(copy) == root) Directory.Delete(copy, true);

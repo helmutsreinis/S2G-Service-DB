@@ -13,7 +13,7 @@
     <DebugType>embedded</DebugType>
     <PathMap>$(MSBuildThisFileDirectory)=/_/</PathMap>
   </PropertyGroup>
-  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'PulseDB.EntityFrameworkCore' Or '$(MSBuildProjectName)' == 'EfTests'">
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'PulseDB.EntityFrameworkCore' Or '$(MSBuildProjectName)' == 'EfTests' Or '$(MSBuildProjectName)' == 'StudioDiscovery' Or '$(MSBuildProjectName)' == 'StudioDiscoveryTests'">
     <PulseDependencyFeed Condition="'$(PulseDependencyFeed)' == ''">https://api.nuget.org/v3/index.json</PulseDependencyFeed>
     <RestoreAdditionalProjectSources>$(PulseDependencyFeed)</RestoreAdditionalProjectSources>
   </PropertyGroup>

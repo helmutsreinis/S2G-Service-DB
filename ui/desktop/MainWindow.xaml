@@ -55,6 +55,7 @@
      <StackPanel Orientation="Horizontal"><TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE774;" Margin="0,3,9,0"/><TextBlock>Connections</TextBlock></StackPanel>
     </Button>
     <Button x:Name="Theme" DockPanel.Dock="Right" Click="ThemeClick" Margin="4,0" Padding="10,6"/>
+    <Button x:Name="TrayButton" DockPanel.Dock="Right" Click="TrayClick" Content="Tray alerts" ToolTip="Keep signed-in workspaces and local servers running when the window closes" Margin="4,0" Padding="10,6"/>
     <Button DockPanel.Dock="Right" x:Name="ImportPg" Click="ImportClick" Padding="10,6" Margin="4,0" Visibility="Collapsed">Import PostgreSQL…</Button>
     <Button DockPanel.Dock="Right" x:Name="CloseTab" Click="DisconnectClick" ToolTip="Close workspace  •  Ctrl+W" Padding="12,6" Margin="5,0,0,0" Visibility="Collapsed">Disconnect</Button>
     <Button DockPanel.Dock="Right" Click="NewClick" ToolTip="New connection  •  Ctrl+N" Padding="10,5" Margin="6,0,0,0" FontFamily="Segoe MDL2 Assets">&#xE710;</Button>
@@ -76,12 +77,13 @@
       <StackPanel DockPanel.Dock="Top" Margin="16,18,16,12">
        <StackPanel Orientation="Horizontal">
         <Viewbox Height="28" Margin="0,0,9,0"><Canvas Width="32" Height="32">
-         <Rectangle Width="30" Height="30" Canvas.Left="1" Canvas.Top="1" RadiusX="8" RadiusY="8">
-          <Rectangle.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="0.85,1">
-            <GradientStop Color="#7BF5D5" Offset="0"/><GradientStop Color="#14C3A4" Offset="1"/>
-          </LinearGradientBrush></Rectangle.Fill>
-         </Rectangle>
-         <Path Data="M17 5H23L17 14H24L11 28L14 18H8Z" Fill="#0B2B34"/>
+         <Path Data="M16 1C28 1 31 4 31 16S28 31 16 31 1 28 1 16 4 1 16 1Z">
+          <Path.Fill><LinearGradientBrush StartPoint="0.15,0" EndPoint="0.8,1">
+            <GradientStop Color="#98FFE1" Offset="0"/><GradientStop Color="#3AE3BB" Offset=".48"/><GradientStop Color="#00ABA5" Offset="1"/>
+          </LinearGradientBrush></Path.Fill>
+         </Path>
+         <Path Data="M15.2 6.4Q15.7 5.5 16.8 5.5H24L17.6 14H24.6L9.3 27.5 13.9 17.8H7.4Z" Fill="#082636"/>
+         <Path Data="M7.4 17.8L17.6 14H24.6L13.9 17.8Z" Fill="#135469"/>
         </Canvas></Viewbox>
         <TextBlock FontWeight="SemiBold" FontSize="18" VerticalAlignment="Center">PulseDB <Run Foreground="{DynamicResource Dim}" FontWeight="Normal">Studio</Run></TextBlock>
        </StackPanel>
@@ -148,6 +150,7 @@
          <Label Target="{Binding ElementName=Folder}">Database folder</Label>
          <DockPanel><Button DockPanel.Dock="Right" Click="BrowseClick" Margin="8,0,0,0" Padding="12,6">Browse…</Button><TextBox x:Name="Folder"/></DockPanel>
         </StackPanel>
+        <Button x:Name="Migrations" Content="Migration Manager…" Click="MigrationsClick" HorizontalAlignment="Left" Margin="0,12,0,0" ToolTip="Review, simulate and approve schema changes on a disconnected local store"/>
         <Expander x:Name="Offline" Header="Offline tools    /    Check, back up, restore or compact" Margin="0,14,0,0" Foreground="{DynamicResource Mint}">
          <StackPanel>
           <TextBlock TextWrapping="Wrap" Foreground="{DynamicResource Dim}" Margin="0,8">Disconnect the source first. Copies include all user data and account records. Choose a private parent folder. Studio creates and verifies a new folder for each copy.</TextBlock>
@@ -170,7 +173,7 @@
          </UniformGrid>
          <CheckBox x:Name="Sample" Foreground="{DynamicResource Ink}" Margin="0,14,0,0" VerticalContentAlignment="Center">Load the retail sample database</CheckBox>
         </StackPanel>
-        <TextBlock Foreground="{DynamicResource Dim}" FontSize="12" Margin="0,14,0,0" TextWrapping="Wrap">Passwords are never saved. Sign in when the workspace opens.</TextBlock>
+        <TextBlock Foreground="{DynamicResource Dim}" FontSize="12" Margin="0,14,0,0" TextWrapping="Wrap">At sign-in you can remember this user's password in Windows Credential Manager.</TextBlock>
        </StackPanel>
       </Border>
       <DockPanel Margin="0,17,0,0">

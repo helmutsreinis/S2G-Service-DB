@@ -3,6 +3,7 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>PulseDB Studio</AssemblyName>
@@ -18,17 +19,21 @@
     <ServerBinary Condition="'$(ServerBinary)' == ''">../../target/release/pulsedb.exe</ServerBinary>
   </PropertyGroup>
   <ItemGroup>
+    <Using Remove="System.Windows.Forms;System.Drawing" />
+    <Using Include="System.IO;System.Net.Http" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4402.50" GeneratePathProperty="true" />
     <Content Include="$(PkgMicrosoft_Web_WebView2)/LICENSE.txt;$(PkgMicrosoft_Web_WebView2)/NOTICE.txt"
              Link="Notices/WebView2-%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <EmbeddedResource Include="../management/index.html;../management/dist/app.js;../management/style.css;../management/flash.svg" LogicalName="%(Filename)%(Extension)" />
-    <Content Include="../../docs/studio.md;../../docs/operations.md" Link="docs/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+    <Content Include="../../tests/deployment-migrations.mjs;../../tests/webhook-server.mjs" Link="tests/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+    <Content Include="../../docs/studio.md;../../docs/operations.md;../../docs/deployment-migrations.md;../../docs/migrations.md;../../docs/pc17.md" Link="docs/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <Content Include="../../docs/studio/*.png" Link="docs/studio/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <Content Include="../../README.md" Link="README.md" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <Content Include="../../tools/postgresql/README.md" Link="tools/postgresql/README.md" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <Content Include="../../tools/postgresql/*.mjs" Exclude="../../tools/postgresql/test.mjs" Link="Transfer/tools/postgresql/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <Content Include="../../drivers/node/index.mjs" Link="Transfer/drivers/node/index.mjs" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <Content Include="../../tools/postgresql/node_modules/**/*" Exclude="../../tools/postgresql/node_modules/@electric-sql/**/*;../../tools/postgresql/node_modules/.package-lock.json" Link="Transfer/tools/postgresql/node_modules/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+    <Content Include="$([System.IO.Path]::GetDirectoryName('$(ServerBinary)'))/studio-migrations.exe" Link="studio-migrations.exe" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <Content Include="$(ServerBinary)" Link="pulsedb.exe" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
   </ItemGroup>
 </Project>

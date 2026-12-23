@@ -132,9 +132,30 @@ try {
       (await pool.sql("select id from populated.original"))[0].id,
       17,
     );
-    const result = await copy(source, pool, "imported");
+    await source.exec("ANALYZE");
+    const updates = [];
+    const result = await copy(source, pool, "imported", (s) => updates.push(s));
+    const checks = updates.filter((s) => s.stage === "readback");
+    assert.equal(checks.length, result.batches);
+    assert.ok(checks.at(-1).bytes > 0);
+    assert.equal(checks.at(-1).scanned, result.rows);
+    assert.equal(checks.at(-1).rows, result.rows);
+    for (const [i, s] of checks.entries()) {
+      assert.ok(s.rows > (checks[i - 1]?.rows ?? 0));
+      assert.ok(s.rows <= s.scanned && s.scanned <= result.rows);
+      assert.ok(s.table >= 1 && s.table <= result.tables);
+    }
     assert.equal(result.rows, 277);
-    assert.equal((await verify(pool, "imported")).rows, result.rows);
+    const tableChecks = updates.filter((s) => s.stage === "count");
+    assert.equal(tableChecks.length, result.tables);
+    assert.ok(tableChecks.every((s) => s.source && s.target && s.estimate >= 0));
+    assert.ok(tableChecks.some((s) => s.estimate > 0));
+    assert.equal(tableChecks.at(-1).remaining, 0);
+    assert.equal(tableChecks.reduce((sum, s) => sum + s.tableRows, 0), result.rows);
+    const verified = [];
+    assert.equal((await verify(pool, "imported", (s) => verified.push(s))).rows, result.rows);
+    assert.equal(verified.length, result.tables);
+    assert.deepEqual(new Set(verified.map((s) => s.target)), new Set(tableChecks.map((s) => s.target)));
     const missingCheck = {
       getMany: pool.getMany.bind(pool),
       sql: pool.sql.bind(pool),
@@ -247,7 +268,17 @@ try {
         "CREATE TABLE volume AS SELECT i AS id, repeat(md5(i::text),25) AS body FROM generate_series(1,250000) AS i",
       );
       const start = performance.now();
-      const larger = await copy(source, pool, "scale");
+      const progress = [];
+      const larger = await copy(source, pool, "scale", (s) => {
+        if (s.stage === "readback") progress.push(s);
+      });
+      assert.ok(progress.length > 240);
+      for (const [i, s] of progress.entries()) {
+        const previous = progress[i - 1]?.rows ?? 0;
+        assert.ok(s.rows > previous && s.rows - previous <= 1024);
+        assert.equal(s.scanned, s.rows);
+      }
+      assert.equal(progress.at(-1).rows, larger.rows);
       const elapsedMs = Math.round(performance.now() - start);
       assert.equal(larger.rows, 250277);
       console.log(JSON.stringify({ ...larger, elapsedMs }));

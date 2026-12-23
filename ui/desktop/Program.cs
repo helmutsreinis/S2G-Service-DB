@@ -14,15 +14,23 @@ static class Program
         using var mutex = new Mutex(true, smoke ? null : @"Local\PulseDB.Studio.Connections", out bool first);
         if (!first)
         {
-            MessageBox.Show("PulseDB Studio is already open. Use the Connections tab to add another server.", "PulseDB Studio");
+            if (EventWaitHandle.TryOpenExisting(@"Local\PulseDB.Studio.Restore", out var signal))
+            {
+                using (signal) signal.Set();
+            }
+            else MessageBox.Show("PulseDB Studio is already open. Use the Connections tab to add another server.", "PulseDB Studio");
             return 0;
         }
         try
         {
             var app = new Application();
             var main = new MainWindow(root);
+            using var restore = new EventWaitHandle(false, EventResetMode.AutoReset, smoke ? null : @"Local\PulseDB.Studio.Restore");
+            var listener = ThreadPool.RegisterWaitForSingleObject(restore,
+                (_,_) => main.Dispatcher.BeginInvoke(main.RestoreStudio), null, Timeout.Infinite, false);
             if (smoke) main.ConfigureSmokeTest();
-            return app.Run(main);
+            try { return app.Run(main); }
+            finally { listener.Unregister(null); }
         }
         catch (Exception ex)
         {

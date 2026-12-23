@@ -181,6 +181,14 @@ export function Alerts({
   const [busy, working] = useState(true);
   const [state, set] = useState(empty);
   const [hidden, hide] = useState(document.hidden);
+  const [background, setBackground] = useState(
+    document.body.dataset.tray === "on",
+  );
+  useEffect(() => {
+    const change = () => setBackground(document.body.dataset.tray === "on");
+    window.addEventListener("studio-tray", change);
+    return () => window.removeEventListener("studio-tray", change);
+  }, []);
   const [until, mute] = useState(0);
   const [open, show] = useState(false);
   const [tab, select] = useState("Rules");
@@ -214,7 +222,7 @@ export function Alerts({
     return () => clearTimeout(timer);
   }, [until]);
   useEffect(() => {
-    if (hidden) return;
+    if (hidden && !background) return;
     let stopped = false;
     const cleanups = [
       ...new Set(rules.filter((_, i) => config[2 * i]).map((r) => r[3])),
@@ -222,7 +230,11 @@ export function Alerts({
       let timer: number,
         controller: AbortController,
         previous: { flushes: number; sync_ns: number } | undefined;
+      let running = false,
+        blocked = false;
       async function check() {
+        if (stopped || running || blocked) return;
+        running = true;
         controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 10000);
         try {
@@ -256,14 +268,20 @@ export function Alerts({
             ...old,
             warnings: { ...old.warnings, [source]: warning },
           }));
-          if (denied) return;
+          if (denied) {
+            blocked = true;
+            return;
+          }
         } finally {
+          running = false;
           clearTimeout(timeout);
         }
-        if (!stopped) timer = window.setTimeout(check, 5000);
+        if (!stopped && !background) timer = window.setTimeout(check, 5000);
       }
+      if (background) window.addEventListener("studio-check", check);
       void check();
       return () => {
+        window.removeEventListener("studio-check", check);
         clearTimeout(timer);
         controller.abort();
       };
@@ -272,7 +290,7 @@ export function Alerts({
       stopped = true;
       cleanups.forEach((f) => f());
     };
-  }, [config, hidden]);
+  }, [config, hidden && !background, background]);
   async function save() {
     if (!valid(draft)) return;
     working(true);
@@ -298,6 +316,16 @@ export function Alerts({
   const pending = state.active.filter((a) => !a.ack);
   const warning = Object.values(state.warnings).some(Boolean);
   const ringing = !until && pending.length > 0;
+  // Only rule IDs cross the tray boundary. Never expose query text or credentials.
+  useEffect(() => {
+    if (!background) return;
+    document.body.dataset.alerts = JSON.stringify(
+      until ? [] : [...pending.map((a) => a.rule), ...(warning ? [7] : [])],
+    );
+    return () => {
+      delete document.body.dataset.alerts;
+    };
+  }, [background, state, until]);
   function launch(next: string) {
     edit(config);
     if (status === "Rules saved") message("");
@@ -314,7 +342,7 @@ export function Alerts({
       ? "Unsaved changes"
       : enabled.length === 0
         ? "Off"
-        : hidden
+        : hidden && !background
           ? "Paused"
           : warning
             ? "Check required"
@@ -437,8 +465,11 @@ export function Alerts({
             }}
           >
             <p>
-              Check every 5 seconds while this workspace is visible. Alert at or
-              above each threshold.
+              Check every 5 seconds{" "}
+              {background
+                ? "including in the Windows tray"
+                : "while this workspace is visible"}
+              . Alert at or above each threshold.
             </p>
             {rules.map(([name, unit, , source], i) => (
               <React.Fragment key={name}>

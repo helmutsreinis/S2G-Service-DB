@@ -71,7 +71,7 @@ export async function snapshot(source, visit) {
     }
     const tables =
       await run(`SELECT n.nspname AS namespace, c.relname AS relation, c.oid::text AS oid,
-        c.relkind AS kind, row_security_active(c.oid) AS restricted,
+        c.reltuples AS estimate, c.relkind AS kind, row_security_active(c.oid) AS restricted,
         has_table_privilege(c.oid,'SELECT') AS readable
       FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
       WHERE c.relkind IN ('r','p','v','m','f','S')
@@ -88,6 +88,12 @@ export async function snapshot(source, visit) {
       WHERE c.relkind='r' AND a.attnum>0 AND NOT a.attisdropped
       AND n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
       ORDER BY a.attrelid,a.attnum`);
+    // Keep planner estimates out of the saved import manifest.
+    const estimates = new Map();
+    for (const t of tables) {
+      estimates.set(t.oid, Math.max(0, Math.round(Number(t.estimate))));
+      delete t.estimate;
+    }
     const base = new Map(
       tables
         .filter((t) => t.kind === "r")
@@ -125,7 +131,7 @@ export async function snapshot(source, visit) {
       }
       await run("CLOSE pulse_rows");
     }
-    return await visit([...base.values()], pages, tables);
+    return await visit([...base.values()], pages, tables, estimates);
   } finally {
     await run("ROLLBACK");
   }

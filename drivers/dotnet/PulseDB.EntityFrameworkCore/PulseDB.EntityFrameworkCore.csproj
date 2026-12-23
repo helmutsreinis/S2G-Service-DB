@@ -4,6 +4,7 @@
     <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="PulseDB.Studio.Discovery" />
     <None Include="../README.md" Pack="true" PackagePath="/" />
     <ProjectReference Include="../PulseDB.Data/PulseDB.Data.csproj" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" Version="10.0.15" />

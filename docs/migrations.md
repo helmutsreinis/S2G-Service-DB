@@ -1,5 +1,7 @@
 # Schema migrations
 
+For a release checklist and a runnable upgrade, failed migration, restart and restore scenario, see [Deploying schema changes with PulseDB](deployment-migrations.md).
+
 Run migrations with a dedicated human administrator session at deployment. Forma uses separate catalogue and checkout accounts, both without migration privileges. Take a verified backup before upgrading. The first ledger entry, named index, column default or schema edit introduces a new WAL change and PC12 checkpoints. Upgrade all readers first. Downgrade requires the earlier backup.
 
 ## Row rules and generated values

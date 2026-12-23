@@ -139,7 +139,7 @@ export async function copy(
 ) {
   if (!/^[a-z][a-z0-9_]{0,63}$/.test(database))
     throw new Error("invalid target database");
-  return snapshot(source, async (tables, pages, relations) => {
+  return snapshot(source, async (tables, pages, relations, estimates) => {
     if (!tables.length || tables.some((t) => !t.readable || t.restricted))
       throw new Error("incomplete source visibility");
     const metadata = await catalog(source, tables);
@@ -200,10 +200,25 @@ export async function copy(
       relations,
     });
     let total = 0,
-      batches = 0;
-    for (const t of plan) {
+      batches = 0,
+      scanned = 0,
+      payloadBytes = 0;
+    let remaining = plan.reduce((sum, t) => sum + estimates.get(t.oid), 0);
+    let unknown = plan.filter((t) => !estimates.get(t.oid)).length;
+    for (const [i, t] of plan.entries()) {
       const table = database + "." + t.target;
-      progress({ stage: "copy", table: plan.indexOf(t) + 1, rows: total });
+      const estimate = estimates.get(t.oid);
+      remaining -= estimate;
+      if (!estimate) unknown--;
+      const start = scanned;
+      const report = (stage) => progress({
+        stage, table: i + 1, tables: plan.length,
+        source: t.namespace + "." + t.relation, target: t.target,
+        estimate, remaining, unknown, tableRows: scanned - start,
+        scanned, rows: total, bytes: payloadBytes, batches,
+      });
+      report("copy");
+      let lastReport = Date.now();
       await target.run({ op: "create", table, schema: t.schema });
       let n = 0,
         rows = [],
@@ -211,6 +226,7 @@ export async function copy(
       const flush = async () => {
         if (!rows.length) return;
         const columns = Object.keys(rows[0]);
+        if (Date.now() - lastReport >= 250) report("write");
         const result = await target.run({
           op: "bulk_insert",
           table,
@@ -231,8 +247,9 @@ export async function copy(
             throw new Error("readback mismatch");
         }
         batches++;
-        if (batches % 8 === 0)
-          progress({ stage: "readback", rows: total + n, batches });
+        total += rows.length;
+        report("readback");
+        lastReport = Date.now();
         rows = [];
         bytes = 0;
       };
@@ -245,17 +262,26 @@ export async function copy(
             await flush();
           rows.push(row);
           bytes += size;
+          payloadBytes += size;
+          scanned++;
+        }
+        if (Date.now() - lastReport >= 500) {
+          report("copy");
+          lastReport = Date.now();
         }
       }
       await flush();
+      report("count");
       const [count] = await target.sql("select count(*) as n from " + table);
       if (count.n !== n) throw new Error("row count mismatch");
       await record(t.target, { ...t, rows: n });
-      total += n;
     }
     for (const [i, t] of plan.entries()) {
       const table = database + "." + t.target;
-      progress({ stage: "constraints", table: i + 1 });
+      progress({
+        stage: "constraints", table: i + 1, tables: plan.length,
+        target: t.target, rows: total,
+      });
       if (t.references.length)
         await target.run({
           op: "bind_foreign_keys",
