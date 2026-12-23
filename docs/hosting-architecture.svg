@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1060" height="650" viewBox="0 0 1060 650" role="img" aria-labelledby="name description">
+  <title id="name">PulseDB hosting and application connections</title>
+  <desc id="description">On one host, application backends connect over native TLS. Remote Studio uses a restricted HTTPS proxy. Local Studio and browser tools use loopback HTTP. Alternatively a Rust application opens the store directly with the embedded library.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#56dfbf"/></marker>
+    <style>
+      text{font-family:"Segoe UI",Arial,sans-serif;fill:#f3f7ff;font-size:19px;font-weight:600}
+      .detail{font-size:16px;fill:#c0d0e4;font-weight:400}
+      .label{font-size:15px;fill:#60e5c4;letter-spacing:1.6px}
+      .route{stroke:#56dfbf;stroke-width:2.2;fill:none;marker-end:url(#arrow)}
+      .node{fill:#19293d;stroke:#39516a}
+      .host{fill:#102635;stroke:#376373;stroke-dasharray:6 5}
+      .store{fill:#143a3d;stroke:#368576}
+    </style>
+    <g id="disk" fill="#194b4a" stroke="#61e2c4" stroke-width="2">
+      <path d="M-25 0v34a25 8 0 0 0 50 0V0"/>
+      <ellipse rx="25" ry="8"/>
+      <path d="M-25 17a25 8 0 0 0 50 0" fill="none"/>
+    </g>
+  </defs>
+  <rect width="1060" height="650" rx="18" fill="#101a29"/>
+  <text x="30" y="44" style="font-size:25px">Server mode</text>
+  <text x="1028" y="43" text-anchor="end" class="detail">One server owns the store</text>
+  <rect class="host" x="257" y="70" width="776" height="370" rx="15"/>
+  <text x="282" y="101" class="label">DATABASE HOST</text>
+  <text x="702" y="101" text-anchor="middle" class="label">PULSEDB SERVER</text>
+  <text x="30" y="101" class="label">CLIENTS</text>
+  <rect class="node" x="28" y="123" width="185" height="78" rx="10"/>
+  <text x="120.5" y="155" text-anchor="middle">Web or mobile</text>
+  <text x="120.5" y="180" text-anchor="middle" class="detail">Application API</text>
+  <rect class="node" x="28" y="229" width="185" height="78" rx="10"/>
+  <text x="120.5" y="261" text-anchor="middle">Remote Studio</text>
+  <text x="120.5" y="286" text-anchor="middle" class="detail">HTTPS</text>
+  <rect class="node" x="282" y="123" width="240" height="78" rx="10"/>
+  <text x="402" y="155" text-anchor="middle">Application backend</text>
+  <text x="402" y="180" text-anchor="middle" class="detail">Rust  ·  .NET 10  ·  Node.js</text>
+  <rect class="node" x="282" y="229" width="240" height="78" rx="10"/>
+  <text x="402" y="261" text-anchor="middle">Reverse proxy</text>
+  <text x="402" y="286" text-anchor="middle" class="detail">Restricted Studio routes</text>
+  <rect class="node" x="282" y="335" width="240" height="78" rx="10"/>
+  <text x="402" y="367" text-anchor="middle">Local tools</text>
+  <text x="402" y="392" text-anchor="middle" class="detail">Studio  ·  Browser console</text>
+  <path class="route" d="M213 162H280"/>
+  <path class="route" d="M213 268H280"/>
+  <rect x="589" y="123" width="227" height="290" rx="12" fill="#112033" stroke="#5784ab"/>
+  <rect x="590" y="124" width="225" height="76" rx="11" fill="#19344e"/>
+  <text x="702" y="158" text-anchor="middle">Native TLS</text>
+  <text x="702" y="182" text-anchor="middle" class="detail">127.0.0.1:7580</text>
+  <path class="route" d="M522 162H587"/>
+  <rect x="590" y="229" width="225" height="183" rx="11" fill="#19344e"/>
+  <text x="702" y="312" text-anchor="middle">Local HTTP</text>
+  <text x="702" y="337" text-anchor="middle" class="detail">127.0.0.1:8080</text>
+  <path class="route" d="M522 268H587"/>
+  <path class="route" d="M522 374H587"/>
+  <path class="route" d="M816 162H845V268H869"/>
+  <path d="M816 321H845V268" fill="none" stroke="#56dfbf" stroke-width="2.2"/>
+  <rect x="871" y="123" width="137" height="290" rx="11" class="store"/>
+  <use href="#disk" x="940" y="199"/>
+  <text x="940" y="281" text-anchor="middle">Local store</text>
+  <text x="940" y="308" text-anchor="middle" class="detail">WAL</text>
+  <text x="940" y="332" text-anchor="middle" class="detail">Checkpoints</text>
+  <g transform="translate(30 349) scale(.93)">
+  <defs>
+    <linearGradient id="mint" x1=".15" y1="0" x2=".8" y2="1">
+      <stop stop-color="#98FFE1"/><stop offset=".48" stop-color="#3AE3BB"/><stop offset="1" stop-color="#00ABA5"/>
+    </linearGradient>
+  </defs>
+  <path d="M16 1C28 1 31 4 31 16S28 31 16 31 1 28 1 16 4 1 16 1Z" fill="url(#mint)"/>
+  <path d="M15.2 6.4Q15.7 5.5 16.8 5.5H24L17.6 14H24.6L9.3 27.5 13.9 17.8H7.4Z" fill="#082636"/>
+  <path d="M7.4 17.8L17.6 14H24.6L13.9 17.8Z" fill="#135469"/>
+  </g>
+  <text x="69" y="370">PulseDB</text>
+  <text x="30" y="397" class="detail">Example ports shown</text>
+  <path stroke="#334359" d="M28 466H1032"/>
+  <text x="30" y="508" style="font-size:25px">Embedded mode</text>
+  <text x="1028" y="507" text-anchor="end" class="detail">One Rust process owns the store directly</text>
+  <rect class="node" x="29" y="538" width="279" height="78" rx="10"/>
+  <text x="168.5" y="570" text-anchor="middle">Rust application</text>
+  <text x="168.5" y="595" text-anchor="middle" class="detail">In-process calls</text>
+  <rect class="node" x="389" y="538" width="280" height="78" rx="10"/>
+  <text x="529" y="570" text-anchor="middle">PulseDB library</text>
+  <text x="529" y="595" text-anchor="middle" class="detail">No network listener</text>
+  <rect class="store" x="750" y="538" width="280" height="78" rx="10"/>
+  <text x="890" y="570" text-anchor="middle">Local store</text>
+  <text x="890" y="595" text-anchor="middle" class="detail">WAL and checkpoints</text>
+  <path class="route" d="M308 577H387"/>
+  <path class="route" d="M669 577H748"/>
+</svg>

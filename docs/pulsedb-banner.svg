@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 182" width="1060" height="182" role="img" aria-labelledby="name">
+  <title id="name">PulseDB — Relational data and JSON documents in one Rust database</title>
+  <defs>
+    <linearGradient id="bg" x2="1" y2=".3">
+      <stop stop-color="#101a29"/><stop offset="1" stop-color="#0b3140"/>
+    </linearGradient>
+    <pattern id="grid" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="11" cy="11" r="1" fill="#75dece" opacity=".23"/>
+    </pattern>
+    <linearGradient id="signal">
+      <stop stop-color="#46e6bf" stop-opacity="0"/><stop offset=".45" stop-color="#46e6bf"/><stop offset="1" stop-color="#a1fff1"/>
+    </linearGradient>
+  </defs>
+  <rect width="1060" height="182" rx="18" fill="url(#bg)"/>
+  <rect x="630" y="6" width="418" height="170" fill="url(#grid)"/>
+  <path d="M578 91H757L780 61L804 125L839 30L869 150L896 76L912 91H1001" fill="none" stroke="url(#signal)" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="1001" cy="91" r="12" fill="#61f7da" opacity=".15"/>
+  <circle cx="1001" cy="91" r="5" fill="#a1fff1"/>
+  <g transform="translate(38 43) scale(3)">
+  <defs>
+    <linearGradient id="mint" x1=".15" y1="0" x2=".8" y2="1">
+      <stop stop-color="#98FFE1"/><stop offset=".48" stop-color="#3AE3BB"/><stop offset="1" stop-color="#00ABA5"/>
+    </linearGradient>
+  </defs>
+  <path d="M16 1C28 1 31 4 31 16S28 31 16 31 1 28 1 16 4 1 16 1Z" fill="url(#mint)"/>
+  <path d="M15.2 6.4Q15.7 5.5 16.8 5.5H24L17.6 14H24.6L9.3 27.5 13.9 17.8H7.4Z" fill="#082636"/>
+  <path d="M7.4 17.8L17.6 14H24.6L13.9 17.8Z" fill="#135469"/>
+  </g>
+  <g font-family="Segoe UI,Arial,sans-serif">
+    <text x="158" y="97" font-size="66" letter-spacing="-2" font-weight="700" fill="#f3f7ff">Pulse<tspan fill="#56dfbf">DB</tspan></text>
+    <text x="161" y="132" font-size="21" fill="#c2d6e8">Relational data and JSON documents in Rust</text>
+  </g>
+</svg>

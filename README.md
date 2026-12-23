@@ -1,10 +1,21 @@
-# PulseDB
+# ![PulseDB](docs/pulsedb-banner.svg)
 
-PulseDB is a single-node database written in Rust for relational data and JSON documents. Embed it in a Rust application, run a local server for .NET or Node.js, or open a store directly in **PulseDB Studio** on Windows. One directory holds the store.
+<p align="center">
+  <a href="https://github.com/helmutsreinis/S2G-Service-DB/actions/workflows/verification.yml"><img alt="Release checks on main" src="https://github.com/helmutsreinis/S2G-Service-DB/actions/workflows/verification.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/helmutsreinis/S2G-Service-DB/releases/tag/studio-v0.1.0"><img alt="Studio 0.1.0 for Windows x64" src="https://img.shields.io/badge/Studio-0.1.0%20%C2%B7%20Windows%20x64-087f72"></a>
+  <a href="rust-toolchain.toml"><img alt="Rust 1.100.1" src="https://img.shields.io/badge/Rust-1.100.1-a84f23?logo=rust"></a>
+  <a href="docs/pc17.md"><img alt="Checkpoint format PC17" src="https://img.shields.io/badge/Checkpoint-PC17-285e95"></a>
+</p>
 
-**[Download signed Studio 0.1.0 for Windows x64](https://github.com/helmutsreinis/S2G-Service-DB/releases/download/studio-v0.1.0/PulseDB-Studio-win-x64.zip)** · [Verify the download](docs/studio.md#install-the-signed-windows-release) · [Release notes](https://github.com/helmutsreinis/S2G-Service-DB/releases/tag/studio-v0.1.0)
+<p align="center">
+  <strong><a href="https://github.com/helmutsreinis/S2G-Service-DB/releases/download/studio-v0.1.0/PulseDB-Studio-win-x64.zip">Download signed Studio for Windows x64</a></strong> ·
+  <a href="docs/studio.md#install-the-signed-windows-release">Verify the download</a> ·
+  <a href="https://github.com/helmutsreinis/S2G-Service-DB/releases/tag/studio-v0.1.0">Release notes</a>
+</p>
 
-[Studio tour](#studio-tour) · [PostgreSQL comparison](#pulsedb-vs-postgresql) · [Hosting options](#hosting-options) · [Build from source](#build-and-package) · [API reference](docs/operations.md)
+**PulseDB** stores relational data and JSON documents in one directory. Embed the engine in a Rust application, connect a .NET or Node.js backend over TLS, or open a store in **PulseDB Studio** on Windows.
+
+[Studio tour](#studio-tour) · [PostgreSQL comparison](#pulsedb-vs-postgresql) · [Architecture](#architecture) · [Hosting options](#hosting-options) · [Build](#build-and-package) · [API reference](docs/operations.md)
 
 > [!IMPORTANT]
 > PulseDB is a development prototype. Use synthetic data on an isolated machine. Store files contain plaintext records and password hashes. Keep the HTTP listener private. See [implementation status](IMPLEMENTATION_STATUS.md) and [operating limits](docs/architecture.md).
@@ -66,6 +77,23 @@ PulseDB is a single-node database written in Rust for relational data and JSON d
 **How to read these results.** Two published S2G Automation benchmark series measured specific .NET 10 calls over local TLS with four pooled connections, 1,000 seeded workflows and PostgreSQL 16.16. Values are medians of four trial summaries. The write series enabled PulseDB's opt-in adaptive group commit. WSL2 used virtual storage backed by Windows. These runs do not establish native Linux performance, equivalent power-loss protection or whole-application capacity.
 
 [Read benchmark and methodology](benchmarks/automation-perf.md) · [Write throughput and p99](benchmarks/automation-tail.md) · [Raw reads](benchmarks/automation-perf.jsonl) · [Raw writes](benchmarks/automation-tail.jsonl) · [Harness](drivers/dotnet/Automation/README.md)
+
+## Architecture
+
+Choose **server mode** when several clients need the same data. Choose **embedded mode** when one Rust application owns the store. Only one process can open a store directory at a time.
+
+[![PulseDB architecture. A backend uses native TLS. Remote Studio reaches local HTTP through an HTTPS proxy. A Rust application can instead embed PulseDB and open the store directly.](docs/hosting-architecture.svg)](docs/hosting-architecture.svg)
+
+**Application traffic** goes through your backend. Authorize the request there, bind query parameters and keep database credentials out of the browser. The backend connects to the native TLS listener on the same host and pins the server certificate.
+
+**Administrative traffic** uses the local HTTP listener. For remote Studio access, restrict the HTTPS proxy to authorized administrators and [allow only the required routes](docs/studio.md#configure-a-remote-endpoint). Both PulseDB listeners bind to `127.0.0.1`. The ports in the diagram match the example below.
+
+| Integration | Starting point |
+| --- | --- |
+| .NET 10 | [Typed client, ADO.NET and EF Core](drivers/dotnet/README.md) |
+| Node.js and Next.js | [TLS driver and transactions](drivers/node/README.md) |
+| Rust | [Embedded example](examples/embedded.rs) · [Pipelined TLS client](examples/pipeline_tls.rs) |
+| Website | [Backend example](examples/website.mjs) · [Request and authorization flow](docs/operations.md#connecting-a-website) |
 
 ## Hosting options
 
