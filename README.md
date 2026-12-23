@@ -1,18 +1,117 @@
 # PulseDB
 
-**[Download PulseDB Studio 0.1.0 for Windows x64](https://github.com/helmutsreinis/S2G-Service-DB/releases/tag/studio-v0.1.0)** · [Installation and signature checks](docs/studio.md#install-the-signed-windows-release) · [Illustrated Studio guide](docs/studio.md)
+PulseDB is a single-node database written in Rust for relational data and JSON documents. Embed it in a Rust application, run a local server for .NET or Node.js, or open a store directly in **PulseDB Studio** on Windows. One directory holds the store.
 
-Right-click a table to [explore dependencies](docs/studio.md#explore-table-dependencies), or right-click a record to [count and open referencing rows](docs/studio.md#find-rows-that-reference-a-record).
+**[Download signed Studio 0.1.0 for Windows x64](https://github.com/helmutsreinis/S2G-Service-DB/releases/download/studio-v0.1.0/PulseDB-Studio-win-x64.zip)** · [Verify the download](docs/studio.md#install-the-signed-windows-release) · [Release notes](https://github.com/helmutsreinis/S2G-Service-DB/releases/tag/studio-v0.1.0)
 
-[Deployment runbook and executable migration rehearsal](docs/deployment-migrations.md) covers rolling application upgrades, EF Core 10, validation failures, process recovery and restoring a backup.
+[Studio tour](#studio-tour) · [PostgreSQL comparison](#pulsedb-vs-postgresql) · [Hosting options](#hosting-options) · [Build from source](#build-and-package) · [API reference](docs/operations.md)
+
+> [!IMPORTANT]
+> PulseDB is a development prototype. Use synthetic data on an isolated machine. Store files contain plaintext records and password hashes. Keep the HTTP listener private. See [implementation status](IMPLEMENTATION_STATUS.md) and [operating limits](docs/architecture.md).
+
+## Studio tour
+
+[![PulseDB Studio in light mode with the database navigator, SQL editor, orders grid and object inspector](docs/studio/orders-light.png)](docs/studio.md)
+
+**Try an order investigation.** Extract the whole ZIP, launch **PulseDB Studio.exe** and choose **Open retail sample**. Set an admin password, sign in and open `retail.orders`. Right-click order **11** and choose **View referencing rows**. The sample has two order items and one payment. Choose **Open filtered** to see just those items, then use **Back** to return to the order.
+
+| Explore the schema | Inspect a single record |
+| --- | --- |
+| [![Incoming and outgoing foreign keys for orders](docs/studio/table-dependencies.png)](docs/studio/table-dependencies.png) | [![Counts and filtered navigation for order 11](docs/studio/row-references.png)](docs/studio/row-references.png) |
+| [Right-click a table](docs/studio.md#explore-table-dependencies) to follow parent and child tables, inspect cascade rules or focus the ER diagram. | [Right-click a row](docs/studio.md#find-rows-that-reference-a-record) to count records by referencing table. Studio follows declared keys visible to your account. |
+
+| Task | What Studio offers |
+| --- | --- |
+| [Write and tune SQL](docs/studio.md#design-and-explain-a-query) | Build a query visually, inspect a graphical execution plan and compare results across runs. |
+| [Edit and export data](docs/studio.md#explore-and-edit-rows) | Edit cells, commit or roll back changes, preview cascade deletes and copy ranges as JSON, CSV, XML, HTML or SQL. |
+| [Debug a business process](docs/studio.md#trace-related-changes) | Capture a baseline, follow related changes in time order and compare saved runs. Studio flags gaps when it cannot reconstruct intermediate values. |
+| [Investigate a slowdown](docs/studio.md#investigate-a-slow-query) | Inspect live sessions and blockers, cancel queries, disconnect users and [keep alerts running in the Windows tray](docs/studio.md#keep-alerts-running-on-windows). |
+| [Move data](docs/studio.md#import-postgresql) | Inspect a PostgreSQL source and import into a new or existing database with per-table progress and verification. Requires Node.js 22+. |
+| [Rehearse a deployment](docs/studio.md#migration-manager) | Review migration history, discover EF Core 10 migrations, simulate on a copy and approve execution for an offline local store. |
+
+[Full illustrated guide](docs/studio.md) · [Desktop and browser differences](#pulsedb-studio) · [Keyboard shortcuts](docs/studio.md#keyboard-shortcuts)
+
+## PulseDB vs PostgreSQL
+
+**Which database was faster depended on the query.** PulseDB loaded a complete workflow graph in **1.413 ms** versus **3.107 ms** for PostgreSQL, a 55% reduction in median latency. For a list of 50 workflows with 200 nodes, PostgreSQL finished in **8.111 ms** versus **10.893 ms** for PulseDB.
+
+![Read latency and concurrent write throughput for PulseDB and PostgreSQL. PulseDB led on individual lookups and graph loads. PostgreSQL led on bulk reads and default-setting writes.](docs/automation-comparison.svg)
+
+**Writes were sensitive to the host and WAL sync method.** With four concurrent lease renewals, PulseDB reached 78% of PostgreSQL throughput on WSL2 and 26% on Windows at PostgreSQL defaults. In a separate Windows run with PostgreSQL set to `fsync_writethrough`, PulseDB completed 31% more renewals per second. PostgreSQL still had slightly lower p99 latency in that run, at 7.61 ms versus 7.89 ms.
+
+<details>
+<summary><strong>See the numbers, including tracked saves and counter updates</strong></summary>
+
+**Windows reads** · Median latency in milliseconds. Lower is better.
+
+| Operation | PulseDB | PostgreSQL |
+| --- | ---: | ---: |
+| Execution lookup by workflow ID | **0.435** | 0.706 |
+| Complete editor graph in one statement | **1.413** | 3.107 |
+| 50 workflows with 200 nodes | 10.893 | **8.111** |
+| Counts and sums grouped by status | 0.889 | **0.798** |
+
+**Writes** · Operations per second across all writers. Higher is better. Each pair is **PulseDB / PostgreSQL**. The column headings identify PostgreSQL's WAL sync method.
+
+| Workload | WSL2 ext4 · fdatasync | Windows · open_datasync | Windows · fsync_writethrough |
+| --- | ---: | ---: | ---: |
+| Lease renewal | 130.4 / 225.6 | 277.6 / 918.3 | 264.3 / 242.3 |
+| EF tracked save with lookup | 121.3 / 196.8 | 241.3 / 649.4 | 239.5 / 224.5 |
+| Four counter writers | 435.8 / 633.3 | 855.1 / 1412.9 | 852.0 / 522.1 |
+| Four leases renewed serially | 138.8 / 251.4 | 289.9 / 1100.5 | 274.8 / 270.8 |
+| Four leases renewed concurrently | 543.1 / 692.8 | 973.6 / 3693.1 | 970.3 / 741.3 |
+
+</details>
+
+**How to read these results.** Two published S2G Automation benchmark series measured specific .NET 10 calls over local TLS with four pooled connections, 1,000 seeded workflows and PostgreSQL 16.16. Values are medians of four trial summaries. The write series enabled PulseDB's opt-in adaptive group commit. WSL2 used virtual storage backed by Windows. These runs do not establish native Linux performance, equivalent power-loss protection or whole-application capacity.
+
+[Read benchmark and methodology](benchmarks/automation-perf.md) · [Write throughput and p99](benchmarks/automation-tail.md) · [Raw reads](benchmarks/automation-perf.jsonl) · [Raw writes](benchmarks/automation-tail.jsonl) · [Harness](drivers/dotnet/Automation/README.md)
+
+## Hosting options
+
+| Where you want to run PulseDB | How to start | How clients connect |
+| --- | --- | --- |
+| Windows desktop | Open **Create database** or **Local folder** in [Studio](docs/studio.md#connect). | Studio manages the bundled server. For an already open store, select **Running server**. |
+| In a Rust application | Run `cargo run --locked --no-default-features --example embedded`. | The [embedded example](examples/embedded.rs) opens the store in the application process. |
+| Linux or Windows server | [Build the native package](#build-and-package) and run one server per store. The server needs no .NET runtime. | Use the native TLS port from [Rust](src/net.rs), [Node.js](drivers/node/README.md) or [.NET 10 and EF Core](drivers/dotnet/README.md). |
+| Remote Studio administration | Put an access-controlled HTTPS reverse proxy on the server host. Set `PULSE_STUDIO_ORIGIN` before starting PulseDB and follow the [route allowlist](docs/studio.md#configure-a-remote-endpoint). | Enter the HTTPS root URL in Studio. Keep both database listeners on loopback. |
+| Isolated container experiment | Review the [unverified Compose recipe](docs/operations.md#container-recipe). | The example uses a named volume and disables networking. Run the CLI inside the container. |
+
+### Start a local server on Linux
+
+From the repository root, after [building](#build-and-package), run this Bash example with a **new** store on a local disk. Choose a unique password of 12–256 bytes. The sample uses fixed loopback ports so clients can reconnect.
+
+```bash
+(
+  set -e
+  umask 077
+  store="$HOME/pulsedb-retail"
+  server=./target/package/pulsedb
+  export PULSE_USER=admin
+  read -rsp 'Admin password: ' PULSE_PASSWORD
+  echo
+  export PULSE_PASSWORD
+  "$server" init "$store"
+  "$server" seed "$store"    # Optional sample data
+  unset PULSE_PASSWORD
+  exec "$server" serve "$store" 7580 8080
+)
+```
+
+| Endpoint | Use |
+| --- | --- |
+| `127.0.0.1:7580` | Native TLS clients. Pin the store's `server.der`. The default identity changes at restart. See [stable certificate configuration](docs/operations.md#listeners-and-login). |
+| `http://127.0.0.1:8080` | Studio, browser console and local HTTP API. Check readiness with `curl --fail http://127.0.0.1:8080/health`. |
+
+On subsequent starts, run **only** `./target/package/pulsedb serve "$HOME/pulsedb-retail" 7580 8080`. To require ext4, use `sh scripts/serve-ext4.sh ./target/package/pulsedb "$HOME/pulsedb-retail" 7580 8080` instead. For Windows commands and automatically assigned ports, see [Run the console](#run-the-console).
+
+[Back up and restore](docs/studio.md#back-up-and-restore) · [Graceful shutdown](docs/operations.md#graceful-shutdown) · [Connect a website](docs/operations.md#connecting-a-website) · [Deployment rehearsal](docs/deployment-migrations.md)
+
+## Engine and operating notes
 
 See [compound joins and predicate pushdown](docs/optimizer.md#compound-joins-and-predicate-pushdown), [online row rewrites](docs/migrations.md#online-row-rewrites), [durable job recovery](docs/migrations.md#resuming-a-job-after-restart) and [rewrite measurements](benchmarks/rewrite.md).
 
 See [multi-table plans, partitioned hash joins and index-assisted ordering](docs/optimizer.md#multi-table-plans), [query statistics, compound filters and background index builds](docs/optimizer.md) and [snapshot streaming and parallel TLS reads](docs/streaming.md).
-
-PulseDB is a single-node Rust database prototype for relational records and JSON documents. It includes an embedded library, a TLS client and server, a terminal client, a browser console, an MCP server and a transactional webhook queue. It stores data in a directory you choose. It does not need .NET or a separate database service.
-
-**Use synthetic data on an isolated development machine.** The console and MCP HTTP transport use unencrypted loopback HTTP. Files contain plaintext records and password hashes. There is no network deployment profile. The storage format is experimental. See [implementation status](IMPLEMENTATION_STATUS.md) and [operating limits](docs/architecture.md).
 
 PC17 is the frozen checkpoint ceiling. The [compatibility and recovery guide](docs/pc17.md) covers historical readers, the opt-in Linux ext4 launcher, reproducible cache-loss and guest restart tests, and automated checks. See [verification results and limitations](benchmarks/pc17-stability.md).
 
