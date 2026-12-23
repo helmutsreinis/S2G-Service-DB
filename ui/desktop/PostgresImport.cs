@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Media;
 
 namespace PulseDB.Studio;
 
@@ -29,13 +30,13 @@ public partial class MainWindow
             Add(box);
             return box;
         }
-        Add(new TextBlock { Text = "PostgreSQL   →   " + tab.Profile.Name, FontSize = 21, FontWeight = FontWeights.SemiBold });
-        Add(new TextBlock { Text = "Read-only source snapshot over TLS    /    Node.js 22+ required", Foreground = Paint("#57E4BB") });
-        var paste = new Expander { Header = "Paste a PostgreSQL URL or .NET connection string", Foreground = Paint("#79BFFF"),
+        Add(new TextBlock { Text = "PostgreSQL   →   " + tab.Profile.Name, FontSize = 19, FontWeight = FontWeights.SemiBold });
+        Add(new TextBlock { Text = "Read-only source snapshot over TLS    /    Node.js 22+ required", Foreground = (Brush)Resources["Mint"] });
+        var paste = new Expander { Header = "Paste a PostgreSQL URL or .NET connection string", Foreground = AccentBrush("#79BFFF"),
             Margin = new Thickness(0,14,0,0), IsExpanded = true };
         var pasted = new PasswordBox { MaxLength = 16384, Margin = new Thickness(0,7,0,6) };
         var apply = new Button { Content = "Fill connection fields", HorizontalAlignment = HorizontalAlignment.Left };
-        var hint = new TextBlock { TextWrapping = TextWrapping.Wrap, Foreground = Paint("#B2C4D7"),
+        var hint = new TextBlock { TextWrapping = TextWrapping.Wrap, Foreground = (Brush)Resources["Dim"],
             Text = "postgresql://… or Host=…;Database=…;Username=…;Password=…   •   TLS verification stays on. Other driver settings are ignored." };
         var panel = new StackPanel();
         panel.Children.Add(hint);
@@ -51,7 +52,7 @@ public partial class MainWindow
         var secret = new PasswordBox();
         Add(secret);
         var ca = Field("Optional trusted PostgreSQL CA file  ·  PEM path");
-        var binding = new CheckBox { Content = "Require SCRAM channel binding", Foreground = Paint("#DBE6F3"), Margin = new Thickness(0,10,0,0) };
+        var binding = new CheckBox { Content = "Require SCRAM channel binding", Foreground = (Brush)Resources["Ink"], Margin = new Thickness(0,10,0,0) };
         Add(binding);
         var target = Field("Destination database name  ·  lowercase letters, digits and underscores");
         var modes = new WrapPanel { Margin = new Thickness(0,12,0,0) };
@@ -64,7 +65,7 @@ public partial class MainWindow
         var password = new PasswordBox();
         Add(password);
         Add(new TextBlock { Text = "Back up first and pause other writers. Conflicting tables stop the import. Failed copies may leave partial tables. Roles, policies, views and trigger behavior are not migrated.",
-            TextWrapping = TextWrapping.Wrap, Foreground = Paint("#FFBE6A"), Margin = new Thickness(0,14,0,10) });
+            TextWrapping = TextWrapping.Wrap, Foreground = AccentBrush("#FFBE6A"), Margin = new Thickness(0,14,0,10) });
         var actions = new WrapPanel();
         var inspect = new Button { Content = "Inspect source" };
         var copy = new Button { Content = "Import and verify", Margin = new Thickness(10,0,0,0), IsEnabled = false };

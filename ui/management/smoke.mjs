@@ -95,6 +95,7 @@ try {
     await page.getByRole("button", { name: /Run SQL/ }).click();
     await page.getByRole("columnheader", { name: "id", exact: true }).waitFor();
     await page.getByRole("button", { name: "Refresh", exact: true }).waitFor();
+    await page.getByRole("button",{name:"Operations",exact:true}).click();
     await page.getByRole("button", { name: "Writes", exact: true }).click();
     await page.getByRole("meter", { name: "Disk sync" }).waitFor();
     assert.equal(
@@ -166,7 +167,7 @@ try {
       false,
     );
     await page.getByRole("button", { name: "Refresh", exact: true }).waitFor();
-    await page.getByRole("button", { name: "Users", exact: true }).click();
+    await page.getByRole("button", { name: "Access", exact: true }).click();
     await page.getByRole("cell", { name: "admin", exact: true }).waitFor();
     const policy = page.locator(".security");
     await policy.getByRole("combobox", {name:"Account",exact:true}).selectOption("audittest");
@@ -185,6 +186,7 @@ try {
       await policy.getByRole("button",{name:"Confirm change"}).click();
       await policy.getByText(/Saved · Manage monitoring access/).waitFor();
     }
+    await page.getByRole("button",{name:"Operations",exact:true}).click();
     await page.getByRole("button",{name:"Activity",exact:true}).click();
     await page.getByLabel("Audit action").fill("apply_access");
     await page.getByRole("button",{name:"Filter activity"}).click();
@@ -231,7 +233,7 @@ try {
       await page.getByRole("cell", { name: "990", exact: true }).waitFor();
     }
     if (width === 390) {
-      await page.getByRole("button", {name:"Users",exact:true}).click();
+      await page.getByRole("button", {name:"Access",exact:true}).click();
       await policy.getByRole("combobox", {name:"Change",exact:true}).selectOption("set_tenant");
       // The observer has store-wide monitoring rights and cannot be tenant-bound.
       await policy.getByRole("combobox", {name:"Account",exact:true}).selectOption("audittest");
@@ -250,7 +252,7 @@ try {
     await page.getByLabel("Password").fill(monitorPassword);
     await page.getByRole("button",{name:/Sign in/}).click();
     await page.getByRole("button",{name:"Refresh",exact:true}).waitFor();
-    await page.getByRole("button",{name:"Monitor",exact:true}).click();
+    await page.getByRole("button",{name:"Operations",exact:true}).click();
     await page.getByText("Webhook queue",{exact:true}).waitFor();
     await page.getByText("Retained history",{exact:true}).waitFor();
     assert.equal(await page.locator(".trend").count(), 6);

@@ -4,6 +4,23 @@ Use this guide to set up a workspace, investigate a slow query, transfer Postgre
 
 [Connect](#connect) · [Back up and restore](#back-up-and-restore) · [Import PostgreSQL](#import-postgresql) · [Investigate a slow query](#investigate-a-slow-query) · [Find](#find-tables-and-tools) · [Compare schemas](#compare-table-schemas) · [Explore and edit rows](#explore-and-edit-rows) · [Review a cascade](#review-a-cascade) · [Manage access](#manage-access)
 
+## Navigation and appearance
+
+Use the four groups across the top of the workspace. Choosing a group opens its first tool. The other tools in that group appear beside it or underneath on smaller screens. **Ctrl+K** jumps directly to a tool in any group.
+
+| Group | Tools |
+| --- | --- |
+| **Query** | SQL Editor, ER Diagram, Query Builder, Procedures |
+| **Data flow** | Webhooks, Deliveries, MCP |
+| **Access** | Users, Approvals |
+| **Operations** | Monitor, Sessions, Activity, Writes |
+
+Choose **Light mode** in the top-right corner of the Windows toolbar. Choose **Dark mode** to switch back. Studio remembers the setting on this PC and updates all open workspaces without reloading them. In the browser, use the sun or moon on the sign-in screen or workspace toolbar. The browser saves its preference for the current origin when local storage is available.
+
+![Windows connection manager in light mode](studio/connections-light.png)
+
+![Query group with the SQL editor, navigator, results and inspector in light mode](studio/orders-light.png)
+
 ## Connect
 
 Extract the entire Windows x64 package and run **PulseDB Studio.exe**. Keep the bundled server and **Transfer** directory alongside the application. Windows needs the Microsoft Edge WebView2 Runtime. PostgreSQL transfer also needs Node.js 22 or newer on PATH.
@@ -76,7 +93,7 @@ PostgreSQL roles, row security policies, views and trigger behavior need separat
 
 ## Investigate a slow query
 
-Open **Sessions** as a human administrator. **Live sessions** docks the same inspector beside an editor. Each row represents a login. The same account can have multiple sessions, and a session can have multiple requests.
+Open **Operations → Sessions** as a human administrator. **Live sessions** docks the same inspector beside an editor. Each row represents a login. The same account can have multiple sessions, and a session can have multiple requests.
 
 ![Live Sessions showing a login idle in a transaction and its masked last SQL statement](studio/sessions.png)
 
@@ -90,7 +107,7 @@ The report covers up to 512 valid logins. Polling can miss short statements. The
 
 ![Monitor displaying write, flush, queue and webhook trends](studio/monitor.png)
 
-Open **Monitor** to correlate wait spikes with queued writers and sync time. If the oldest snapshot is growing, check **Writes** and compare it with the age of idle transactions.
+Open **Operations → Monitor** to correlate wait spikes with queued writers and sync time. If the oldest snapshot is growing, check **Writes** and compare it with the age of idle transactions.
 
 ## Find tables and tools
 
@@ -149,14 +166,14 @@ Right-click a row with a complete primary key and choose **Preview cascade delet
 ![Read-only cascade preview with dependent orders selected](studio/cascade.png)
 
 1. As an authorized operator, choose **Request approval**. The request expires after five minutes.
-2. A different administrator opens **Approvals → Review rows** and selects **Approve reviewed plan**. Approval alone leaves the data in place.
+2. A different administrator opens **Access → Approvals → Review rows** and selects **Approve reviewed plan**. Approval alone leaves the data in place.
 3. The requester reviews the plan again, selects **Execute approved plan**, types `DELETE` and confirms. Recheck the affected tables afterward.
 
 The workflow requires autocommit. The server checks permissions and the reviewed data again. Studio refuses previews exceeding 500 affected rows or 2 MiB of row details. Independent approval applies to this cascade workflow. Direct SQL and ordinary grid operations retain their existing permissions.
 
 ## Manage access
 
-Choose **Users → New operator** to create a login without table grants. Grant only the access needed. Compare the operator with another login in **Effective access** and select **Differences only**. Tenant rules, column restrictions, account status and expiry still apply.
+Choose **Access → Users → New operator** to create a login without table grants. Grant only the access needed. Compare the operator with another login in **Effective access** and select **Differences only**. Tenant rules, column restrictions, account status and expiry still apply.
 
 ![Table-level permission comparison between operator and administrator](studio/permissions.png)
 

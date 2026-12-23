@@ -88,13 +88,23 @@ try {
   await page.getByLabel("Password", { exact: true }).waitFor();
   await page.locator(".artwork").waitFor();
   await shot("connect");
+  await button("Switch to light mode").click();
+  await page.reload();
+  await button("Switch to dark mode").click();
+  assert.equal(await page.locator("html").getAttribute("data-theme"), "dark");
   await page.getByLabel("Password", { exact: true }).fill(password);
   await button("Sign in").click();
   const orders = page
     .locator(".tree")
     .getByRole("button", { name: "orders", exact: true });
   await orders.waitFor();
+  assert.deepEqual(
+    await page.locator(".tool-groups button").allTextContents(),
+    ["Query", "Data flow", "Access", "Operations"],
+  );
   await shot("catalog");
+  await button("Switch to light mode").click();
+  assert.equal(await page.locator("html").getAttribute("data-theme"), "light");
   await button("Compare schemas").click();
   const target = page.getByLabel("Table to compare");
   await target.selectOption("retail.customers");
@@ -125,6 +135,16 @@ try {
   await search.press("Enter");
   await page.getByText("Rows 1–16").waitFor();
   await page.getByText("Object Inspector").waitFor();
+  await shot("orders-light");
+  const editorText = await page
+    .locator(".cm-content:visible")
+    .first()
+    .innerText();
+  await button("Switch to dark mode").click();
+  assert.equal(
+    await page.locator(".cm-content:visible").first().innerText(),
+    editorText,
+  );
   await shot("orders");
   await page.getByLabel("Filter this page").fill("Completed");
   const keyCell = page.locator(".output:not([hidden]) .fk-value").first();
@@ -161,6 +181,7 @@ try {
     sql: "select name from retail.customers where name = 'private literal'",
   });
   await api({ op: "begin" });
+  await button("Operations").click();
   await button("Sessions").click();
   const sessions = page.locator(".session-table tbody tr");
   await sessions.nth(1).waitFor();

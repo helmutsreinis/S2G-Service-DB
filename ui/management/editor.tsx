@@ -35,12 +35,19 @@ import { sql } from "@codemirror/lang-sql";
 import { tags } from "@lezer/highlight";
 
 const colors = HighlightStyle.define([
-  { tag: [tags.keyword, tags.operatorKeyword], color: "#c8a4ff" },
-  { tag: [tags.string, tags.regexp], color: "#91e6bb" },
-  { tag: [tags.number, tags.bool, tags.null], color: "#ffc77e" },
-  { tag: [tags.typeName, tags.function(tags.name)], color: "#79c6ff" },
-  { tag: [tags.operator, tags.punctuation], color: "#8fc5e4" },
-  { tag: tags.comment, color: "#7991a2", fontStyle: "italic" },
+  { tag: [tags.keyword, tags.operatorKeyword], color: "var(--violet,#c8a4ff)" },
+  { tag: [tags.string, tags.regexp], color: "var(--teal, #91e6bb)" },
+  { tag: [tags.number, tags.bool, tags.null], color: "var(--amber, #ffc77e)" },
+  {
+    tag: [tags.typeName, tags.function(tags.name)],
+    color: "var(--blue, #79c6ff)",
+  },
+  { tag: [tags.operator, tags.punctuation], color: "var(--blue, #8fc5e4)" },
+  {
+    tag: tags.comment,
+    color: "var(--secondary, #7991a2)",
+    fontStyle: "italic",
+  },
 ]);
 function language(tables: string[], table: string, fields: string[]) {
   const schema: Record<string, Record<string, string[]>> = Object.create(null);

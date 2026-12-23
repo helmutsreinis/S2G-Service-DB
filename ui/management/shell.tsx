@@ -30,6 +30,9 @@ import {
   Server,
   SquareFunction,
   SquareTerminal,
+  Sun,
+  Moon,
+  Shield,
   Table2,
   UserRound,
   Users,
@@ -42,7 +45,7 @@ const version =
 function Brand() {
   return (
     <h1>
-      <img src="/flash.svg" alt="" width="31" height="34" />
+      <img src="/flash.svg" alt="" width="26" height="26" />
       PulseDB <span>Studio</span>
       <small>v{version}</small>
     </h1>
@@ -140,7 +143,8 @@ export function Login({
           <Artwork />
           <div className="splash-caption">
             <span>
-              <Server /> Local server
+              <Server />{" "}
+              {location.protocol === "https:" ? "HTTPS server" : "Local server"}
             </span>
             <code>{location.host}</code>
           </div>
@@ -189,6 +193,7 @@ export function Login({
             {busy ? "Connecting…" : "Sign in"}
             <ArrowRight />
           </button>
+          <ThemeButton />
           <small>
             <Server /> {location.host}
           </small>
@@ -213,6 +218,58 @@ const tools = {
   Writes: HardDrive,
   MCP: Network,
 };
+const groups = [
+  {
+    title: "Query",
+    icon: SquareTerminal,
+    pages: ["Query", "ER Diagram", "Query Builder", "Procedures"],
+  },
+  {
+    title: "Data flow",
+    icon: Workflow,
+    pages: ["Webhooks", "Deliveries", "MCP"],
+  },
+  { title: "Access", icon: Shield, pages: ["Users", "Approvals"] },
+  {
+    title: "Operations",
+    icon: Gauge,
+    pages: ["Monitor", "Sessions", "Activity", "Writes"],
+  },
+] as const;
+
+const desktop = !!document.querySelector("meta[name=studio-user]");
+if (!desktop) {
+  try {
+    if (localStorage.getItem("studio-theme") === "light")
+      document.documentElement.dataset.theme = "light";
+  } catch {}
+}
+function ThemeButton() {
+  const [light, set] = useState(
+    document.documentElement.dataset.theme === "light",
+  );
+  if (desktop) return null;
+  const label = light ? "Switch to dark mode" : "Switch to light mode";
+  return (
+    <button
+      type="button"
+      className="icon theme-switch"
+      title={label}
+      aria-label={label}
+      onClick={() => {
+        const next = light ? "dark" : "light";
+        set(!light);
+        document.documentElement.dataset.theme = next;
+        try {
+          localStorage.setItem("studio-theme", next);
+        } catch {}
+      }}
+    >
+      {light ? <Moon /> : <Sun />}
+    </button>
+  );
+}
+
 export function Header({
   api,
   tables,
@@ -243,6 +300,8 @@ export function Header({
   toggle: () => void;
 }) {
   const help = useRef<HTMLDialogElement>(null);
+  const current =
+    groups.find((g) => g.pages.some((name) => name === page)) ?? groups[0];
   return (
     <>
       <header className="top">
@@ -269,6 +328,7 @@ export function Header({
           open={open}
           locked={locked}
         />
+        <ThemeButton />
         {page !== "Sessions" && (
           <button
             className="quiet session-toggle"
@@ -303,21 +363,44 @@ export function Header({
           <LogOut />
         </button>
       </header>
-      <nav aria-label="Studio tools">
-        {Object.entries(tools).map(([name, Icon]) => (
-          <button
-            key={name}
-            disabled={locked}
-            aria-label={name}
-            title={name}
-            aria-current={page === name ? "page" : undefined}
-            className={page === name ? "active" : ""}
-            onClick={() => open(name)}
-          >
-            <Icon />
-            {name === "Query" ? "SQL Editor" : name}
-          </button>
-        ))}
+      <nav className="tool-nav" aria-label="Studio tools">
+        <div className="tool-groups" role="group" aria-label="Tool groups">
+          {groups.map(({ title, icon: Icon, pages }) => (
+            <button
+              key={title}
+              aria-pressed={title === current.title}
+              disabled={locked}
+              onClick={() => open(pages[0])}
+            >
+              <Icon />
+              {title}
+            </button>
+          ))}
+        </div>
+        <div
+          className="tool-pages"
+          role="group"
+          aria-label={current.title + " tools"}
+        >
+          {current.pages.map((name) => {
+            const Icon = tools[name];
+            const label = name === "Query" ? "SQL Editor" : name;
+            return (
+              <button
+                key={name}
+                disabled={locked}
+                aria-label={label}
+                title={label}
+                aria-current={page === name ? "page" : undefined}
+                className={page === name ? "active" : ""}
+                onClick={() => open(name)}
+              >
+                <Icon />
+                {label}
+              </button>
+            );
+          })}
+        </div>
       </nav>
       <dialog ref={help} className="help">
         <button

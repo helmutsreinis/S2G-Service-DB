@@ -10,7 +10,7 @@ using System.Windows;
 namespace PulseDB.Studio;
 
 // The editor is part of this executable. Only the authenticated data API uses the network.
-internal sealed class Workspace(Connection profile, Server server) : IAsyncDisposable
+internal sealed class Workspace(Connection profile, Server server, bool light) : IAsyncDisposable
 {
     static readonly Assembly Assembly = typeof(Workspace).Assembly;
     public static readonly string Version = Assembly.GetName().Version!.ToString(3);
@@ -48,6 +48,16 @@ internal sealed class Workspace(Connection profile, Server server) : IAsyncDispo
         core.Navigate(Address.AbsoluteUri);
     }
 
+    public async Task ApplyTheme(bool useLight)
+    {
+        light = useLight;
+        try {
+            if (View.CoreWebView2 != null)
+                await View.ExecuteScriptAsync("document.documentElement.dataset.theme='" + (light ? "light" : "dark") + "'");
+        }
+        catch (InvalidOperationException) { /* Workspace closed during the switch. */ }
+    }
+
     void Resource(CoreWebView2 core, CoreWebView2WebResourceRequestedEventArgs e)
     {
         var url = new Uri(e.Request.Uri);
@@ -69,7 +79,7 @@ internal sealed class Workspace(Connection profile, Server server) : IAsyncDispo
         if (path == "/")
         {
             using var reader = new StreamReader(data);
-            var html = reader.ReadToEnd().Replace("{{version}}", Version).Replace("{{nonce}}", nonce)
+            var html = reader.ReadToEnd().Replace("<html ", light ? "<html data-theme=\"light\" " : "<html ").Replace("{{version}}", Version).Replace("{{nonce}}", nonce)
                 .Replace("</head>", $"<meta name=\"studio-user\" content=\"{WebUtility.HtmlEncode(profile.User)}\"></head>");
             data = new MemoryStream(Encoding.UTF8.GetBytes(html));
         }

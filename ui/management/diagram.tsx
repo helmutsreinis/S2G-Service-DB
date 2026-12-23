@@ -348,7 +348,7 @@ export function Diagram({
                   <path
                     d="M0 0L6 3L0 6"
                     fill="none"
-                    stroke="#74e8c1"
+                    stroke="var(--teal, #74e8c1)"
                     strokeWidth="1.2"
                   />
                 </marker>
@@ -363,7 +363,7 @@ export function Diagram({
                   <path
                     d="M0 1L7 6L0 11"
                     fill="none"
-                    stroke="#7ea7c7"
+                    stroke="var(--blue, #7ea7c7)"
                     strokeWidth="1.2"
                   />
                 </marker>

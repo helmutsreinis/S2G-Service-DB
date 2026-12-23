@@ -132,7 +132,7 @@ try {
   await press(admin, "Use latest");
   await admin.getByText("No changes since the baseline").waitFor();
   await admin.getByTitle("Remove baseline").click();
-  await press(admin, "Users");
+  await press(admin, "Access");
   await press(admin, "New operator");
   await admin.getByLabel("Operator name").fill("operator");
   await admin.locator(".accounts input[name=password]").fill(opPassword);
@@ -213,6 +213,7 @@ try {
     "Māra",
   );
   await admin.getByTitle("Close cascade preview").click();
+  await press(admin,"Operations");
   await press(admin, "Sessions");
   await admin
     .locator(".session-table button")

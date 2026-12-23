@@ -161,7 +161,7 @@ try {
       );
     page.on("dialog", (dialog) => dialog.accept());
     try {
-      await button("Webhooks").click();
+      await button("Data flow").click();
       await button("+ New webhook").click();
       await label("Hook name").fill("demo_" + width);
       await label("Source table").selectOption("retail.products");
@@ -240,7 +240,7 @@ try {
       assert.equal(received.length, width === 1340 ? 2 : 4);
       assert.equal(received.at(-1), received.at(-2));
       await fits();
-      await button("Webhooks").click();
+      await button("Data flow").click();
       await label("Saved webhook").selectOption("demo_" + width);
       await button("Pause").click();
       await button("Resume").click();

@@ -28,6 +28,7 @@ public partial class MainWindow : Window
         catalog = new(root);
         profiles = catalog.Read();
         InitializeComponent();
+        ApplyTheme(File.Exists(Path.Combine(root,"light-mode")));
         VersionTag.Text = $"PulseDB Studio   /   v{Workspace.Version}   •   Windows x64";
         foreach (var color in Palette)
         {
@@ -44,6 +45,51 @@ public partial class MainWindow : Window
         Display(null);
         if (profiles.Count == 0) Edit(null);
         else Saved.SelectedIndex = 0;
+    }
+
+    bool light;
+    bool lastError;
+    Brush AccentBrush(string hex)
+    {
+        if (!light) return Paint(hex);
+        int i = Array.IndexOf(Palette, hex);
+        return Paint(i switch { 1 => "#16599B", 2 => "#7045A0", 3 => "#8B5300", 4 => "#AC274B", _ => "#006C59" });
+    }
+    void ApplyTheme(bool useLight)
+    {
+        light = useLight;
+        void Set(string key, string dark, string pale) => Resources[key] = Paint(light ? pale : dark);
+        Set("Canvas","#10141B","#F4F7FB");
+        Set("Ink","#DFE9F5","#152B43");
+        Set("Edge","#344253","#C3D0DF");
+        Set("FieldFill","#0E131A","#FAFCFF");
+        Set("Bar","#11161F","#EDF2F8");
+        Set("Panel","#161C25","#FFFFFF");
+        Set("ButtonFill","#1C2632","#EAF0F7");
+        Set("Hover","#202B38","#EFF5FA");
+        Set("Selection","#21383F","#D7F3EB");
+        Set("Dim","#9AAEC4","#4A6079");
+        Set("Mint","#57E4BB","#006C59");
+        Set("Danger","#FFB2A5","#AE2934");
+        Set("PrimaryText","#09281F","#FFFFFF");
+        Theme.Content = light ? "Dark mode" : "Light mode";
+        Theme.ToolTip = "Switch all workspaces to " + (light ? "dark" : "light") + " mode";
+        Feedback.Foreground = (Brush)Resources[lastError ? "Danger" : "Mint"];
+    }
+    async void ThemeClick(object sender, RoutedEventArgs args)
+    {
+        ApplyTheme(!light);
+        Display(active);
+        try {
+            var file = Path.Combine(root,"light-mode");
+            Directory.CreateDirectory(root);
+            if (light) File.WriteAllText(file,"light");
+            else File.Delete(file);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        { Status.Text = "Theme applied for this session. Could not save preference."; }
+        foreach (var workspace in workspaces.ToArray())
+            await workspace.ApplyTheme(light);
     }
 
     void SetColor(string value)
@@ -181,7 +227,7 @@ public partial class MainWindow : Window
         var existing = workspaces.Find(w => w.Profile.Id == profile.Id);
         if (existing != null) { Display(existing); return; }
         var server = new Server();
-        var tab = new Workspace(profile, server);
+        var tab = new Workspace(profile, server, light);
         try
         {
             await server.Start(profile);
@@ -207,7 +253,7 @@ public partial class MainWindow : Window
     {
         active = current;
         Manager.Visibility = ShowIf(current == null);
-        Home.BorderBrush = Paint(current == null ? "#57E4BB" : "#334355");
+        Home.BorderBrush = (Brush)Resources[current == null ? "Mint" : "Edge"];
         CloseTab.Visibility = ShowIf(current != null);
         HttpEndpoint.Visibility = ShowIf(current != null);
         Managed.Children.Clear();
@@ -217,7 +263,7 @@ public partial class MainWindow : Window
             {
                 var button = new Button { Content = $"{item.Profile.Name}  ·  HTTP {item.Address.Port}",
                     ToolTip = "Use this running server's HTTP port", Padding = new Thickness(9,4,9,4),
-                    Margin = new Thickness(0,7,7,0), Foreground = Paint(item.Profile.Color) };
+                    Margin = new Thickness(0,7,7,0), Foreground = AccentBrush(item.Profile.Color) };
                 button.Click += (_, _) => { ServerHost.Text = "127.0.0.1"; Port.Text = item.Address.Port.ToString(); Feedback.Text = ""; };
                 Managed.Children.Add(button);
             }
@@ -229,8 +275,9 @@ public partial class MainWindow : Window
         foreach (var tab in workspaces)
         {
             tab.View.Visibility = ShowIf(tab == current);
-            tab.Tab.Background = Paint(tab == current ? "#273545" : "#151C25");
-            tab.Tab.BorderBrush = Paint(tab == current ? tab.Profile.Color : "#334355");
+            tab.Tab.Foreground = AccentBrush(tab.Profile.Color);
+            tab.Tab.Background = (Brush)Resources[tab == current ? "Selection" : "Panel"];
+            tab.Tab.BorderBrush = tab == current ? AccentBrush(tab.Profile.Color) : (Brush)Resources["Edge"];
         }
         current?.Tab.BringIntoView();
         Title = current == null ? "PulseDB Studio" : $"{current.Profile.Name}  —  PulseDB Studio";
@@ -249,7 +296,8 @@ public partial class MainWindow : Window
     void Report(string info, bool error = false)
     {
         Feedback.Text = info;
-        Feedback.Foreground = Paint(error ? "#FFAA99" : "#57E4BB");
+        lastError = error;
+        Feedback.Foreground = (Brush)Resources[error ? "Danger" : "Mint"];
     }
 
     async Task Run(string message, Func<Task> action)

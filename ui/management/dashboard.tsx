@@ -3,12 +3,12 @@ import { Activity, Pause, Play, RotateCcw } from "lucide-react";
 
 type Report = Record<string, any>;
 const metrics = [
-  ["WAL throughput", "frames/s", "#57e4bb"],
-  ["Disk flushes", "flushes/s", "#72b5ff"],
-  ["Mean sync time", "ms/flush", "#deb1ff"],
-  ["Writer queue", "waiting", "#ffc783"],
-  ["Active WAL", "MiB", "#75e0f8"],
-  ["Webhook backlog", "pending", "#f597ad"],
+  ["WAL throughput", "frames/s", "var(--teal, #57e4bb)"],
+  ["Disk flushes", "flushes/s", "var(--blue, #72b5ff)"],
+  ["Mean sync time", "ms/flush", "var(--violet,#deb1ff)"],
+  ["Writer queue", "waiting", "var(--amber, #ffc783)"],
+  ["Active WAL", "MiB", "var(--blue, #75e0f8)"],
+  ["Webhook backlog", "pending", "var(--red, #f597ad)"],
 ];
 function sample(report: Report, previous?: Sample): Sample {
   const time = performance.now(),
@@ -91,7 +91,7 @@ function Chart({
       >
         <path
           d="M0 6H600M0 43H600M0 80H600M150 0V80M300 0V80M450 0V80"
-          stroke="#293443"
+          stroke="var(--rule,#293443)"
           strokeDasharray="4 4"
         />
         {points.map((p) => {

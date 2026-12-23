@@ -206,7 +206,7 @@ export function VirtualGrid({
     }
     return output;
   }, [rows, start, needle, sort]);
-  const height = studio ? 32 : 38;
+  const height = studio ? 28 : 38;
   const from = Math.min(
     shown.length,
     Math.max(0, Math.floor(top / height) - 5),

@@ -92,6 +92,9 @@ public partial class MainWindow
             Port.Clear();
             if (ReadAddress() != remote.Address) throw new Exception("URL profile mismatch.");
             Capture(this, "https");
+            ThemeClick(this,new RoutedEventArgs());
+            Capture(this, "connections-light");
+            ThemeClick(this,new RoutedEventArgs());
             Edit(demo);
             Offline.IsExpanded = true;
             Capture(this, "offline");
@@ -129,6 +132,14 @@ public partial class MainWindow
         await Apply(true);
         var second = active!;
         await SignIn(second, password);
+        ThemeClick(this, new RoutedEventArgs());
+        await Until(first,"document.documentElement.dataset.theme==='light'");
+        await Until(second,"document.documentElement.dataset.theme==='light'");
+        await Until(second,"document.querySelector('.tool-groups')?.children.length===4");
+        if (!File.Exists(Path.Combine(root,"light-mode"))) throw new Exception("Theme preference missing");
+        ThemeClick(this, new RoutedEventArgs());
+        await Until(first,"document.documentElement.dataset.theme==='dark'");
+        await Until(second,"document.documentElement.dataset.theme==='dark'");
         if (first.Address == second.Address) throw new Exception("Expected two servers.");
         Display(null);
         Edit(null);
@@ -173,6 +184,8 @@ public partial class MainWindow
         await Until(attached, "document.querySelector('.fk-menu button:enabled')");
         await attached.View.ExecuteScriptAsync("document.querySelector('.fk-menu button').click()");
         await Until(attached, "Array.from(document.querySelectorAll('.output:not([hidden]) .cell')).some(x=>x.textContent==='Jānis')");
+        await Until(attached, "document.querySelector('.tool-groups button:last-child:enabled')");
+        await attached.View.ExecuteScriptAsync("document.querySelector('.tool-groups button:last-child').click()");
         await Until(attached, "document.querySelector('[aria-label=Sessions]:enabled')");
         await attached.View.ExecuteScriptAsync("document.querySelector('[aria-label=Sessions]').click()");
         await Until(attached, "document.querySelectorAll('.session-table tbody tr').length===2");
@@ -180,7 +193,7 @@ public partial class MainWindow
         await Server.Check(first.Address);
         Display(first);
         await Until(first, "document.querySelector('nav')");
-        await first.View.ExecuteScriptAsync("document.querySelector('[aria-label=Monitor]').click()");
+        await first.View.ExecuteScriptAsync("document.querySelector('.tool-groups button:last-child').click()");
         await Until(first, "document.querySelectorAll('.trend').length===6");
         using var client = new HttpClient { BaseAddress = first.Address };
         var login = await client.PostAsJsonAsync("/login", new { user = "admin", password });
