@@ -292,15 +292,59 @@ impl Log {
     }
     pub fn replay<T: DeserializeOwned>(
         &mut self,
-        mut apply: impl FnMut(T, u64) -> Result<()>,
+        apply: impl FnMut(T, u64) -> Result<()>,
     ) -> Result<()> {
+        self.replay_inner(false, apply).map(|_| ())
+    }
+
+    // Explicit offline salvage only. Never change the physical length or
+    // teach normal recovery to interpret zero padding as a valid WAL.
+    pub fn replay_for_recovery<T: DeserializeOwned>(
+        &mut self,
+        apply: impl FnMut(T, u64) -> Result<()>,
+    ) -> Result<u64> {
+        if !self.readonly {
+            fail!("recovery requires a read-only source")
+        }
+        self.replay_inner(true, apply)
+    }
+
+    fn zero_suffix(&mut self, pos: u64) -> Result<u64> {
+        self.wal.seek(SeekFrom::Start(pos))?;
+        let mut buf = [0; 8192];
+        let mut remaining = self.bytes - pos;
+        while remaining != 0 {
+            let n = remaining.min(buf.len() as u64) as usize;
+            self.wal.read_exact(&mut buf[..n])?;
+            if buf[..n].iter().any(|&v| v != 0) {
+                fail!("nonzero data in damaged WAL suffix at {pos}")
+            }
+            remaining -= n as u64;
+        }
+        if self.wal.metadata()?.len() != self.bytes {
+            fail!("WAL changed during recovery")
+        }
+        Ok(self.bytes - pos)
+    }
+
+    fn replay_inner<T: DeserializeOwned>(
+        &mut self,
+        recover: bool,
+        mut apply: impl FnMut(T, u64) -> Result<()>,
+    ) -> Result<u64> {
         let mut pos = 8;
         while pos < self.bytes {
             if self.bytes - pos < 20 {
+                if recover {
+                    return self.zero_suffix(pos);
+                }
                 break;
             }
             let mut h = [0; 20];
             self.wal.read_exact(&mut h)?;
+            if recover && h == [0; 20] {
+                return self.zero_suffix(pos);
+            }
             if &h[..4] != b"TX01" || number(&h[16..])? != crc32fast::hash(&h[..16]) {
                 fail!("invalid frame header at {pos}")
             }
@@ -339,7 +383,7 @@ impl Log {
             self.bytes = pos;
         }
         self.wal.seek(SeekFrom::End(0))?;
-        Ok(())
+        Ok(0)
     }
     pub fn commit(&mut self, changes: &impl Serialize) -> Result<u64> {
         let mut frame = std::mem::take(&mut self.buffer);

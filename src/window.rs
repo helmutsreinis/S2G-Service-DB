@@ -357,6 +357,14 @@ impl<'a> Ordered<'a> {
         }
     }
     pub fn push(&mut self, tx: &Txn, row: V) -> Result<()> {
+        self.push_with(tx, row, |_| fail!("order by projected field"))
+    }
+    pub fn push_with(
+        &mut self,
+        tx: &Txn,
+        mut row: V,
+        hidden: impl Fn(usize) -> Result<V>,
+    ) -> Result<()> {
         // In-memory and spilled groups converge here, before ordering and LIMIT.
         for term in self.having {
             let value = &row[term[0].as_str().ok_or_else(|| invalid("having alias"))?];
@@ -374,12 +382,19 @@ impl<'a> Ordered<'a> {
                 return Ok(());
             }
         }
+        if self.having.iter().any(|term| term[0] == "$count")
+            && let Some(fields) = row.as_object_mut()
+        {
+            fields.remove("$count");
+        }
         let mut keys = Vec::with_capacity(self.order.len());
-        for (term, kind) in self.order.iter().zip(&mut self.kinds) {
+        for (index, (term, kind)) in self.order.iter().zip(&mut self.kinds).enumerate() {
             let name = term[0].as_str().ok_or_else(|| invalid("order"))?;
-            let k = row
-                .get(name)
-                .ok_or_else(|| invalid("order by projected field"))?;
+            let key = match row.get(name) {
+                Some(value) => value.clone(),
+                None => hidden(index)?,
+            };
+            let k = &key;
             if !k.is_null() {
                 let ty = match k {
                     V::Bool(_) => 1,
@@ -391,7 +406,7 @@ impl<'a> Ordered<'a> {
                     fail!("mixed sort types")
                 }
             }
-            keys.push(k.clone());
+            keys.push(key);
         }
         self.sorter.push(tx, keys, row)
     }

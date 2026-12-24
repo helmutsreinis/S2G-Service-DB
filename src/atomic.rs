@@ -351,15 +351,10 @@ impl Txn {
             fail!("set mutations require a table")
         }
         access.read(&pk)?;
-        let columns = pk
-            .split(',')
-            .map(|c| json!({"col":c,"fn":"","as":c}))
-            .collect::<Vec<_>>();
-        let mut select = json!({"op":"select","table":t,"limit":1025});
-        select["cols"] = V::Array(columns);
-        if let Some(alias) = q.get("alias") {
-            select["alias"] = json!(name(alias.as_str().ok_or_else(|| invalid("alias"))?)?);
-        }
+        let alias = q
+            .get("alias")
+            .map(|v| name(v.as_str().ok_or_else(|| invalid("alias"))?))
+            .transpose()?;
         if let Some(predicates) = q.get("where") {
             let args = predicates.as_array().ok_or_else(|| invalid("where"))?;
             if args.is_empty()
@@ -369,10 +364,6 @@ impl Txn {
                     .any(|a| matches!(a[1].as_str(), Some("exists" | "in_select")))
             {
                 fail!("expected simple predicates")
-            }
-            select["where"] = predicates.clone();
-            if let Some(logic) = q.get("logic") {
-                select["logic"] = logic.clone();
             }
         } else if q["all"] != true || q.get("logic").is_some() {
             fail!("set mutation requires WHERE or ALL")
@@ -406,13 +397,31 @@ impl Txn {
                 {
                     fail!("expected integer addition")
                 }
-                select["cols"]
-                    .as_array_mut()
-                    .ok_or_else(|| invalid("projection"))?
-                    .push(json!({"col":c,"fn":"","as":c}));
             }
         }
-        let keys = self.query(&select)?;
+        let qualifier = alias
+            .as_deref()
+            .unwrap_or_else(|| t.rsplit('.').next().unwrap_or(""));
+        let keys = if let Some(keys) = self.point_set_keys(tab, qualifier, q, &add, access)? {
+            keys
+        } else {
+            let columns = pk
+                .split(',')
+                .chain(add.keys().map(String::as_str))
+                .map(|c| json!({"col":c,"fn":"","as":c}))
+                .collect::<Vec<_>>();
+            let mut select = json!({"op":"select","table":t,"limit":1025});
+            select["cols"] = V::Array(columns);
+            if let Some(alias) = alias {
+                select["alias"] = V::String(alias);
+            }
+            for key in ["where", "logic"] {
+                if let Some(value) = q.get(key) {
+                    select[key] = value.clone();
+                }
+            }
+            self.query(&select)?
+        };
         let keys = keys.as_array().ok_or_else(|| invalid("key selection"))?;
         if returning && keys.len() > 1 {
             fail!("RETURNING requires a single matching row")

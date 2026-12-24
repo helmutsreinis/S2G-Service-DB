@@ -1,6 +1,8 @@
 use crate::rules::Expr;
 use crate::{Result, fail, model::*};
 use serde_json::{Value as V, json};
+#[path = "scalar.rs"]
+pub(crate) mod scalar;
 
 struct Parser<'a> {
     words: Vec<String>,
@@ -9,6 +11,40 @@ struct Parser<'a> {
 }
 pub fn parse(sql: &str, args: &V) -> Result<V> {
     compile(sql, Some(args))
+}
+
+fn as_set(q: &mut V) {
+    if q["op"] == "increment" {
+        let column = q["column"].take();
+        let amount = q["amount"].take();
+        q["row"] = json!({});
+        q["add"] = json!({(column.as_str().unwrap()):amount});
+        q.as_object_mut().unwrap().remove("column");
+        q.as_object_mut().unwrap().remove("amount");
+    }
+    q["op"] = json!(if q["op"] == "delete" {
+        "delete_set"
+    } else {
+        "update_set"
+    });
+}
+
+// Resolve against the executing session, including prepared statements.
+// Native point commands and compound index lookups retain their original contract.
+pub(crate) fn bind_target(q: &mut V, state: &State, db: &str) {
+    if matches!(q["op"].as_str(), Some("update" | "delete" | "increment"))
+        && let Some(field) = q["pk"].as_str()
+        && let Some(t) = q["table"].as_str().and_then(|t| table(db, t).ok())
+        && let Ok(tab) = state.get(&t)
+        && field != tab.schema.pk
+        && !tab.schema.collection
+    {
+        let obj = q.as_object_mut().unwrap();
+        let field = obj.remove("pk").unwrap();
+        let value = obj.remove("id").unwrap();
+        q["where"] = json!([[field, "=", value]]);
+        as_set(q);
+    }
 }
 // Compare direct and prepared parsing against whitespace variants of the
 // same input. A parse result is never dispatched to an engine here.
@@ -99,7 +135,10 @@ fn compile_inner(
                 }
             }
             name(&s[1..])?;
-        } else if c.is_ascii_alphanumeric() || "_@-".contains(c) {
+        } else if c.is_ascii_alphanumeric()
+            || "_@".contains(c)
+            || c == '-' && it.peek().is_some_and(char::is_ascii_digit)
+        {
             while it
                 .peek()
                 .is_some_and(|x| x.is_ascii_alphanumeric() || "_.".contains(*x))
@@ -257,6 +296,31 @@ impl Parser<'_> {
         Ok((k, self.val()?))
     }
     fn mutation_target(&mut self, mut q: V) -> Result<V> {
+        // Keep the existing single-key and compound-index command shapes for
+        // equality lookups. Other predicates use the bounded set executor.
+        if matches!(q["op"].as_str(), Some("update" | "delete" | "increment"))
+            && !(self.words.get(self.pos + 2).is_some_and(|s| s == "=")
+                && self.words.get(self.pos + 4).is_none_or(|s| s == ";"))
+        {
+            let start = self.pos;
+            let mut filter = json!({});
+            self.filter(&mut filter, 3)?;
+            let terms = filter["where"]
+                .as_array()
+                .ok_or_else(|| invalid("mutation requires WHERE"))?;
+            if filter.get("logic").is_some()
+                || self.words.get(start + 1).is_some_and(|s| s == "(")
+                || terms.iter().any(|p| p[1] != "=")
+            {
+                q["where"] = filter["where"].take();
+                if filter.get("logic").is_some() {
+                    q["logic"] = filter["logic"].take();
+                }
+                as_set(&mut q);
+                return Ok(q);
+            }
+            self.pos = start;
+        }
         let (first, value) = self.primary()?;
         let mut by = Row::new();
         while self.peek() == "and" && self.words.get(self.pos + 2).is_some_and(|s| s == "=") {
@@ -806,10 +870,13 @@ impl Parser<'_> {
         self.need("(")?;
         let col = self.list()?.join(",");
         self.need(")")?;
+        self.references(col, label)
+    }
+    fn references(&mut self, col: String, label: Option<String>) -> Result<Foreign> {
         self.need("references")?;
-        let parent = self.next()?;
+        let parent = self.identifier()?;
         self.need("(")?;
-        let target = self.list()?.join(",");
+        let target = self.identifiers()?.join(",");
         self.need(")")?;
         let mut action = "restrict".to_string();
         let (mut update, mut delete) = (None, None);
@@ -925,6 +992,13 @@ impl Parser<'_> {
                 s.required.insert(c.clone());
             } else if self.eat("check") {
                 self.check_clause(s)?;
+            } else if matches!(self.peek(), "references" | "constraint") {
+                let label = if self.eat("constraint") {
+                    Some(name(&self.next()?)?)
+                } else {
+                    None
+                };
+                s.foreign.push(self.references(c.clone(), label)?);
             } else if self.eat("generated") {
                 if self.eat("always") {
                     self.need("as")?;
@@ -1337,6 +1411,19 @@ impl Parser<'_> {
         let mut filtered = json!({});
         let mut numbering = None;
         loop {
+            if self.scalar_start() {
+                let expr = self.scalar_expr(0, 0)?;
+                let alias = if self.eat("as") {
+                    self.identifier()?
+                } else {
+                    format!("expr{}", cols.len() + 1)
+                };
+                cols.push(json!({"col":"$expr","fn":"expr","as":alias,"expr":expr}));
+                if self.eat(",") {
+                    continue;
+                }
+                break;
+            }
             let mut col = self.identifier()?;
             let mut fun = String::new();
             let window = col == "row_number" && self.peek() == "(";
@@ -1665,18 +1752,34 @@ impl Parser<'_> {
         if self.eat("group") {
             self.need("by")?;
             q["group"] = json!(self.identifiers()?);
-            if self.eat("having") {
-                let mut terms = Vec::new();
-                loop {
-                    let alias = name(&self.next()?)?;
-                    let op = self.next()?;
-                    terms.push(json!([alias, op, self.val()?]));
-                    if !self.eat("and") {
-                        break;
+        }
+        if self.eat("having") {
+            let mut terms = Vec::new();
+            loop {
+                let mut alias = name(&self.next()?)?;
+                if alias == "count" && self.eat("(") {
+                    self.need("*")?;
+                    self.need(")")?;
+                    let columns = q["cols"]
+                        .as_array_mut()
+                        .ok_or_else(|| invalid("missing projection"))?;
+                    if let Some(count) = columns
+                        .iter()
+                        .find(|c| c["fn"] == "count" && c["col"] == "*")
+                    {
+                        alias = text(count, "as")?.to_owned();
+                    } else {
+                        alias = "$count".into();
+                        columns.push(json!({"col":"*","fn":"count","as":alias}));
                     }
                 }
-                q["having"] = V::Array(terms);
+                let op = self.next()?;
+                terms.push(json!([alias, op, self.val()?]));
+                if !self.eat("and") {
+                    break;
+                }
             }
+            q["having"] = V::Array(terms);
         }
         if self.eat("order") {
             self.need("by")?;

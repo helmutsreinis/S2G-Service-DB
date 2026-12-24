@@ -77,7 +77,7 @@ public partial class MainWindow
         {
             if (shots == null) return;
             window.UpdateLayout();
-            var content = (FrameworkElement)window.Content;
+            var content = window is DeploymentWindow ? (FrameworkElement)window : (FrameworkElement)window.Content;
             var bmp = new RenderTargetBitmap((int)content.ActualWidth, (int)content.ActualHeight, 96, 96, PixelFormats.Pbgra32);
             bmp.Render(window);
             var encoder = new PngBitmapEncoder();
@@ -85,6 +85,32 @@ public partial class MainWindow
             using var file = File.Create(Path.Combine(shots, name + ".png"));
             encoder.Save(file);
         }
+        var target = new SshDeployment("db.example.org", "operator", 22, false, "retail", 7580, 8080, "pulsedb");
+        foreach (var bad in new[] { target with { Host = "-oProxyCommand" }, target with { User = "root;exit" },
+            target with { Database = "../escape" }, target with { Http = 7580 }, target with { Native = 22 } })
+        {
+            try { bad.Command(); throw new Exception("Invalid deployment input accepted."); }
+            catch (ArgumentException) { }
+        }
+        foreach (var plan in new[] { target, target with { Windows = true } })
+        {
+            var script = plan.Script(true, new string('a',64), "x86_64");
+            if (!script.Contains("--database") || script.Contains("__SERVICE__") ||
+                !script.Contains("PULSE_HEALTHY") || !plan.Command().ArgumentList.Contains("StrictHostKeyChecking=yes"))
+                throw new Exception("Incomplete deployment plan.");
+            if (shots != null) File.WriteAllText(Path.Combine(shots, plan.Windows ? "deploy-test.ps1" : "deploy-test.sh"),script);
+        }
+        var deployment = new DeploymentWindow(this) { WindowStartupLocation=WindowStartupLocation.Manual,
+            Left=-8000, Top=-8000, ShowInTaskbar=false };
+        deployment.Show();
+        deployment.Host.Text = target.Host;
+        deployment.Login.Text = target.User;
+        deployment.Database.Text = target.Database;
+        deployment.WindowsTarget.IsChecked = true;
+        if (deployment.Deploy.IsEnabled || deployment.Secrets.IsEnabled || deployment.Package.IsVisible)
+            throw new Exception("Deployment must require a successful host check.");
+        Capture(deployment, "deploy-ssh");
+        deployment.Close();
         if (shots != null)
         {
             // Use illustrative profiles. Keep real Windows paths out of documentation.

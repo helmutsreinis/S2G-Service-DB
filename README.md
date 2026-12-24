@@ -2,15 +2,15 @@
 
 <p align="center">
   <a href="https://github.com/helmutsreinis/S2G-Service-DB/actions/workflows/verification.yml"><img alt="Release checks on main" src="https://github.com/helmutsreinis/S2G-Service-DB/actions/workflows/verification.yml/badge.svg?branch=main"></a>
-  <a href="https://github.com/helmutsreinis/S2G-Service-DB/releases/tag/studio-v0.1.0"><img alt="Studio 0.1.0 for Windows x64" src="https://img.shields.io/badge/Studio-0.1.0%20%C2%B7%20Windows%20x64-087f72"></a>
+  <a href="https://github.com/helmutsreinis/S2G-Service-DB/releases/tag/studio-v0.2.0"><img alt="Studio 0.2.0 for Windows x64" src="https://img.shields.io/badge/Studio-0.2.0%20%C2%B7%20Windows%20x64-087f72"></a>
   <a href="rust-toolchain.toml"><img alt="Rust 1.100.1" src="https://img.shields.io/badge/Rust-1.100.1-a84f23?logo=rust"></a>
   <a href="docs/pc17.md"><img alt="Checkpoint format PC17" src="https://img.shields.io/badge/Checkpoint-PC17-285e95"></a>
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/helmutsreinis/S2G-Service-DB/releases/download/studio-v0.1.0/PulseDB-Studio-win-x64.zip">Download signed Studio for Windows x64</a></strong> ·
+  <strong><a href="https://github.com/helmutsreinis/S2G-Service-DB/releases/download/studio-v0.2.0/PulseDB-Studio-win-x64.zip">Download signed Studio for Windows x64</a></strong> ·
   <a href="docs/studio.md#install-the-signed-windows-release">Verify the download</a> ·
-  <a href="https://github.com/helmutsreinis/S2G-Service-DB/releases/tag/studio-v0.1.0">Release notes</a>
+  <a href="https://github.com/helmutsreinis/S2G-Service-DB/releases/tag/studio-v0.2.0">Release notes</a>
 </p>
 
 **PulseDB** stores relational data and JSON documents in one directory. Embed the engine in a Rust application, connect a .NET or Node.js backend over TLS, or open a store in **PulseDB Studio** on Windows.
@@ -97,6 +97,8 @@ Choose **server mode** when several clients need the same data. Choose **embedde
 
 ## Hosting options
 
+Studio 0.2.0 includes [Deploy over SSH](docs/studio.md#deploy-over-ssh) for new Linux systemd and Windows services. Both listeners stay on loopback. Studio gives you an SSH tunnel command after the service passes its health check.
+
 | Where you want to run PulseDB | How to start | How clients connect |
 | --- | --- | --- |
 | Windows desktop | Open **Create database** or **Local folder** in [Studio](docs/studio.md#connect). | Studio manages the bundled server. For an already open store, select **Running server**. |
@@ -142,6 +144,8 @@ See [compound joins and predicate pushdown](docs/optimizer.md#compound-joins-and
 See [multi-table plans, partitioned hash joins and index-assisted ordering](docs/optimizer.md#multi-table-plans), [query statistics, compound filters and background index builds](docs/optimizer.md) and [snapshot streaming and parallel TLS reads](docs/streaming.md).
 
 PC17 is the frozen checkpoint ceiling. The [compatibility and recovery guide](docs/pc17.md) covers historical readers, the opt-in Linux ext4 launcher, reproducible cache-loss and guest restart tests, and automated checks. See [verification results and limitations](benchmarks/pc17-stability.md).
+
+If startup reports an invalid WAL header, preserve the entire directory. The [offline recovery guide](docs/pc17.md#offline-recovery-of-a-zero-filled-wal-suffix) explains how to preview a verified prefix with `pulsedb recover SOURCE` and recover into a new directory. Zeroed bytes may have replaced committed writes.
 
 On Windows, PulseDB now checks directory flushes and requests write-through moves. Grant the service account write access to the store directory. If write diagnostics report `halted`, reopen the store and reconcile outstanding operations before retrying. See [publication and recovery](docs/architecture.md#publication-and-directory-durability) and [storage measurements](benchmarks/publication.md).
 

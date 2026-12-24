@@ -11,28 +11,33 @@ pub(super) struct Template {
 }
 pub(super) type Statements = BTreeMap<String, Template>;
 
-fn fill(v: &mut V, args: &V, budget: &mut crate::commit::JsonBudget) -> Result<()> {
+// Build the command in one traversal. Never allocate a clone of a bind
+// marker only to replace it, or interpret a supplied value as a template.
+fn bind(v: &V, args: &V, budget: &mut crate::commit::JsonBudget) -> Result<V> {
     match v {
         V::Object(o) => {
             if let Some(p) = o.get("$bind").and_then(V::as_str) {
                 let value = args.get(p).ok_or_else(|| invalid("missing parameter"))?;
                 serde_json::to_writer(&mut *budget, value)
                     .map_err(|_| invalid("expanded parameters too large"))?;
-                *v = value.clone();
+                Ok(value.clone())
             } else {
-                for x in o.values_mut() {
-                    fill(x, args, budget)?
+                let mut out = serde_json::Map::with_capacity(o.len());
+                for (key, x) in o {
+                    out.insert(key.clone(), bind(x, args, budget)?);
                 }
+                Ok(V::Object(out))
             }
         }
         V::Array(a) => {
+            let mut out = Vec::with_capacity(a.len());
             for x in a {
-                fill(x, args, budget)?
+                out.push(bind(x, args, budget)?);
             }
+            Ok(V::Array(out))
         }
-        _ => {}
+        _ => Ok(v.clone()),
     }
-    Ok(())
 }
 
 impl Session {
@@ -105,9 +110,8 @@ impl Session {
         if self.selected != p.database {
             fail!("selected database changed")
         }
-        let mut cmd = p.command.clone();
-        fill(
-            &mut cmd,
+        let mut cmd = bind(
+            &p.command,
             &q["params"],
             &mut crate::commit::JsonBudget(MAX - 65536),
         )?;

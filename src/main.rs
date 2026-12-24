@@ -117,7 +117,7 @@ async fn supervise(
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let command = args.next().ok_or(
-        "Usage: pulsedb init|seed|serve|stdio|check|checkpoint|backup|restore|compact|export-audit PATH",
+        "Usage: pulsedb init PATH [--database NAME], pulsedb seed|serve|stdio|check|checkpoint|backup|restore|compact|export-audit PATH or pulsedb recover SOURCE [NEW_DIRECTORY]",
     )?;
     let dir = PathBuf::from(args.next().ok_or("database directory required")?);
     let password = || env::var("PULSE_PASSWORD").map_err(|_| "PULSE_PASSWORD is required");
@@ -173,8 +173,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
     };
     if command == "init" {
-        Database::create_with_profile(&dir, &password()?, profile)?;
-        println!("Initialized");
+        let name = match args.next().as_deref() {
+            None => None,
+            Some("--database") => {
+                let name = args.next().ok_or("missing database name")?;
+                if args.next().is_some()
+                    || name.len() > 100
+                    || !name.starts_with(|c: char| c.is_ascii_lowercase())
+                    || !name
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+                {
+                    return Err("invalid database name or extra arguments".into());
+                }
+                Some(name)
+            }
+            _ => return Err("Usage: pulsedb init PATH [--database NAME]".into()),
+        };
+        let secret = password()?;
+        let db = Database::create_with_profile(&dir, &secret, profile)?;
+        if let Some(name) = name {
+            let mut session = db.login("admin", &secret)?;
+            session.run(json!({"op":"database","name":name}))?;
+            session.integrity()?;
+            println!("Initialized database {name}");
+        } else {
+            println!("Initialized");
+        }
+        return Ok(());
+    }
+    if command == "recover" {
+        let destination = args.next().map(PathBuf::from);
+        if args.next().is_some() {
+            return Err("Usage: pulsedb recover SOURCE [NEW_DIRECTORY]".into());
+        }
+        let report = Database::recover(&dir, destination.as_deref(), &password()?, profile)?;
+        println!("{report}");
         return Ok(());
     }
     let db = if matches!(

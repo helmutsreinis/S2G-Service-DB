@@ -2,11 +2,11 @@
 
 Use this guide to set up a workspace, investigate a slow query, transfer PostgreSQL data or recover a local store. The screenshots use disposable sample data. Your ports, row counts and permissions will differ.
 
-[Connect](#connect) · [Back up and restore](#back-up-and-restore) · [Import PostgreSQL](#import-postgresql) · [Investigate a slow query](#investigate-a-slow-query) · [Find](#find-tables-and-tools) · [Compare schemas](#compare-table-schemas) · [Explore and edit rows](#explore-and-edit-rows) · [Review a cascade](#review-a-cascade) · [Manage access](#manage-access)
+[Connect](#connect) · [Deploy over SSH](#deploy-over-ssh) · [Back up and restore](#back-up-and-restore) · [Import PostgreSQL](#import-postgresql) · [Investigate a slow query](#investigate-a-slow-query) · [Find](#find-tables-and-tools) · [Compare schemas](#compare-table-schemas) · [Explore and edit rows](#explore-and-edit-rows) · [Review a cascade](#review-a-cascade) · [Manage access](#manage-access)
 
 ## Install the signed Windows release
 
-1. Download **PulseDB-Studio-win-x64.zip** and **SHA256SUMS.txt** from the [Studio 0.1.0 release](https://github.com/helmutsreinis/S2G-Service-DB/releases/tag/studio-v0.1.0). Choose the portable ZIP under **Assets**. The source archives require a build.
+1. Download **PulseDB-Studio-win-x64.zip** and **SHA256SUMS.txt** from the [Studio 0.2.0 release](https://github.com/helmutsreinis/S2G-Service-DB/releases/tag/studio-v0.2.0). Choose the portable ZIP under **Assets**. The source archives require a build.
 2. In PowerShell, open the download directory and run the checks below. Use a fresh extraction folder. The ZIP checksum covers the whole package. Windows Authenticode verifies the publisher and timestamp on the Studio executable.
 
 ```powershell
@@ -14,8 +14,8 @@ $expected = ((Get-Content .\SHA256SUMS.txt -First 1) -split '\s+')[0]
 if ((Get-FileHash .\PulseDB-Studio-win-x64.zip -Algorithm SHA256).Hash -ne $expected) {
     throw 'Archive checksum mismatch'
 }
-Expand-Archive .\PulseDB-Studio-win-x64.zip -DestinationPath .\Studio-0.1.0
-$app = '.\Studio-0.1.0\PulseDB-Studio\PulseDB Studio.exe'
+Expand-Archive .\PulseDB-Studio-win-x64.zip -DestinationPath .\Studio-0.2.0
+$app = '.\Studio-0.2.0\PulseDB-Studio\PulseDB Studio.exe'
 $sig = Get-AuthenticodeSignature -LiteralPath $app
 if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or
     $sig.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'SIA S2G') {
@@ -81,6 +81,33 @@ The server listens on loopback. On the server host, set `PULSE_STUDIO_ORIGIN` to
 | POST | `/export` | Stream data |
 
 Keep credentials out of the endpoint URL. If readiness succeeds but login returns 403, check the forwarded Host and Origin against the configured value. The desktop app supplies its own editor assets. Public MCP access is excluded.
+
+## Deploy over SSH
+
+In Studio 0.2.0 for Windows, open **Connection Manager → Deploy over SSH**. Each install creates a fresh store, a named database and a dedicated service. Use an isolated development machine with synthetic data. This workflow does not upgrade existing services or copy your local database.
+
+![Deploy over SSH with the Windows service option selected](studio/deploy-ssh.png)
+
+### Prepare the target
+
+Install the Windows OpenSSH client on the Studio PC. Verify the server's SSH host key fingerprint through a trusted channel and enroll it in your known hosts before deployment. Test key authentication with `ssh -o BatchMode=yes -o StrictHostKeyChecking=yes operator@db.example.org`. Use a default key or SSH agent. Studio will not prompt for an SSH password or trust an unknown host.
+
+| Target | Requirements | Example installation for `retail` |
+|---|---|---|
+| Linux x64 or ARM64 | systemd, Bash, root or non-interactive sudo for Bash, useradd, runuser, getent, ss, curl and GNU core utilities | Binary under `/opt/pulsedb-retail`, store at `/var/lib/pulsedb-retail/store`, dedicated system user and `pulsedb-retail.service` |
+| Windows x64 | Administrative SSH session, Windows PowerShell 5.1 with Add-Type and .NET Framework, sc.exe and icacls | Bundled server and service host under `%ProgramFiles%\pulsedb-retail`, store under `data\store`, virtual account `NT SERVICE\pulsedb-retail` |
+
+For Linux, build this revision on a compatible Linux system with `cargo build --locked --release --bin pulsedb`. Copy `target/release/pulsedb` to the Studio PC and select it in the dialog. The Windows ZIP does not include Linux binaries. Only use trusted binaries that support `init PATH --database NAME`. A matching transfer hash alone cannot establish provenance.
+
+### Install and connect
+
+1. Select the OS. Enter the host, login, SSH port and two distinct free database ports above 1023. Start the database name with a lowercase letter and use up to 22 lowercase letters, digits or underscores.
+2. Select **Check host**. Review the service, paths, ports and SHA-256 against your trusted build. Changing the settings invalidates the check.
+3. Enter and confirm a new PulseDB admin password and select **Review and deploy**. Approval repeats the host checks and uploads the server. Studio sends the password over SSH standard input for initialization. Neither the service configuration nor its arguments contain it.
+4. Studio checks the remote loopback health endpoint before enabling automatic startup. Copy and run the tunnel command on your PC. Keep the terminal open while connected. In Studio choose **Running server** and enter `127.0.0.1`, the forwarded HTTP port and `admin`. If local port 8080 is occupied, change the first 8080 in `-L 127.0.0.1:8080:127.0.0.1:8080` to a free port and use that port in Studio.
+5. Verify the service after a planned reboot with `systemctl status pulsedb-retail` or `Get-Service pulsedb-retail`. Reopen the tunnel and confirm the database is present. Closing Studio or the tunnel leaves the service running.
+
+An interrupted installation can leave a directory, account or service behind. Before retrying, inspect the service and its logs with `journalctl -u pulsedb-retail` or Windows Event Viewer. Preserve any initialized store. Studio refuses conflicting installations and does no automatic cleanup.
 
 ## Back up and restore
 

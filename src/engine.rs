@@ -349,7 +349,60 @@ impl Database {
         Self::open_inner(path.as_ref(), true, profile)
     }
     fn open_inner(path: &Path, readonly: bool, profile: crate::StorageProfile) -> Result<Self> {
-        let mut log = Log::access(path, false, readonly)?;
+        let log = Log::access(path, false, readonly)?;
+        Self::load_log(log, profile, false).map(|(db, _)| db)
+    }
+
+    /// Inspect a verified WAL prefix and optionally checkpoint it into a fresh store.
+    /// Only a wholly zero suffix at a frame boundary may be excluded. Even a
+    /// successful integrity check cannot prove which writes preceded the damage.
+    pub fn recover(
+        source: &Path,
+        destination: Option<&Path>,
+        password: &str,
+        profile: crate::StorageProfile,
+    ) -> Result<V> {
+        let log = Log::access(source, false, true)?;
+        let (db, zeros) = Self::load_log(log, profile, true)?;
+        let session = db.login("admin", password)?;
+        let (wal, end, cut) = {
+            let log = db.0.log.lock().map_err(|_| Error::Unknown)?;
+            let wal = match &log.head {
+                Some(head) => {
+                    let stem = head
+                        .split_whitespace()
+                        .nth(1)
+                        .ok_or_else(|| invalid("invalid manifest"))?;
+                    format!("{stem}.wal")
+                }
+                None => "pulse.wal".into(),
+            };
+            (wal, log.bytes - zeros, log.cut)
+        };
+        let seq = db.snapshot().seq;
+        // Compaction already enforces a fresh external directory, checks
+        // the source and reopens the checkpoint for full integrity verification.
+        let (integrity, copy) = match destination {
+            Some(dest) => {
+                let mut result = session.compact(dest)?;
+                (result["before"].take(), result["after"].take())
+            }
+            None => (session.integrity()?, V::Null),
+        };
+        Ok(json!({
+            "mode": if destination.is_some() { "recovered" } else { "preview" },
+            "wal":wal, "checkpoint_seq":cut, "seq":seq, "valid_bytes":end,
+            "zero_tail_bytes":zeros, "integrity":integrity, "copy_integrity":copy,
+            "warning": (zeros > 0).then_some("Zeroed bytes may have replaced committed writes. Reconcile against external records before using the copy.")
+        }))
+    }
+
+    fn load_log(
+        mut log: Log,
+        profile: crate::StorageProfile,
+        recover: bool,
+    ) -> Result<(Self, u64)> {
+        let path = log.dir.clone();
         let pool = Pool::configured(profile);
         let _ = pool.directory.set(Arc::new(log.dir.clone()));
         let mut s = log.load_checkpoint(pool)?;
@@ -361,16 +414,22 @@ impl Database {
             q.validate()?;
         }
         s.rebuild_outbox()?;
-        log.replay(|c: Vec<Change>, seq| s.replay_frame(&c, path, seq))?;
+        let apply = |c: Vec<Change>, seq| s.replay_frame(&c, &path, seq);
+        let zeros = if recover {
+            log.replay_for_recovery(apply)?
+        } else {
+            log.replay(apply)?;
+            0
+        };
         s.validate_procedures()?;
         if !s.users.contains_key("admin") {
             fail!("bootstrap missing")
         }
-        if !readonly {
+        if !log.readonly {
             log.seal_recovery()?;
             log.clean_pending()?;
         }
-        Ok(Self::wrap(log, s))
+        Ok((Self::wrap(log, s), zeros))
     }
     fn wrap(log: Log, s: State) -> Self {
         let _ = s.pool.directory.set(Arc::new(log.dir.clone()));

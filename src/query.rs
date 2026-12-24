@@ -19,10 +19,10 @@ type Records<'a> = Box<dyn Iterator<Item = Result<Arc<Record>>> + 'a>;
 type Projection<'a> = (&'a str, &'a str, Option<(bool, String)>);
 
 fn scalar(fun: &str) -> bool {
-    matches!(fun, "lower" | "upper" | "length" | "octet_length")
+    matches!(fun, "lower" | "upper" | "length" | "octet_length" | "expr")
 }
 
-fn project_value(fun: &str, value: V) -> Result<V> {
+pub(crate) fn project_value(fun: &str, value: V) -> Result<V> {
     if fun.is_empty() || value.is_null() {
         return Ok(value);
     }
@@ -89,6 +89,35 @@ fn required_key<'a>(
         }
     }
     stack.pop()?
+}
+
+fn matches_filters(
+    count: usize,
+    logic: &[u8],
+    stack: &mut Vec<bool>,
+    mut evaluate: impl FnMut(usize) -> Result<bool>,
+) -> Result<bool> {
+    if logic.is_empty() {
+        for i in 0..count {
+            if !evaluate(i)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    stack.clear();
+    let mut i = 0;
+    for op in logic {
+        if *op == 0 {
+            stack.push(evaluate(i)?);
+            i += 1;
+        } else {
+            let b = stack.pop().ok_or_else(|| invalid("predicate"))?;
+            let a = stack.last_mut().ok_or_else(|| invalid("predicate"))?;
+            *a = if *op == 1 { *a || b } else { *a && b };
+        }
+    }
+    Ok(stack.first() == Some(&true))
 }
 
 fn like(pattern: &str, insensitive: bool) -> Result<regex::Regex> {
@@ -294,6 +323,99 @@ pub(crate) fn test(a: &V, op: &str, b: &V) -> Result<bool> {
     })
 }
 impl Txn {
+    // Internal projection for a set mutation. Only take this path when one
+    // exact index probe yields at most one candidate. None asks the normal
+    // planner to freeze the full key set before any changes are made.
+    pub(crate) fn point_set_keys(
+        &self,
+        tab: &Table,
+        alias: &str,
+        q: &V,
+        add: &Row,
+        access: crate::security::Access<'_>,
+    ) -> Result<Option<V>> {
+        let pk = &tab.schema.pk;
+        if pk.contains(',')
+            || self.s.pool.memory.is_some()
+            || self.s.pool.layout == crate::RowLayout::Adaptive
+            || add.len() > 16
+        {
+            return Ok(None);
+        }
+        let Some(filters) = q["where"]
+            .as_array()
+            .filter(|a| (1..=16).contains(&a.len()))
+        else {
+            return Ok(None);
+        };
+        let logic = logic_program(q, filters.len())?;
+        let mut columns = Vec::with_capacity(filters.len());
+        for pred in filters {
+            let Some(field) = pred[0].as_str() else {
+                return Ok(None);
+            };
+            if !matches!(
+                pred[1].as_str(),
+                Some("=" | "!=" | "<>" | "<" | ">" | "<=" | ">=" | "is")
+            ) {
+                return Ok(None);
+            }
+            let field = field.to_lowercase();
+            let col = match field.split_once('.') {
+                None => field.as_str(),
+                Some((prefix, col)) if prefix == alias => col,
+                _ => return Ok(None),
+            };
+            if !tab.schema.fields.contains_key(col) {
+                return Ok(None);
+            }
+            access.read(col)?;
+            columns.push((false, col.to_owned()));
+        }
+        let (col, value) = if logic.is_empty() {
+            let Some((pred, (_, col))) = filters.iter().zip(&columns).find(|(p, (_, c))| {
+                p[1] == "="
+                    && (c == pk || tab.idx.contains_key(c))
+                    && exact(tab.schema.fields.get(c), &p[2])
+            }) else {
+                return Ok(None);
+            };
+            (col, &pred[2])
+        } else if let Some(value) = required_key(&logic, filters, &columns, tab) {
+            (pk, value)
+        } else {
+            return Ok(None);
+        };
+        self.check_cancel()?;
+        let mut candidates = probe(tab, col, value)?;
+        let Some(row) = candidates.next().transpose()? else {
+            return Ok(Some(V::Array(vec![])));
+        };
+        if candidates.next().transpose()?.is_some() {
+            return Ok(None);
+        }
+        if !access.visible(&row)
+            || !matches_filters(filters.len(), &logic, &mut Vec::new(), |i| {
+                let p = &filters[i];
+                test(
+                    &self.field(&row, &columns[i].1)?,
+                    p[1].as_str().unwrap_or(""),
+                    &p[2],
+                )
+            })?
+        {
+            return Ok(Some(V::Array(vec![])));
+        }
+        // mutate_set has checked read permissions for the key and all
+        // integer additions. A scalar key and 16 integers fit the row budget.
+        let mut item = json!({});
+        item[pk] = self.field(&row, pk)?;
+        for col in add.keys() {
+            item[col] = self.field(&row, col)?;
+        }
+        Ok(Some(V::Array(vec![item])))
+    }
+
     pub fn query(&self, q: &V) -> Result<V> {
         self.query_cached(q, None)
     }
@@ -442,6 +564,7 @@ impl Txn {
         let mut wildcard = false;
         let mut aggregate = false;
         let mut projection: Vec<Projection<'_>> = Vec::with_capacity(cols.len());
+        let mut expressions = BTreeMap::new();
         for c in cols {
             let k = text(c, "col")?;
             let f = text(c, "fn")?;
@@ -469,7 +592,19 @@ impl Txn {
             if f == "has_rows" && k != "*" {
                 fail!("HAS_ROWS expects *")
             }
-            let source = if k != "*" {
+            let source = if f == "expr" {
+                let expression = crate::sql::scalar::Bound::bind(
+                    &c["expr"],
+                    &mut |field| {
+                        let bound = resolve(field)?;
+                        needed.push(bound.1.clone());
+                        Ok(bound)
+                    },
+                    0,
+                )?;
+                expressions.insert(projection.len(), expression);
+                None
+            } else if k != "*" {
                 let source = resolve(k)?;
                 needed.push(source.1.clone());
                 Some(source)
@@ -484,11 +619,27 @@ impl Txn {
             };
             projection.push((alias, f, source));
         }
+        let mut sort_sources = Vec::new();
         if let Some(order) = q["order"].as_array() {
             for term in order {
                 let k = term[0].as_str().ok_or_else(|| invalid("order"))?;
-                if !cols.iter().any(|c| c["as"] == k && c["col"] != "*") {
+                if cols.iter().any(|c| c["as"] == k) {
+                    sort_sources.push(None);
+                } else if wildcard {
                     access.read(k)?;
+                    sort_sources.push(None);
+                } else {
+                    if aggregate || q["distinct"] == true || q.get("group").is_some() {
+                        fail!("order by projected field")
+                    }
+                    if let Some(names) = q["cte_columns"].as_array()
+                        && !names.iter().any(|v| v == k)
+                    {
+                        fail!("unknown CTE sort column")
+                    }
+                    let source = resolve(k)?;
+                    needed.push(source.1.clone());
+                    sort_sources.push(Some(source));
                 }
             }
         }
@@ -697,7 +848,9 @@ impl Txn {
         }
         let having = match q.get("having") {
             None => &[][..],
-            Some(V::Array(terms)) if !group.is_empty() && (1..=16).contains(&terms.len()) => {
+            Some(V::Array(terms))
+                if (aggregate || !group.is_empty()) && (1..=16).contains(&terms.len()) =>
+            {
                 terms.as_slice()
             }
             _ => fail!("HAVING requires grouping and 1..16 comparisons"),
@@ -1326,7 +1479,7 @@ impl Txn {
                 } else {
                     (r, other.as_deref())
                 };
-                let mut evaluate = |i: usize| -> Result<bool> {
+                let evaluate = |i: usize| -> Result<bool> {
                     let p = &filters[i];
                     let value = read(r, o, &filter_columns[i])?;
                     if p[1] == "exists" {
@@ -1357,28 +1510,8 @@ impl Txn {
                     }
                     test(&value, p[1].as_str().unwrap_or(""), &p[2])
                 };
-                if logic.is_empty() {
-                    for i in 0..filters.len() {
-                        if !evaluate(i)? {
-                            continue 'outer;
-                        }
-                    }
-                } else {
-                    stack.clear();
-                    let mut i = 0;
-                    for op in &logic {
-                        if *op == 0 {
-                            stack.push(evaluate(i)?);
-                            i += 1;
-                        } else {
-                            let b = stack.pop().ok_or_else(|| invalid("predicate"))?;
-                            let a = stack.last_mut().ok_or_else(|| invalid("predicate"))?;
-                            *a = if *op == 1 { *a || b } else { *a && b };
-                        }
-                    }
-                    if stack.first() != Some(&true) {
-                        continue 'outer;
-                    }
+                if !matches_filters(filters.len(), &logic, &mut stack, evaluate)? {
+                    continue 'outer;
                 }
                 if aggregate || !group.is_empty() {
                     if let Some(fast) = &mut integers {
@@ -1434,9 +1567,11 @@ impl Txn {
                         continue 'outer;
                     }
                     let mut row = json!({});
-                    for (alias, fun, source) in &projection {
+                    for (i, (alias, fun, source)) in projection.iter().enumerate() {
                         if let Some(bound) = source {
                             row[*alias] = project_value(fun, read(r, o, bound)?)?
+                        } else if let Some(expr) = expressions.get(&i) {
+                            row[*alias] = expr.eval(&|field| read(r, o, field))?;
                         } else {
                             row = access.project(self, r, &q["select"])?
                         }
@@ -1458,7 +1593,12 @@ impl Txn {
                         });
                     }
                     if materialize {
-                        sorted.push(self, row)?;
+                        sorted.push_with(self, row, |i| {
+                            let field = sort_sources[i]
+                                .as_ref()
+                                .ok_or_else(|| invalid("order by projected field"))?;
+                            read(r, o, field)
+                        })?;
                         continue 'outer;
                     }
                     assign_number(&mut row, output.len())?;
@@ -1583,7 +1723,11 @@ impl Txn {
                         Some(access.project(self, &record, &q["select"])?)
                     } else {
                         let mut row = json!({});
-                        for (alias, fun, source) in &projection {
+                        for (i, (alias, fun, source)) in projection.iter().enumerate() {
+                            if let Some(expr) = expressions.get(&i) {
+                                row[*alias] = expr.eval(&|field| read(&record, None, field))?;
+                                continue;
+                            }
                             let bound = source
                                 .as_ref()
                                 .ok_or_else(|| invalid("sorted projection"))?;

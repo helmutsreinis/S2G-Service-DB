@@ -135,12 +135,38 @@ Use qualified database.table names or select a database with USE. Identifiers ar
 | Catalog | CREATE DATABASE, USE, CREATE TABLE, CREATE COLLECTION, CREATE INDEX, SHOW TABLES |
 | Columns | INT, BIGINT, BOOL, BOOLEAN, DECIMAL up to 28 declared digits, DOUBLE, VARCHAR, TEXT, JSON, base64 BINARY and BLOB. DATE, DATETIME, TIMESTAMP and UUID are strings without semantic validation. |
 | Constraints | Single and composite primary, unique and foreign keys, NOT NULL, CHECK, enums, generators and [cascading key updates](migrations.md). |
-| Reads | SELECT, dotted JSON fields, AS aliases, up to seven INNER or LEFT joins with [compound conditions](optimizer.md#compound-joins-and-predicate-pushdown), WHERE comparisons with AND and OR, IN lists, IS NULL, IS NOT NULL, GROUP BY, COUNT, SUM, AVG, MIN, MAX, ORDER BY projected fields, LIMIT, OFFSET, HAS_ROWS(*), SUM_ZERO and EXPLAIN SELECT. Qualify both sides of a join and project explicit fields. |
-| Writes | Single-row and multirow INSERT, [UPSERT, ON CONFLICT and BULK INSERT](ingest.md), INSERT DEFAULT VALUES, UPDATE and DELETE using primary-key or complete composite index equality, [aliased set writes](#bounded-set-writes), EXPLAIN DELETE, BEGIN, [savepoints](#savepoints), COMMIT and ROLLBACK. |
+| Reads | SELECT, dotted JSON fields, AS aliases, up to seven INNER or LEFT joins with [compound conditions](optimizer.md#compound-joins-and-predicate-pushdown), WHERE comparisons with AND and OR, IN lists, IS NULL, IS NOT NULL, GROUP BY, COUNT, SUM, AVG, MIN, MAX, [ORDER BY and computed columns](#computed-columns-and-sorting), LIMIT, OFFSET, HAS_ROWS(*), SUM_ZERO and EXPLAIN SELECT. Qualify both sides of a join and project explicit fields. |
+| Writes | Single-row and multirow INSERT, [UPSERT, ON CONFLICT and BULK INSERT](ingest.md), INSERT DEFAULT VALUES, UPDATE and DELETE using primary-key or complete composite index equality, [bounded set writes](#bounded-set-writes), EXPLAIN DELETE, BEGIN, [savepoints](#savepoints), COMMIT and ROLLBACK. |
 | Access | CREATE USER, ALTER USER, CREATE ROLE, GRANT, REVOKE, DENY, REVOKE DENY, SHOW USERS, SHOW GRANTS and SHOW EFFECTIVE PERMISSIONS. |
 | Delivery | CREATE WEBHOOK for the local destination, SHOW WEBHOOKS and structured pause and resume. |
 
 The default ordinary read limit is 1,000 rows and the maximum is 10,000. The join budget is one million candidate pairs. The planner costs equality probes, composite membership, integer ranges and scans. It estimates one row per fully bound unique key. [Prepared SELECTs](ingest.md#prepared-statements) can reuse an access path within a session. See [compound filters and indexed EXISTS](optimizer.md) for supported disjunctions and correlation. MySQL protocol compatibility remains unavailable.
+
+### Computed columns and sorting
+
+An ordinary SELECT can order by a readable source column without returning it. Output aliases take precedence. An unknown or restricted sort column fails even on an empty result. For DISTINCT and grouped results, order by an output column or alias.
+
+```sql
+CREATE TABLE shop.categories (id INT PRIMARY KEY, title TEXT);
+CREATE TABLE shop.items (
+    id INT PRIMARY KEY,
+    cat INT REFERENCES shop.categories(id) ON DELETE CASCADE,
+    price DECIMAL(10,2), stock INT, label TEXT
+);
+
+SELECT id, price * stock AS inventory_value,
+       COALESCE(label, 'Untitled') AS display_name,
+       CASE WHEN stock IS NULL THEN 'unknown'
+            WHEN stock = 0 THEN 'empty'
+            ELSE 'available' END AS status
+FROM shop.items ORDER BY price DESC, id;
+
+SELECT cat FROM shop.items GROUP BY cat HAVING COUNT(*) > 1;
+```
+
+Inline REFERENCES in CREATE TABLE uses the same foreign-key validation and delete and update rules as a table-level definition. Specify the parent column explicitly. For a composite foreign key, use a table-level constraint.
+
+Ungrouped projections support parentheses, unary minus, addition, subtraction, multiplication, division and remainder. Arithmetic uses checked decimal operations. NULL propagates, division by zero fails, and numbers must fit the engine's decimal arithmetic range. Use AS to name expressions. Otherwise Studio receives names such as `expr1` based on position. Both searched CASE and simple CASE (`CASE cat WHEN 1 THEN 'tools' ELSE 'other' END`) evaluate only the chosen result. A missing ELSE yields NULL. COALESCE stops at the first non-null argument. The engine checks read permission on every referenced column before scanning.
 
 ### Database-generated versions
 
@@ -168,7 +194,7 @@ The original owner must still have administrative access with the same account g
 
 ### Bounded set writes
 
-Use a table alias to opt into multirow UPDATE or DELETE. This example assumes a stock table with a single primary key, a bin column, a quantity and an application-managed version number.
+A single non-key equality, range or OR predicate can select multiple rows without a table alias. For example, `UPDATE shop.items SET stock=0 WHERE cat=1` and `DELETE FROM shop.items WHERE cat=1` affect each matching item. Primary-key equality keeps the point-write path. A conjunction of plain equalities retains the existing compound-index lookup contract. Use an explicit AS alias for set semantics in that case, or to opt into ALL. This example assumes a stock table with a single primary key, a bin column, a quantity and an application-managed version number.
 
 ```sql
 UPDATE inv.stock AS s SET qty=@new_qty, version=s.version+1
@@ -363,7 +389,7 @@ BOOL_AND and BOOL_OR aggregate boolean fields. VAR_POP and STDDEV_POP compute po
 
 ### Filtering groups
 
-Use projected aliases in HAVING, for example `SELECT site AS k, COUNT(*) AS n FROM inv.lines GROUP BY site HAVING n >= @minimum ORDER BY k LIMIT 20`. PulseDB evaluates the comparisons after merging groups and before sorting and pagination. Up to 16 scalar comparisons may be joined with AND. The structured equivalent uses `"having":[["n",">=",2]]`. A group requires a GROUP BY clause.
+Use COUNT(*) directly in HAVING even when it is absent from the projection. Projected aliases also work, for example `SELECT site AS k, COUNT(*) AS n FROM inv.lines GROUP BY site HAVING n >= @minimum ORDER BY k LIMIT 20`. PulseDB evaluates the comparisons after merging groups and before sorting and pagination. Up to 16 scalar comparisons may be joined with AND. The structured equivalent uses `"having":[["n",">=",2]]`. An aggregate query without GROUP BY treats the full result as a single group.
 
 ### Savepoints
 

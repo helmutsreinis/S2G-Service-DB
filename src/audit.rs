@@ -259,6 +259,8 @@ impl Session {
             };
             match parsed {
                 Ok(mut bound) => {
+                    let state = self.tx.as_ref().map_or(&current, |tx| &tx.s);
+                    crate::sql::bind_target(&mut bound, state, &self.selected);
                     if bound["op"] == "select" {
                         for key in ["page", "result_bytes"] {
                             if let Some(value) = q.get(key) {

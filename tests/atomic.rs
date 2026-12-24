@@ -232,6 +232,17 @@ fn set_writes_are_bounded_scoped_and_atomic() -> Result<()> {
     s.run(json!({"op":"set_columns","table":"d.stock","user":"worker","read":["id","n"],"write":["n"]}))?;
     let mut worker = db.login("worker", PW)?;
     assert_eq!(
+        worker.sql("update d.stock as x set n=x.n+1 where x.id=3", V::Null)?["affected"],
+        0
+    );
+    assert!(matches!(
+        worker.sql(
+            "update d.stock as x set n=1 where x.id=99 and x.secret=5",
+            V::Null
+        ),
+        Err(Error::Denied)
+    ));
+    assert_eq!(
         worker.sql("update d.stock as s set n=@v all", json!({"v":7}))?["affected"],
         2
     );
@@ -305,6 +316,42 @@ fn signed_integer_pages_match_sorted_results() -> Result<()> {
             V::Null
         )?,
         json!([{"id":10}])
+    );
+    Ok(())
+}
+
+#[test]
+fn set_probe_rechecks_guards_and_falls_back_on_multiple_matches() -> Result<()> {
+    let (_tmp, _db, mut s) = fixture()?;
+    s.sql("create index hub on d.stock(hub)", V::Null)?;
+    s.prepare(
+        "move",
+        "update d.stock as x set n=x.n+@inc,hub=@next where x.hub=@hub and x.n>=@min",
+    )?;
+    for (hub, next, min, count) in [(1, 2, 20, 0), (1, 2, 10, 1), (2, 3, 0, 2), (2, 4, 0, 0)] {
+        let result =
+            s.execute_prepared("move", json!({"inc":1, "hub":hub, "min":min, "next":next}))?;
+        assert_eq!(result["affected"], count);
+    }
+    assert_eq!(
+        s.sql("select id,n,hub from d.stock order by id", V::Null)?,
+        json!([{"id":1,"n":12,"hub":3},{"id":2,"n":2,"hub":3}])
+    );
+    assert_eq!(
+        s.sql(
+            "update d.stock as x set n=0 where x.id=1 or x.hub=3",
+            V::Null
+        )?["affected"],
+        2
+    );
+    assert!(
+        s.run(json!({"op":"update_set","table":"d.stock","row":{"n":9},
+        "where":[["id","=",1]],"logic":[0,1]}))
+            .is_err()
+    );
+    assert_eq!(
+        s.sql("select n from d.stock where id=1", V::Null)?,
+        json!([{"n":0}])
     );
     Ok(())
 }

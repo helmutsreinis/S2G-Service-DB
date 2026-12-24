@@ -97,6 +97,7 @@
       </StackPanel>
       <StackPanel DockPanel.Dock="Bottom" Margin="16">
        <TextBlock Text="Double-click a connection to open it." FontSize="12" Foreground="{DynamicResource Dim}" Margin="0,0,0,12"/>
+       <Button Click="DeployClick" Margin="0,0,0,8" ToolTip="Install a new database as a Linux or Windows service over SSH">Deploy over SSH…</Button>
        <Button Click="SampleClick" Foreground="{DynamicResource Mint}" ToolTip="Open or create the local retail sample database">Open retail sample</Button>
       </StackPanel>
       <Grid>

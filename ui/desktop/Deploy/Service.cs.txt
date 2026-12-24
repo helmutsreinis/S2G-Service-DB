@@ -1,0 +1,48 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.ServiceProcess;
+
+public sealed class PulseHost : ServiceBase
+{
+    private Process child;
+    private volatile bool stopping;
+
+    public PulseHost()
+    {
+        ServiceName = "pulsedb-__DB__";
+        CanShutdown = true;
+    }
+
+    protected override void OnStart(string[] args)
+    {
+        string home = AppDomain.CurrentDomain.BaseDirectory;
+        var start = new ProcessStartInfo(Path.Combine(home, "pulsedb.exe"),
+            "serve data\\store __NATIVE__ __HTTP__");
+        start.WorkingDirectory = home;
+        start.UseShellExecute = false;
+        start.CreateNoWindow = true;
+        start.RedirectStandardInput = true;
+        start.EnvironmentVariables.Remove("PULSE_PASSWORD");
+        start.EnvironmentVariables["PULSE_SHUTDOWN_STDIN"] = "parent";
+        child = new Process { StartInfo = start, EnableRaisingEvents = true };
+        child.Exited += delegate { if (!stopping) Environment.Exit(1); };
+        child.Start();
+    }
+
+    protected override void OnStop()
+    {
+        stopping = true;
+        if (child == null || child.HasExited) return;
+        child.StandardInput.Close();
+        for (int i = 0; i < 9 && !child.WaitForExit(1000); i++)
+        {
+            RequestAdditionalTime(15000);
+            if (child.WaitForExit(9000)) break;
+        }
+        if (!child.HasExited) throw new System.TimeoutException("PulseDB is still draining");
+    }
+
+    protected override void OnShutdown() { OnStop(); }
+    public static void Main() { Run(new PulseHost()); }
+}
