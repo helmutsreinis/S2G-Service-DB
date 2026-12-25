@@ -200,6 +200,7 @@ pub(crate) struct Pool {
     pub layout: crate::RowLayout,
     pub(crate) memory: Option<crate::MemoryGroup>,
     pub samples: crate::pages::Samples,
+    pub scan_budget: OnceLock<Arc<crate::budget::Budget>>,
     pub transient: Arc<crate::budget::Budget>,
     cache: Mutex<Cache>,
     next_file: AtomicU64,
@@ -409,6 +410,9 @@ impl Pool {
     pub fn file_id(&self) -> u64 {
         self.next_file.fetch_add(1, Relaxed)
     }
+    pub(crate) fn record_page_read(&self, len: usize) {
+        self.reads.fetch_add(len as u64, Relaxed);
+    }
     pub fn block(
         &self,
         id: Id,
@@ -427,7 +431,7 @@ impl Pool {
             }
         }
         let mut block = load()?;
-        self.reads.fetch_add(block.data.len() as u64, Relaxed);
+        self.record_page_read(block.data.len());
         // On misses shed a bounded amount of replaceable data. Pinned
         // blocks keep their leases until the last reader releases them.
         if let Some(g) = &self.memory
@@ -482,6 +486,7 @@ impl Pool {
         Ok(
             json!({"options": self.options,"layout":self.layout,"memory_group":self.memory.as_ref().map(crate::MemoryGroup::stats), "cached_bytes":r.bytes+i.bytes, "blocks":r.blocks.len()+i.blocks.len(),
           "field_sample_entries":self.samples.entries(),
+          "scan_columns":self.scan_budget.get().map(|b|b.stats()),
           "hits":r.hits+i.hits,"misses":r.misses+i.misses,"evictions":r.evictions+i.evictions,
           "row_cache":r.stats(),"index_cache":i.stats(),
           "temp":self.temp.stats(),"metadata":self.metadata.stats(),
@@ -579,7 +584,52 @@ impl Drop for Body {
         }
     }
 }
+#[derive(Default)]
+pub(crate) struct ScanBuffer {
+    source: Weak<Scratch>,
+    start: u64,
+    bytes: Vec<u8>,
+}
 impl Body {
+    pub(crate) fn scan_order(&self) -> (usize, u64) {
+        match &self.source {
+            Source::Hot(..) => (0, 0),
+            Source::Cold(s, offset, ..) => (Arc::as_ptr(s) as usize, *offset),
+        }
+    }
+    // Scratch files are append-only. Read consecutive frames in one syscall
+    // but verify each frame against its own checksum before decoding.
+    pub(crate) fn scan_bytes<'a>(&self, buf: &'a mut ScanBuffer) -> Result<&'a [u8]> {
+        let Source::Cold(s, offset, crc) = &self.source else {
+            return Err(Error::Unknown);
+        };
+        if buf.source.as_ptr() != Arc::as_ptr(s)
+            || *offset < buf.start
+            || *offset + self.len as u64 > buf.start + buf.bytes.len() as u64
+        {
+            let mut file = s.file.lock().map_err(|_| Error::Unknown)?;
+            file.seek(SeekFrom::Start(*offset))?;
+            let len = (s.size.load(Relaxed).saturating_sub(*offset).min(256 << 10) as usize)
+                .max(self.len);
+            buf.bytes.resize(len, 0);
+            file.read_exact(&mut buf.bytes)?;
+            buf.source = Arc::downgrade(s);
+            buf.start = *offset;
+            s.pool.spill_reads.fetch_add(len as u64, Relaxed);
+        }
+        let start = (*offset - buf.start) as usize;
+        let bytes = &buf.bytes[start..start + self.len];
+        if crc32fast::hash(bytes) != *crc {
+            fail!("scratch checksum mismatch")
+        }
+        Ok(bytes)
+    }
+    pub(crate) fn resident(&self) -> Option<&Record> {
+        match &self.source {
+            Source::Hot(r, ..) => Some(r),
+            Source::Cold(..) => None,
+        }
+    }
     pub fn encoded_len(&self) -> usize {
         self.len
     }

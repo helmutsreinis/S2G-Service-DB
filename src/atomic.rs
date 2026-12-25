@@ -331,6 +331,8 @@ impl Txn {
                 "all",
                 "row",
                 "add",
+                "computed",
+                "batch_limit",
                 "operation_id",
                 "operation_seq",
                 "returning",
@@ -341,7 +343,12 @@ impl Txn {
         let t = self.target(q)?;
         let delete = q["op"] == "delete_set";
         let returning = self.returning_version(&t, q)?;
-        if delete && (returning || q.get("row").is_some() || q.get("add").is_some()) {
+        if delete
+            && (returning
+                || q.get("row").is_some()
+                || q.get("add").is_some()
+                || q.get("computed").is_some())
+        {
             fail!("unexpected delete assignment")
         }
         let access = self.access(&t, READ | if delete { DELETE } else { UPDATE })?;
@@ -370,6 +377,7 @@ impl Txn {
         }
         let mut row = Row::new();
         let mut add = Row::new();
+        let mut computed = Row::new();
         if delete {
             access.full()?;
         } else {
@@ -377,10 +385,19 @@ impl Txn {
             if let Some(fields) = q.get("add") {
                 add = normalize(fields)?;
             }
-            if row.is_empty() && add.is_empty() {
+            if let Some(fields) = q.get("computed") {
+                computed = normalize(fields)?;
+                if computed
+                    .keys()
+                    .any(|c| row.contains_key(c) || add.contains_key(c))
+                {
+                    fail!("duplicate assignment")
+                }
+            }
+            if row.is_empty() && add.is_empty() && computed.is_empty() {
                 fail!("empty update")
             }
-            for c in row.keys().chain(add.keys()) {
+            for c in row.keys().chain(add.keys()).chain(computed.keys()) {
                 access.write(c)?;
                 if includes(&pk, c)
                     || tab.schema.rules.row_version.as_ref() == Some(c)
@@ -402,15 +419,42 @@ impl Txn {
         let qualifier = alias
             .as_deref()
             .unwrap_or_else(|| t.rsplit('.').next().unwrap_or(""));
-        let keys = if let Some(keys) = self.point_set_keys(tab, qualifier, q, &add, access)? {
+        let batch = q
+            .get("batch_limit")
+            .map(|n| {
+                n.as_u64()
+                    .filter(|n| (1..=1024).contains(n))
+                    .ok_or_else(|| invalid("mutation LIMIT must be 1..1024"))
+            })
+            .transpose()?;
+        if batch.is_some()
+            && !matches!(
+                tab.schema.fields.get(&pk).map(String::as_str),
+                Some("int" | "bigint")
+            )
+        {
+            fail!("mutation LIMIT requires a single integer primary key")
+        }
+        let keys = if computed.is_empty()
+            && let Some(keys) = self.point_set_keys(tab, qualifier, q, &add, access)?
+        {
             keys
         } else {
             let columns = pk
                 .split(',')
                 .chain(add.keys().map(String::as_str))
                 .map(|c| json!({"col":c,"fn":"","as":c}))
+                .chain(
+                    computed
+                        .iter()
+                        .map(|(c, expr)| json!({"col":"$expr","fn":"expr","as":c,"expr":expr})),
+                )
                 .collect::<Vec<_>>();
             let mut select = json!({"op":"select","table":t,"limit":1025});
+            if let Some(n) = batch {
+                select["limit"] = json!(n);
+                select["order"] = json!([[pk, false]]);
+            }
             select["cols"] = V::Array(columns);
             if let Some(alias) = alias {
                 select["alias"] = V::String(alias);
@@ -438,6 +482,9 @@ impl Txn {
             .map_err(|_| invalid("set assignments exceed the transaction budget"))?;
         }
         let mut result = json!({"affected":keys.len()});
+        if batch.is_some() {
+            result["last_key"] = keys.last().map_or(V::Null, |item| item[&pk].clone());
+        }
         for (index, item) in keys.iter().enumerate() {
             self.check_cancel()?;
             let id = tuple(&pk, |c| item.get(c)).ok_or_else(|| invalid("missing set key"))?;
@@ -456,6 +503,14 @@ impl Txn {
                         .and_then(|n| n.checked_add(delta))
                         .ok_or_else(|| invalid("null or overflowing integer"))?;
                     patch.insert(col.clone(), json!(next));
+                }
+                for col in computed.keys() {
+                    patch.insert(
+                        col.clone(),
+                        item.get(col)
+                            .ok_or_else(|| invalid("missing computed value"))?
+                            .clone(),
+                    );
                 }
                 let written = self.write_row(t.clone(), patch, Some(&id), None)?;
                 if returning {

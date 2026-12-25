@@ -30,20 +30,64 @@ fn as_set(q: &mut V) {
 }
 
 // Resolve against the executing session, including prepared statements.
-// Native point commands and compound index lookups retain their original contract.
+// Preserve exact indexed lookups. A conjunction without a matching index
+// is an ordinary predicate, including when a prepared plan is rebound.
 pub(crate) fn bind_target(q: &mut V, state: &State, db: &str) {
-    if matches!(q["op"].as_str(), Some("update" | "delete" | "increment"))
-        && let Some(field) = q["pk"].as_str()
-        && let Some(t) = q["table"].as_str().and_then(|t| table(db, t).ok())
-        && let Ok(tab) = state.get(&t)
-        && field != tab.schema.pk
-        && !tab.schema.collection
+    if !matches!(
+        q["op"].as_str(),
+        Some("update" | "delete" | "increment" | "update_set")
+    ) {
+        return;
+    }
+    let Some(t) = q["table"].as_str().and_then(|t| table(db, t).ok()) else {
+        return;
+    };
+    let Ok(tab) = state.get(&t) else {
+        return;
+    };
+    if tab.schema.collection {
+        return;
+    }
+    let decimal = |c: &str| {
+        matches!(
+            tab.schema.fields.get(c).map(String::as_str),
+            Some("decimal" | "double")
+        )
+    };
+    let scalar_add = q["op"] == "increment" && q["column"].as_str().is_some_and(decimal);
+    if let Some(by) = q["by"].as_object()
+        && (scalar_add
+            || !std::iter::once(&tab.schema.pk)
+                .chain(tab.idx.keys())
+                .any(|cols| {
+                    cols.split(',').count() == by.len()
+                        && cols.split(',').all(|c| by.contains_key(c))
+                }))
+    {
+        let terms = by.iter().map(|(col, v)| json!([col, "=", v])).collect();
+        q.as_object_mut().unwrap().remove("by");
+        q["where"] = V::Array(terms);
+        as_set(q);
+    } else if let Some(field) = q["pk"].as_str()
+        && (field != tab.schema.pk || scalar_add)
     {
         let obj = q.as_object_mut().unwrap();
         let field = obj.remove("pk").unwrap();
         let value = obj.remove("id").unwrap();
         q["where"] = json!([[field, "=", value]]);
         as_set(q);
+    }
+    // The integer increment fast path cannot represent decimal arithmetic.
+    if let Some(add) = q["add"].as_object() {
+        let cols = add
+            .keys()
+            .filter(|c| decimal(c))
+            .cloned()
+            .collect::<Vec<_>>();
+        for col in cols {
+            let value = q["add"].as_object_mut().unwrap().remove(&col).unwrap();
+            q["computed"][&col] = json!(["+", ["field", col], ["val", value]]);
+        }
     }
 }
 // Compare direct and prepared parsing against whitespace variants of the
@@ -309,14 +353,18 @@ impl Parser<'_> {
                 .as_array()
                 .ok_or_else(|| invalid("mutation requires WHERE"))?;
             if filter.get("logic").is_some()
+                || self.peek() == "limit"
                 || self.words.get(start + 1).is_some_and(|s| s == "(")
-                || terms.iter().any(|p| p[1] != "=")
+                || terms.iter().any(|p| p[1] != "=" || !p[0].is_string())
             {
                 q["where"] = filter["where"].take();
                 if filter.get("logic").is_some() {
                     q["logic"] = filter["logic"].take();
                 }
                 as_set(&mut q);
+                if self.eat("limit") {
+                    q["batch_limit"] = self.val()?;
+                }
                 return Ok(q);
             }
             self.pos = start;
@@ -663,16 +711,25 @@ impl Parser<'_> {
                     return self.set_mutation(t, false);
                 }
                 self.need("set")?;
-                // Narrow arithmetic form. The guard must cover exactly the decrement.
+                let assignments = self.pos;
+                // Keep the optimized integer increment and guarded decrement commands.
                 if self.words.get(self.pos + 1).is_some_and(|s| s == "=")
                     && self
                         .words
                         .get(self.pos + 2)
                         .is_some_and(|s| s == self.peek())
-                    && self
-                        .words
-                        .get(self.pos + 3)
-                        .is_some_and(|s| s == "+" || s.starts_with('-'))
+                    && self.words.get(self.pos + 3).is_some_and(|s| {
+                        (s == "+"
+                            && self
+                                .words
+                                .get(self.pos + 4)
+                                .is_some_and(|v| scalar::literal(v))
+                            && self.words.get(self.pos + 5).is_some_and(|v| v == "where"))
+                            || (s.starts_with('-')
+                                && self.words[self.pos..]
+                                    .windows(3)
+                                    .any(|w| w[0] == "and" && w[1] == self.peek() && w[2] == ">="))
+                    })
                 {
                     let column = self.next()?;
                     self.need("=")?;
@@ -708,6 +765,15 @@ impl Parser<'_> {
                 loop {
                     let k = self.identifier()?;
                     self.need("=")?;
+                    if !scalar::literal(self.peek())
+                        || !self
+                            .words
+                            .get(self.pos + 1)
+                            .is_some_and(|s| matches!(s.as_str(), "," | "where"))
+                    {
+                        self.pos = assignments;
+                        return self.set_assignments(json!({"op":"update_set","table":t}), false);
+                    }
                     if row.insert(k, self.val()?).is_some() {
                         fail!("duplicate column")
                     }
@@ -1449,6 +1515,22 @@ impl Parser<'_> {
                 if fun == "count" && self.eat("distinct") {
                     fun = "count_distinct".into();
                 }
+                if matches!(fun.as_str(), "sum" | "avg" | "min" | "max" | "sum_zero")
+                    && self.scalar_start()
+                {
+                    let expr = self.scalar_expr(0, 0)?;
+                    self.need(")")?;
+                    let alias = if self.eat("as") {
+                        self.identifier()?
+                    } else {
+                        format!("{fun}_expr{}", cols.len() + 1)
+                    };
+                    cols.push(json!({"col":"$expr","fn":fun,"as":alias,"expr":expr}));
+                    if self.eat(",") {
+                        continue;
+                    }
+                    break;
+                }
                 col = self.identifier()?;
                 self.need(")")?;
                 if self.eat("filter") {
@@ -1568,27 +1650,39 @@ impl Parser<'_> {
     }
     fn set_mutation(&mut self, table: String, delete: bool) -> Result<V> {
         let alias = name(&self.next()?)?;
-        let mut q =
+        let q =
             json!({"op":if delete {"delete_set"} else {"update_set"}, "table":table,"alias":alias});
         if !delete {
             self.need("set")?;
+        }
+        self.set_assignments(q, delete)
+    }
+    fn set_assignments(&mut self, mut q: V, delete: bool) -> Result<V> {
+        if !delete {
+            let mut computed = serde_json::Map::new();
             let mut row = serde_json::Map::new();
             let mut add = serde_json::Map::new();
             let mut budget = crate::commit::JsonBudget(crate::storage::MAX);
             loop {
                 let col = name(&self.next()?)?;
                 self.need("=")?;
-                if row.contains_key(&col) || add.contains_key(&col) {
+                if row.contains_key(&col) || add.contains_key(&col) || computed.contains_key(&col) {
                     fail!("duplicate assignment")
                 }
-                let target = if self.peek() == format!("{alias}.{col}") {
-                    self.next()?;
-                    self.need("+")?;
-                    &mut add
+                let mut expr = self.scalar_expr(0, 0)?;
+                let (target, value) = if expr[0] == "val" {
+                    (&mut row, expr[1].take())
+                } else if expr[0] == "+"
+                    && expr[1][0] == "field"
+                    && expr[2][0] == "val"
+                    && q["alias"]
+                        .as_str()
+                        .is_some_and(|alias| expr[1][1] == format!("{alias}.{col}"))
+                {
+                    (&mut add, expr[2][1].take())
                 } else {
-                    &mut row
+                    (&mut computed, expr)
                 };
-                let value = self.val()?;
                 serde_json::to_writer(&mut budget, &(&col, &value))
                     .map_err(|_| invalid("set assignments too large"))?;
                 target.insert(col, value);
@@ -1598,8 +1692,11 @@ impl Parser<'_> {
             }
             q["row"] = V::Object(row);
             q["add"] = V::Object(add);
+            if !computed.is_empty() {
+                q["computed"] = V::Object(computed);
+            }
         }
-        if self.eat("all") {
+        if q.get("alias").is_some() && self.eat("all") {
             q["all"] = json!(true);
         } else {
             self.filter(&mut q, 3)?;
@@ -1607,7 +1704,43 @@ impl Parser<'_> {
                 fail!("set mutation requires WHERE or ALL")
             }
         }
+        if self.eat("limit") {
+            q["batch_limit"] = self.val()?;
+        }
         if delete { Ok(q) } else { self.returning(q) }
+    }
+    fn parenthesized_operand(&self) -> bool {
+        let mut depth = 0;
+        for (i, s) in self.words.iter().enumerate().skip(self.pos) {
+            match s.as_str() {
+                "(" => depth += 1,
+                ")" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return self.words.get(i + 1).is_some_and(|s| {
+                            matches!(
+                                s.as_str(),
+                                "+" | "-"
+                                    | "*"
+                                    | "/"
+                                    | "%"
+                                    | "="
+                                    | "!="
+                                    | "<>"
+                                    | "<"
+                                    | ">"
+                                    | "<="
+                                    | ">="
+                                    | "is"
+                                    | "between"
+                            ) || s.starts_with('-')
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
     fn filter(&mut self, q: &mut V, depth: u8) -> Result<()> {
         if self.eat("where") {
@@ -1616,7 +1749,8 @@ impl Parser<'_> {
             let mut logic = Vec::<u8>::new();
             let mut operators = Vec::<u8>::new();
             loop {
-                while self.eat("(") {
+                while self.peek() == "(" && !self.parenthesized_operand() {
+                    self.need("(")?;
                     if operators.len() >= 32 {
                         fail!("predicate depth")
                     }
@@ -1650,7 +1784,28 @@ impl Parser<'_> {
                     predicates
                         .push(json!([outer,"exists",{"table":table,"column":col,"not":invert}]));
                 } else {
-                    let c = self.identifier()?;
+                    let c = if self.words.get(self.pos + 1).is_some_and(|s| {
+                        matches!(
+                            s.as_str(),
+                            "=" | "<>"
+                                | "!="
+                                | "<"
+                                | ">"
+                                | "<="
+                                | ">="
+                                | "is"
+                                | "like"
+                                | "ilike"
+                                | "in"
+                                | "between"
+                                | ":"
+                        )
+                    }) {
+                        V::String(self.identifier()?)
+                    } else {
+                        let c = self.scalar_expr(4, 0)?;
+                        if c[0] == "field" { c[1].clone() } else { c }
+                    };
                     let mut op = self.next()?;
                     if matches!(op.as_str(), "in_select" | "exists") {
                         fail!("expected operator")

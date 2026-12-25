@@ -9,6 +9,8 @@ mod join_graph;
 mod order_index;
 #[path = "planner.rs"]
 mod planner;
+#[path = "scan.rs"]
+pub(crate) mod scan;
 pub(crate) use order_index::Directory;
 #[path = "window.rs"]
 mod window;
@@ -592,7 +594,9 @@ impl Txn {
             if f == "has_rows" && k != "*" {
                 fail!("HAS_ROWS expects *")
             }
-            let source = if f == "expr" {
+            let source = if f == "expr"
+                || (k == "$expr" && matches!(f, "sum" | "avg" | "min" | "max" | "sum_zero"))
+            {
                 let expression = crate::sql::scalar::Bound::bind(
                     &c["expr"],
                     &mut |field| {
@@ -651,8 +655,30 @@ impl Txn {
         let mut subquery = false;
         let mut bindings = planner::Bindings::default();
         let mut right_bindings = planner::Bindings::default();
+        let mut computed_filters = BTreeMap::new();
         let mut filter_columns = Vec::with_capacity(filters.len());
         for (position, pred) in filters.iter_mut().enumerate() {
+            if pred[0].is_array() {
+                if !matches!(
+                    pred[1].as_str(),
+                    Some("=" | "!=" | "<>" | "<" | ">" | "<=" | ">=" | "is")
+                ) {
+                    fail!("computed filter requires comparison")
+                }
+                let expr = crate::sql::scalar::Bound::bind(
+                    &q["where"][position][0],
+                    &mut |field| {
+                        let bound = resolve(field)?;
+                        needed.push(bound.1.clone());
+                        Ok(bound)
+                    },
+                    0,
+                )?;
+                computed_filters.insert(position, expr);
+                // No index binding or required key for a computed operand.
+                filter_columns.push((false, String::new()));
+                continue;
+            }
             let f = pred[0].as_str().ok_or_else(|| invalid("filter"))?;
             let (right, c) = resolve(f)?;
             filter_columns.push((right, c.clone()));
@@ -1216,7 +1242,26 @@ impl Txn {
         let materialize = grouped || ordered.is_some() && !indexed || stream && graph.is_some();
         let mut page_size = 0;
         let mut consumed = 0;
-        let mut rows: Records<'_> = if paged {
+        // Keep normal binding, permission, plan and output handling. Only
+        // replace the input to an unscoped, ungrouped COUNT(*) scan.
+        let scan_count = if !paged
+            && !has_join
+            && plan.scan()
+            && union_keys.is_none()
+            && access.scope.is_none()
+            && group.is_empty()
+            && cols.len() == 1
+            && cols[0]["fn"] == "count"
+            && cols[0]["col"] == "*"
+            && logic.is_empty()
+        {
+            scan::count(self, tab, &filters, &filter_columns, &computed_filters)?
+        } else {
+            None
+        };
+        let mut rows: Records<'_> = if scan_count.is_some() {
+            Box::new(std::iter::empty())
+        } else if paged {
             access.read(&tab.schema.pk)?;
             let p = &q["page"];
             page_size = p["size"]
@@ -1305,7 +1350,7 @@ impl Txn {
         let mut distinct_pairs = window::Sorter::new(vec![false, false]);
         let mut groups = window::Groups::default();
         // Keep shared-memory accounting on the existing charged path.
-        let mut integers = if !has_join && self.s.pool.memory.is_none() {
+        let mut integers = if expressions.is_empty() && !has_join && self.s.pool.memory.is_none() {
             window::IntegerGroups::bind(tab, &group_columns, &projection)
         } else {
             None
@@ -1397,6 +1442,13 @@ impl Txn {
             None
         };
         let mut visited = 0usize;
+        if let Some(matches) = scan_count {
+            global[0].1 = matches;
+            visited = tab.rows.len();
+            if analyze {
+                report["column_scan"] = json!(true);
+            }
+        }
         let pairs: join_graph::Pairs<'_> = if let Some(g) = &graph
             && cached.is_none()
         {
@@ -1481,7 +1533,11 @@ impl Txn {
                 };
                 let evaluate = |i: usize| -> Result<bool> {
                     let p = &filters[i];
-                    let value = read(r, o, &filter_columns[i])?;
+                    let value = if let Some(expr) = computed_filters.get(&i) {
+                        expr.eval(&|field| read(r, o, field))?
+                    } else {
+                        read(r, o, &filter_columns[i])?
+                    };
                     if p[1] == "exists" {
                         let (other, col, perm, ty, invert) =
                             correlated.as_ref().ok_or_else(|| invalid("correlation"))?;
@@ -1527,9 +1583,11 @@ impl Txn {
                         .map(|g| read(r, o, g))
                         .collect::<Result<Vec<_>>>()?;
                     let mut values = Vec::with_capacity(cols.len());
-                    for (_, _, source) in &projection {
+                    for (i, (_, _, source)) in projection.iter().enumerate() {
                         values.push(if let Some(bound) = source {
                             read(r, o, bound)?
+                        } else if let Some(expr) = expressions.get(&i) {
+                            expr.eval(&|field| read(r, o, field))?
                         } else {
                             json!(1)
                         });

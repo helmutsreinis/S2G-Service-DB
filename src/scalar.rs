@@ -1,4 +1,4 @@
-//! Query-only scalar expressions. Never persist these as checkpoint CHECK rules.
+//! Statement-local scalar expressions. Never persist these as checkpoint CHECK rules.
 use super::*;
 use crate::query::{project_value, test};
 
@@ -16,7 +16,7 @@ fn binary(token: &str) -> Option<(&str, u8)> {
     Some((token, rank))
 }
 
-fn literal(token: &str) -> bool {
+pub(super) fn literal(token: &str) -> bool {
     token.starts_with(['@', '\''])
         || token.starts_with(|c: char| c.is_ascii_digit() || c == '-')
         || matches!(token, "true" | "false" | "null")

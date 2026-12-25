@@ -147,6 +147,7 @@ impl Binder<'_> {
             shape: Shape::default(),
             split: false,
             pending_version: None,
+            scan_columns: Default::default(),
             base: Some(Arc::new(Base {
                 files: self.files.clone(),
                 scratch: None,

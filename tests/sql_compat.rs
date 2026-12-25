@@ -142,6 +142,10 @@ fn check_hidden_columns_before_scanning() -> Result<()> {
         "select case when true then stock else price end as mark from d.items",
         "select coalesce(stock,price) as mark from d.items",
         "update d.items set stock=0 where cat=1",
+        "update d.items set stock=stock*price where id=999",
+        "select sum(price*stock) as total from d.items where id=999",
+        "select id from d.items where price*stock>0",
+        "update d.items set stock=0 where cat=1 and stock=0",
     ] {
         assert!(matches!(s.sql(sql, V::Null), Err(Error::Denied)), "{sql}");
     }
@@ -174,6 +178,116 @@ fn provision_named_database_in_fresh_store_only() -> Result<()> {
         admin
             .sql("create table another.items(id int primary key)", V::Null)
             .is_err()
+    );
+    Ok(())
+}
+#[test]
+fn computed_orders_and_predicate_writes() -> Result<()> {
+    let (_dir, _db, mut s) = inventory()?;
+    assert_eq!(
+        s.sql(
+            "update d.items set label='out' where cat=2 and stock=0",
+            V::Null
+        )?["affected"],
+        1
+    );
+    assert_eq!(
+        s.sql("select id from d.items where price*stock>5", V::Null)?,
+        json!([{"id":1}])
+    );
+    assert_eq!(
+        s.sql("select sum(price*stock) as total from d.items", V::Null)?,
+        json!([{"total":12.5}])
+    );
+    s.prepare(
+        "adjust",
+        "update d.items set price=price*@factor,stock=stock*2 where cat=@cat and stock>0",
+    )?;
+    assert_eq!(
+        s.execute_prepared("adjust", json!({"factor":2,"cat":1}))?["affected"],
+        2
+    );
+    assert_eq!(
+        s.sql(
+            "select cat, sum(price*stock) as total from d.items where (price*stock)>0 group by cat",
+            V::Null
+        )?,
+        json!([{"cat":1,"total":50}])
+    );
+    assert!(
+        s.sql("update d.items set price=price/stock where cat>=1", V::Null)
+            .is_err()
+    );
+    assert_eq!(
+        s.sql("select price from d.items where id=1", V::Null)?,
+        json!([{"price":7.5}])
+    );
+    assert_eq!(
+        s.sql(
+            "update d.items set price=price*2 where price*stock>20",
+            V::Null
+        )?["affected"],
+        1
+    );
+    assert_eq!(
+        s.sql("delete from d.items where cat=2 and stock=0", V::Null)?["affected"],
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_batches_resume_by_primary_key() -> Result<()> {
+    let (_dir, _db, mut s) = inventory()?;
+    let rows = (1..=1025)
+        .rev()
+        .map(|id| json!([id, 2]))
+        .collect::<Vec<_>>();
+    s.sql("create table d.lines(id int primary key,qty int)", V::Null)?;
+    s.sql(
+        "bulk insert into d.lines(id,qty) values @rows",
+        json!({"rows":rows}),
+    )?;
+    assert!(
+        s.sql("update d.lines set qty=qty*2 where qty>0", V::Null)
+            .is_err()
+    );
+    assert!(
+        s.sql("update d.lines set qty=0 where qty>0 limit 1025", V::Null)
+            .is_err()
+    );
+    s.prepare(
+        "batch",
+        "update d.lines set qty=qty*2 where id>@after and qty>0 limit @size",
+    )?;
+    let mut after = 0;
+    for (n, key) in [(512, 512), (512, 1024), (1, 1025)] {
+        let v = s.execute_prepared("batch", json!({"after":after,"size":512}))?;
+        assert_eq!(v, json!({"affected":n,"last_key":key}));
+        after = key;
+    }
+    assert_eq!(
+        s.sql("select count(*) as n from d.lines where qty=4", V::Null)?,
+        json!([{"n":1025}])
+    );
+    assert_eq!(
+        s.sql("delete from d.lines where qty=4 limit 2", V::Null)?,
+        json!({"affected":2,"last_key":2})
+    );
+    Ok(())
+}
+
+#[test]
+fn computed_patch_reads_old_values() -> Result<()> {
+    let (_dir, _db, mut s) = inventory()?;
+    s.sql("update d.items set price=price+0.25 where id=1", V::Null)?;
+    s.sql(
+        "update d.items as x set price=x.price*x.stock,stock=x.stock+x.price where x.id=1",
+        V::Null,
+    )?;
+    assert_eq!(
+        s.sql("select price,stock from d.items where id=1", V::Null)?,
+        json!([{"price":8,"stock":6}])
     );
     Ok(())
 }

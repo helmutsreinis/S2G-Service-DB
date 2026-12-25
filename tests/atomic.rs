@@ -93,10 +93,10 @@ fn index_membership_and_ambiguity() -> Result<()> {
         a.sql("delete from d.stock where sku='chair' and hub=1", V::Null),
         Err(Error::AmbiguousKey)
     ));
-    assert!(matches!(
-        a.sql("update d.stock set n=5 where sku='chair' and n=6", V::Null),
-        Err(Error::IndexNotFound)
-    ));
+    assert_eq!(
+        a.sql("update d.stock set n=6 where sku='chair' and n=6", V::Null)?,
+        json!({"affected":1})
+    );
     a.sql("update d.stock set hub=2 where id=2", V::Null)?;
     assert_eq!(
         a.sql("delete from d.stock where hub=2 and sku='chair'", V::Null)?,

@@ -138,21 +138,23 @@ impl Block {
     pub fn size(&self) -> usize {
         self.data.len() + 4 * self.offsets.len()
     }
-    fn parse(
-        data: Vec<u8>,
+    // Keep verification identical for materialized pages and borrowed scan buffers.
+    fn validate(
+        data: &[u8],
         page: &Page,
         lower: Option<&str>,
         seq: u64,
         index: bool,
-    ) -> Result<Self> {
-        if crc32fast::hash(&data) != page.crc {
+        mut on_frame: impl FnMut(u32),
+    ) -> Result<()> {
+        if crc32fast::hash(data) != page.crc {
             fail!("page checksum mismatch at {}", page.offset)
         }
         let minimum = if index { 7 } else { HEADER + 3 };
         if page.count == 0 || page.count as usize > data.len() / minimum {
             fail!("impossible page count")
         }
-        let mut offsets = Vec::with_capacity(page.count as usize);
+        let mut count = 0;
         let mut pos = 0;
         let mut previous = lower;
         while pos < data.len() {
@@ -194,12 +196,29 @@ impl Block {
                 fail!("unsorted page")
             }
             previous = Some(key);
-            offsets.push(pos as u32);
+            on_frame(pos as u32);
+            count += 1;
             pos += header + k + n;
         }
-        if previous != Some(page.last.text().as_ref()) || offsets.len() != page.count as usize {
+        if previous != Some(page.last.text().as_ref()) || count != page.count {
             fail!("page directory mismatch")
         }
+        Ok(())
+    }
+    fn parse(
+        data: Vec<u8>,
+        page: &Page,
+        lower: Option<&str>,
+        seq: u64,
+        index: bool,
+    ) -> Result<Self> {
+        let mut offsets = Vec::new();
+        Self::validate(&data, page, lower, seq, index, |offset| {
+            if offset == 0 {
+                offsets.reserve_exact(page.count as usize);
+            }
+            offsets.push(offset)
+        })?;
         Ok(Self {
             directory: None,
             transient: None,
@@ -223,7 +242,7 @@ impl Block {
         };
         &b[header..header + n]
     }
-    fn frame(&self, index: usize) -> (&str, u64, &[u8]) {
+    pub(crate) fn frame(&self, index: usize) -> (&str, u64, &[u8]) {
         let start = self.offsets[index];
         // parse validated every key before constructing this immutable block.
         let key = std::str::from_utf8(self.key_bytes(start)).expect("validated key");
@@ -240,6 +259,133 @@ impl Block {
     }
 }
 impl Base {
+    // Overlap page validation with reading the next range on large scans.
+    // Only one scan can enlist helpers process-wide. Other callers proceed
+    // serially without waiting. Windows helpers have independent cursors.
+    fn verify(&self, mut check: impl FnMut() -> Result<()>) -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        static WORKERS: Mutex<()> = Mutex::new(());
+        let n = self.pages.len();
+        if n < 128 {
+            return self.verify_range(0..n, check);
+        }
+        let bytes = self.pages.iter().map(|p| u64::from(p.length)).sum::<u64>();
+        let max = if cfg!(windows) { 4 } else { 2 };
+        let lanes = (bytes / (4 << 20)).min(max) as usize;
+        if lanes < 2 {
+            return self.verify_range(0..n, check);
+        }
+        let Ok(_slot) = WORKERS.try_lock() else {
+            return self.verify_range(0..n, check);
+        };
+        let stop = &AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            let mut end = n;
+            for lane in (1..lanes).rev() {
+                let start = n * lane / lanes;
+                let worker = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    self.verify_range(start..end, || {
+                        if stop.load(Relaxed) {
+                            Err(Error::Unknown)
+                        } else {
+                            Ok(())
+                        }
+                    })
+                });
+                // A failed spawn leaves the unassigned prefix to the caller.
+                let Ok(worker) = worker else { break };
+                workers.push(worker);
+                end = start;
+            }
+            let mut result = self.verify_range(0..end, &mut check);
+            for worker in workers.into_iter().rev() {
+                if result.is_err() {
+                    stop.store(true, Relaxed);
+                }
+                result = result.and(worker.join().unwrap_or(Err(Error::Unknown)));
+            }
+            result?;
+            check()
+        })
+    }
+    // Only the typed scan path uses this. Read contiguous plain pages once
+    // per window, then validate each against its own directory entry.
+    fn verify_range(
+        &self,
+        range: std::ops::Range<usize>,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        const WINDOW: usize = 512 << 10;
+        let mut buf = Vec::new();
+        let mut i = range.start;
+        // The helper uses a private cursor on Windows. Reopening by
+        // handle keeps it pinned to the original immutable segment.
+        #[cfg(windows)]
+        let mut reader = None::<(u64, Option<File>)>;
+        while i < range.end {
+            check()?;
+            let first = &self.pages[i];
+            if self.scratch.is_some() || first.packed || first.length as usize > WINDOW {
+                self.load(i, true)?;
+                i += 1;
+                continue;
+            }
+            let s = source_file(&self.files, first.stem())?;
+            let mut size = first.length as usize;
+            let mut end = i + 1;
+            for page in &self.pages[end..range.end] {
+                if page.packed
+                    || page.stem() != first.stem()
+                    || page.length as usize > WINDOW - size
+                    || first.offset.checked_add(size as u64) != Some(page.offset)
+                {
+                    break;
+                }
+                size += page.length as usize;
+                end += 1;
+            }
+            if buf.len() < size {
+                buf.resize(size, 0);
+            }
+            #[cfg(windows)]
+            if range.start != 0 && reader.as_ref().is_none_or(|(id, _)| *id != s.id) {
+                let locked = s.file.lock().map_err(|_| Error::Unknown)?;
+                reader = Some((s.id, pulsedb_winfs::scan_reader(&locked).ok()));
+            }
+            #[cfg(windows)]
+            let independent = reader.as_mut().and_then(|(_, file)| file.as_mut());
+            #[cfg(not(windows))]
+            let independent: Option<&mut File> = None;
+            if let Some(file) = independent {
+                file.seek(SeekFrom::Start(first.offset))?;
+                file.read_exact(&mut buf[..size])?;
+            } else {
+                let mut file = s.file.lock().map_err(|_| Error::Unknown)?;
+                file.seek(SeekFrom::Start(first.offset))?;
+                file.read_exact(&mut buf[..size])?;
+            }
+            s.pool.record_page_read(size);
+            let mut start = 0;
+            for j in i..end {
+                let page = &self.pages[j];
+                let next = start + page.length as usize;
+                Block::validate(
+                    &buf[start..next],
+                    page,
+                    j.checked_sub(1)
+                        .map(|p| self.pages[p].last.text())
+                        .as_deref(),
+                    s.seq,
+                    self.index,
+                    |_| {},
+                )?;
+                start = next;
+            }
+            i = end;
+        }
+        Ok(())
+    }
     fn load(&self, i: usize, scan: bool) -> Result<Arc<Block>> {
         let page = self
             .pages
@@ -331,6 +477,7 @@ impl PartialEq for Version {
 }
 #[derive(Default, Clone)]
 pub(crate) struct Rows {
+    pub(crate) scan_columns: crate::query::scan::Columns,
     shape: layout::Shape,
     split: bool,
     pub(crate) pending_version: Option<String>,
@@ -372,7 +519,7 @@ impl State {
     }
 }
 type Item = (String, u64, Arc<Record>);
-enum RowRef<'a> {
+pub(crate) enum RowRef<'a> {
     Member,
     Disk(Arc<Block>, usize),
     Recent(&'a Body),
@@ -472,7 +619,12 @@ impl Rows {
         let _charge = pool
             .metadata
             .metadata(size_of::<(String, Version)>() + key.len())?;
-        let body = new.map(|r| pool.store(r)).transpose()?.map(Payload::Record);
+        let body = new
+            .as_ref()
+            .map(|r| pool.store(r.clone()))
+            .transpose()?
+            .map(Payload::Record);
+        self.scan_columns.change(key, old, new.as_deref(), pool);
         self.len = self.len - usize::from(old) + usize::from(body.is_some());
         // Retain every deletion through the next switch, even for an insert
         // made after the last checkpoint. A checkpoint may include the insert.
@@ -540,6 +692,7 @@ impl Rows {
                 .ok_or_else(|| invalid("missing membership"))?;
         }
         let body = add.then_some(Payload::Member);
+        self.scan_columns = Default::default();
         self.delta.insert(key, Version { seq, body, _charge });
         Ok(())
     }
@@ -678,7 +831,7 @@ impl Rows {
         }
         Ok(count)
     }
-    fn entries(&self) -> impl Iterator<Item = Result<(String, u64, RowRef<'_>)>> + '_ {
+    pub(crate) fn entries(&self) -> impl Iterator<Item = Result<(String, u64, RowRef<'_>)>> + '_ {
         self.range(Unbounded, Unbounded, 0..self.pages(), true)
     }
     fn range(
@@ -759,6 +912,15 @@ impl Rows {
             }
         })
     }
+    pub(crate) fn has_split_fields(&self) -> bool {
+        self.split
+    }
+    pub(crate) fn verify_scan(&self, check: impl FnMut() -> Result<()>) -> Result<()> {
+        if let Some(base) = &self.base {
+            base.verify(check)?;
+        }
+        Ok(())
+    }
     pub fn values(&self) -> impl Iterator<Item = Result<Arc<Record>>> + '_ {
         // With no immutable base there is nothing to merge. A values-only
         // scan need not copy each primary key or construct a range cursor.
@@ -807,6 +969,7 @@ impl Rows {
     // Only committed snapshots are compared. A commit sequence identifies
     // the final version for a key even if a later commit restored its value.
     fn carry(&mut self, old: &Self, new: &Self, convert: bool) -> Result<()> {
+        self.scan_columns = Default::default();
         for change in old.delta.diff(&new.delta) {
             let (k, v) = match change {
                 DiffItem::Add(k, v) | DiffItem::Update { new: (k, v), .. } => (k, v),
@@ -969,6 +1132,68 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn verify_batched_pages_checks_every_frame_and_window() -> Result<()> {
+        use std::io::Write;
+        let mut state = State {
+            seq: 1,
+            ..Default::default()
+        };
+        let mut t = Table::new(Schema {
+            pk: "id".into(),
+            ..Default::default()
+        });
+        let details = "x".repeat(3000);
+        for id in 0..3400 {
+            let row = Arc::new(serde_json::from_value(json!({"id":id,"details":details}))?);
+            t.rows
+                .put(&id.to_string(), false, Some(row), 1, &state.pool)?;
+        }
+        state.tables.insert("d.t".into(), Arc::new(t));
+        let mut data = Vec::new();
+        let mut plan = write_pages(&state, &mut data, false, false)?;
+        let pages = plan.layout.rows.remove("d.t").unwrap();
+        assert!(pages.len() >= 128 && data.len() > 8 << 20);
+        let mut f = tempfile::tempfile()?;
+        f.write_all(&data)?;
+        let mut writer = f.try_clone()?;
+        let seg = Segment::open(f, state.pool.clone(), 1, String::new(), plan.offset)?;
+        let base = Base {
+            scratch: None,
+            index: false,
+            pages,
+            files: Arc::new(Files::from([(String::new(), seg)])),
+        };
+        let mut checks = 0;
+        base.verify(|| {
+            checks += 1;
+            Ok(())
+        })?;
+        assert!(checks > 1 && checks < base.pages.len());
+        let mut calls = 0;
+        assert!(
+            base.verify(|| {
+                calls += 1;
+                if calls == 2 {
+                    return Err(Error::Unknown);
+                }
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(calls, 2);
+        for page in [&base.pages[1], base.pages.last().unwrap()] {
+            let pos = page.offset + u64::from(page.length) - 1;
+            writer.seek(SeekFrom::Start(pos))?;
+            writer.write_all(&[data[pos as usize] ^ 1])?;
+            assert!(
+                matches!(base.verify(||Ok(())),Err(Error::Invalid(s)) if s.contains("checksum"))
+            );
+            writer.seek(SeekFrom::Start(pos))?;
+            writer.write_all(&[data[pos as usize]])?;
+        }
+        base.verify(|| Ok(()))
+    }
     #[test]
     fn known_frame_and_bounds() -> Result<()> {
         let mut state = State {

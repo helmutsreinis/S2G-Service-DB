@@ -25,6 +25,31 @@ pub fn sync_dir(path: &Path) -> io::Result<()> {
     dir.sync_all()
 }
 
+/// Open an independent read cursor on the same file object even if the
+/// directory entry has been renamed since checkpoint validation.
+pub fn scan_reader(source: &std::fs::File) -> io::Result<std::fs::File> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, ReOpenFile},
+    };
+    // SAFETY: The borrowed source stays open during the call. ReOpenFile
+    // returns either a fresh owned handle or INVALID_HANDLE_VALUE.
+    let handle = unsafe {
+        ReOpenFile(
+            source.as_raw_handle(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: File takes sole ownership and closes the handle exactly once.
+    Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
 fn wide(path: &Path) -> io::Result<Vec<u16>> {
     let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
     if name.contains(&0) {
@@ -98,6 +123,18 @@ pub fn replace_open_public_file(source: &std::fs::File, target: &Path) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_cursor_is_independent() -> io::Result<()> {
+        use std::io::{Read, Seek};
+        let mut source = std::fs::File::open(std::env::current_exe()?)?;
+        let mut reader = scan_reader(&source)?;
+        let mut head = [0; 2];
+        reader.read_exact(&mut head)?;
+        assert_eq!(&head, b"MZ");
+        assert_eq!(source.stream_position()?, 0);
+        Ok(())
+    }
 
     #[test]
     fn reject_embedded_nuls_before_the_system_call() {
