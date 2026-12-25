@@ -429,7 +429,7 @@ public partial class MainWindow : Window
         var command = (string)((Button)sender).Tag;
         var source = Folder.Text.Trim();
         string? destination = null;
-        if (command != "check")
+        if (command is not ("check" or "recover"))
         {
             var picker = new OpenFolderDialog { Title = $"Choose a private parent folder for {command}" };
             if (picker.ShowDialog(this) != true) return;
@@ -443,6 +443,20 @@ public partial class MainWindow : Window
         {
             if (workspaces.Any(w => w.Profile.Local && Path.GetFullPath(w.Profile.Folder).Equals(Path.GetFullPath(source), StringComparison.OrdinalIgnoreCase)))
                 throw new IOException("Disconnect this store first.");
+            if (command == "recover")
+            {
+                var preview = await Server.Maintain(command, source, password);
+                Report(preview);
+                var picker = new OpenFolderDialog { Title = "Choose a private parent folder for a recovered copy" };
+                if (MessageBox.Show(this, $"{source}\n\n{preview}\n\nKeep all writers stopped and preserve an independent backup. Select a destination for a new copy?",
+                    "Read-only recovery preview", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes ||
+                    picker.ShowDialog(this) != true) return;
+                destination = Path.Combine(picker.FolderName, $"PulseDB-recovered-{DateTime.Now:yyyyMMdd-HHmmss}");
+                if (MessageBox.Show(this, $"Recover into {destination}?\n\nThe original stays in place. Verify receipts and backups before using this copy. Studio will not switch stores.",
+                    "Confirm recovery", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+                if (await Server.Maintain(command, source, password) != preview)
+                    throw new IOException("The source changed. Preview recovery again.");
+            }
             Report(await Server.Maintain(command, source, password, destination));
         });
         Feedback.BringIntoView();

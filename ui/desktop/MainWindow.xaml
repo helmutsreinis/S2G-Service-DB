@@ -152,7 +152,7 @@
          <DockPanel><Button DockPanel.Dock="Right" Click="BrowseClick" Margin="8,0,0,0" Padding="12,6">Browse…</Button><TextBox x:Name="Folder"/></DockPanel>
         </StackPanel>
         <Button x:Name="Migrations" Content="Migration Manager…" Click="MigrationsClick" HorizontalAlignment="Left" Margin="0,12,0,0" ToolTip="Review, simulate and approve schema changes on a disconnected local store"/>
-        <Expander x:Name="Offline" Header="Offline tools    /    Check, back up, restore or compact" Margin="0,14,0,0" Foreground="{DynamicResource Mint}">
+        <Expander x:Name="Offline" Header="Offline tools    /    Check, back up, restore, compact or recover" Margin="0,14,0,0" Foreground="{DynamicResource Mint}">
          <StackPanel>
           <TextBlock TextWrapping="Wrap" Foreground="{DynamicResource Dim}" Margin="0,8">Disconnect the source first. Copies include all user data and account records. Choose a private parent folder. Studio creates and verifies a new folder for each copy.</TextBlock>
           <Label Target="{Binding ElementName=MaintenanceKey}">Source admin password</Label>
@@ -161,6 +161,7 @@
            <Button Click="MaintainClick" Tag="check" Margin="0,0,6,6">Check integrity</Button>
            <Button Click="MaintainClick" Tag="backup" Margin="0,0,6,6">Back up…</Button>
            <Button Click="MaintainClick" Tag="restore" Margin="0,0,6,6">Restore as new…</Button>
+           <Button Click="MaintainClick" Tag="recover" Margin="0,0,6,6" ToolTip="Preview a zero-filled WAL suffix before recovering to a new folder">Preview recovery…</Button>
            <Button Click="MaintainClick" Tag="compact" Margin="0,0,6,6">Compact to copy…</Button>
           </WrapPanel>
          </StackPanel>

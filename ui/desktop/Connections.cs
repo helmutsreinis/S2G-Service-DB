@@ -84,12 +84,12 @@ internal sealed class Server : IAsyncDisposable
 
     public static async Task<string> Maintain(string command, string source, string password, string? destination = null)
     {
-        if (command is not ("check" or "backup" or "restore" or "compact") || password.Length == 0)
+        if (command is not ("check" or "backup" or "restore" or "compact" or "recover") || password.Length == 0)
             throw new ArgumentException("Enter the store admin password.");
         if (!Path.IsPathFullyQualified(source) || source.StartsWith(@"\\") || !Directory.Exists(source))
             throw new ArgumentException("Select an existing local store folder.");
         source = Path.TrimEndingDirectorySeparator(Path.GetFullPath(source));
-        if (command != "check")
+        if (command != "check" && !(command == "recover" && destination == null))
         {
             if (string.IsNullOrWhiteSpace(destination) || !Path.IsPathFullyQualified(destination) || destination.StartsWith(@"\\"))
                 throw new ArgumentException("Choose a new local destination.");
@@ -103,6 +103,20 @@ internal sealed class Server : IAsyncDisposable
         await process.WaitForExitAsync();
         if (process.ExitCode != 0)
             throw new IOException("Operation failed. Check the admin password, store integrity, free space and folder permissions. Close active connections. A partial destination may remain.");
+        if (command == "recover")
+        {
+            using var recovery = JsonDocument.Parse(text);
+            var result = recovery.RootElement;
+            long Number(string key) => result.GetProperty(key).GetInt64();
+            var tail = Number("zero_tail_bytes");
+            var summary = $"{result.GetProperty("wal").GetString()}   ·   Checkpoint {Number("checkpoint_seq"):N0}   ·   Sequence {Number("seq"):N0}\nValid bytes {Number("valid_bytes"):N0}   ·   Trailing zeros {tail:N0} bytes";
+            if (destination != null) {
+                if (result.GetProperty("copy_integrity").GetProperty("seq").GetInt64() != Number("seq"))
+                    throw new IOException("Recovery sequence mismatch. Keep the copy offline.");
+                summary += $"\n{await Maintain("check", destination, password)}\n{destination}";
+            }
+            return summary + (tail == 0 ? "\nNo zero-filled suffix found." : "\n" + result.GetProperty("warning").GetString());
+        }
         if (destination != null)
         {
             var verified = await Maintain("check", destination, password);

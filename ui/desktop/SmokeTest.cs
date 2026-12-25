@@ -399,6 +399,21 @@ public partial class MainWindow
         await Server.Maintain("backup", first.Profile.Folder, password, backup);
         await Server.Maintain("restore", backup, password, restore);
         await Server.Maintain("compact", restore, password, compact);
+        var broken = restore + "-zero-tail";
+        await Server.Create(broken, password, false);
+        var wal = Path.Combine(broken, "pulse.wal");
+        await using (var stream = new FileStream(wal, FileMode.Append, FileAccess.Write))
+            await stream.WriteAsync(new byte[64]);
+        var originalWal = await File.ReadAllBytesAsync(wal);
+        var previewRecovery = await Server.Maintain("recover", broken, password);
+        if (!previewRecovery.Contains("Trailing zeros 64 bytes") || !previewRecovery.Contains("committed writes"))
+            throw new Exception("Recovery preview missing data loss warning.");
+        var recovered = broken + "-copy";
+        await Server.Maintain("recover", broken, password, recovered);
+        await Server.Maintain("check", recovered, password);
+        var afterRecovery = await File.ReadAllBytesAsync(wal);
+        if (!originalWal.SequenceEqual(afterRecovery))
+            throw new Exception("Recovery modified the source log.");
         try { await Server.Maintain("restore", backup, password, restore); throw new Exception("Existing destination accepted."); }
         catch (ArgumentException) { }
         await Open(first.Profile);

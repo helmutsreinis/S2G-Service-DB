@@ -109,11 +109,19 @@ For Linux, build this revision on a compatible Linux system with `cargo build --
 
 An interrupted installation can leave a directory, account or service behind. Before retrying, inspect the service and its logs with `journalctl -u pulsedb-retail` or Windows Event Viewer. Preserve any initialized store. Studio refuses conflicting installations and does no automatic cleanup.
 
+### Deployment test coverage
+
+The Studio-generated Linux installer ran over SSH against a disposable Ubuntu 24.04.5 x64 guest. A deliberately corrupted upload failed SHA-256 verification before store or service creation and left its uploaded file under /opt. A valid upload initialized the database and started the service. A duplicate deployment failed the existing-installation check. Both listeners bound to 127.0.0.1. After reboot, the boot ID changed, systemd reported the service enabled and active, and /health returned ready.
+
+The rehearsal used the generated script with a test SSH client and a Linux debug binary. It did not exercise the Windows desktop SSH transport, Windows service installation or ARM64.
+
 ## Back up and restore
 
 Save open SQL files, commit or discard drafts, then disconnect the store. In **Connections**, select **Local folder**, choose the source directory and expand **Offline tools**. Enter the source admin password.
 
-![Offline integrity, backup, restore and compaction actions](studio/offline.png)
+![Offline tools including recovery preview](studio/offline.png)
+
+**Preview recovery** checks for a zero-filled WAL suffix on a disconnected local store. Preserve a separate backup and stop all writers first. Review the checkpoint, sequence and valid and trailing byte counts. Cancel to leave the store untouched, or choose a private location and approve recovery into a new folder. Studio verifies the copy and leaves the original in place. Zeroed bytes could have replaced committed writes. Reconcile receipts and backups before connecting to the copy. See the [offline recovery guide](pc17.md#offline-recovery-of-a-zero-filled-wal-suffix).
 
 1. Run **Check integrity**. A successful result shows the sequence, table count, row count and size.
 2. Choose **Back up** and select a private parent directory outside the source. Studio creates a timestamped folder and runs another integrity check against the copy. Protect the backup like the original. It contains user data and account records.
