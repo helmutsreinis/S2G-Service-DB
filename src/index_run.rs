@@ -286,6 +286,7 @@ fn bind(segment: Arc<Segment>, mut pages: Vec<Page>, run: Run) -> Result<Rows> {
         HighKey::share(&mut pages, &segment.pool.metadata);
     }
     let base = Base {
+        pass: Default::default(),
         files: Arc::new(Files::from([(String::new(), segment)])),
         scratch: Some(run),
         index: true,

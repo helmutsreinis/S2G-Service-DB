@@ -1243,23 +1243,41 @@ impl Txn {
         let mut page_size = 0;
         let mut consumed = 0;
         // Keep normal binding, permission, plan and output handling. Only
-        // replace the input to an unscoped, ungrouped COUNT(*) scan.
-        let scan_count = if !paged
+        // replace accumulation for eligible unscoped scans.
+        let column_result = if !paged
             && !has_join
             && plan.scan()
             && union_keys.is_none()
             && access.scope.is_none()
-            && group.is_empty()
-            && cols.len() == 1
-            && cols[0]["fn"] == "count"
-            && cols[0]["col"] == "*"
+            && aggregate
             && logic.is_empty()
         {
-            scan::count(self, tab, &filters, &filter_columns, &computed_filters)?
+            scan::aggregate(
+                self,
+                tab,
+                scan::Inputs {
+                    filters: &filters,
+                    fields: &filter_columns,
+                    predicates: &computed_filters,
+                    projection: &projection,
+                    expressions: &expressions,
+                    keys: &group_columns,
+                    full_read: access.full().is_ok(),
+                    top: if having.is_empty() {
+                        ordered.map(Vec::as_slice).zip(
+                            q["limit"]
+                                .as_u64()
+                                .and_then(|n| usize::try_from(n).ok()?.checked_add(offset)),
+                        )
+                    } else {
+                        None
+                    },
+                },
+            )?
         } else {
             None
         };
-        let mut rows: Records<'_> = if scan_count.is_some() {
+        let mut rows: Records<'_> = if column_result.is_some() {
             Box::new(std::iter::empty())
         } else if paged {
             access.read(&tab.schema.pk)?;
@@ -1442,8 +1460,15 @@ impl Txn {
             None
         };
         let mut visited = 0usize;
-        if let Some(matches) = scan_count {
-            global[0].1 = matches;
+        if let Some(result) = column_result {
+            match result {
+                scan::Output::Global(state) => global = state,
+                scan::Output::Groups(states) => {
+                    for state in states.into_values() {
+                        sorted.push(self, window::grouped_row(cols, &state)?)?;
+                    }
+                }
+            }
             visited = tab.rows.len();
             if analyze {
                 report["column_scan"] = json!(true);

@@ -1,4 +1,4 @@
-//! Snapshot-local, typed inputs for repeated numeric/boolean counts.
+//! Snapshot-local, typed inputs for repeated aggregate scans.
 //! No predicate results, literals, or disk representations are cached.
 use super::*;
 use crate::{
@@ -40,18 +40,75 @@ struct Batch {
 }
 #[derive(Clone, Default)]
 struct Cache {
-    fields: Vec<(String, bool)>,
+    fields: Vec<(String, Kind)>,
     blocks: Vec<Batch>,
 }
 type Slot = Arc<Mutex<Arc<Cache>>>;
 #[derive(Default, Clone)]
 pub(crate) struct Columns(OnceLock<Slot>);
 
-fn cell(v: Option<&V>, boolean: bool) -> Option<Cell> {
-    match v {
-        None | Some(V::Null) => Some(None),
-        Some(v) => number(v, boolean).map(Some),
+// Codes are private to this column. Never compare codes from different
+// fields or expose them as SQL values. Strings retain exact spelling.
+const MAX_GROUPS: usize = 4096;
+#[derive(Default)]
+struct Symbols {
+    ids: std::collections::HashMap<Arc<str>, u32>,
+    values: Vec<(Arc<str>, Lease)>,
+}
+#[derive(Clone)]
+enum Kind {
+    Integer,
+    Number,
+    Boolean,
+    Text(Arc<Mutex<Symbols>>, Arc<Budget>),
+}
+impl Kind {
+    fn decode(&self, raw: Option<i64>) -> Result<V> {
+        let Some(value) = raw else { return Ok(V::Null) };
+        Ok(match self {
+            Self::Integer | Self::Number => V::from(value),
+            Self::Boolean => V::Bool(value != 0),
+            Self::Text(dict, _) => {
+                let dict = dict.lock().map_err(|_| crate::Error::Unknown)?;
+                V::String(
+                    dict.values
+                        .get(value as usize)
+                        .ok_or(crate::Error::Unknown)?
+                        .0
+                        .to_string(),
+                )
+            }
+        })
     }
+}
+fn cell(v: Option<&V>, kind: &Kind) -> Option<Cell> {
+    let Some(v) = v.filter(|v| !v.is_null()) else {
+        return Some(None);
+    };
+    let value = match kind {
+        Kind::Integer => Decimal::from(v.as_i64()?),
+        Kind::Number => number(v, false)?,
+        Kind::Boolean => number(v, true)?,
+        Kind::Text(dict, budget) => {
+            let s = v.as_str()?;
+            let mut dict = dict.lock().ok()?;
+            let code = if let Some(id) = dict.ids.get(s) {
+                *id
+            } else {
+                if dict.values.len() >= MAX_GROUPS || s.len() > 1024 {
+                    return None;
+                }
+                let lease = budget.lease(160 + s.len()).ok()?;
+                let id = dict.values.len() as u32;
+                let symbol = Arc::<str>::from(s);
+                dict.values.push((symbol.clone(), lease));
+                dict.ids.insert(symbol, id);
+                id
+            };
+            Decimal::from(code)
+        }
+    };
+    Some(Some(value))
 }
 impl Columns {
     pub(crate) fn change(
@@ -108,10 +165,10 @@ impl Cache {
             }
             next.keys = key_chunk(keys, budget)?;
         }
-        for (i, (field, boolean)) in self.fields.iter().enumerate() {
+        for (i, (field, kind)) in self.fields.iter().enumerate() {
             let source = &block.data[i].data;
             let value = if let Some(row) = new {
-                cell(row.get(field), *boolean)?
+                cell(row.get(field), kind)?
             } else {
                 None
             };
@@ -150,31 +207,44 @@ impl Cache {
 // Scratch contains serialized Records with validated field names. Decode
 // only requested values, skipping long strings and nested JSON in place.
 struct Projection<'a> {
-    fields: &'a [&'a str],
-    values: &'a mut [V],
+    fields: &'a [(String, Kind)],
+    values: &'a mut [Cell],
 }
 impl<'de> serde::de::Visitor<'de> for Projection<'_> {
-    type Value = ();
+    type Value = bool;
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("a scratch record")
     }
     fn visit_map<A: serde::de::MapAccess<'de>>(
         self,
         mut map: A,
-    ) -> std::result::Result<(), A::Error> {
-        self.values.fill(V::Null);
+    ) -> std::result::Result<bool, A::Error> {
+        self.values.fill(None);
+        let mut valid = true;
         let mut found = 0;
         while let Some(k) = map.next_key::<&str>()? {
             if found < self.fields.len()
-                && let Some(i) = self.fields.iter().position(|&s| s == k)
+                && let Some(i) = self.fields.iter().position(|(s, _)| s == k)
             {
-                self.values[i] = map.next_value()?;
+                self.values[i] = match &self.fields[i].1 {
+                    Kind::Integer => map.next_value::<Option<i64>>()?.map(Decimal::from),
+                    Kind::Boolean => map
+                        .next_value::<Option<bool>>()?
+                        .map(|v| Decimal::from(u8::from(v))),
+                    kind => match cell(Some(&map.next_value::<V>()?), kind) {
+                        Some(value) => value,
+                        None => {
+                            valid = false;
+                            None
+                        }
+                    },
+                };
                 found += 1;
             } else {
                 map.next_value::<serde::de::IgnoredAny>()?;
             }
         }
-        Ok(())
+        Ok(valid)
     }
 }
 
@@ -199,7 +269,12 @@ fn number(v: &V, boolean: bool) -> Option<Decimal> {
         return Some(Decimal::from(u8::from(v.as_bool()?)));
     }
     let n = v.as_number()?;
-    n.as_i64().map(Decimal::from).or_else(|| dec(v))
+    let value = n.as_i64().map(Decimal::from).or_else(|| dec(v))?;
+    // A numeric cache cannot preserve a signed zero in group keys or extrema.
+    if value.is_zero() && n.as_str().starts_with('-') {
+        return None;
+    }
+    Some(value)
 }
 
 fn compile(
@@ -269,16 +344,80 @@ fn populate(
     first: usize,
     budget: &Arc<Budget>,
 ) -> Result<bool> {
+    let Some(parts) = rows.projection_ranges() else {
+        return populate_range(tx, rows, cache, first, budget, 0..rows.pages(), rows.len());
+    };
+    let mut existing = std::mem::take(&mut cache.blocks).into_iter();
+    let mut jobs = Vec::new();
+    for (range, len) in parts {
+        let blocks = existing.by_ref().take(len.div_ceil(WIDTH)).collect();
+        jobs.push((
+            range,
+            len,
+            Cache {
+                fields: cache.fields.clone(),
+                blocks,
+            },
+        ));
+    }
+    if existing.next().is_some() {
+        return Ok(false);
+    }
+    let run = |(range, len, mut partial)| -> Result<Option<Vec<Batch>>> {
+        if !populate_range(tx, rows, &mut partial, first, budget, range, len)? {
+            return Ok(None);
+        }
+        Ok(Some(partial.blocks))
+    };
+    // Merge in primary-key order only after all checked reads succeed.
+    if let Ok(_slot) = crate::pages::SCAN_WORKERS.try_lock() {
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            let mut jobs = jobs.into_iter();
+            let head = jobs.next().unwrap();
+            for job in jobs {
+                let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, move || run(job))
+                else {
+                    return Ok(false);
+                };
+                workers.push(worker);
+            }
+            let Some(blocks) = run(head)? else {
+                return Ok(false);
+            };
+            cache.blocks.extend(blocks);
+            for worker in workers {
+                let Some(blocks) = worker.join().map_err(|_| crate::Error::Unknown)?? else {
+                    return Ok(false);
+                };
+                cache.blocks.extend(blocks);
+            }
+            Ok(true)
+        })
+    } else {
+        for job in jobs {
+            let Some(blocks) = run(job)? else {
+                return Ok(false);
+            };
+            cache.blocks.extend(blocks);
+        }
+        Ok(true)
+    }
+}
+fn populate_range(
+    tx: &Txn,
+    rows: &crate::pages::Rows,
+    cache: &mut Cache,
+    first: usize,
+    budget: &Arc<Budget>,
+    range: std::ops::Range<usize>,
+    mut remaining: usize,
+) -> Result<bool> {
     use crate::pages::RowRef;
     let missing = &cache.fields[first..];
-    let fields = missing
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect::<Vec<_>>();
-    let mut values = vec![V::Null; fields.len()];
+    let mut values = vec![None; missing.len()];
     let mut deferred = Vec::new();
-    let mut entries = rows.entries();
-    let mut remaining = rows.len();
+    let mut entries = rows.projection_entries(range);
     let mut b = 0;
     while remaining > 0 {
         let size = cache
@@ -312,8 +451,8 @@ fn populate(
             match body {
                 RowRef::Recent(body) => {
                     if let Some(row) = body.resident() {
-                        for (i, (field, boolean)) in missing.iter().enumerate() {
-                            let Some(value) = cell(row.get(field), *boolean) else {
+                        for (i, (field, kind)) in missing.iter().enumerate() {
+                            let Some(value) = cell(row.get(field), kind) else {
                                 return Ok(false);
                             };
                             Arc::get_mut(&mut data[i]).unwrap().data[j] = value;
@@ -323,14 +462,7 @@ fn populate(
                     }
                 }
                 RowRef::Disk(block, i) => {
-                    if !project(
-                        block.frame(i).2,
-                        &fields,
-                        &mut values,
-                        missing,
-                        &mut data,
-                        j,
-                    )? {
+                    if !project(block.frame(i).2, &mut values, missing, &mut data, j)? {
                         return Ok(false);
                     }
                 }
@@ -358,7 +490,6 @@ fn populate(
         tx.check_cancel()?;
         if !project(
             body.scan_bytes(&mut buf)?,
-            &fields,
             &mut values,
             missing,
             &mut cache.blocks[b].data[first..],
@@ -372,32 +503,394 @@ fn populate(
 
 fn project(
     bytes: &[u8],
-    fields: &[&str],
-    values: &mut [V],
-    missing: &[(String, bool)],
+    values: &mut [Cell],
+    missing: &[(String, Kind)],
     data: &mut [Arc<Chunk<Cell>>],
     j: usize,
 ) -> Result<bool> {
     let mut de = serde_json::Deserializer::from_slice(bytes);
-    serde::Deserializer::deserialize_map(&mut de, Projection { fields, values })?;
+    let valid = serde::Deserializer::deserialize_map(
+        &mut de,
+        Projection {
+            fields: missing,
+            values,
+        },
+    )?;
     de.end()?;
-    for (i, (_, boolean)) in missing.iter().enumerate() {
-        let Some(value) = cell(Some(&values[i]), *boolean) else {
-            return Ok(false);
-        };
+    if !valid {
+        return Ok(false);
+    }
+    for (i, &value) in values.iter().enumerate() {
         // Only newly allocated columns are populated, before publication.
         Arc::get_mut(&mut data[i]).unwrap().data[j] = value;
     }
     Ok(true)
 }
 
-pub(super) fn count(
-    tx: &Txn,
-    tab: &Table,
-    filters: &[V],
-    fields: &[(bool, String)],
-    expressions: &BTreeMap<usize, Bound<'_>>,
-) -> Result<Option<u64>> {
+type StateCells = Vec<(V, u64)>;
+pub(super) enum Output {
+    Global(StateCells),
+    Groups(BTreeMap<String, StateCells>),
+}
+
+pub(super) struct Inputs<'a> {
+    pub filters: &'a [V],
+    pub fields: &'a [(bool, String)],
+    pub predicates: &'a BTreeMap<usize, Bound<'a>>,
+    pub projection: &'a [super::Projection<'a>],
+    pub expressions: &'a BTreeMap<usize, Bound<'a>>,
+    pub keys: &'a [(bool, String)],
+    pub full_read: bool,
+    pub top: Option<(&'a [V], usize)>,
+}
+#[derive(Clone, Copy)]
+enum Aggregate {
+    Key(usize),
+    Count,
+    Sum,
+    Min,
+    Max,
+}
+struct Input {
+    integral: bool,
+    op: Aggregate,
+    left: Option<usize>,
+    multiply: Option<usize>,
+}
+
+fn bind(tab: &Table, q: &Inputs<'_>, names: &mut Vec<String>) -> Option<(Vec<usize>, Vec<Input>)> {
+    if q.projection.len() > 16 {
+        return None;
+    }
+    let mut field = |(right, c): &(bool, String), allow_key: bool| {
+        if *right {
+            return None;
+        }
+        match tab.schema.fields.get(c)?.as_str() {
+            "int" | "bigint" | "double" | "decimal" => (),
+            "boolean" | "bool" | "text" | "varchar" | "uuid" if allow_key => (),
+            _ => return None,
+        }
+        Some(names.iter().position(|name| name == c).unwrap_or_else(|| {
+            names.push(c.clone());
+            names.len() - 1
+        }))
+    };
+    if q.keys.len() > 8 {
+        return None;
+    }
+    let mut keys = Vec::new();
+    for k in q.keys {
+        if !matches!(
+            tab.schema.fields.get(&k.1)?.as_str(),
+            "int" | "bigint" | "bool" | "boolean" | "text" | "varchar" | "uuid"
+        ) {
+            return None;
+        }
+        keys.push(field(k, true)?);
+    }
+    let mut inputs = Vec::new();
+    for (i, (_, fun, source)) in q.projection.iter().enumerate() {
+        let op = match *fun {
+            "" => Aggregate::Key(q.keys.iter().position(|k| Some(k) == source.as_ref())?),
+            "count" => Aggregate::Count,
+            "sum" | "avg" | "sum_zero" => Aggregate::Sum,
+            "min" => Aggregate::Min,
+            "max" => Aggregate::Max,
+            _ => return None,
+        };
+        let (left, multiply) = match (source, q.expressions.get(&i)) {
+            (Some(c), None) => (
+                Some(field(
+                    c,
+                    matches!(op, Aggregate::Key(_) | Aggregate::Count),
+                )?),
+                None,
+            ),
+            (None, None) if matches!(op, Aggregate::Count) => (None, None),
+            (None, Some(Bound::Call("*", args))) => {
+                let [Bound::Field(x), Bound::Field(y)] = args.as_slice() else {
+                    return None;
+                };
+                (Some(field(x, false)?), Some(field(y, false)?))
+            }
+            _ => return None,
+        };
+        inputs.push(Input {
+            integral: false,
+            op,
+            left,
+            multiply,
+        });
+    }
+    Some((keys, inputs))
+}
+
+#[derive(Clone, Copy, Default)]
+struct Acc {
+    integer: i64,
+    value: Decimal,
+    n: u64,
+}
+// For integer reductions, bind each input once per block. Visit
+// selected rows in input order so checked products and partial sums have
+// the same overflow boundaries as the general scan.
+fn integer_block(
+    block: &Batch,
+    filter: Option<(usize, Decimal)>,
+    group: Option<usize>,
+    inputs: &[Input],
+    global: &mut [Acc],
+    dense: &mut [Option<Vec<Acc>>],
+    dense_count: &mut usize,
+) -> Option<bool> {
+    let columns = &block.data;
+    let mut selected = [(0u16, 0u8); WIDTH * 2];
+    let mut n = 0;
+    for i in 0..block.keys.data.len() {
+        if let Some((idx, expected)) = filter
+            && columns[idx].data[i] != Some(expected)
+        {
+            continue;
+        }
+        let k = if let Some(index) = group {
+            let Some(k) = columns[index].data[i].and_then(|v| u8::try_from(v.mantissa()).ok())
+            else {
+                return Some(false);
+            };
+            k
+        } else {
+            0
+        };
+        selected[n] = (i as u16, k);
+        n += 1;
+    }
+    let selected = &selected[..n];
+    if group.is_some() {
+        for &(_, k) in selected {
+            dense[k as usize].get_or_insert_with(|| {
+                *dense_count += 1;
+                vec![Acc::default(); inputs.len()]
+            });
+        }
+    }
+    for (j, input) in inputs.iter().enumerate() {
+        if matches!(input.op, Aggregate::Key(_)) {
+            continue;
+        }
+        let left = input.left.map(|idx| &columns[idx].data);
+        let right = input.multiply.map(|idx| &columns[idx].data);
+        for &(row, k) in selected {
+            let i = row as usize;
+            let mut x = 1;
+            if let Some(values) = left {
+                let Some(v) = values[i] else { continue };
+                x = v.mantissa() as i64;
+            }
+            if let Some(values) = right {
+                let Some(v) = values[i] else { continue };
+                x = x.checked_mul(v.mantissa() as i64)?;
+            }
+            let cell = if group.is_some() {
+                &mut dense[k as usize].as_mut().unwrap()[j]
+            } else {
+                &mut global[j]
+            };
+            cell.integer = match input.op {
+                Aggregate::Sum => cell.integer.checked_add(x)?,
+                Aggregate::Min if cell.n > 0 => cell.integer.min(x),
+                Aggregate::Max if cell.n > 0 => cell.integer.max(x),
+                _ => x,
+            };
+            cell.n += 1;
+        }
+    }
+    Some(true)
+}
+
+// For a bounded product of text/UUID/Boolean domains, ranks address a
+// group directly. Snapshot each dictionary once, never once per result.
+// The extra rank represents NULL, and unused combinations have no state.
+struct Axis {
+    column: usize,
+    ranks: Vec<usize>,
+    values: Vec<V>,
+}
+struct DirectGroups {
+    axes: Vec<Axis>,
+    slots: Vec<u16>,
+    cells: Vec<Acc>,
+    width: usize,
+    limit: Option<usize>,
+}
+impl DirectGroups {
+    fn new(
+        snapshot: &Cache,
+        keys: &[usize],
+        width: usize,
+        order: Option<&(Vec<bool>, usize)>,
+    ) -> Option<Self> {
+        if keys.len() < 2 {
+            return None;
+        }
+        let mut axes = Vec::new();
+        let mut size = 1usize;
+        for (i, &column) in keys.iter().enumerate() {
+            let mut values = match &snapshot.fields[column].1 {
+                Kind::Text(dict, _) => {
+                    let symbols = dict.lock().ok()?;
+                    size = size.checked_mul(symbols.values.len() + 1)?;
+                    if size > 65536 {
+                        return None;
+                    }
+                    symbols
+                        .values
+                        .iter()
+                        .map(|(s, _)| V::String(s.to_string()))
+                        .collect::<Vec<_>>()
+                }
+                Kind::Boolean => {
+                    size = size.checked_mul(3)?;
+                    if size > 65536 {
+                        return None;
+                    }
+                    vec![V::Bool(false), V::Bool(true)]
+                }
+                _ => return None,
+            };
+            values.push(V::Null);
+            let mut codes = (0..values.len()).collect::<Vec<_>>();
+            if let Some((directions, _)) = order {
+                codes.sort_unstable_by(|&a, &b| {
+                    let ord = cmp(&values[a], &values[b]);
+                    if directions[i] { ord.reverse() } else { ord }
+                });
+            }
+            let mut ranks = vec![0; codes.len()];
+            let values = codes
+                .into_iter()
+                .enumerate()
+                .map(|(rank, code)| {
+                    ranks[code] = rank;
+                    values[code].take()
+                })
+                .collect();
+            axes.push(Axis {
+                column,
+                ranks,
+                values,
+            });
+        }
+        Some(Self {
+            axes,
+            slots: vec![u16::MAX; size],
+            cells: Vec::with_capacity(width * size.min(MAX_GROUPS)),
+            width,
+            limit: order.map(|(_, limit)| *limit),
+        })
+    }
+
+    fn state(&mut self, columns: &[Arc<Chunk<Cell>>], row: usize) -> Option<&mut [Acc]> {
+        let mut slot = 0;
+        for axis in &self.axes {
+            let code = columns[axis.column].data[row]
+                .map_or(axis.ranks.len() - 1, |v| v.mantissa() as usize);
+            slot = slot * axis.ranks.len() + axis.ranks[code];
+        }
+        let id = &mut self.slots[slot];
+        if *id == u16::MAX {
+            let count = self.cells.len() / self.width;
+            if count >= MAX_GROUPS {
+                return None;
+            }
+            *id = count as u16;
+            self.cells
+                .resize(self.cells.len() + self.width, Acc::default());
+        }
+        let start = usize::from(*id) * self.width;
+        Some(&mut self.cells[start..start + self.width])
+    }
+
+    fn output(self, tx: &Txn, inputs: &[Input]) -> Result<Option<Output>> {
+        let mut output = BTreeMap::new();
+        let mut key_bytes = 0;
+        let mut key = vec![V::Null; self.axes.len()];
+        for (mut slot, id) in self.slots.into_iter().enumerate() {
+            if id == u16::MAX {
+                continue;
+            }
+            tx.check_cancel()?;
+            // Slots are in SQL key order when the full key is ordered.
+            // Still accumulate every row to preserve overflow and filter errors.
+            let keep = self.limit.is_none_or(|limit| output.len() < limit);
+            for (axis, dest) in self.axes.iter().zip(&mut key).rev() {
+                let v = &axis.values[slot % axis.values.len()];
+                slot /= axis.values.len();
+                key_bytes += v.as_str().map_or(16, str::len);
+                if keep {
+                    dest.clone_from(v)
+                }
+            }
+            if key_bytes > 2 << 20 {
+                return Ok(None);
+            }
+            if keep {
+                let start = usize::from(id) * self.width;
+                let state = finish(inputs, &self.cells[start..start + self.width], &key)?;
+                output.insert(serde_json::to_string(&key)?, state);
+            }
+        }
+        Ok(Some(Output::Groups(output)))
+    }
+}
+
+fn finish(inputs: &[Input], cells: &[Acc], key: &[V]) -> Result<StateCells> {
+    inputs
+        .iter()
+        .zip(cells)
+        .map(|(input, cell)| {
+            let value = match input.op {
+                Aggregate::Key(i) => key[i].clone(),
+                Aggregate::Count => V::Null,
+                _ if cell.n == 0 => V::Null,
+                _ if input.integral => V::from(cell.integer),
+                _ => serde_json::from_str(&cell.value.to_string())?,
+            };
+            Ok((value, cell.n))
+        })
+        .collect()
+}
+
+// Preselect only when ORDER BY specifies every group key in key order.
+// This makes the order total. Other orders retain the row executor's
+// serialized-key tie break and HAVING always runs before LIMIT.
+fn key_order(q: &Inputs<'_>) -> Option<(Vec<bool>, usize)> {
+    let (order, limit) = q.top?;
+    if order.len() != q.keys.len() || limit > 1024 {
+        return None;
+    }
+    let mut dirs = Vec::new();
+    for (term, key) in order.iter().zip(q.keys) {
+        let alias = term[0].as_str()?;
+        let mut matches = q.projection.iter().filter(|(name, _, _)| *name == alias);
+        let (_, "", Some(source)) = matches.next()? else {
+            return None;
+        };
+        if key != source || matches.next().is_some() {
+            return None;
+        }
+        dirs.push(term[1] == true);
+    }
+    Some((dirs, limit))
+}
+
+pub(super) fn aggregate(tx: &Txn, tab: &Table, q: Inputs<'_>) -> Result<Option<Output>> {
+    let Inputs {
+        filters,
+        fields,
+        predicates: expressions,
+        ..
+    } = q;
     let rows = &tab.rows;
     let pool = &tx.s.pool;
     // Immutable pages must still be checked on every scan. Keep explicitly
@@ -410,13 +903,19 @@ pub(super) fn count(
         || pool.metadata.ceiling() != u64::MAX
         || pool.transient.ceiling() != u64::MAX
         || pool.options.cache_bytes == 0
-        || !(1..=8).contains(&filters.len())
+        || filters.len() > 8
     {
         return Ok(None);
     }
-    let Some((names, mut terms)) = compile(tab, filters, fields, expressions) else {
+    let Some((mut names, mut terms)) = compile(tab, filters, fields, expressions) else {
         return Ok(None);
     };
+    let Some((mut keys, mut inputs)) = bind(tab, &q, &mut names) else {
+        return Ok(None);
+    };
+    if names.is_empty() {
+        return Ok(None);
+    }
     let budget = pool.scan_budget.get_or_init(|| {
         Arc::new(Budget::new(Some(
             pool.options.cache_bytes.min(8 << 20) as u64
@@ -424,6 +923,36 @@ pub(super) fn count(
     });
     let slot = rows.scan_columns.0.get_or_init(Default::default);
     let current = slot.lock().map_err(|_| crate::Error::Unknown)?.clone();
+    // A second pass over a narrow checkpoint costs substantially more
+    // than taking the remaining small fixed-width fields while decoding.
+    // Only speculate for unrestricted readers with ample cache headroom.
+    let requested = names.len();
+    if q.full_read
+        && current.fields.is_empty()
+        && rows.pages() >= 16
+        && rows.pending() == 0
+        && tab.schema.fields.len() <= 8
+    {
+        let spare = budget.available() as usize;
+        let estimate = rows
+            .len()
+            .saturating_mul(96 + size_of::<Cell>() * (requested + 2));
+        if estimate <= spare / 4 * 3
+            && rows.len().saturating_mul(2 * size_of::<Cell>()) <= spare / 4
+        {
+            for (name, ty) in &tab.schema.fields {
+                if name != &tab.schema.pk
+                    && matches!(ty.as_str(), "int" | "bigint" | "bool" | "boolean")
+                    && !names.contains(name)
+                {
+                    names.push(name.clone());
+                    if names.len() == requested + 2 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
     let mut mapping = Vec::new();
     let mut missing = Vec::new();
     for name in names {
@@ -431,8 +960,13 @@ pub(super) fn count(
             mapping.push(i);
         } else {
             mapping.push(current.fields.len() + missing.len());
-            let boolean = matches!(tab.schema.fields[&name].as_str(), "bool" | "boolean");
-            missing.push((name, boolean));
+            let kind = match tab.schema.fields[&name].as_str() {
+                "int" | "bigint" => Kind::Integer,
+                "bool" | "boolean" => Kind::Boolean,
+                "text" | "varchar" | "uuid" => Kind::Text(Default::default(), budget.clone()),
+                _ => Kind::Number,
+            };
+            missing.push((name, kind));
         }
     }
     for term in &mut terms {
@@ -446,7 +980,16 @@ pub(super) fn count(
         let mut next = (*current).clone();
         next.fields.extend(missing);
         if !populate(tx, rows, &mut next, current.fields.len(), budget)? {
-            return Ok(None);
+            if next.fields.len() <= requested || !current.fields.is_empty() {
+                return Ok(None);
+            }
+            // Long primary keys can exceed the estimate. Retry only the
+            // requested columns, releasing all partial chunks first.
+            next.blocks.clear();
+            next.fields.truncate(requested);
+            if !populate(tx, rows, &mut next, 0, budget)? {
+                return Ok(None);
+            }
         }
         let next = Arc::new(next);
         let mut guard = slot.lock().map_err(|_| crate::Error::Unknown)?;
@@ -455,9 +998,64 @@ pub(super) fn count(
         }
         next
     };
-    let mut count = 0;
+    for input in &mut inputs {
+        input.left = input.left.map(|i| mapping[i]);
+        input.multiply = input.multiply.map(|i| mapping[i]);
+        let integer = |i: usize| matches!(snapshot.fields[i].1, Kind::Integer);
+        input.integral = input.left.is_some_and(integer) && input.multiply.is_none_or(integer);
+    }
+    for index in &mut keys {
+        *index = mapping[*index];
+    }
+    let count_star = keys.is_empty()
+        && matches!(
+            inputs.as_slice(),
+            [Input {
+                op: Aggregate::Count,
+                left: None,
+                ..
+            }]
+        );
+    let order = key_order(&q);
+    let mut direct = DirectGroups::new(&snapshot, &keys, inputs.len(), order.as_ref());
+    let mut global = vec![Acc::default(); inputs.len()];
+    let mut groups = std::collections::HashMap::<Vec<Option<i64>>, Vec<Acc>>::new();
+    // A dense single key is common for categories and symbol codes.
+    // Avoid allocating or hashing a tuple on every matching row.
+    let mut dense: Vec<Option<Vec<Acc>>> = vec![None; if keys.len() == 1 { 256 } else { 0 }];
+    let mut dense_count = 0;
+    let mut tuple = Vec::with_capacity(keys.len());
+    let integer_blocks = !count_star
+        && keys.len() <= 1
+        && inputs
+            .iter()
+            .all(|i| i.integral || matches!(i.op, Aggregate::Key(_) | Aggregate::Count))
+        && (terms.is_empty()
+            || matches!(
+                terms.as_slice(),
+                [Term {
+                    op: Op::Eq,
+                    multiply: None,
+                    ..
+                }]
+            ));
     for block in &snapshot.blocks {
         tx.check_cancel()?;
+        if integer_blocks && groups.is_empty() {
+            match integer_block(
+                block,
+                terms.first().map(|t| (t.left, t.rhs)),
+                keys.first().copied(),
+                &inputs,
+                &mut global,
+                &mut dense,
+                &mut dense_count,
+            ) {
+                Some(true) => continue,
+                Some(false) => (), // A sparse or NULL group key needs the general loop.
+                None => return Ok(None),
+            }
+        }
         let columns = &block.data;
         'row: for i in 0..block.keys.data.len() {
             for term in &terms {
@@ -483,8 +1081,157 @@ pub(super) fn count(
                     continue 'row;
                 }
             }
-            count += 1;
+            if count_star {
+                global[0].n += 1;
+                continue;
+            }
+            let cells: &mut [Acc] = if let Some(direct) = &mut direct {
+                let Some(state) = direct.state(columns, i) else {
+                    return Ok(None);
+                };
+                state
+            } else if keys.is_empty() {
+                &mut global
+            } else if let [index] = keys.as_slice()
+                && let Some(v) = columns[*index].data[i]
+                && let Ok(k) = u8::try_from(v.mantissa())
+            {
+                let slot = &mut dense[k as usize];
+                if slot.is_none() {
+                    if dense_count + groups.len() >= MAX_GROUPS {
+                        return Ok(None);
+                    }
+                    dense_count += 1;
+                }
+                slot.get_or_insert_with(|| vec![Acc::default(); inputs.len()])
+            } else {
+                tuple.clear();
+                for &index in &keys {
+                    // Bound keys are integers, booleans or column-local symbol IDs.
+                    tuple.push(columns[index].data[i].map(|v| v.mantissa() as i64));
+                }
+                if let Some(group) = groups.get_mut(&tuple) {
+                    group
+                } else {
+                    if dense_count + groups.len() >= MAX_GROUPS {
+                        return Ok(None);
+                    }
+                    groups
+                        .entry(tuple.clone())
+                        .or_insert_with(|| vec![Acc::default(); inputs.len()])
+                }
+            };
+            for (input, cell) in inputs.iter().zip(cells) {
+                if matches!(input.op, Aggregate::Key(_)) {
+                    continue;
+                }
+                if matches!(input.op, Aggregate::Count) {
+                    cell.n +=
+                        u64::from(input.left.is_none_or(|idx| columns[idx].data[i].is_some()));
+                    continue;
+                }
+                let Some(mut value) = input
+                    .left
+                    .map_or(Some(Decimal::ONE), |index| columns[index].data[i])
+                else {
+                    continue;
+                };
+                // An overflowing integral partial must use the ordinary
+                // executor, which can promote the expression to decimal.
+                if input.integral {
+                    let mut x = value.mantissa() as i64;
+                    if let Some(index) = input.multiply {
+                        let Some(y) = columns[index].data[i] else {
+                            continue;
+                        };
+                        let Some(product) = x.checked_mul(y.mantissa() as i64) else {
+                            return Ok(None);
+                        };
+                        x = product;
+                    }
+                    cell.integer = match input.op {
+                        _ if cell.n == 0 => x,
+                        Aggregate::Min => cell.integer.min(x),
+                        Aggregate::Max => cell.integer.max(x),
+                        _ => {
+                            let Some(sum) = cell.integer.checked_add(x) else {
+                                return Ok(None);
+                            };
+                            sum
+                        }
+                    };
+                    cell.n += 1;
+                    continue;
+                }
+                if let Some(index) = input.multiply {
+                    let Some(rhs) = columns[index].data[i] else {
+                        continue;
+                    };
+                    value = value
+                        .checked_mul(rhs)
+                        .ok_or_else(|| invalid("arithmetic overflow"))?
+                        .normalize();
+                }
+                cell.value = match input.op {
+                    Aggregate::Count | Aggregate::Key(_) => cell.value,
+                    _ if cell.n == 0 => value,
+                    Aggregate::Min if value < cell.value => value,
+                    Aggregate::Max if value > cell.value => value,
+                    Aggregate::Sum => cell
+                        .value
+                        .checked_add(value)
+                        .ok_or_else(|| invalid("overflow"))?,
+                    _ => cell.value,
+                };
+                cell.n += 1;
+            }
         }
     }
-    Ok(Some(count))
+    if let Some(direct) = direct {
+        return direct.output(tx, &inputs);
+    }
+    if keys.is_empty() {
+        return Ok(Some(Output::Global(finish(&inputs, &global, &[])?)));
+    }
+    let mut output = BTreeMap::new();
+    let mut key_bytes = 0;
+    let mut decoded = Vec::with_capacity(groups.len() + dense_count);
+    let compact = dense
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, state)| Some((vec![Some(i as i64)], state?)));
+    for (tuple, cells) in groups.into_iter().chain(compact) {
+        let key = keys
+            .iter()
+            .zip(tuple)
+            .map(|(&idx, value)| snapshot.fields[idx].1.decode(value))
+            .collect::<Result<Vec<_>>>()?;
+        key_bytes += key
+            .iter()
+            .map(|v| v.as_str().map_or(16, str::len))
+            .sum::<usize>();
+        if key_bytes > 2 << 20 {
+            return Ok(None);
+        }
+        decoded.push((key, cells));
+    }
+    if let Some((directions, limit)) = order
+        && limit < decoded.len()
+    {
+        decoded.select_nth_unstable_by(limit, |(a, _), (b, _)| {
+            for ((x, y), desc) in a.iter().zip(b).zip(&directions) {
+                let ord = cmp(x, y);
+                if !ord.is_eq() {
+                    return if *desc { ord.reverse() } else { ord };
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+        decoded.truncate(limit);
+    }
+    for (key, cells) in decoded {
+        let encoded = serde_json::to_string(&key)?;
+        output.insert(encoded, finish(&inputs, &cells, &key)?);
+    }
+    Ok(Some(Output::Groups(output)))
 }

@@ -282,6 +282,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let db = db
                 .with_commit_options(cfg)?
                 .with_adaptive_groups(adaptive)?;
+            let db = match quota("PULSE_SCAN_CACHE_BYTES")? {
+                Some(bytes) => db.with_scan_cache_bytes(bytes.try_into()?)?,
+                None => db,
+            };
             let tls = net::tls(&dir)?;
             let native = TcpListener::bind((
                 "127.0.0.1",

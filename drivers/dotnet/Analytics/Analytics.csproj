@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../PulseDB.Data/PulseDB.Data.csproj" />
+    <PackageReference Include="Npgsql" Version="10.0.4" />
+    <Compile Include="../Automation/PgFixture.cs" Link="PgFixture.cs" />
+    <None Include="../../../benchmarks/analytics*.sql" Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

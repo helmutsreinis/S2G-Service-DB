@@ -98,7 +98,7 @@ fn external_order_and_groups_survive_multiple_runs_and_release_quota() -> Result
     Ok(())
 }
 #[test]
-fn aggregate_prefix_merges_with_late_duplicates_and_hash_preserves_left_rows() -> Result<()> {
+fn in_memory_groups_and_hash_preserve_left_rows() -> Result<()> {
     let (_dir, _db, mut s) = store(None)?;
     for batch in 0..3 {
         let rows = (batch * 2400..(batch + 1) * 2400)
@@ -111,7 +111,8 @@ fn aggregate_prefix_merges_with_late_duplicates_and_hash_preserves_left_rows() -
     }
     let sql = "select n,count(*) as c,sum(id) as total from d.x group by n order by n limit 2000";
     let plan = s.sql(&format!("explain analyze {sql}"), V::Null)?;
-    assert!(plan["spill_runs"].as_u64().unwrap() > 0);
+    assert_eq!(plan["column_scan"], true);
+    assert_eq!(plan["spill_runs"], 0);
     let rows = s.sql(sql, V::Null)?;
     assert_eq!(rows.as_array().unwrap().len(), 1200);
     for i in 0..1200 {
@@ -127,6 +128,32 @@ fn aggregate_prefix_merges_with_late_duplicates_and_hash_preserves_left_rows() -
     assert_eq!(plan["join_method"], "hash");
     assert_eq!(plan["join_candidates"], 7);
     assert_eq!(s.sql(sql, V::Null)?, json!([{"c":7201,"hits":7}]));
+    Ok(())
+}
+#[test]
+fn aggregate_prefix_merges_with_late_duplicates_beyond_column_limit() -> Result<()> {
+    let (_dir, db, mut s) = store(None)?;
+    // Cross the column executor's 4,096-group bound, with two more
+    // occurrences per group after the first pass through the keys.
+    for batch in 0..6 {
+        let rows = (batch * 2400..(batch + 1) * 2400)
+            .map(|id| json!([id, id % 4800]))
+            .collect::<Vec<_>>();
+        s.sql(
+            "bulk insert into d.x(id,n) values @rows",
+            json!({"rows":rows}),
+        )?;
+    }
+    let sql = "select n,count(*) as c,sum(id) as total from d.x group by n order by n limit 4800";
+    let plan = s.sql(&format!("explain analyze {sql}"), V::Null)?;
+    assert_ne!(plan["column_scan"], true);
+    assert!(plan["spill_runs"].as_u64().unwrap() > 0);
+    let rows = s.sql(sql, V::Null)?;
+    assert_eq!(rows.as_array().unwrap().len(), 4800);
+    for i in 0..4800 {
+        assert_eq!(rows[i], json!({"n":i,"c":3,"total":3*i+14400}));
+    }
+    assert_eq!(db.page_stats()?["temp"]["used_bytes"], 0);
     Ok(())
 }
 #[test]

@@ -116,7 +116,33 @@ fn source_file<'a>(files: &'a Files, name: &str) -> Result<&'a Arc<Segment>> {
         .get(name)
         .ok_or_else(|| invalid("unknown page source"))
 }
+// A caller may use a successful pass only if that pass began after it
+// requested verification. Arrivals during I/O need the next pass. The
+// mutex serializes only verification, never predicate or aggregate work.
+#[derive(Default)]
+struct ScanPass {
+    started: std::sync::atomic::AtomicU64,
+    completed: Mutex<u64>,
+}
+impl ScanPass {
+    fn arrive(&self) -> u64 {
+        self.started.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn run(&self, seen: u64, verify: impl FnOnce() -> Result<()>) -> Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut completed = self.completed.lock().map_err(|_| Error::Unknown)?;
+        if *completed <= seen {
+            let ticket = self.started.fetch_add(1, SeqCst) + 1;
+            verify()?;
+            *completed = ticket;
+        }
+        Ok(())
+    }
+}
+
 struct Base {
+    pass: ScanPass,
     // A sorted CREATE INDEX run is never a durable checkpoint dependency.
     scratch: Option<index_run::Run>,
     files: Arc<Files>,
@@ -258,13 +284,50 @@ impl Block {
         (key, seq, &b[HEADER + key.len()..])
     }
 }
+// A range reader can own a cursor on its current segment. A failed
+// reopen simply uses the original, locked handle for that segment.
+#[derive(Default)]
+struct RangeReader {
+    #[cfg(windows)]
+    private: bool,
+    #[cfg(windows)]
+    cursor: Option<(u64, Option<File>)>,
+}
+impl RangeReader {
+    fn new(_private: bool) -> Self {
+        Self {
+            #[cfg(windows)]
+            private: _private,
+            #[cfg(windows)]
+            cursor: None,
+        }
+    }
+    fn read(&mut self, s: &Segment, offset: u64, buf: &mut [u8]) -> Result<()> {
+        #[cfg(windows)]
+        if self.private {
+            if self.cursor.as_ref().is_none_or(|(id, _)| *id != s.id) {
+                let locked = s.file.lock().map_err(|_| Error::Unknown)?;
+                self.cursor = Some((s.id, pulsedb_winfs::scan_reader(&locked).ok()));
+            }
+            if let Some((_, Some(file))) = &mut self.cursor {
+                file.seek(SeekFrom::Start(offset))?;
+                file.read_exact(buf)?;
+                return Ok(());
+            }
+        }
+        let mut file = s.file.lock().map_err(|_| Error::Unknown)?;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(buf)?;
+        Ok(())
+    }
+}
+pub(crate) static SCAN_WORKERS: Mutex<()> = Mutex::new(());
 impl Base {
     // Overlap page validation with reading the next range on large scans.
     // Only one scan can enlist helpers process-wide. Other callers proceed
     // serially without waiting. Windows helpers have independent cursors.
     fn verify(&self, mut check: impl FnMut() -> Result<()>) -> Result<()> {
         use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-        static WORKERS: Mutex<()> = Mutex::new(());
         let n = self.pages.len();
         if n < 128 {
             return self.verify_range(0..n, check);
@@ -275,7 +338,7 @@ impl Base {
         if lanes < 2 {
             return self.verify_range(0..n, check);
         }
-        let Ok(_slot) = WORKERS.try_lock() else {
+        let Ok(_slot) = SCAN_WORKERS.try_lock() else {
             return self.verify_range(0..n, check);
         };
         let stop = &AtomicBool::new(false);
@@ -319,10 +382,7 @@ impl Base {
         const WINDOW: usize = 512 << 10;
         let mut buf = Vec::new();
         let mut i = range.start;
-        // The helper uses a private cursor on Windows. Reopening by
-        // handle keeps it pinned to the original immutable segment.
-        #[cfg(windows)]
-        let mut reader = None::<(u64, Option<File>)>;
+        let mut reader = RangeReader::new(range.start != 0);
         while i < range.end {
             check()?;
             let first = &self.pages[i];
@@ -348,23 +408,7 @@ impl Base {
             if buf.len() < size {
                 buf.resize(size, 0);
             }
-            #[cfg(windows)]
-            if range.start != 0 && reader.as_ref().is_none_or(|(id, _)| *id != s.id) {
-                let locked = s.file.lock().map_err(|_| Error::Unknown)?;
-                reader = Some((s.id, pulsedb_winfs::scan_reader(&locked).ok()));
-            }
-            #[cfg(windows)]
-            let independent = reader.as_mut().and_then(|(_, file)| file.as_mut());
-            #[cfg(not(windows))]
-            let independent: Option<&mut File> = None;
-            if let Some(file) = independent {
-                file.seek(SeekFrom::Start(first.offset))?;
-                file.read_exact(&mut buf[..size])?;
-            } else {
-                let mut file = s.file.lock().map_err(|_| Error::Unknown)?;
-                file.seek(SeekFrom::Start(first.offset))?;
-                file.read_exact(&mut buf[..size])?;
-            }
+            reader.read(s, first.offset, &mut buf[..size])?;
             s.pool.record_page_read(size);
             let mut start = 0;
             for j in i..end {
@@ -387,6 +431,9 @@ impl Base {
         Ok(())
     }
     fn load(&self, i: usize, scan: bool) -> Result<Arc<Block>> {
+        self.load_with(i, scan, &mut RangeReader::default())
+    }
+    fn load_with(&self, i: usize, scan: bool, reader: &mut RangeReader) -> Result<Arc<Block>> {
         let page = self
             .pages
             .get(i)
@@ -413,10 +460,7 @@ impl Base {
                 None
             };
             let mut data = vec![0; stored];
-            let mut file = s.file.lock().map_err(|_| Error::Unknown)?;
-            file.seek(SeekFrom::Start(page.offset))?;
-            file.read_exact(&mut data)?;
-            drop(file);
+            reader.read(s, page.offset, &mut data)?;
             if page.packed {
                 let mut raw = vec![0; page.length as usize];
                 if !alphabet::unpack(&data, &mut raw) {
@@ -845,6 +889,8 @@ impl Rows {
             .delta
             .range::<_, String>((low.clone(), high.clone()))
             .peekable();
+        let mut reader =
+            RangeReader::new(scan && disk.start != 0 && low == Unbounded && high == Unbounded);
         let mut pages = disk;
         let mut block: Option<Arc<Block>> = None;
         let mut j = 0;
@@ -860,7 +906,7 @@ impl Rows {
                             .base
                             .as_ref()
                             .ok_or_else(|| invalid("disk range without a page base"))
-                            .and_then(|base| base.load(i, scan));
+                            .and_then(|base| base.load_with(i, scan, &mut reader));
                         let b = match next {
                             Ok(b) => b,
                             Err(e) => {
@@ -912,12 +958,47 @@ impl Rows {
             }
         })
     }
+    // A clean checkpoint has exact per-page row counts and no overlay
+    // keys to merge. Keep the boundaries stable when adding more columns.
+    pub(crate) fn projection_ranges(&self) -> Option<Vec<(std::ops::Range<usize>, usize)>> {
+        let pages = &self.base.as_ref()?.pages;
+        if !self.delta.is_empty() || pages.len() < 16 || self.len() < 2048 {
+            return None;
+        }
+        let mut parts = Vec::new();
+        let lanes = if self.len() >= 16384 { 8 } else { 4 };
+        for range in (0..lanes).map(|i| i * pages.len() / lanes..(i + 1) * pages.len() / lanes) {
+            let count = pages[range.clone()].iter().map(|p| p.count as usize).sum();
+            parts.push((range, count));
+        }
+        Some(parts)
+    }
+    pub(crate) fn projection_entries(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = Result<(String, u64, RowRef<'_>)>> + '_ {
+        self.range(Unbounded, Unbounded, range, true)
+    }
     pub(crate) fn has_split_fields(&self) -> bool {
         self.split
     }
     pub(crate) fn verify_scan(&self, check: impl FnMut() -> Result<()>) -> Result<()> {
         if let Some(base) = &self.base {
-            base.verify(check)?;
+            // A shared pass can itself use parallel verification for large bases.
+            if base.pages.len() >= 16
+                && base.scratch.is_none()
+                && base
+                    .pages
+                    .iter()
+                    .all(|p| !p.packed && p.length <= 512 << 10)
+            {
+                let mut check = check;
+                base.pass
+                    .run(base.pass.arrive(), || base.verify(&mut check))?;
+                check()?;
+            } else {
+                base.verify(check)?;
+            }
         }
         Ok(())
     }
@@ -1075,6 +1156,7 @@ mod tests {
         };
         check(&rows, 0, "disk range without a page base");
         rows.base = Some(Arc::new(Base {
+            pass: Default::default(),
             files: Default::default(),
             scratch: None,
             index: true,
@@ -1133,6 +1215,30 @@ mod tests {
     }
 
     #[test]
+    fn scan_pass_requires_success_after_arrival() -> Result<()> {
+        let pass = ScanPass::default();
+        let early = pass.arrive();
+        let mut late = 0;
+        pass.run(early, || {
+            late = pass.arrive();
+            Ok(())
+        })?;
+        pass.run(early, || panic!("duplicate verification"))?;
+        // A request made during the first pass must read again. An error
+        // or a leader's cancellation cannot satisfy other waiting requests.
+        assert!(pass.run(late, || Err(Error::Unknown)).is_err());
+        let mut retried = false;
+        pass.run(late, || {
+            retried = true;
+            Ok(())
+        })?;
+        assert!(retried);
+        pass.run(late, || panic!("duplicate retry"))?;
+        assert!(pass.run(pass.arrive(), || Err(Error::Unknown)).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn verify_batched_pages_checks_every_frame_and_window() -> Result<()> {
         use std::io::Write;
         let mut state = State {
@@ -1159,6 +1265,7 @@ mod tests {
         let mut writer = f.try_clone()?;
         let seg = Segment::open(f, state.pool.clone(), 1, String::new(), plan.offset)?;
         let base = Base {
+            pass: Default::default(),
             scratch: None,
             index: false,
             pages,

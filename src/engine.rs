@@ -510,6 +510,17 @@ impl Database {
     pub(crate) fn webhook_registry(&self) -> Arc<crate::WebhookRegistry> {
         self.0.webhooks.clone()
     }
+    /// Set a separate per-store column scan allowance before sharing the database.
+    /// Explicit shared memory limits and a disabled page cache still take precedence.
+    pub fn with_scan_cache_bytes(mut self, bytes: usize) -> Result<Self> {
+        Arc::get_mut(&mut self.0).ok_or_else(|| invalid("database already shared"))?;
+        self.snapshot()
+            .pool
+            .scan_budget
+            .set(Arc::new(crate::budget::Budget::new(Some(bytes as u64))))
+            .map_err(|_| invalid("scan budget already configured"))?;
+        Ok(self)
+    }
     pub fn page_stats(&self) -> Result<V> {
         self.snapshot().page_stats()
     }
