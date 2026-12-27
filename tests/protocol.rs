@@ -575,6 +575,49 @@ async fn retry_survives_restart() -> R<()> {
     Ok(())
 }
 #[tokio::test]
+async fn server_adaptive_group_size_respects_explicit_limits_and_fixed_waits() -> R<()> {
+    provider();
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("store");
+    drop(Database::create(&dir, PW)?);
+    for (adaptive, wait, limit, expected) in [
+        ("0", "0", None, 32),
+        ("1", "0", None, if cfg!(windows) { 64 } else { 32 }),
+        ("1", "100", None, 32),
+        ("1", "0", Some("8"), 8),
+    ] {
+        let mut cmd = server();
+        if let Some(max) = limit {
+            cmd.env("PULSE_GROUP_MAX", max);
+        }
+        let mut child = cmd
+            .arg("serve")
+            .arg(&dir)
+            .env("PULSE_GROUP_ADAPTIVE", adaptive)
+            .env("PULSE_GROUP_WAIT_US", wait)
+            .kill_on_drop(true)
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let line = timeout(
+            Duration::from_secs(30),
+            BufReader::new(child.stdout.take().unwrap())
+                .lines()
+                .next_line(),
+        )
+        .await??
+        .ok_or("no readiness")?;
+        let ready: V = serde_json::from_str(&line)?;
+        let addr = ready["native"].as_str().unwrap().parse()?;
+        let cert = std::fs::read(dir.join("server.der"))?;
+        let mut admin = Client::connect(addr, cert, "admin", PW).await?;
+        let stats = admin.run(json!({"op":"write_stats"})).await?;
+        assert_eq!(stats["options"]["max_group"], expected);
+        child.kill().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn wire_storage_limits_and_cleanup_rights() -> R<()> {
     provider();
     let tmp = tempfile::tempdir()?;

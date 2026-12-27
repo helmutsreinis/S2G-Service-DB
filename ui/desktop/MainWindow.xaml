@@ -150,6 +150,12 @@
         <StackPanel x:Name="Disk">
          <Label Target="{Binding ElementName=Folder}">Database folder</Label>
          <DockPanel><Button DockPanel.Dock="Right" Click="BrowseClick" Margin="8,0,0,0" Padding="12,6">Browse…</Button><TextBox x:Name="Folder"/></DockPanel>
+         <CheckBox x:Name="LargeScanCache" Margin="0,10,0,0" Foreground="{DynamicResource Ink}"
+                   Content="Allow up to 256 MiB for analytical scans"
+                   ToolTip="Uses an additional column cache for large aggregates. The default is 8 MiB. Reconnect to apply."/>
+         <CheckBox x:Name="AdaptiveCommit" Margin="0,8,0,0" Foreground="{DynamicResource Ink}"
+                   Content="Enable adaptive group commit for concurrent writes"
+                   ToolTip="Concurrent writers can share a log flush. Each commit waits for durable storage. Reconnect to apply."/>
         </StackPanel>
         <Button x:Name="Migrations" Content="Migration Manager…" Click="MigrationsClick" HorizontalAlignment="Left" Margin="0,12,0,0" ToolTip="Review, simulate and approve schema changes on a disconnected local store"/>
         <Expander x:Name="Offline" Header="Offline tools    /    Check, back up, restore, compact or recover" Margin="0,14,0,0" Foreground="{DynamicResource Mint}">

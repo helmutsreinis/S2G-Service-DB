@@ -38,10 +38,14 @@ struct Batch {
     keys: Arc<Chunk<Key>>,
     data: Vec<Arc<Chunk<Cell>>>,
 }
+// A snapshot shares the directory tree and all untouched batches. A point
+// update copies only one tree path and one batch's column handles.
+type Blocks = imbl::Vector<Arc<Batch>>;
 #[derive(Clone, Default)]
 struct Cache {
+    flights: Flights,
     fields: Vec<(String, Kind)>,
-    blocks: Vec<Batch>,
+    blocks: Blocks,
 }
 type Slot = Arc<Mutex<Arc<Cache>>>;
 #[derive(Default, Clone)]
@@ -142,7 +146,8 @@ impl Cache {
         }
         let b = self
             .blocks
-            .partition_point(|b| b.keys.data.last().is_some_and(|k| k.as_ref() < key))
+            .binary_search_by(|b| b.keys.data.last().unwrap().as_ref().cmp(key))
+            .unwrap_or_else(|i| i)
             .min(self.blocks.len() - 1);
         let block = &self.blocks[b];
         let pos = block.keys.data.binary_search_by(|k| k.as_ref().cmp(key));
@@ -151,7 +156,7 @@ impl Cache {
         }
         let at = pos.unwrap_or_else(|i| i);
         let mut result = self.clone();
-        let mut next = block.clone();
+        let mut next = (**block).clone();
         if !old || new.is_none() {
             let mut keys = block.keys.data.to_vec();
             if old {
@@ -197,9 +202,9 @@ impl Cache {
                     .push(Chunk::new(col.data[WIDTH..].to_vec(), 0, budget)?);
                 *col = Chunk::new(col.data[..WIDTH].to_vec(), 0, budget)?;
             }
-            result.blocks.insert(b + 1, right);
+            result.blocks.insert(b + 1, Arc::new(right));
         }
-        result.blocks[b] = next;
+        result.blocks[b] = Arc::new(next);
         Some(result)
     }
 }
@@ -248,7 +253,7 @@ impl<'de> serde::de::Visitor<'de> for Projection<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Op {
     Eq,
     Ne,
@@ -257,6 +262,7 @@ enum Op {
     Gt,
     Ge,
 }
+#[derive(Clone, PartialEq)]
 struct Term {
     left: usize,
     multiply: Option<usize>,
@@ -355,6 +361,7 @@ fn populate(
             range,
             len,
             Cache {
+                flights: Flights::default(),
                 fields: cache.fields.clone(),
                 blocks,
             },
@@ -363,7 +370,7 @@ fn populate(
     if existing.next().is_some() {
         return Ok(false);
     }
-    let run = |(range, len, mut partial)| -> Result<Option<Vec<Batch>>> {
+    let run = |(range, len, mut partial)| -> Result<Option<Blocks>> {
         if !populate_range(tx, rows, &mut partial, first, budget, range, len)? {
             return Ok(None);
         }
@@ -473,9 +480,9 @@ fn populate_range(
             let Some(keys) = key_chunk(keys, budget) else {
                 return Ok(false);
             };
-            cache.blocks.push(Batch { keys, data });
+            cache.blocks.push_back(Arc::new(Batch { keys, data }));
         } else {
-            cache.blocks[b].data.extend(data);
+            Arc::make_mut(&mut cache.blocks[b]).data.extend(data);
         }
         remaining -= size;
         b += 1;
@@ -492,7 +499,7 @@ fn populate_range(
             body.scan_bytes(&mut buf)?,
             &mut values,
             missing,
-            &mut cache.blocks[b].data[first..],
+            &mut Arc::make_mut(&mut cache.blocks[b]).data[first..],
             j,
         )? {
             return Ok(false);
@@ -528,6 +535,7 @@ fn project(
 }
 
 type StateCells = Vec<(V, u64)>;
+#[derive(Clone)]
 pub(super) enum Output {
     Global(StateCells),
     Groups(BTreeMap<String, StateCells>),
@@ -543,7 +551,7 @@ pub(super) struct Inputs<'a> {
     pub full_read: bool,
     pub top: Option<(&'a [V], usize)>,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Aggregate {
     Key(usize),
     Count,
@@ -551,6 +559,7 @@ enum Aggregate {
     Min,
     Max,
 }
+#[derive(Clone, PartialEq)]
 struct Input {
     integral: bool,
     op: Aggregate,
@@ -635,7 +644,7 @@ struct Acc {
 // For integer reductions, bind each input once per block. Visit
 // selected rows in input order so checked products and partial sums have
 // the same overflow boundaries as the general scan.
-fn integer_block(
+fn integer_block<const PARTIAL: bool>(
     block: &Batch,
     filter: Option<(usize, Decimal)>,
     group: Option<usize>,
@@ -697,6 +706,9 @@ fn integer_block(
                 &mut global[j]
             };
             cell.integer = match input.op {
+                // With nonnegative terms an overflow in any partial also
+                // overflows the ordered sum. Otherwise retry serially.
+                Aggregate::Sum if PARTIAL && x < 0 => return None,
                 Aggregate::Sum => cell.integer.checked_add(x)?,
                 Aggregate::Min if cell.n > 0 => cell.integer.min(x),
                 Aggregate::Max if cell.n > 0 => cell.integer.max(x),
@@ -706,6 +718,110 @@ fn integer_block(
         }
     }
     Some(true)
+}
+
+// Limit fan-out across the process, including when unrelated stores scan.
+static REDUCERS: [Mutex<()>; 3] = [const { Mutex::new(()) }; 3];
+
+struct Partial {
+    global: Vec<Acc>,
+    dense: Vec<Option<Vec<Acc>>>,
+}
+impl Partial {
+    fn new(width: usize, grouped: bool) -> Self {
+        Self {
+            global: vec![Acc::default(); width],
+            dense: vec![None; if grouped { 256 } else { 0 }],
+        }
+    }
+    fn merge(&mut self, other: Self, inputs: &[Input]) -> Option<()> {
+        let merge = |left: &mut [Acc], right: Vec<Acc>| {
+            for ((l, r), input) in left.iter_mut().zip(right).zip(inputs) {
+                if r.n == 0 {
+                    continue;
+                }
+                l.integer = match input.op {
+                    Aggregate::Sum => l.integer.checked_add(r.integer)?,
+                    Aggregate::Min if l.n > 0 => l.integer.min(r.integer),
+                    Aggregate::Max if l.n > 0 => l.integer.max(r.integer),
+                    _ => r.integer,
+                };
+                l.n += r.n;
+            }
+            Some(())
+        };
+        merge(&mut self.global, other.global)?;
+        for (l, r) in self.dense.iter_mut().zip(other.dense) {
+            if let Some(r) = r {
+                if let Some(l) = l {
+                    merge(l, r)?
+                } else {
+                    *l = Some(r)
+                }
+            }
+        }
+        Some(())
+    }
+}
+
+fn parallel_fold(
+    tx: &Txn,
+    blocks: &Blocks,
+    filter: Option<(usize, Decimal)>,
+    group: Option<usize>,
+    inputs: &[Input],
+) -> Result<Option<Partial>> {
+    let Some(_slot) = REDUCERS.iter().find_map(|s| s.try_lock().ok()) else {
+        return Ok(None);
+    };
+    let fold = |chunk: std::ops::Range<usize>| -> Result<Option<Partial>> {
+        let mut state = Partial::new(inputs.len(), group.is_some());
+        let mut count = 0;
+        for index in chunk {
+            let block = &blocks[index];
+            tx.check_cancel()?;
+            if integer_block::<true>(
+                block,
+                filter,
+                group,
+                inputs,
+                &mut state.global,
+                &mut state.dense,
+                &mut count,
+            ) != Some(true)
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(state))
+    };
+    std::thread::scope(|scope| {
+        let stride = blocks.len().div_ceil(4);
+        let mut chunks = (0..blocks.len())
+            .step_by(stride)
+            .map(|i| i..blocks.len().min(i + stride));
+        let head = chunks.next().unwrap();
+        let mut workers = Vec::new();
+        for chunk in chunks {
+            let Ok(worker) = std::thread::Builder::new().spawn_scoped(scope, move || fold(chunk))
+            else {
+                return Ok(None);
+            };
+            workers.push(worker);
+        }
+        let mut result = fold(head)?;
+        for worker in workers {
+            let next = worker.join().map_err(|_| crate::Error::Unknown)??;
+            if let (Some(left), Some(right)) = (&mut result, next) {
+                if left.merge(right, inputs).is_none() {
+                    result = None;
+                }
+            } else {
+                result = None;
+            }
+        }
+        Ok(result)
+    })
 }
 
 // For a bounded product of text/UUID/Boolean domains, ranks address a
@@ -973,8 +1089,9 @@ pub(super) fn aggregate(tx: &Txn, tab: &Table, q: Inputs<'_>) -> Result<Option<O
         term.left = mapping[term.left];
         term.multiply = term.multiply.map(|i| mapping[i]);
     }
-    let snapshot = if missing.is_empty() {
-        rows.verify_scan(|| tx.check_cancel())?;
+    let warm = missing.is_empty();
+    let arrival = rows.scan_arrival();
+    let snapshot = if warm {
         current
     } else {
         let mut next = (*current).clone();
@@ -1007,17 +1124,113 @@ pub(super) fn aggregate(tx: &Txn, tab: &Table, q: Inputs<'_>) -> Result<Option<O
     for index in &mut keys {
         *index = mapping[*index];
     }
+    let compute = || reduce(tx, &snapshot, &keys, &inputs, &terms, &q);
+    if !warm {
+        return compute();
+    }
+    let verify = || rows.verify_scan(arrival, || tx.check_cancel());
+    if rows.len() >= 131072
+        && q.full_read
+        && q.top.is_none()
+        && keys.len() <= 1
+        && inputs
+            .iter()
+            .all(|i| i.integral || matches!(i.op, Aggregate::Key(_) | Aggregate::Count))
+    {
+        let result = snapshot
+            .flights
+            .run(&keys, &inputs, &terms, compute, verify)?;
+        tx.check_cancel()?;
+        return Ok(result);
+    }
+    verify()?;
+    compute()
+}
+
+// Registrations belong to one immutable column snapshot. An edit, split or
+// projection extension must never inherit the old snapshot's in-flight work.
+#[derive(Default)]
+struct Flights(Mutex<Vec<std::sync::Weak<Flight>>>);
+impl Clone for Flights {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+struct Flight {
+    keys: Vec<usize>,
+    inputs: Vec<Input>,
+    terms: Vec<Term>,
+    result: Arc<Mutex<Option<Output>>>,
+}
+impl Flights {
+    fn run(
+        &self,
+        keys: &[usize],
+        inputs: &[Input],
+        terms: &[Term],
+        compute: impl FnOnce() -> Result<Option<Output>>,
+        verify: impl FnOnce() -> Result<()>,
+    ) -> Result<Option<Output>> {
+        let mut active = self.0.lock().map_err(|_| crate::Error::Unknown)?;
+        active.retain(|w| w.strong_count() > 0);
+        let shared = active
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .find(|f| f.keys == keys && f.inputs == inputs && f.terms == terms)
+            .map(|f| f.result.clone());
+        if let Some(result) = shared {
+            drop(active);
+            verify()?;
+            let ready = result.lock().map_err(|_| crate::Error::Unknown)?.clone();
+            // The producer may have cancelled or taken the ordinary fallback.
+            return if ready.is_some() {
+                Ok(ready)
+            } else {
+                compute()
+            };
+        }
+        let result = Arc::new(Mutex::new(None));
+        let mut ready = result.lock().map_err(|_| crate::Error::Unknown)?;
+        let registration = Arc::new(Flight {
+            keys: keys.to_vec(),
+            inputs: inputs.to_vec(),
+            terms: terms.to_vec(),
+            result: result.clone(),
+        });
+        active.push(Arc::downgrade(&registration));
+        drop(active);
+        // Followers can verify while the producer reduces. Stop accepting
+        // new readers before publishing. No finished result is cached.
+        let output = compute();
+        drop(registration);
+        if Arc::strong_count(&result) > 1 {
+            *ready = output.as_ref().ok().and_then(Clone::clone);
+        }
+        drop(ready);
+        verify()?;
+        output
+    }
+}
+
+fn reduce(
+    tx: &Txn,
+    snapshot: &Cache,
+    keys: &[usize],
+    inputs: &[Input],
+    terms: &[Term],
+    q: &Inputs<'_>,
+) -> Result<Option<Output>> {
     let count_star = keys.is_empty()
         && matches!(
-            inputs.as_slice(),
+            inputs,
             [Input {
                 op: Aggregate::Count,
                 left: None,
                 ..
             }]
         );
-    let order = key_order(&q);
-    let mut direct = DirectGroups::new(&snapshot, &keys, inputs.len(), order.as_ref());
+    let order = key_order(q);
+    let mut direct = DirectGroups::new(snapshot, keys, inputs.len(), order.as_ref());
     let mut global = vec![Acc::default(); inputs.len()];
     let mut groups = std::collections::HashMap::<Vec<Option<i64>>, Vec<Acc>>::new();
     // A dense single key is common for categories and symbol codes.
@@ -1032,21 +1245,38 @@ pub(super) fn aggregate(tx: &Txn, tab: &Table, q: Inputs<'_>) -> Result<Option<O
             .all(|i| i.integral || matches!(i.op, Aggregate::Key(_) | Aggregate::Count))
         && (terms.is_empty()
             || matches!(
-                terms.as_slice(),
+                terms,
                 [Term {
                     op: Op::Eq,
                     multiply: None,
                     ..
                 }]
             ));
-    for block in &snapshot.blocks {
+    let blocks = &snapshot.blocks;
+    let mut remaining = blocks.len();
+    if integer_blocks
+        && blocks.len() >= 1024
+        && let Some(partial) = parallel_fold(
+            tx,
+            blocks,
+            terms.first().map(|t| (t.left, t.rhs)),
+            keys.first().copied(),
+            inputs,
+        )?
+    {
+        global = partial.global;
+        dense = partial.dense;
+        dense_count = dense.iter().flatten().count();
+        remaining = 0;
+    }
+    for block in blocks.iter().take(remaining) {
         tx.check_cancel()?;
         if integer_blocks && groups.is_empty() {
-            match integer_block(
+            match integer_block::<false>(
                 block,
                 terms.first().map(|t| (t.left, t.rhs)),
                 keys.first().copied(),
-                &inputs,
+                inputs,
                 &mut global,
                 &mut dense,
                 &mut dense_count,
@@ -1058,7 +1288,7 @@ pub(super) fn aggregate(tx: &Txn, tab: &Table, q: Inputs<'_>) -> Result<Option<O
         }
         let columns = &block.data;
         'row: for i in 0..block.keys.data.len() {
-            for term in &terms {
+            for term in terms {
                 let Some(mut value) = columns[term.left].data[i] else {
                     continue 'row;
                 };
@@ -1092,7 +1322,7 @@ pub(super) fn aggregate(tx: &Txn, tab: &Table, q: Inputs<'_>) -> Result<Option<O
                 state
             } else if keys.is_empty() {
                 &mut global
-            } else if let [index] = keys.as_slice()
+            } else if let [index] = keys
                 && let Some(v) = columns[*index].data[i]
                 && let Ok(k) = u8::try_from(v.mantissa())
             {
@@ -1106,7 +1336,7 @@ pub(super) fn aggregate(tx: &Txn, tab: &Table, q: Inputs<'_>) -> Result<Option<O
                 slot.get_or_insert_with(|| vec![Acc::default(); inputs.len()])
             } else {
                 tuple.clear();
-                for &index in &keys {
+                for &index in keys {
                     // Bound keys are integers, booleans or column-local symbol IDs.
                     tuple.push(columns[index].data[i].map(|v| v.mantissa() as i64));
                 }
@@ -1188,10 +1418,10 @@ pub(super) fn aggregate(tx: &Txn, tab: &Table, q: Inputs<'_>) -> Result<Option<O
         }
     }
     if let Some(direct) = direct {
-        return direct.output(tx, &inputs);
+        return direct.output(tx, inputs);
     }
     if keys.is_empty() {
-        return Ok(Some(Output::Global(finish(&inputs, &global, &[])?)));
+        return Ok(Some(Output::Global(finish(inputs, &global, &[])?)));
     }
     let mut output = BTreeMap::new();
     let mut key_bytes = 0;
@@ -1231,7 +1461,174 @@ pub(super) fn aggregate(tx: &Txn, tab: &Table, q: Inputs<'_>) -> Result<Option<O
     }
     for (key, cells) in decoded {
         let encoded = serde_json::to_string(&key)?;
-        output.insert(encoded, finish(&inputs, &cells, &key)?);
+        output.insert(encoded, finish(inputs, &cells, &key)?);
     }
     Ok(Some(Output::Groups(output)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn snapshot_directory_shares_untouched_batches_across_edits_and_splits() {
+        let budget = Arc::new(Budget::new(Some(8 << 20)));
+        let mut original = Cache {
+            fields: vec![("n".into(), Kind::Integer)],
+            ..Cache::default()
+        };
+        // Enough batches to cross directory leaves. The middle batch is
+        // full, so inserting inside it forces a split.
+        for b in 0..192 {
+            let count = if b == 90 { WIDTH * 2 } else { 1 };
+            let keys = (0..count)
+                .map(|i| format!("{b:03}-{i:04}").into_boxed_str())
+                .collect();
+            original.blocks.push_back(Arc::new(Batch {
+                keys: key_chunk(keys, &budget).unwrap(),
+                data: vec![Chunk::new(vec![Some(Decimal::ONE); count], 0, &budget).unwrap()],
+            }));
+        }
+        let row: Record = serde_json::from_str(r#"{"n":2}"#).unwrap();
+        let changed = original
+            .change("090-0511", true, Some(&row), &budget)
+            .unwrap();
+        for (i, (a, b)) in original.blocks.iter().zip(&changed.blocks).enumerate() {
+            assert_eq!(Arc::ptr_eq(a, b), i != 90);
+        }
+        assert_eq!(original.blocks[90].data[0].data[511], Some(Decimal::ONE));
+        assert_eq!(changed.blocks[90].data[0].data[511], Some(Decimal::from(2)));
+        let split = changed
+            .change("090-0000a", false, Some(&row), &budget)
+            .unwrap();
+        assert_eq!(split.blocks.len(), 193);
+        assert!(Arc::ptr_eq(&original.blocks[91], &split.blocks[92]));
+        assert_eq!(&*split.blocks[91].keys.data[256], "090-0511");
+        assert_eq!(split.blocks[91].data[0].data[256], Some(Decimal::from(2)));
+        let deleted = split.change("000-0000", true, None, &budget).unwrap();
+        assert!(Arc::ptr_eq(&deleted.blocks[0], &original.blocks[1]));
+        let appended = deleted
+            .change("999-0000", false, Some(&row), &budget)
+            .unwrap();
+        assert_eq!(&*appended.blocks.back().unwrap().keys.data[1], "999-0000");
+        assert_eq!(original.blocks.len(), 192);
+    }
+
+    #[test]
+    fn concurrent_reductions_verify_independently_and_expire() -> Result<()> {
+        let flights = Flights::default();
+        let other_snapshot = flights.clone();
+        let compute = || Ok(Some(Output::Global(vec![(V::from(5), 1)])));
+        let (entered, wait) = std::sync::mpsc::channel();
+        let (verified, resume) = std::sync::mpsc::channel();
+        std::thread::scope(|s| -> Result<()> {
+            let f = &flights;
+            let head = s.spawn(move || {
+                f.run(
+                    &[],
+                    &[],
+                    &[],
+                    || {
+                        entered.send(()).unwrap();
+                        resume
+                            .recv_timeout(std::time::Duration::from_secs(10))
+                            .unwrap();
+                        compute()
+                    },
+                    || Ok(()),
+                )
+            });
+            wait.recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            // Even while a matching producer is active, other snapshots
+            // and filters must perform their own independent reductions.
+            let isolated = flights.clone();
+            assert!(
+                isolated
+                    .run(&[], &[], &[], || Ok(None), || Ok(()))?
+                    .is_none()
+            );
+            let predicate = Term {
+                left: 0,
+                multiply: None,
+                op: Op::Eq,
+                rhs: Decimal::ONE,
+            };
+            assert!(
+                f.run(&[], &[], &[predicate], || Ok(None), || Ok(()))?
+                    .is_none()
+            );
+            assert!(
+                f.run(
+                    &[],
+                    &[],
+                    &[],
+                    || panic!("duplicate scan"),
+                    || Err(crate::Error::Unknown)
+                )
+                .is_err()
+            );
+            let follower = s.spawn(move || {
+                f.run(
+                    &[],
+                    &[],
+                    &[],
+                    || panic!("duplicate scan"),
+                    || {
+                        verified.send(()).unwrap();
+                        Ok(())
+                    },
+                )
+            });
+            assert!(matches!(follower.join().unwrap()?,Some(Output::Global(v)) if v[0].0==5));
+            head.join().unwrap()?;
+            Ok(())
+        })?;
+        // Never reuse a previous result, even if the bindings are identical.
+        for f in [&flights, &other_snapshot] {
+            assert!(f.run(&[], &[], &[], || Ok(None), || Ok(()))?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_partial_handles_absent_groups_nulls_and_overflow() {
+        let inputs = [
+            Aggregate::Sum,
+            Aggregate::Min,
+            Aggregate::Max,
+            Aggregate::Count,
+        ]
+        .map(|op| Input {
+            op,
+            integral: true,
+            left: Some(0),
+            multiply: None,
+        });
+        let cells = |x| {
+            vec![
+                Acc {
+                    integer: x,
+                    n: 1,
+                    ..Default::default()
+                };
+                4
+            ]
+        };
+        let mut a = Partial::new(4, true);
+        a.dense[0] = Some(cells(3));
+        let mut b = Partial::new(4, true);
+        b.dense[0] = Some(cells(8));
+        b.dense[1] = Some(cells(12));
+        b.dense[0].as_mut().unwrap()[2].n = 0;
+        a.merge(b, &inputs).unwrap();
+        let row = a.dense[0].as_ref().unwrap();
+        assert_eq!(
+            (row[0].integer, row[1].integer, row[2].integer, row[3].n),
+            (11, 3, 3, 2)
+        );
+        assert_eq!(a.dense[1].as_ref().unwrap()[0].integer, 12);
+        let mut c = Partial::new(4, true);
+        c.dense[0] = Some(cells(i64::MAX));
+        assert!(a.merge(c, &inputs).is_none());
+    }
 }

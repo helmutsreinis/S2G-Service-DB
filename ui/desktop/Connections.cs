@@ -7,7 +7,7 @@ using System.Text.Json;
 namespace PulseDB.Studio;
 
 // Only connection metadata belongs here. Optional credentials live in Windows Credential Manager.
-internal sealed record Connection(Guid Id, string Name, string User, string Folder, ushort Port, string Color, string Host = "127.0.0.1")
+internal sealed record Connection(Guid Id, string Name, string User, string Folder, ushort Port, string Color, string Host = "127.0.0.1", bool LargeScanCache = false, bool AdaptiveCommit = false)
 {
     public bool Local => Port == 0;
     public string Endpoint => Local ? Folder : Address.GetLeftPart(UriPartial.Authority);
@@ -61,7 +61,7 @@ internal sealed class Server : IAsyncDisposable
     public Uri Address { get; private set; } = null!;
     public string? NativeAddress { get; private set; }
 
-    static Process Launch(string command, string folder, string? password = null, string? destination = null)
+    static Process Launch(string command, string folder, string? password = null, string? destination = null, bool largeScanCache = false, bool adaptiveCommit = false)
     {
         var info = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "pulsedb.exe"))
         {
@@ -75,7 +75,12 @@ internal sealed class Server : IAsyncDisposable
             if (key.StartsWith("PULSE_", StringComparison.OrdinalIgnoreCase) || key.Equals("DATABASE_URL", StringComparison.OrdinalIgnoreCase))
                 info.Environment.Remove(key);
         if (password != null) info.Environment["PULSE_PASSWORD"] = password;
-        if (command == "serve") info.Environment["PULSE_SHUTDOWN_STDIN"] = "parent";
+        if (command == "serve")
+        {
+            info.Environment["PULSE_SHUTDOWN_STDIN"] = "parent";
+            if (largeScanCache) info.Environment["PULSE_SCAN_CACHE_BYTES"] = "268435456";
+            if (adaptiveCommit) info.Environment["PULSE_GROUP_ADAPTIVE"] = "1";
+        }
         var proc = Process.Start(info) ?? throw new IOException("Unable to start the bundled server.");
         info.Environment.Remove("PULSE_PASSWORD");
         proc.BeginErrorReadLine();
@@ -162,7 +167,7 @@ internal sealed class Server : IAsyncDisposable
         if (profile.Local)
         {
             if (!Directory.Exists(profile.Folder)) throw new IOException("Select an existing database folder.");
-            owned = Launch("serve", profile.Folder);
+            owned = Launch("serve", profile.Folder, largeScanCache: profile.LargeScanCache, adaptiveCommit: profile.AdaptiveCommit);
             var line = await owned.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(45));
             if (line == null)
                 throw new IOException("Could not open this store. Check its format and whether another process is using it. For custom server settings, attach to a running server.");

@@ -122,7 +122,7 @@ fn source_file<'a>(files: &'a Files, name: &str) -> Result<&'a Arc<Segment>> {
 #[derive(Default)]
 struct ScanPass {
     started: std::sync::atomic::AtomicU64,
-    completed: Mutex<u64>,
+    progress: Mutex<(u64, std::sync::Weak<Mutex<()>>)>,
 }
 impl ScanPass {
     fn arrive(&self) -> u64 {
@@ -131,13 +131,31 @@ impl ScanPass {
 
     fn run(&self, seen: u64, verify: impl FnOnce() -> Result<()>) -> Result<()> {
         use std::sync::atomic::Ordering::SeqCst;
-        let mut completed = self.completed.lock().map_err(|_| Error::Unknown)?;
-        if *completed <= seen {
+        // Wait on a particular pass. Later passes must not delay readers
+        // whose verification already succeeded.
+        loop {
+            let mut progress = self.progress.lock().map_err(|_| Error::Unknown)?;
+            if progress.0 > seen {
+                return Ok(());
+            }
+            if let Some(pass) = progress.1.upgrade() {
+                drop(progress);
+                drop(pass.lock().map_err(|_| Error::Unknown)?);
+                continue;
+            }
+            let pass = Arc::new(Mutex::new(()));
+            let _guard = pass.lock().map_err(|_| Error::Unknown)?;
+            progress.1 = Arc::downgrade(&pass);
             let ticket = self.started.fetch_add(1, SeqCst) + 1;
-            verify()?;
-            *completed = ticket;
+            drop(progress);
+            let result = verify();
+            let mut progress = self.progress.lock().map_err(|_| Error::Unknown)?;
+            progress.1 = Default::default();
+            if result.is_ok() {
+                progress.0 = ticket;
+            }
+            return result;
         }
-        Ok(())
     }
 }
 
@@ -333,7 +351,7 @@ impl Base {
             return self.verify_range(0..n, check);
         }
         let bytes = self.pages.iter().map(|p| u64::from(p.length)).sum::<u64>();
-        let max = if cfg!(windows) { 4 } else { 2 };
+        let max = if cfg!(windows) { 8 } else { 2 };
         let lanes = (bytes / (4 << 20)).min(max) as usize;
         if lanes < 2 {
             return self.verify_range(0..n, check);
@@ -982,7 +1000,14 @@ impl Rows {
     pub(crate) fn has_split_fields(&self) -> bool {
         self.split
     }
-    pub(crate) fn verify_scan(&self, check: impl FnMut() -> Result<()>) -> Result<()> {
+    pub(crate) fn scan_arrival(&self) -> u64 {
+        self.base.as_ref().map_or(0, |base| base.pass.arrive())
+    }
+    pub(crate) fn verify_scan(
+        &self,
+        arrival: u64,
+        check: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
         if let Some(base) = &self.base {
             // A shared pass can itself use parallel verification for large bases.
             if base.pages.len() >= 16
@@ -993,8 +1018,7 @@ impl Rows {
                     .all(|p| !p.packed && p.length <= 512 << 10)
             {
                 let mut check = check;
-                base.pass
-                    .run(base.pass.arrive(), || base.verify(&mut check))?;
+                base.pass.run(arrival, || base.verify(&mut check))?;
                 check()?;
             } else {
                 base.verify(check)?;

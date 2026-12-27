@@ -199,6 +199,42 @@ fn concurrent_pipelines_hand_off_across_group_boundaries() -> Result<()> {
 }
 
 #[test]
+fn pipeline_increments_validate_individually_and_survive_reopen() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("store");
+    let db = Database::create(&path, PASSWORD)?;
+    let mut s = db.login("admin", PASSWORD)?;
+    s.sql("create database d", V::Null)?;
+    s.sql("create table d.t(id int primary key, n bigint)", V::Null)?;
+    s.sql("insert into d.t(id,n) values(1,0)", V::Null)?;
+    let inc =
+        |id, amount| json!({"op":"increment","table":"d.t","id":id,"column":"n","amount":amount});
+    let commands = json!({"op":"write_pipeline","commands":[inc(1,2),inc(1,0),inc(2,1),inc(1,3)]});
+    let replies = s.run(commands.clone())?;
+    assert_eq!(replies[0], json!({"ok":{"affected":1}}));
+    assert!(replies[1]["error"].is_string());
+    assert_eq!(replies[2], json!({"ok":{"affected":0}}));
+    assert_eq!(replies[3], replies[0]);
+    s.run(json!({"op":"user","user":"viewer","password":PASSWORD}))?;
+    let denied = db.login("viewer", PASSWORD)?.run(commands)?;
+    assert!(
+        denied
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["error"].is_string())
+    );
+    drop(s);
+    drop(db);
+    let mut s = Database::open(&path)?.login("admin", PASSWORD)?;
+    assert_eq!(
+        s.sql("select n from d.t where id=1", V::Null)?,
+        json!([{"n":5}])
+    );
+    Ok(())
+}
+
+#[test]
 fn pipeline_splits_retries_rejections_and_reopen() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("store");

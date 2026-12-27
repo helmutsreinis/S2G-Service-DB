@@ -16,6 +16,11 @@ for(const file of process.argv.slice(2)) {
     size === "32768" ? "verified items 32768" : "verified aggregates "+size])
     assert(log.includes(marker), "Incomplete trial "+file);
   assert.equal(log.match(/^plan True/gm)?.length,6);
+  const node = /^node v/m.test(log);
+  if(node) {
+    for(const provider of ["pulse","pg"])
+      assert(log.includes(" "+provider+" analytics"), "Missing Node driver results");
+  }
   const seen = new Set();
   for(const line of log.split(/\r?\n/)){
     const [kind,p,a,b,us,raw]=line.split(" ");
@@ -23,7 +28,8 @@ for(const file of process.argv.slice(2)) {
     assert(["pulse","pg"].includes(p));
     const key=[size,p,kind,...(kind==="first"?[a]:kind==="run"?[a,b]:[])].join(" ");
     assert(!seen.has(key)); seen.add(key);
-    if(kind==="first") add(key,null,[+b]);
+    // Node trials use the .NET launcher for reference results only.
+    if(kind==="first" && !node) add(key,null,[+b]);
     if(kind==="run"){
       const samples=JSON.parse(raw);
       const n=a==="0"?Number(length):30;

@@ -13,9 +13,14 @@ if (args.Length is < 3 or > 5 || args[2] is not ("pg" or "pulse") || Environment
     throw new ArgumentException("Supply server executable, PostgreSQL bin directory and first provider (pg or pulse) in an isolated shell.");
 bool scale = args.Length >= 4;
 int size = scale ? int.Parse(args[3]) : 32768;
-bool probe = args.Length == 5;
+bool node = args.Length == 5 && args[4] is "node" or "node-saturate";
+bool saturation = args.Length == 5 && args[4] is "saturate" or "node-saturate";
+bool shared = Environment.GetEnvironmentVariable("BENCH_SHARED_ROW") == "1";
+if (shared && !saturation) throw new ArgumentException("Shared row requires saturation");
+if (saturation) Console.WriteLine($"keys {(shared ? "shared" : "distinct")}");
+bool probe = args.Length == 5 && !saturation && !node;
 if (size is not (32768 or 262144 or 1000000) || (probe && args[4] != "probe"))
-    throw new ArgumentException("Expected 32768, 262144 or 1000000 and optional probe");
+    throw new ArgumentException("Expected 32768, 262144 or 1000000 and optional probe, saturate, node or node-saturate");
 int calls = size == 1000000 ? 6 : size == 262144 ? 18 : 150;
 if (scale) Console.WriteLine($"scale {size} {calls} probe={probe}");
 var exe = Path.GetFullPath(args[0]);
@@ -44,6 +49,8 @@ Process Start(string verb)
         info.Environment["PULSE_SHUTDOWN_STDIN"] = "1";
         if (scale && !probe) info.Environment["PULSE_SCAN_CACHE_BYTES"] = (256 << 20).ToString();
         info.Environment["PULSE_GROUP_ADAPTIVE"] = Environment.GetEnvironmentVariable("BENCH_ADAPTIVE") ?? "1";
+        if (Environment.GetEnvironmentVariable("BENCH_GROUP_MAX") is string group)
+            info.Environment["PULSE_GROUP_MAX"] = group;
     }
     return Process.Start(info)!;
 }
@@ -63,8 +70,8 @@ try
         var line = await server.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30));
         var port = int.Parse(JsonSerializer.Deserialize<JsonElement>(line!).GetProperty("native").GetString()!.Split(':')[1]);
         var cert = await File.ReadAllBytesAsync(Path.Combine(path, "server.der"));
-        using var pool = new PulsePool(new PulseOptions(port, "admin", secret, cert, scale ? TimeSpan.FromMinutes(3) : null), 16);
-        var cs = new NpgsqlConnectionStringBuilder(postgres) { MaxPoolSize = 16 }.ToString();
+        using var pool = new PulsePool(new PulseOptions(port, "admin", secret, cert, scale ? TimeSpan.FromMinutes(3) : null), saturation ? 65 : 16);
+        var cs = new NpgsqlConnectionStringBuilder(postgres) { MaxPoolSize = saturation ? 64 : 16 }.ToString();
         Console.WriteLine($"Runtime {Environment.Version} Npgsql {typeof(NpgsqlConnection).Assembly.GetName().Version} PulseDB.Data {typeof(PulseConnection).Assembly.GetName().Version} pinned TLS");
         using (var seed = await pool.RentAsync())
         {
@@ -136,6 +143,34 @@ try
                 if (scale) await CacheStats(inspect);
             }
             if (probe) continue;
+            if (node)
+            {
+                var pgConfig = new NpgsqlConnectionStringBuilder(postgres);
+                var info = new ProcessStartInfo("node")
+                {
+                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true
+                };
+                info.ArgumentList.Add(Path.GetFullPath("tools/postgresql/node-analytics.mjs"));
+                foreach (var key in info.Environment.Keys.Where(k => k.StartsWith("PG") || k.StartsWith("PULSE_")).ToArray())
+                    info.Environment.Remove(key);
+                using var process = Process.Start(info)!;
+                await process.StandardInput.WriteAsync(JsonSerializer.Serialize(new {
+                    provider, sql, expected, calls, size, saturation, shared,
+                    port = provider == "pulse" ? port : pgConfig.Port,
+                    password = provider == "pulse" ? secret : pgConfig.Password,
+                    certificate = provider == "pulse" ? Convert.ToBase64String(cert) :
+                        Convert.ToBase64String(await File.ReadAllBytesAsync(pgConfig.RootCertificate!))
+                }));
+                process.StandardInput.Close();
+                await process.WaitForExitAsync();
+                if (process.ExitCode != 0) throw new InvalidOperationException("Node benchmark failed");
+                continue;
+            }
+            if (saturation)
+            {
+                await Saturate(provider, Connect, pg, postgres, pool, shared);
+                continue;
+            }
             foreach (int n in new[] { 1, 4, 8, 16 })
             {
                 var sessions = Enumerable.Range(0, n).Select(_ => Connect()).ToArray();
@@ -332,4 +367,61 @@ static async Task Mixed(string provider, DbConnection[] sessions, string[] sql, 
         if (await Read(sessions[lane], $"select qty from bench.items where id={lane * 512}") != $"{writes}|\n")
             throw new InvalidOperationException("Lost update");
     Console.WriteLine($"mixed {provider} {us:F1} {JsonSerializer.Serialize(all)}");
+}
+
+static async Task Saturate(string provider, Func<DbConnection> connect, PgFixture pg, string postgres, PulsePool pool, bool shared)
+{
+    foreach (int n in new[] {16,32,64})
+    {
+        var sessions = Enumerable.Range(0,n).Select(_ => connect()).ToArray();
+        try
+        {
+            foreach (var db in sessions) await db.OpenAsync();
+            if (provider == "pg") await pg.Verify(postgres, $"writers{n}");
+            using var observer = provider == "pulse" ? await pool.RentAsync() : null;
+            async Task Counters(string phase)
+            {
+                if (observer == null) return;
+                var stats = await observer.CommandAsync(new { op = "write_stats" });
+                Console.WriteLine($"counters {n} {phase} {stats.GetProperty("writes").GetRawText()}");
+            }
+            await Counters("before");
+            var start = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+            // Counters start at zero, shared or per connection. One
+            // autocommit in flight per connection, no pacing or client retries.
+            var tasks = sessions.Select(async (db,lane) =>
+            {
+                await using var cmd = db.CreateCommand();
+                cmd.CommandText = $"update bench.items set qty=qty+1 where id={(shared ? 0 : lane * 512)}";
+                var times = new List<double>();
+                var epoch = await start.Task;
+                while (Stopwatch.GetElapsedTime(epoch).TotalSeconds < 30)
+                {
+                    long t = Stopwatch.GetTimestamp();
+                    int affected = await cmd.ExecuteNonQueryAsync();
+                    times.Add(Stopwatch.GetElapsedTime(t).TotalMicroseconds);
+                    if (affected != 1) throw new InvalidOperationException($"Affected {affected}");
+                }
+                return times;
+            }).ToArray();
+            long epoch = Stopwatch.GetTimestamp();
+            start.SetResult(epoch);
+            var results = await Task.WhenAll(tasks);
+            double us = Stopwatch.GetElapsedTime(epoch).TotalMicroseconds;
+            await Counters("after");
+            if (results.Any(x => x.Count == 0)) throw new InvalidOperationException("Starved writer");
+            for (int lane = 0; lane < (shared ? 1 : n); lane++)
+            {
+                int id = lane * 512;
+                int acknowledged = shared ? results.Sum(x => x.Count) : results[lane].Count;
+                if (await Read(sessions[lane], $"select qty from bench.items where id={id}") != $"{acknowledged}|\n")
+                    throw new InvalidOperationException($"Counter mismatch in lane {lane}");
+                await using var reset = sessions[lane].CreateCommand();
+                reset.CommandText = $"update bench.items set qty=0 where id={id}";
+                if (await reset.ExecuteNonQueryAsync() != 1) throw new InvalidOperationException("Reset failed");
+            }
+            Console.WriteLine($"saturation {provider} {n} {us:F1} {JsonSerializer.Serialize(results)}");
+        }
+        finally { foreach (var db in sessions) await db.DisposeAsync(); }
+    }
 }

@@ -269,9 +269,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "stdio" => http::stdio(db, &env::var("PULSE_USER")?, &password()?).await?,
         "serve" => {
             let mut cfg = pulsedb::CommitOptions::default();
-            if let Some(v) = env::var_os("PULSE_GROUP_MAX") {
-                cfg.max_group = v.to_string_lossy().parse()?;
-            }
+            let group_limit = env::var_os("PULSE_GROUP_MAX");
             if let Some(v) = env::var_os("PULSE_GROUP_BYTES") {
                 cfg.max_bytes = v.to_string_lossy().parse()?;
             }
@@ -279,6 +277,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 cfg.wait_us = v.to_string_lossy().parse()?;
             }
             let adaptive = matches!(env::var("PULSE_GROUP_ADAPTIVE").as_deref(), Ok("1"));
+            if let Some(v) = group_limit {
+                cfg.max_group = v.to_string_lossy().parse()?;
+            } else if cfg!(windows) && adaptive && cfg.wait_us == 0 {
+                // A saturated 64-writer cohort otherwise pays two device
+                // barriers. Keep fixed waits and explicit limits unchanged.
+                cfg.max_group = 64;
+            }
             let db = db
                 .with_commit_options(cfg)?
                 .with_adaptive_groups(adaptive)?;

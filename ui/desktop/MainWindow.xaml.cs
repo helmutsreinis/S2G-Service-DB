@@ -120,6 +120,8 @@ public partial class MainWindow : Window
         MaintenanceKey.Clear();
         Offline.IsExpanded = false;
         Folder.Text = p?.Folder ?? "";
+        LargeScanCache.IsChecked = p is { Local: true, LargeScanCache: true };
+        AdaptiveCommit.IsChecked = p is { Local: true, AdaptiveCommit: true };
         ServerHost.Text = p?.Host ?? "127.0.0.1";
         Port.Text = p is { Local: false } ? p.Port.ToString() : "";
         User.Text = p?.User ?? "admin";
@@ -157,7 +159,7 @@ public partial class MainWindow : Window
         }
         Hint.Text = remote ? "Use a local HTTP port or a public HTTPS URL. Leave the port blank to use the URL."
             : create ? "Choose a new folder. Studio will initialize it with the bundled PulseDB server."
-            : "Open an existing PulseDB store with default server settings. Disconnect to stop its server.";
+            : "Open an existing PulseDB store. Disconnect to stop its server.";
     }
 
     Connection ReadFields()
@@ -177,7 +179,8 @@ public partial class MainWindow : Window
                 throw new ArgumentException("Select a local folder using its full path.");
             folder = Path.GetFullPath(folder);
         }
-        return new(editing == Guid.Empty ? Guid.NewGuid() : editing, name, user, folder, port, accent, port == 0 ? "127.0.0.1" : ReadAddress().GetLeftPart(UriPartial.Scheme) + ReadAddress().Host);
+        return new(editing == Guid.Empty ? Guid.NewGuid() : editing, name, user, folder, port, accent, port == 0 ? "127.0.0.1" : ReadAddress().GetLeftPart(UriPartial.Scheme) + ReadAddress().Host,
+            port == 0 && LargeScanCache.IsChecked == true, port == 0 && AdaptiveCommit.IsChecked == true);
     }
 
     Uri ReadAddress()
@@ -408,7 +411,13 @@ public partial class MainWindow : Window
         Edit(null);
         Alias.Text = p.Name + " copy";
         User.Text = p.User;
-        if (p.Local) { Local.IsChecked = true; Folder.Text = p.Folder; }
+        if (p.Local)
+        {
+            Local.IsChecked = true;
+            Folder.Text = p.Folder;
+            LargeScanCache.IsChecked = p.LargeScanCache;
+            AdaptiveCommit.IsChecked = p.AdaptiveCommit;
+        }
         else { ServerHost.Text = p.Host; Port.Text = p.Port.ToString(); }
     }
     async void RemoveClick(object sender, RoutedEventArgs args)

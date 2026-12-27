@@ -61,7 +61,10 @@ impl WritePipeline {
         let mut budget = JsonBudget((4 << 20) - 256);
         let mut commands = Vec::new();
         for v in ready.iter().take(self.limit) {
-            if !matches!(v["op"].as_str(), Some("insert" | "update" | "patch")) {
+            if !matches!(
+                v["op"].as_str(),
+                Some("insert" | "update" | "patch" | "increment")
+            ) {
                 fail!("expected independent writes")
             }
             if serde_json::to_writer(&mut budget, v).is_err() {

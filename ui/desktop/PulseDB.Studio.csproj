@@ -32,7 +32,7 @@
     <Content Include="../../docs/studio/*.png" Link="docs/studio/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <Content Include="../../README.md" Link="README.md" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <Content Include="../../tools/postgresql/README.md" Link="tools/postgresql/README.md" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
-    <Content Include="../../tools/postgresql/*.mjs" Exclude="../../tools/postgresql/test.mjs" Link="Transfer/tools/postgresql/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+    <Content Include="../../tools/postgresql/*.mjs" Exclude="../../tools/postgresql/test.mjs;../../tools/postgresql/node-analytics.mjs" Link="Transfer/tools/postgresql/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <Content Include="../../drivers/node/index.mjs" Link="Transfer/drivers/node/index.mjs" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <Content Include="../../tools/postgresql/node_modules/**/*" Exclude="../../tools/postgresql/node_modules/@electric-sql/**/*;../../tools/postgresql/node_modules/.package-lock.json" Link="Transfer/tools/postgresql/node_modules/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
     <Content Include="$([System.IO.Path]::GetDirectoryName('$(ServerBinary)'))/studio-migrations.exe" Link="studio-migrations.exe" CopyToOutputDirectory="PreserveNewest" ExcludeFromSingleFile="true" />

@@ -97,6 +97,13 @@ export interface Transaction extends Session {
   ): AsyncIterable<Row[]>;
 }
 export interface Pool extends Session {
+  increment(
+    table: string,
+    id: string | number | bigint,
+    column: string,
+    amount?: number | bigint,
+    operationId?: string,
+  ): Promise<{ affected: 0 | 1 }>;
   prepared<Result = unknown>(
     sql: string,
     params?: Record<string, unknown>,

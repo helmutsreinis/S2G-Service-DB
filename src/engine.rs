@@ -803,13 +803,15 @@ impl Database {
         if q.as_object().is_none_or(|o| o.len() != 2)
             || !(1..=32).contains(&commands.len())
             || commands.iter().any(|c| {
-                !matches!(c["op"].as_str(), Some("insert" | "update" | "patch"))
-                    || c.get("statement_id").is_some()
+                !matches!(
+                    c["op"].as_str(),
+                    Some("insert" | "update" | "patch" | "increment")
+                ) || c.get("statement_id").is_some()
                     || c.get("statement_timeout_ms").is_some()
             })
             || serde_json::to_writer(crate::commit::JsonBudget(4 << 20), &commands).is_err()
         {
-            fail!("expected 1..32 insert, update or patch commands within 4 MiB")
+            fail!("expected 1..32 insert, update, patch or increment commands within 4 MiB")
         }
         let _request = self.0.maintenance.foreground();
         let mut queue = self.reserve(commands.len())?;

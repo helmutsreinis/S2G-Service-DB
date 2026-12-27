@@ -17,29 +17,31 @@ function integer(value, max) {
 }
 const MAX = 4 << 20;
 function frame(value, limit) {
-  const payload = Buffer.from(
-    JSON.stringify(value, (_, v) => {
-      if (typeof v === "bigint") {
-        if (v < -(1n << 63n) || v >= 1n << 64n)
-          throw new PulseError("INTEGER_RANGE");
-        return JSON.rawJSON(v.toString());
-      }
-      if (
-        typeof v === "number" &&
-        (!Number.isFinite(v) ||
-          (Number.isInteger(v) && !Number.isSafeInteger(v)))
-      )
-        throw new PulseError(
-          "UNSAFE_INTEGER",
-          "Use bigint for exact integers outside the safe Number range",
-        );
-      return v;
-    }),
-  );
-  if (payload.length > limit) throw new PulseError("FRAME_LIMIT");
-  const prefix = Buffer.alloc(4);
-  prefix.writeUInt32BE(payload.length);
-  return Buffer.concat([prefix, payload]);
+  const payload = JSON.stringify(value, (_, v) => {
+    if (typeof v === "bigint") {
+      if (v < -(1n << 63n) || v >= 1n << 64n)
+        throw new PulseError("INTEGER_RANGE");
+      return JSON.rawJSON(v.toString());
+    }
+    if (
+      typeof v === "number" &&
+      (!Number.isFinite(v) || (Number.isInteger(v) && !Number.isSafeInteger(v)))
+    )
+      throw new PulseError(
+        "UNSAFE_INTEGER",
+        "Use bigint for exact integers outside the safe Number range",
+      );
+    return v;
+  });
+  return packetFor(payload, limit);
+}
+function packetFor(payload, limit) {
+  const length = Buffer.byteLength(payload);
+  if (length > limit) throw new PulseError("FRAME_LIMIT");
+  const packet = Buffer.allocUnsafe(length + 4);
+  packet.writeUInt32BE(length);
+  packet.write(payload, 4);
+  return packet;
 }
 
 class Connection {
@@ -53,6 +55,41 @@ class Connection {
     this.statements = new Map();
     socket.on("error", () => socket.destroy());
     socket.on("end", () => socket.destroy());
+    // Each lease has at most one outstanding frame. Keep one listener for
+    // the session so a burst of replies needs only one wakeup per request.
+    this.pending = null;
+    this.header = Buffer.allocUnsafe(4);
+    socket.on("close", () => {
+      this.pending?.reject(new Error("Disconnected"));
+      this.pending = null;
+    });
+    socket.on("data", (chunk) => this.receive(chunk));
+  }
+  receive(chunk) {
+    const p = this.pending;
+    if (!p) return this.socket.destroy();
+    let start = 0;
+    if (!p.length) {
+      start = chunk.copy(this.header, p.offset);
+      p.offset += start;
+      if (p.offset < 4) return;
+      p.length = this.header.readUInt32BE();
+      if (!p.length || p.length > MAX) return this.socket.destroy();
+      p.offset = 0;
+    }
+    const available = chunk.length - start;
+    if (available > p.length - p.offset) return this.socket.destroy();
+    if (p.offset === 0 && available === p.length) {
+      this.pending = null;
+      p.resolve(chunk.toString("utf8", start));
+      return;
+    }
+    p.body ??= Buffer.allocUnsafe(p.length);
+    p.offset += chunk.copy(p.body, p.offset, start);
+    if (p.offset === p.length) {
+      this.pending = null;
+      p.resolve(p.body.toString("utf8"));
+    }
   }
   async prepared(sql, params, operationId) {
     if (typeof sql !== "string") throw new PulseError("INVALID");
@@ -72,6 +109,14 @@ class Connection {
       true,
     );
   }
+  directSql(sql) {
+    // Only primitive strings without parameters enter this path. Build a
+    // fixed envelope to keep user-defined JSON conversion out of it.
+    checkCommand({ op: "sql", sql });
+    const request = ++this.id;
+    const payload = `{"request":${request},"command":{"op":"sql","sql":${JSON.stringify(sql)},"params":{}}}`;
+    return this.exchange(packetFor(payload, MAX), request);
+  }
   async request(command, internal = false) {
     const request = ++this.id;
     const packet = frame({ request, command }, MAX);
@@ -86,64 +131,34 @@ class Connection {
     const timer = setTimeout(() => socket.destroy(), this.timeout);
     try {
       if (id !== undefined) this.counters.requests++;
-      socket.write(data);
-      const read = async (n) => {
-        // A frame can span many TLS records. Drain every available prefix
-        // before waiting so a partial record cannot keep readable firing.
-        let frame;
-        let offset = 0;
-        while (offset < n) {
-          const buf = socket.read(
-            Math.min(n - offset, socket.readableLength || 1),
-          );
-          if (buf) {
-            if (!offset && buf.length === n) return buf;
-            frame ??= Buffer.allocUnsafe(n);
-            offset += buf.copy(frame, offset);
-            continue;
-          }
-          if (socket.destroyed || socket.readableEnded)
-            throw new Error("Disconnected");
-          await new Promise((resolve, reject) => {
-            const done = () => {
-              socket.off("readable", done);
-              socket.off("close", closed);
-              resolve();
-            };
-            const closed = () => {
-              socket.off("readable", done);
-              reject(new Error("Disconnected"));
-            };
-            socket.once("readable", done);
-            socket.once("close", closed);
-          });
-        }
-        return frame;
-      };
-      const n = (await read(4)).readUInt32BE();
-      if (n === 0 || n > MAX) throw new Error("Invalid frame");
-      const reply = JSON.parse(
-        (await read(n)).toString("utf8"),
-        (_, v, context) => {
-          if (
-            this.losslessNumbers &&
-            typeof v === "number" &&
-            (!/^-?\d+$/.test(context.source) ||
-              (!Number.isSafeInteger(v) &&
-                (BigInt(context.source) < -(1n << 63n) ||
-                  BigInt(context.source) >= 1n << 64n)))
-          )
-            return JSON.rawJSON(context.source);
-          if (
-            typeof v === "number" &&
-            Number.isInteger(v) &&
-            !Number.isSafeInteger(v) &&
-            /^-?\d+$/.test(context.source)
-          )
-            return BigInt(context.source);
-          return v;
-        },
-      );
+      const text = await new Promise((resolve, reject) => {
+        this.pending = { resolve, reject, offset: 0, length: 0 };
+        socket.write(data);
+      });
+      // Every unsafe integer token contains at least 16 consecutive digits.
+      // Lossless mode also needs the original spelling of short decimals.
+      const reply =
+        !this.losslessNumbers && !/\d{16}/.test(text)
+          ? JSON.parse(text)
+          : JSON.parse(text, (_, v, context) => {
+              if (
+                this.losslessNumbers &&
+                typeof v === "number" &&
+                (!/^-?\d+$/.test(context.source) ||
+                  (!Number.isSafeInteger(v) &&
+                    (BigInt(context.source) < -(1n << 63n) ||
+                      BigInt(context.source) >= 1n << 64n)))
+              )
+                return JSON.rawJSON(context.source);
+              if (
+                typeof v === "number" &&
+                Number.isInteger(v) &&
+                !Number.isSafeInteger(v) &&
+                /^-?\d+$/.test(context.source)
+              )
+                return BigInt(context.source);
+              return v;
+            });
       if (
         reply.request !== id ||
         (typeof reply.error !== "string" && !Object.hasOwn(reply, "ok"))
@@ -286,7 +301,7 @@ export function createPool({
   };
   integer(maxQueue, 10000);
   integer(acquireTimeout, 300000);
-  const slots = Array.from({ length: integer(size, 4) }, () => ({}));
+  const slots = Array.from({ length: integer(size, 64) }, () => ({}));
   const idle = slots.slice(),
     waiting = [];
   let closed = false;
@@ -323,7 +338,8 @@ export function createPool({
     });
   }
   async function lease(fn) {
-    const slot = await acquire();
+    const candidate = acquire();
+    const slot = candidate instanceof Promise ? await candidate : candidate;
     try {
       if (closed) throw new PulseError("CLOSED");
       const c = slot.connection;
@@ -358,8 +374,58 @@ export function createPool({
     }
   }
   const run = (q) => lease((c) => c.request(q));
+  // Only increments explicitly submitted here share a pipeline. Limit the
+  // pending turn to one frame and leave all backpressure to the usual pool.
+  let increments = [];
+  async function flushIncrements() {
+    const group = increments;
+    increments = [];
+    if (!group.length) return;
+    try {
+      const results = await run({
+        op: "write_pipeline",
+        commands: group.map((item) => item.command),
+      });
+      if (!Array.isArray(results) || results.length !== group.length)
+        throw new PulseError("UNKNOWN");
+      for (const [i, { resolve, reject }] of group.entries()) {
+        const result = results[i];
+        if (typeof result?.error === "string")
+          reject(new PulseError(result.error));
+        else if (result?.ok?.affected === 0 || result?.ok?.affected === 1)
+          resolve(result.ok);
+        else reject(new PulseError("UNKNOWN"));
+      }
+    } catch (error) {
+      for (const item of group) item.reject(error);
+    }
+  }
+  async function increment(table, id, column, amount = 1, operationId) {
+    if (closed) throw new PulseError("CLOSED");
+    const int64 = (v) =>
+      Number.isSafeInteger(v) ||
+      (typeof v === "bigint" && v >= -(1n << 63n) && v < 1n << 63n);
+    const text = (v) => typeof v === "string" && v.length > 0 && v.length <= 4096;
+    if (
+      !text(table) || !text(column) || !(text(id) || int64(id)) ||
+      !int64(amount) || amount <= 0 ||
+      (operationId !== undefined && !text(operationId))
+    )
+      throw new PulseError("INVALID");
+    const command = { op: "increment", table, id, column, amount, operation_id: operationId };
+    return new Promise((resolve, reject) => {
+      if (!increments.length) queueMicrotask(flushIncrements);
+      increments.push({ command, resolve, reject });
+      if (increments.length === 32) void flushIncrements();
+    });
+  }
   return {
     ...reads(run),
+    increment,
+    sql: (sql, params) =>
+      typeof sql === "string" && params === undefined
+        ? lease((c) => c.directSql(sql))
+        : run({ op: "sql", sql, params: params === undefined ? {} : params }),
     prepared: (sql, params = {}, operationId) =>
       lease((c) => c.prepared(sql, params, operationId)),
     atomic: (commands, operationId) =>

@@ -67,6 +67,10 @@ Each credential belongs to one profile, endpoint or local folder, and user. Dupl
 | A running local process | **Running server** | Enter `127.0.0.1` and the HTTP port printed at startup. The native TLS port belongs to drivers. |
 | An HTTPS endpoint | **Running server** | Enter the root URL, such as `https://db.example.org:8443`. Leave **Port override** blank and choose **Test connection**. |
 
+For a local folder or new store, select **Allow up to 256 MiB for analytical scans** when repeated aggregates on large tables need more memory. This setting is saved per profile. Disconnect before editing, then save and reconnect. It sets an upper bound for the bundled server’s additional column cache. The default remains 8 MiB. Running servers manage their own memory settings.
+
+For multiple simultaneous writers, select **Enable adaptive group commit for concurrent writes** on a local profile. Disconnect before editing and reconnect to apply. The bundled server can collect up to 64 requests into one durable flush. This may add waiting time at low concurrency. The option is off by default and has no effect on a separately hosted server.
+
 **Test connection** checks readiness. Authentication happens when you open the workspace. If a folder is already in use, attach to the running server. Local ports may change after a restart.
 
 ### Configure a remote endpoint

@@ -26,6 +26,18 @@ await withDemo(
       for (const p of warm) p.close();
     }
     const query = "select id,price from market.products where id=@id";
+    assert.throws(() => createPool({ ...w, size: 65 }), RangeError);
+    const wide = createPool({ ...w, size: 16 });
+    try {
+      await wide.ready();
+      assert.equal(wide.stats().connections, 16);
+      const values = await Promise.all(
+        Array.from({ length: 16 }, () => wide.sql(query, { id: 2 })),
+      );
+      for (const rows of values) assert.equal(rows[0].id, 2);
+    } finally {
+      wide.close();
+    }
     const bad = createPool({ ...w, certificate: rootCertificates[0] });
     try {
       await assert.rejects(bad.sql(query, { id: 2 }), {
@@ -255,6 +267,55 @@ await withDemo(
         password: admin.password,
       });
       try {
+        await verify.sql("create table market.hot_probe(id int primary key, n int)");
+        await verify.sql("insert into market.hot_probe(id,n) values(1,0)");
+        const writers = createPool({
+          ...restarted,
+          user: admin.user,
+          password: admin.password,
+          size: 16,
+        });
+        try {
+          await writers.ready();
+          await Promise.all(
+            Array.from({ length: 32 }, async () => {
+              for (let j = 0; j < 4; j++)
+                await writers.sql("update market.hot_probe set n=n+1 where id=1");
+            }),
+          );
+          assert.deepEqual(await verify.sql("select n from market.hot_probe where id=1"), [
+            { n: 128 },
+          ]);
+          const before = writers.stats().requests;
+          const outcomes = await Promise.allSettled(
+            Array.from({ length: 64 }, (_, i) =>
+              writers.increment("market.hot_probe", i === 4 ? 2 : 1, i === 3 ? "bad" : "n"),
+            ),
+          );
+          assert.equal(writers.stats().requests - before, 2);
+          assert.equal(outcomes[3].status, "rejected");
+          assert.equal(outcomes[4].value.affected, 0);
+          assert.equal(outcomes.filter((r) => r.value?.affected === 1).length, 62);
+          await assert.rejects(writers.increment("market.hot_probe", 1, "n", 0), {
+            code: "INVALID",
+          });
+          assert.deepEqual(await verify.sql("select n from market.hot_probe where id=1"), [
+            { n: 190 },
+          ]);
+          const token = randomUUID();
+          for (let replay = 0; replay < 2; replay++)
+            assert.equal(
+              (await writers.increment("market.hot_probe", 1, "n", 2n, token)).affected,
+              1,
+            );
+          assert.deepEqual(await verify.sql("select n from market.hot_probe where id=1"), [
+            { n: 192 },
+          ]);
+          assert.equal(writers.stats().connections, 16);
+          assert.equal(writers.stats().waiting, 0);
+        } finally {
+          writers.close();
+        }
         await verify.sql(
           "create table market.exact_probe(id bigint primary key, n bigint not null unique)",
         );
@@ -273,6 +334,30 @@ await withDemo(
             { id: 2, n: (1n << 63n) - 1n },
           ],
         );
+        const exact = createPool({
+          ...restarted,
+          user: admin.user,
+          password: admin.password,
+          losslessNumbers: true,
+        });
+        try {
+          await verify.sql(
+            "create table market.short_numbers(id int primary key, price decimal, label text)",
+          );
+          await verify.sql(
+            "insert into market.short_numbers(id,price,label) values(1,1.25,@label)",
+            { label: "Rīga 😀" },
+          );
+          const text =
+            "select price,label from market.short_numbers where id=1";
+          const [normal] = await verify.sql(text);
+          const [raw] = await exact.sql(text);
+          assert.equal(normal.price, 1.25);
+          assert.equal(raw.price.rawJSON, "1.25");
+          assert.equal(raw.label, "Rīga 😀");
+        } finally {
+          exact.close();
+        }
         const sent = verify.stats().requests;
         for (const [id, code] of [
           [Number(large), "UNSAFE_INTEGER"],
@@ -306,6 +391,13 @@ await withDemo(
           "insert into market.bulk_probe(id,payload) values(1,@text)",
           { text: "x".repeat(32768) },
         );
+        // A multi-record TLS response followed immediately by a small one.
+        for (const column of ["payload", "id"]) {
+          const [row] = await verify.sql(
+            `select ${column} from market.bulk_probe where id=1`,
+          );
+          assert.equal(row[column], column === "id" ? 1 : "x".repeat(32768));
+        }
         const ids = Array(128).fill(1);
         await assert.rejects(verify.getMany("market.bulk_probe", ids), {
           code: "INVALID",

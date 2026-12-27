@@ -132,11 +132,19 @@ public partial class MainWindow
             Edit(null);
         }
         SampleClick(this, new RoutedEventArgs());
+        if (LargeScanCache.IsChecked == true) throw new Exception("New profiles should use the default cache.");
+        LargeScanCache.IsChecked = true;
+        if (AdaptiveCommit.IsChecked == true) throw new Exception("New profiles should use default commit settings.");
+        AdaptiveCommit.IsChecked = true;
         Secret.Password = Confirm.Password = password;
         await Run("Connecting…", () => Apply(true));
         if (active == null) throw new Exception(Feedback.Text);
         var first = active!;
         testProfile = first.Profile;
+        if (!testProfile.LargeScanCache || !catalog.Read().Any(p => p.Id == testProfile.Id && p.LargeScanCache))
+            throw new Exception("Local analytics setting did not persist.");
+        if (!testProfile.AdaptiveCommit || !catalog.Read().Any(p => p.Id == testProfile.Id && p.AdaptiveCommit))
+            throw new Exception("Local group commit setting did not persist.");
         await Until(first,"document.querySelector('[name=remember]')");
         await first.View.ExecuteScriptAsync("document.querySelector('[name=remember]').click()");
         await SignIn(first, password);
