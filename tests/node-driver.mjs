@@ -311,6 +311,23 @@ await withDemo(
           assert.deepEqual(await verify.sql("select n from market.hot_probe where id=1"), [
             { n: 192 },
           ]);
+          const add = { op: "sql", sql: "insert into market.hot_probe(id,n) values(2,@n)", params: { n: 1 } };
+          await assert.rejects(writers.writePipeline([add, { op: "sql", sql: "begin" }]));
+          const replies = await writers.writePipeline([
+            add, add,
+            { op: "sql", sql: "update market.hot_probe set n=n*3 where id=2" },
+            { op: "atomic", commands: [
+              { op: "decrement", table: "market.hot_probe", id: 2, column: "n", amount: 1 },
+              { op: "insert", table: "market.hot_probe", row: { id: 1, n: 0 } },
+            ] },
+          ]);
+          assert.equal(replies[0].ok.id, 2);
+          assert.equal(replies[1].error, "DUPLICATE_KEY");
+          assert.equal(replies[2].ok.affected, 1);
+          assert.equal(replies[3].error, "DUPLICATE_KEY");
+          assert.deepEqual(await verify.sql("select n from market.hot_probe where id=2"), [
+            { n: 3 },
+          ]);
           assert.equal(writers.stats().connections, 16);
           assert.equal(writers.stats().waiting, 0);
         } finally {

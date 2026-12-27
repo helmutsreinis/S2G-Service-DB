@@ -491,7 +491,12 @@ For applications with several independent commands ready, pass `write_pipeline` 
 
 Check **each reply** in order. A result such as `[{"ok":{"id":1}},{"error":"DENIED"}]` means only the first succeeded. The CLI exit status covers delivery of the response. It can be zero when an item failed. Pipeline members are independent autocommits. A later valid member can commit after an earlier rejection. Use an atomic batch or an explicit transaction for atomicity across commands.
 
-Only structured `insert`, `update`, `patch` and `increment` members are accepted, from 1 to 32 at a time. The command array has a 4 MiB JSON budget and the complete native request must fit its 4 MiB frame. The outer object accepts only `op` and `commands`. Nested pipelines, session changes, SQL, maintenance and deletes are excluded. Explicit transactions, read-only handles and agent sessions cannot submit pipelines. Invalid envelopes or insufficient queue capacity reject the entire submission before admission.
+Submit 1–32 independent writes. Besides structured `insert`, `update`, `patch` and `increment`, updated servers accept these members.
+
+- `{"op":"sql","sql":"update sample.parts set qty=qty-1 where id=@id and qty>=1","params":{"id":7}}` uses normal SQL parameter binding and target resolution. INSERT (including multiple rows), UPSERT and UPDATE are allowed without RETURNING. Check the affected count on guarded updates. SQL parse errors and unsupported statements reject the whole envelope before admission.
+- An `atomic` member may contain guards, inserts, updates, decrements and increments without version reporting. Put a stock decrement and its order insert **inside one atomic member**. A failed guard or duplicate key rolls back that order. Other members remain independent. Per-member errors report codes only.
+
+Both the submitted and bound command arrays must fit the JSON budget. The command array has a 4 MiB JSON budget and the complete native request must fit its 4 MiB frame. The outer object accepts only `op` and `commands`. Nested pipelines, session changes, reads, DDL, maintenance and deletes are excluded. Explicit transactions, read-only handles and agent sessions cannot submit pipelines. Invalid envelopes or insufficient queue capacity reject the entire submission before admission.
 
 Use distinct operation IDs per member, plus `operation_seq` when required by history limits. After a disconnect, timeout or `UNKNOWN`, reconcile each outcome before retrying with unchanged IDs and inputs. A receipt covers a committed mutation. A previously rejected command can have a different result on retry. One pipeline contributes one foreground latency sample and each member occupies a separate queue slot.
 

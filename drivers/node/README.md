@@ -35,6 +35,19 @@ Use the native port printed by `pulsedb serve` and a trusted copy of that instan
 - `await db.ready()` preconnects the pool when called before serving traffic. Skip it to keep lazy startup. If authentication fails, close the pool in your startup error handler.
 - `await db.atomic(commands, operationId?)` submits one [guarded batch](../../docs/operations.md#atomic-batches) and returns `{ applied }` including guards. Use it on the pool, outside a transaction. Catch `GUARD_FAILED` for unmet conditions. `PulseError.step` identifies the zero-based command and optional `missing` indicates when no row was visible. Both fields can be absent on older servers. Integer adjustments support `increment` and `decrement`. Reconcile unknown outcomes using the original business key. See [Forma checkout](../../examples/storefront/checkout.mjs).
 - `await db.increment(table, id, column, amount = 1, operationId?)` adds a positive integer to a visible, writable integer counter by primary key. Check `affected` (0 or 1). The pool collects up to 32 immediately available increments per native pipeline and dispatches partial groups on the next microtask. Each has its own authorization, durable commit outcome and promise. Groups may complete out of order. Use `Promise.allSettled` to see individual failures. Await pending calls before closing the pool. Queue limits count pipelines, and pool request metrics count frames. This API requires a server with increment pipeline support. Older servers reject it. No retry or SQL fallback is automatic. For an uncertain result use the original operation ID and identical arguments under the same account within the retry window. For multi-step consistency use a transaction or atomic batch.
+- `await db.writePipeline(commands)` sends 1–32 independent writes on one session. Supported SQL includes INSERT and UPDATE without RETURNING. Inspect each ordered `{ ok }` or `{ error }` outcome, including zero affected rows. An invalid SQL statement rejects the envelope. A constraint failure affects its own member. For stock and order consistency, combine both operations inside one atomic member. Older servers reject SQL and atomic members. Reconcile any uncertain result before retrying. See the [contention measurements](../../benchmarks/orders-tls.md).
+
+```js
+const results = await db.writePipeline([
+  { op: "sql", sql: "insert into shop.events(id,sku) values(@id,@sku)", params: { id: 1, sku: 7 } },
+  { op: "sql", sql: "update shop.stock set qty=qty+1 where id=@id", params: { id: 8 } },
+  { op: "atomic", operation_id: "order-42", commands: [
+    { op: "decrement", table: "shop.stock", id: 7, column: "qty", amount: 1 },
+    { op: "insert", table: "shop.orders", row: { id: 42, sku: 7 } },
+  ] },
+]);
+```
+
 - `await db.monitor()` fetches [store-wide aggregate metrics](../../docs/security.md#restricted-monitoring). Use a separate observer pool and keep credentials on the server.
 - `await db.readBatch(table, commands)` combines 1–16 native point, bulk and SELECT reads of one table into an ordered array on one snapshot with one protected access decision. See [same-table read batches](../../docs/operations.md#same-table-read-batches).
 - `await db.getMany("market.stock", [4, 7, 4], ["available"])` reads 1–128 primary keys from a single table snapshot. The same method works on the transaction handle. Results retain input order and repeated keys. Missing and tenant-hidden rows produce `null`. Forbidden projections fail the entire request. The server caps the combined serialized rows at 4 MiB minus 1 KiB and audits the protected read once per command. Use the matching server version for this new operation.

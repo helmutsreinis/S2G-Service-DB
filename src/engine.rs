@@ -797,22 +797,86 @@ impl Database {
         if session.agent || session.tx.is_some() {
             return Err(Error::Denied);
         }
-        let V::Array(commands) = q["commands"].take() else {
+        let V::Array(mut commands) = q["commands"].take() else {
             fail!("expected pipeline commands")
         };
         if q.as_object().is_none_or(|o| o.len() != 2)
             || !(1..=32).contains(&commands.len())
             || commands.iter().any(|c| {
-                !matches!(
-                    c["op"].as_str(),
-                    Some("insert" | "update" | "patch" | "increment")
-                ) || c.get("statement_id").is_some()
+                c.get("statement_id").is_some()
                     || c.get("statement_timeout_ms").is_some()
+                    || c.get("operation_seq").is_some() && c.get("operation_id").is_none()
             })
             || serde_json::to_writer(crate::commit::JsonBudget(4 << 20), &commands).is_err()
         {
-            fail!("expected 1..32 insert, update, patch or increment commands within 4 MiB")
+            fail!("expected 1..32 independent writes within 4 MiB")
         }
+        // Bind the entire envelope before reserving any FIFO slots. Never
+        // dispatch arbitrary session commands from the commit coordinator.
+        let has_sql = commands.iter().any(|c| c["op"] == "sql");
+        let state = has_sql.then(|| self.snapshot());
+        let mut budget = crate::commit::JsonBudget((4 << 20) - commands.len() - 1);
+        for c in &mut commands {
+            match text(c, "op")? {
+                "sql" => {
+                    if c.as_object().unwrap().keys().any(|k| {
+                        !matches!(
+                            k.as_str(),
+                            "op" | "sql" | "params" | "operation_id" | "operation_seq"
+                        )
+                    }) {
+                        fail!("unsupported pipeline SQL option")
+                    }
+                    let mut bound = crate::sql::parse(text(c, "sql")?, &c["params"])?;
+                    crate::sql::bind_target(&mut bound, state.as_ref().unwrap(), &session.selected);
+                    if !matches!(
+                        bound["op"].as_str(),
+                        Some(
+                            "insert"
+                                | "insert_many"
+                                | "upsert"
+                                | "update"
+                                | "update_set"
+                                | "increment"
+                                | "decrement"
+                        )
+                    ) || bound.get("returning").is_some()
+                    {
+                        fail!("pipeline SQL requires INSERT or UPDATE without RETURNING")
+                    }
+                    for key in ["operation_id", "operation_seq"] {
+                        if let Some(value) = c.get_mut(key) {
+                            bound[key] = value.take();
+                        }
+                    }
+                    *c = bound;
+                }
+                "atomic"
+                    if c.get("versions").is_none()
+                        && c["commands"].as_array().is_some_and(|steps| {
+                            (1..=64).contains(&steps.len())
+                                && steps.iter().all(|step| {
+                                    matches!(
+                                        step["op"].as_str(),
+                                        Some(
+                                            "guard"
+                                                | "insert"
+                                                | "update"
+                                                | "decrement"
+                                                | "increment"
+                                        )
+                                    )
+                                })
+                        }) => {}
+                "insert" | "update" | "patch" | "increment" => {}
+                _ => fail!("unsupported pipeline member"),
+            }
+            if has_sql {
+                serde_json::to_writer(&mut budget, &c)
+                    .map_err(|_| invalid("bound pipeline exceeds 4 MiB"))?;
+            }
+        }
+        drop(state);
         let _request = self.0.maintenance.foreground();
         let mut queue = self.reserve(commands.len())?;
         let receivers: Vec<_> = commands

@@ -4,6 +4,25 @@ Three optional preview packages connect to the loopback Rust server. **PulseDB.C
 
 The optional [automation comparison](Automation/README.md) runs selected S2G workflow code against disposable PostgreSQL 16 and PulseDB stores. See the [latest TLS timings and lease experiment](../../benchmarks/automation-perf.md) and [SQL compatibility checks](../../benchmarks/automation-upgrade.md#correctness-and-compatibility).
 
+## Pipeline independent writes
+
+Use the native PulseDB.Client pool or a rented client with the updated server. The call accepts 1–32 ready writes and returns results in submission order. A leased client must be outside a transaction.
+
+```csharp
+var results = await pool.WritePipelineAsync([
+    PulseWrite.Sql("insert into shop.events(id,sku) values(@id,@sku)", new { id = 1, sku = 7 }),
+    PulseWrite.Sql("update shop.stock set qty=qty+1 where id=@id", new { id = 8 }),
+    PulseWrite.Atomic([
+        new { op = "decrement", table = "shop.stock", id = 7, column = "qty", amount = 1 },
+        new { op = "insert", table = "shop.orders", row = new { id = 42, sku = 7 } }
+    ], operationId: "order-42")
+]);
+foreach (var result in results)
+    Console.WriteLine(result.Succeeded ? result.Value.ToString() : result.Error);
+```
+
+Only the two steps inside the order are all-or-nothing. Check each outcome and the affected count on conditional writes. An uncertain reply may cover committed work. Reconcile before retrying and keep each operation ID tied to the same inputs. See [pipeline limits and recovery](../../docs/operations.md#independent-writes-in-one-request) and the [contention measurements](../../benchmarks/orders-tls.md).
+
 ## Build and install
 
 From the repository root, build a release server with `cargo build --locked --release --bin pulsedb` or use an existing release binary. The optional projects use the .NET 10 target packs and the tests also need the ASP.NET Core 10 runtime. Under `drivers/dotnet`, run these commands.

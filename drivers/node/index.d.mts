@@ -96,7 +96,17 @@ export interface Transaction extends Session {
     size?: number,
   ): AsyncIterable<Row[]>;
 }
+export type PipelineWrite = (
+  | { op: "sql"; sql: string; params?: Record<string, unknown> }
+  | { op: "atomic"; commands: readonly Exclude<AtomicStep, { op: "delete" | "upsert" | "insert_many" }>[] }
+  | { op: "increment"; table: string; id: string | number | bigint; column: string; amount: number | bigint }
+  | { op: "insert" | "update" | "patch"; table: string; [field: string]: unknown }
+) & { operation_id?: string; operation_seq?: number };
+
 export interface Pool extends Session {
+  writePipeline(commands: readonly PipelineWrite[]): Promise<
+    ({ ok: unknown; error?: never } | { error: string; ok?: never })[]
+  >;
   increment(
     table: string,
     id: string | number | bigint,

@@ -11,14 +11,16 @@ using PulseDB.Client;
 CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
 if (args.Length is < 3 or > 5 || args[2] is not ("pg" or "pulse") || Environment.GetEnvironmentVariable("DATABASE_URL") != null)
     throw new ArgumentException("Supply server executable, PostgreSQL bin directory and first provider (pg or pulse) in an isolated shell.");
-bool scale = args.Length >= 4;
+bool store = args.Length == 5 && args[4] is "store" or "node-store" or "store-batch" or "node-store-batch";
+bool orders = store || args.Length == 5 && args[4] is "orders" or "node-orders";
+bool scale = args.Length >= 4 && !orders;
 int size = scale ? int.Parse(args[3]) : 32768;
-bool node = args.Length == 5 && args[4] is "node" or "node-saturate";
+bool node = args.Length == 5 && args[4] is "node" or "node-saturate" or "node-orders" or "node-store" or "node-store-batch";
 bool saturation = args.Length == 5 && args[4] is "saturate" or "node-saturate";
 bool shared = Environment.GetEnvironmentVariable("BENCH_SHARED_ROW") == "1";
 if (shared && !saturation) throw new ArgumentException("Shared row requires saturation");
 if (saturation) Console.WriteLine($"keys {(shared ? "shared" : "distinct")}");
-bool probe = args.Length == 5 && !saturation && !node;
+bool probe = args.Length == 5 && !saturation && !node && !orders;
 if (size is not (32768 or 262144 or 1000000) || (probe && args[4] != "probe"))
     throw new ArgumentException("Expected 32768, 262144 or 1000000 and optional probe, saturate, node or node-saturate");
 int calls = size == 1000000 ? 6 : size == 262144 ? 18 : 150;
@@ -47,7 +49,7 @@ Process Start(string verb)
     else
     {
         info.Environment["PULSE_SHUTDOWN_STDIN"] = "1";
-        if (scale && !probe) info.Environment["PULSE_SCAN_CACHE_BYTES"] = (256 << 20).ToString();
+        if ((scale || orders) && !probe) info.Environment["PULSE_SCAN_CACHE_BYTES"] = (256 << 20).ToString();
         info.Environment["PULSE_GROUP_ADAPTIVE"] = Environment.GetEnvironmentVariable("BENCH_ADAPTIVE") ?? "1";
         if (Environment.GetEnvironmentVariable("BENCH_GROUP_MAX") is string group)
             info.Environment["PULSE_GROUP_MAX"] = group;
@@ -70,9 +72,19 @@ try
         var line = await server.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30));
         var port = int.Parse(JsonSerializer.Deserialize<JsonElement>(line!).GetProperty("native").GetString()!.Split(':')[1]);
         var cert = await File.ReadAllBytesAsync(Path.Combine(path, "server.der"));
-        using var pool = new PulsePool(new PulseOptions(port, "admin", secret, cert, scale ? TimeSpan.FromMinutes(3) : null), saturation ? 65 : 16);
-        var cs = new NpgsqlConnectionStringBuilder(postgres) { MaxPoolSize = saturation ? 64 : 16 }.ToString();
+        using var pool = new PulsePool(new PulseOptions(port, "admin", secret, cert, scale ? TimeSpan.FromMinutes(3) : null), saturation || orders ? 65 : 16);
+        var cs = new NpgsqlConnectionStringBuilder(postgres) { MaxPoolSize = orders ? 65 : saturation ? 64 : 16 }.ToString();
         Console.WriteLine($"Runtime {Environment.Version} Npgsql {typeof(NpgsqlConnection).Assembly.GetName().Version} PulseDB.Data {typeof(PulseConnection).Assembly.GetName().Version} pinned TLS");
+        if (store)
+        {
+            await StoreBench.Run(pool, cs, pg, node, args[2], int.Parse(args[3]), port, secret, cert, args[4].EndsWith("-batch", StringComparison.Ordinal));
+            return;
+        }
+        if (orders)
+        {
+            await OrderBench.Run(pool, cs, pg, node, args[2], int.Parse(args[3]), port, secret, cert);
+            return;
+        }
         using (var seed = await pool.RentAsync())
         {
             await seed.ExecuteAsync("create database bench");

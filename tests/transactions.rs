@@ -278,6 +278,148 @@ fn pipeline_splits_retries_rejections_and_reopen() -> Result<()> {
 }
 
 #[test]
+fn pipeline_sql_and_guarded_orders() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("store");
+    let db = Database::create(&path, PASSWORD)?;
+    let mut s = db.login("admin", PASSWORD)?;
+    s.sql("create database d", V::Null)?;
+    s.sql("create table d.stock(id int primary key, qty int)", V::Null)?;
+    s.sql("create table d.orders(id int primary key)", V::Null)?;
+    let sql = |q: &str| json!({"op":"sql","sql":q,"params":{"qty":2}});
+    let pipe = |writes: V| json!({"op":"write_pipeline","commands":writes});
+    let mut add = sql("insert into d.stock(id,qty) values(1,@qty)");
+    add["operation_id"] = json!("seed");
+    for bad in [
+        "begin",
+        "select * from d.stock",
+        "delete from d.stock where id=1",
+        "insert into d.orders(id) values(9) returning id",
+        "update d.stock set qty=0 where id=1; commit",
+    ] {
+        assert!(s.run(pipe(json!([add, sql(bad)]))).is_err(), "{bad}");
+    }
+    assert_eq!(s.sql("select * from d.stock", V::Null)?, json!([]));
+    let order = |id| {
+        json!({"op":"atomic","commands":[
+            {"op":"decrement","table":"d.stock","column":"qty","id":1,"amount":1},
+            {"op":"insert","table":"d.orders","row":{"id":id}}
+        ]})
+    };
+    let replies = s.run(pipe(json!([
+        add,
+        add,
+        sql("update d.stock set qty=qty*2 where qty=2"),
+        order(1),
+        order(1),
+        order(2),
+        order(3),
+        order(4),
+        order(5)
+    ])))?;
+    assert_eq!(replies[0], replies[1]);
+    assert_eq!(replies[2]["ok"]["affected"], 1);
+    assert_eq!(replies[4]["error"], "DUPLICATE_KEY");
+    assert_eq!(replies[7]["ok"]["applied"], 2);
+    assert_eq!(replies[8]["error"], "GUARD_FAILED");
+    s.run(json!({"op":"user","user":"viewer","password":PASSWORD}))?;
+    let denied = db.login("viewer", PASSWORD)?.run(pipe(json!([
+        sql("update d.stock set qty=1 where id=1"),
+        order(6)
+    ])))?;
+    assert!(
+        denied
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["error"] == "DENIED")
+    );
+    drop((s, db));
+    let mut s = Database::open(&path)?.login("admin", PASSWORD)?;
+    assert_eq!(
+        s.sql("select qty from d.stock where id=1", V::Null)?,
+        json!([{"qty":0}])
+    );
+    assert_eq!(
+        s.sql("select id from d.orders order by id", V::Null)?,
+        json!([{"id":1},{"id":2},{"id":3},{"id":4}])
+    );
+    Ok(())
+}
+
+#[test]
+fn multi_sku_checkout_rolls_back_late_failures_and_replays_after_checkpoint() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("store");
+    let db = Database::create(&path, PASSWORD)?;
+    let mut s = db.login("admin", PASSWORD)?;
+    for sql in [
+        "create database shop",
+        "create table shop.inventory(id int primary key,qty int not null)",
+        "insert into shop.inventory(id,qty) values(1,4),(2,8),(3,2)",
+        "create table shop.sales(id int primary key,cents int not null)",
+        "create table shop.lines(id int primary key,saleid int,sku int)",
+        "create index line_idx on shop.lines(saleid)",
+        "create table shop.payments(id int primary key,refnum int not null unique)",
+    ] {
+        s.sql(sql, V::Null)?;
+    }
+    let checkout = |id: i32, reference: i32| {
+        json!({"op":"atomic","operation_id":format!("checkout-{id}"),"commands":[
+            {"op":"decrement","table":"shop.inventory","column":"qty","id":1,"amount":1},
+            {"op":"decrement","table":"shop.inventory","column":"qty","id":2,"amount":2},
+            {"op":"decrement","table":"shop.inventory","column":"qty","id":3,"amount":1},
+            {"op":"insert","table":"shop.sales","row":{"id":id,"cents":408}},
+            {"op":"insert","table":"shop.lines","row":{"id":id*3-2,"saleid":id,"sku":1}},
+            {"op":"insert","table":"shop.lines","row":{"id":id*3-1,"saleid":id,"sku":2}},
+            {"op":"insert","table":"shop.lines","row":{"id":id*3,"saleid":id,"sku":3}},
+            {"op":"insert","table":"shop.payments","row":{"id":id,"refnum":reference}}
+        ]})
+    };
+    s.run(checkout(1, 11))?;
+    s.run(json!({"op":"checkpoint"}))?;
+    // The duplicate payment fails at step eight. The next order must
+    // still be able to buy the last unit of SKU 3. The last order then
+    // fails on SKU 3 and must leave the other two quantities untouched.
+    let results = s.run(json!({"op":"write_pipeline","commands":[
+        checkout(2,11),checkout(3,33),checkout(4,44)
+    ]}))?;
+    assert_eq!(results[0]["error"], "DUPLICATE_KEY");
+    assert_eq!(results[1]["ok"]["applied"], 8);
+    assert_eq!(results[2]["error"], "GUARD_FAILED");
+    drop((s, db));
+    let mut s = Database::open(&path)?.login("admin", PASSWORD)?;
+    for (id, reference) in [(1, 11), (3, 33)] {
+        assert_eq!(s.run(checkout(id, reference))?["applied"], 8);
+    }
+    assert_eq!(
+        s.sql("select qty from shop.inventory order by id", V::Null)?,
+        json!([{"qty":2},{"qty":4},{"qty":0}])
+    );
+    assert_eq!(
+        s.sql("select id from shop.sales order by id", V::Null)?,
+        json!([{"id":1},{"id":3}])
+    );
+    assert_eq!(
+        s.sql("select id from shop.lines where saleid=2", V::Null)?,
+        json!([])
+    );
+    assert_eq!(
+        s.sql(
+            "select id from shop.lines where saleid=3 order by id",
+            V::Null
+        )?,
+        json!([{"id":7},{"id":8},{"id":9}])
+    );
+    assert_eq!(
+        s.sql("select id from shop.payments where refnum=33", V::Null)?,
+        json!([{"id":3}])
+    );
+    assert_eq!(s.integrity()?["rows"], 13);
+    Ok(())
+}
+
+#[test]
 fn pipeline_rejects_bad_envelopes_before_admission() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let db = Database::create(tmp.path().join("store"), PASSWORD)?;

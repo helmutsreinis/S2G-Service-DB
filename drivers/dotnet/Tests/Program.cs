@@ -146,6 +146,25 @@ try
             await db.CommandAsync(new { op = "write_stats" });
             Check(large.GetArrayLength() == 257 && stats.GetRawText() == saved, "reply mutated by frame reuse");
         }
+        using (var db = await pool.RentAsync())
+            await db.ExecuteAsync("create table demo.countertest(id int primary key,n int)");
+        var add = PulseWrite.Sql("insert into demo.countertest(id,n) values(1,@n)", new { n = 4 });
+        var outcomes = await pool.WritePipelineAsync([
+            add, add,
+            PulseWrite.Sql("update demo.countertest set n=n*2 where id=1"),
+            PulseWrite.Atomic([
+                new { op="decrement", table="demo.countertest", id=1, column="n", amount=2 },
+                new { op="insert", table="demo.countertest", row=new { id=1, n=0 } }
+            ]),
+            PulseWrite.Increment("demo.countertest", 1, "n", 1, "last"),
+            PulseWrite.Increment("demo.countertest", 1, "n", 1, "last"),
+        ]);
+        Check(outcomes[0].Succeeded && outcomes[1].Error == "DUPLICATE_KEY" &&
+              outcomes[2].Succeeded && outcomes[3].Error == "DUPLICATE_KEY" &&
+              outcomes[4].Succeeded && outcomes[5].Succeeded, "pipeline mixed outcomes");
+        using (var db = await pool.RentAsync())
+            Check((await db.ExecuteAsync("select n from demo.countertest where id=1"))[0]
+                .GetProperty("n").GetInt32() == 9, "pipeline rollback and replay");
         int count = 0;
         await foreach (var row in pool.StreamAsync<IdRow>("select id,n from demo.ids order by n", pageSize: 31))
         {

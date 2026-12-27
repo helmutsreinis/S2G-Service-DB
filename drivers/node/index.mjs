@@ -422,6 +422,20 @@ export function createPool({
   return {
     ...reads(run),
     increment,
+    async writePipeline(commands) {
+      if (!Array.isArray(commands) || !commands.length || commands.length > 32)
+        throw new RangeError("Expected 1..32 writes");
+      const count = commands.length;
+      const results = await run({ op: "write_pipeline", commands });
+      if (
+        !Array.isArray(results) || results.length !== count ||
+        results.some((item) =>
+          !item || Object.keys(item).length !== 1 ||
+          !(Object.hasOwn(item, "ok") || typeof item.error === "string")
+        )
+      ) throw new PulseError("UNKNOWN");
+      return results;
+    },
     sql: (sql, params) =>
       typeof sql === "string" && params === undefined
         ? lease((c) => c.directSql(sql))

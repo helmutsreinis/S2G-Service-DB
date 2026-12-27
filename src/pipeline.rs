@@ -63,7 +63,7 @@ impl WritePipeline {
         for v in ready.iter().take(self.limit) {
             if !matches!(
                 v["op"].as_str(),
-                Some("insert" | "update" | "patch" | "increment")
+                Some("insert" | "update" | "patch" | "increment" | "sql" | "atomic")
             ) {
                 fail!("expected independent writes")
             }
