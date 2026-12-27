@@ -146,17 +146,27 @@ public sealed class PulseClient : IDisposable, IAsyncDisposable
     public Task PrepareAsync(string sql, CancellationToken token = default) =>
         Run(async () => { await Prepare(sql, token).ConfigureAwait(false); return default; });
 
+    internal Task<JsonElement> ExecuteReaderAsync(string sql, object? parameters, bool prepared, ReaderProjection projection, CancellationToken token) =>
+        prepared ? Prepared(sql, parameters, token, projection) : Run(() =>
+        {
+            CheckSql(sql);
+            return wire.Send(new { op = "sql", sql, @params = parameters }, token, projection: projection);
+        });
+
     public Task<JsonElement> ExecutePreparedAsync(string sql, object? parameters = null, CancellationToken token = default) =>
+        Prepared(sql, parameters, token, null);
+
+    private Task<JsonElement> Prepared(string sql, object? parameters, CancellationToken token, ReaderProjection? projection) =>
         // Only validated SQL enters the per-wire cache. Look up inside the
         // exclusive lease and skip both async preparation steps on a hit.
         Run(() => wire.Statements.TryGetValue(sql, out var name)
-            ? wire.Send(new { op = "execute_prepared", name, @params = parameters }, token)
-            : PrepareAndSend(sql, parameters, token));
+            ? wire.Send(new { op = "execute_prepared", name, @params = parameters }, token, projection: projection)
+            : PrepareAndSend(sql, parameters, token, projection));
 
-    private async Task<JsonElement> PrepareAndSend(string sql, object? parameters, CancellationToken token)
+    private async Task<JsonElement> PrepareAndSend(string sql, object? parameters, CancellationToken token, ReaderProjection? projection)
     {
         var name = await Prepare(sql, token).ConfigureAwait(false);
-        return await wire.Send(new { op = "execute_prepared", name, @params = parameters }, token).ConfigureAwait(false);
+        return await wire.Send(new { op = "execute_prepared", name, @params = parameters }, token, projection: projection).ConfigureAwait(false);
     }
 
     private void Release()

@@ -95,7 +95,156 @@ async fn read_bounded(io: &mut (impl AsyncRead + Unpin), limit: usize) -> Result
     io.read_exact(&mut buf).await?;
     Ok(serde_json::from_slice(&buf)?)
 }
-async fn send(io: &mut (impl AsyncWrite + Unpin), v: &V) -> Result<()> {
+// Opt-in native reply for dense projections. Each row begins with a
+// 64-bit mask of unchanged scalar cells from the previous row. Columns
+// past the first 64 are sent literally. No nested value is elided.
+// The first row is complete. No state survives the frame.
+const ROW_FORMAT: &str = "reuse64";
+
+#[derive(serde::Serialize)]
+struct Projection<'a> {
+    request: &'a V,
+    row_columns: Vec<&'a str>,
+    ok: DeltaRows<'a>,
+}
+struct DeltaRows<'a>(&'a [V]);
+
+fn projection(reply: &V) -> Option<Projection<'_>> {
+    let rows = reply.get("ok")?.as_array()?;
+    let first = rows.first()?.as_object()?;
+    // Avoid work on point reads, narrow lists and small control replies.
+    if rows.len() < 2 || first.len() < 4 || rows.len().saturating_mul(first.len()) < 64 {
+        return None;
+    }
+    let row_columns: Vec<_> = first.keys().map(String::as_str).collect();
+    for row in &rows[1..] {
+        let map = row.as_object()?;
+        if map.len() != first.len()
+            || !map
+                .keys()
+                .map(String::as_str)
+                .eq(row_columns.iter().copied())
+        {
+            return None;
+        }
+    }
+    Some(Projection {
+        request: &reply["request"],
+        row_columns,
+        ok: DeltaRows(rows),
+    })
+}
+
+fn reuse_mask<'a>(i: usize, pairs: impl Iterator<Item = (&'a V, &'a V)>) -> u64 {
+    if i == 0 {
+        return 0;
+    }
+    let mut mask = 0;
+    for (j, (a, b)) in pairs.take(64).enumerate() {
+        if same_cell(a, b) {
+            mask |= 1 << j;
+        }
+    }
+    mask
+}
+
+struct DeltaRow<I>(u64, I);
+
+impl<'a, I: Clone + ExactSizeIterator<Item = &'a V>> serde::Serialize for DeltaRow<I> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut fields =
+            serializer.serialize_seq(Some(1 + self.1.len() - self.0.count_ones() as usize))?;
+        fields.serialize_element(&self.0)?;
+        for (i, v) in self.1.clone().enumerate() {
+            if i >= 64 || self.0 & (1 << i) == 0 {
+                fields.serialize_element(v)?;
+            }
+        }
+        fields.end()
+    }
+}
+
+fn same_cell(a: &V, b: &V) -> bool {
+    match (a, b) {
+        (V::Null, V::Null) => true,
+        (V::String(a), V::String(b)) => a == b,
+        (V::Bool(a), V::Bool(b)) => a == b,
+        (V::Number(a), V::Number(b)) => a.as_str() == b.as_str(),
+        _ => false,
+    }
+}
+
+impl serde::Serialize for DeltaRows<'_> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut output = serializer.serialize_seq(Some(self.0.len()))?;
+        for (i, row) in self.0.iter().enumerate() {
+            let prev = &self.0[i.saturating_sub(1)];
+            if let Some(values) = row.as_array() {
+                let prior = prev.as_array().expect("positional projection");
+                let mask = reuse_mask(i, values.iter().zip(prior));
+                output.serialize_element(&DeltaRow(mask, values.iter()))?;
+            } else {
+                let map = row.as_object().expect("checked projection");
+                let prior = prev.as_object().expect("checked projection");
+                let mask = reuse_mask(i, map.values().zip(prior.values()));
+                output.serialize_element(&DeltaRow(mask, map.values()))?;
+            }
+        }
+        output.end()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dense_replies_preserve_ordinals_and_literal_types() {
+    let mut row = json!({});
+    for i in 0..66 {
+        row[format!("p{i:03}")] = json!(i);
+    }
+    row["p000"] = V::Null;
+    row["p001"] = json!("Rīga\n✓");
+    row["p002"] = json!(true);
+    let mut input = json!({"request":7,"ok":[row,row,row]});
+    let packed = serde_json::to_value(projection(&input).unwrap()).unwrap();
+    let arrays: Vec<_> = input["ok"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| V::Array(row.as_object().unwrap().values().cloned().collect()))
+        .collect();
+    assert_eq!(
+        serde_json::to_value(DeltaRows(&arrays)).unwrap(),
+        packed["ok"]
+    );
+    assert_eq!(packed["request"], 7);
+    assert_eq!(packed["row_columns"][65], "p065");
+    assert_eq!(packed["ok"][0].as_array().unwrap().len(), 67);
+    assert_eq!(packed["ok"][1], json!([u64::MAX, 64, 65]));
+    input["ok"][1]["p001"] = json!("changed");
+    input["ok"][1]["p002"] = json!(false);
+    input["ok"][1]["p003"] = serde_json::from_str("3.00").unwrap();
+    let raw = serde_json::to_string(&projection(&input).unwrap()).unwrap();
+    assert!(raw.contains("3.00"));
+    let packed: V = serde_json::from_str(&raw).unwrap();
+    assert_eq!(packed["ok"][1][0], u64::MAX - 14);
+    assert_eq!(
+        packed["ok"][2],
+        json!([u64::MAX - 14, "Rīga\n✓", true, 3, 64, 65])
+    );
+    input["ok"][2].as_object_mut().unwrap().remove("p001");
+    assert!(projection(&input).is_none());
+    assert!(projection(&json!({"ok":[{"x":1}]})).is_none());
+}
+
+async fn send(io: &mut (impl AsyncWrite + Unpin), v: &impl serde::Serialize) -> Result<()> {
     // Keep the length and payload in one write for small TLS replies.
     let mut raw = Vec::with_capacity(256);
     raw.extend_from_slice(&[0; 4]);
@@ -127,6 +276,10 @@ pub async fn login(db: Database, v: V) -> Result<Handle> {
     .map_err(|_| Error::Denied)?
 }
 pub async fn dispatch(h: Handle, q: V) -> Result<V> {
+    dispatch_rows(h, q, false).await.map(|(v, _)| v)
+}
+
+async fn dispatch_rows(h: Handle, q: V, pack: bool) -> Result<(V, Vec<String>)> {
     // A disconnected receiver must not release the permit while its blocking
     // task is still running. Leave capacity to interrupt busy statements.
     static COMMANDS: Semaphore = Semaphore::const_new(128);
@@ -148,19 +301,25 @@ pub async fn dispatch(h: Handle, q: V) -> Result<V> {
     // Only successful, explicitly timed administrator migrations expose
     // these intervals. No query text or timing data enters the ledger.
     let queued = (q["op"] == "migrate" && q["timings"] == true).then(std::time::Instant::now);
-    let (mut value, started, finished) = tokio::task::spawn_blocking(move || {
+    let (mut value, columns, started, finished) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut session = h.lock().map_err(|_| Error::Unknown)?;
         let started = queued.map(|_| std::time::Instant::now());
-        let value = session.run(q)?;
-        Ok::<_, Error>((value, started, queued.map(|_| std::time::Instant::now())))
+        let mut columns = Vec::new();
+        let value = session.run_projected(q, pack.then_some(&mut columns))?;
+        Ok::<_, Error>((
+            value,
+            columns,
+            started,
+            queued.map(|_| std::time::Instant::now()),
+        ))
     })
     .await
     .map_err(|_| Error::Unknown)??;
     if let (Some(q), Some(start), Some(end)) = (queued, started, finished) {
         value["timing_ns"] = json!({"queue":crate::commit::nanos(start-q),"run":crate::commit::nanos(end-start),"resume":crate::commit::nanos(end.elapsed())});
     }
-    Ok(value)
+    Ok((value, columns))
 }
 pub fn response(r: Result<V>) -> V {
     match r {
@@ -240,6 +399,7 @@ async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin>(
         }
         let reads = auth["mode"] == read_channel::MODE;
         let prepare_sets = auth["prepare_sets"] == true;
+        let delta_rows = !reads && auth["row_format"] == ROW_FORMAT;
         let h = match login(db.clone(), auth).await {
             Ok(h) => h,
             Err(Error::LoginBusy) => {
@@ -262,10 +422,13 @@ async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin>(
         } else if prepare_sets {
             ack["prepare_sets"] = json!(true);
         }
+        if delta_rows {
+            ack["row_format"] = json!(ROW_FORMAT);
+        }
         send(&mut io, &ack).await?;
-        Ok((io, h, reads))
+        Ok((io, h, reads, delta_rows))
     };
-    let (mut io, h, reads) = tokio::select! {
+    let (mut io, h, reads, delta_rows) = tokio::select! {
         _=db.stopping()=>return,
         ready=timeout(TIMEOUT,handshake)=>match ready {
             Ok(Ok(pair))=>pair,
@@ -293,18 +456,50 @@ async fn serve_stream<S: AsyncRead + AsyncWrite + Unpin>(
             }
             continue;
         }
+        let pack = delta_rows
+            && request["row_format"] == ROW_FORMAT
+            && matches!(
+                request["command"]["op"].as_str(),
+                Some("sql" | "execute_prepared")
+            );
+        let mut columns = Vec::new();
         let mut value = response(
-            dispatch(
+            dispatch_rows(
                 h.clone(),
                 request.get_mut("command").map(V::take).unwrap_or_default(),
+                pack,
             )
-            .await,
+            .await
+            .map(|(v, names)| {
+                columns = names;
+                v
+            }),
         );
         if value.get("error").is_some() && h.try_lock().is_ok_and(|s| s.needs_rollback()) {
             value["rollback_required"] = json!(true);
         }
         value["request"] = request["request"].clone();
-        if !matches!(timeout(TIMEOUT, send(&mut io, &value)).await, Ok(Ok(()))) {
+        let reply = async {
+            if !columns.is_empty() {
+                let rows = value["ok"]
+                    .as_array()
+                    .ok_or_else(|| invalid("positional projection"))?;
+                return send(
+                    &mut io,
+                    &Projection {
+                        request: &value["request"],
+                        row_columns: columns.iter().map(String::as_str).collect(),
+                        ok: DeltaRows(rows),
+                    },
+                )
+                .await;
+            }
+            if pack && let Some(rows) = projection(&value) {
+                return send(&mut io, &rows).await;
+            }
+            send(&mut io, &value).await
+        };
+        if !matches!(timeout(TIMEOUT, reply).await, Ok(Ok(()))) {
             break;
         }
     }

@@ -119,6 +119,17 @@ impl Record {
         fields.extend(prior.cloned());
         Self(fields.into_boxed_slice(), old.1.clone())
     }
+    // A projection may see sparse records or different schema versions.
+    // Always verify the cached slot before using it.
+    pub fn get_with_hint(&self, key: &str, slot: &mut usize) -> Option<&Value> {
+        if let Some(cell) = self.0.get(*slot)
+            && cell.key.as_ref() == key
+        {
+            return Some(&cell.value);
+        }
+        *slot = self.0.binary_search_by(|c| c.key.as_ref().cmp(key)).ok()?;
+        Some(&self.0[*slot].value)
+    }
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.0
             .binary_search_by(|c| c.key.as_ref().cmp(key))
@@ -134,6 +145,21 @@ impl Record {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn field_hint_never_aliases_a_different_column() {
+        let mut slot = usize::MAX;
+        for obj in [
+            json!({"a":1,"b":2}),
+            json!({"a":1,"c":3}),
+            json!({"b":4}),
+            json!({"a":1,"b":null,"c":5}),
+            json!({}),
+        ] {
+            let r: Record = serde_json::from_value(obj).unwrap();
+            assert_eq!(r.get_with_hint("b", &mut slot), r.get("b"));
+        }
+    }
 
     #[test]
     fn exact_simple_size_or_fallback() {

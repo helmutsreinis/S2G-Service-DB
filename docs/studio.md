@@ -2,11 +2,11 @@
 
 Use this guide to set up a workspace, investigate a slow query, transfer PostgreSQL data or recover a local store. The screenshots use disposable sample data. Your ports, row counts and permissions will differ.
 
-[Connect](#connect) · [Deploy over SSH](#deploy-over-ssh) · [Back up and restore](#back-up-and-restore) · [Import PostgreSQL](#import-postgresql) · [Investigate a slow query](#investigate-a-slow-query) · [Find](#find-tables-and-tools) · [Compare schemas](#compare-table-schemas) · [Explore and edit rows](#explore-and-edit-rows) · [Review a cascade](#review-a-cascade) · [Manage access](#manage-access)
+[Connect](#connect) · [Deploy over SSH](#deploy-over-ssh) · [Back up and restore](#back-up-and-restore) · [Import PostgreSQL](#import-postgresql) · [Investigate a slow query](#investigate-a-slow-query) · [Find](#find-tables-and-tools) · [Compare schemas](#compare-table-schemas) · [Integration builder](#integration-builder) · [Explore and edit rows](#explore-and-edit-rows) · [Review a cascade](#review-a-cascade) · [Manage access](#manage-access)
 
 ## Install the signed Windows release
 
-1. Download **PulseDB-Studio-win-x64.zip** and **SHA256SUMS.txt** from the [Studio 0.2.0 release](https://github.com/helmutsreinis/S2G-Service-DB/releases/tag/studio-v0.2.0). Choose the portable ZIP under **Assets**. The source archives require a build.
+1. Download **PulseDB-Studio-win-x64.zip** and **SHA256SUMS.txt** from the [Studio 0.3.0 release](https://github.com/helmutsreinis/S2G-Service-DB/releases/tag/studio-v0.3.0). Choose the portable ZIP under **Assets**. The source archives require a build.
 2. In PowerShell, open the download directory and run the checks below. Use a fresh extraction folder. The ZIP checksum covers the whole package. Windows Authenticode verifies the publisher and timestamp on the Studio executable.
 
 ```powershell
@@ -14,8 +14,8 @@ $expected = ((Get-Content .\SHA256SUMS.txt -First 1) -split '\s+')[0]
 if ((Get-FileHash .\PulseDB-Studio-win-x64.zip -Algorithm SHA256).Hash -ne $expected) {
     throw 'Archive checksum mismatch'
 }
-Expand-Archive .\PulseDB-Studio-win-x64.zip -DestinationPath .\Studio-0.2.0
-$app = '.\Studio-0.2.0\PulseDB-Studio\PulseDB Studio.exe'
+Expand-Archive .\PulseDB-Studio-win-x64.zip -DestinationPath .\Studio-0.3.0
+$app = '.\Studio-0.3.0\PulseDB-Studio\PulseDB Studio.exe'
 $sig = Get-AuthenticodeSignature -LiteralPath $app
 if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or
     $sig.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'SIA S2G') {
@@ -88,7 +88,7 @@ Keep credentials out of the endpoint URL. If readiness succeeds but login return
 
 ## Deploy over SSH
 
-In Studio 0.2.0 for Windows, open **Connection Manager → Deploy over SSH**. Each install creates a fresh store, a named database and a dedicated service. Use an isolated development machine with synthetic data. This workflow does not upgrade existing services or copy your local database.
+In Studio 0.3.0 for Windows, open **Connection Manager → Deploy over SSH**. Each install creates a fresh store, a named database and a dedicated service. Use an isolated development machine with synthetic data. This workflow does not upgrade existing services or copy your local database.
 
 ![Deploy over SSH with the Windows service option selected](studio/deploy-ssh.png)
 
@@ -262,6 +262,12 @@ Hover over a chart to inspect the same instant across all six charts. Click to p
 
 **Export CSV** downloads every sample in the visible history window, including UTC timestamps, the six chart measurements and the write halt flag. A `series_start` of 1 marks a new measurement series. Unavailable rates and intervals without a measured sync time have blank fields. The file excludes SQL text, user names and connection details.
 
+## Inspect the latest checkpoint
+
+Open **Operations → Writes → Checkpoints** and expand **Checkpoint timings** after a checkpoint completes. Compare **Writer lock held** with **Elapsed** to distinguish time blocking writers from work that can run alongside them. **WAL copy wait** measures time the checkpoint spent waiting for the writer lock.
+
+On large stores the server can encode the catalog while writing pages. **Remaining catalog work** shows the time spent finishing the catalog after page output. **Final file sync** excludes background flushes. The timings are diagnostic intervals and do not account for every part of the total. Older servers without this breakdown still show the checkpoint summary.
+
 ## Find tables and tools
 
 Press **Ctrl+K** or choose **Find**. Type part of a table, database or tool name. For example, `retail orders` finds the orders table and `sessions` finds the activity inspector. Move through matches with the arrow keys and press Enter to open one. Press Escape to return without opening anything.
@@ -306,6 +312,81 @@ Right-click a row number or any cell and choose **View referencing rows**. Use a
 ![Schema comparison highlighting column and key differences](studio/schema-compare.png)
 
 This check reads visible schema metadata only. It covers column types, sizes, nullability, generated flags, primary keys, unique keys and foreign key destinations and delete actions. Permissions can change what appears. It does not compare data, defaults, check expressions, index definitions or grants. A baseline lasts until cleared, replaced or the workspace session ends.
+
+## Integration builder
+
+In Studio 0.3.0, open **Integration builder** from the table context menu, a selection in a single-table data grid, or the SQL preview in **Query Builder**. Opening it does not execute the query. Use **Copy code** or **Save file**.
+
+| Start with | What Studio generates |
+|---|---|
+| Navigator table | A bounded SELECT and a mapped class with database, table, column, primary key and nullability metadata. Clear columns to create a smaller projection. |
+| Selected cells or rows | A projection of the selected columns. Match the original primary key when available or choose **Selected values**. Within a row, predicates are ANDed. Multiple rows are ORed. Nulls use IS NULL. Non-unique values can match additional rows. |
+| Query Builder | The exact SELECT with aliases, aggregates, sorting, joins, limits and named parameters. Edit the shape in Query Builder. The result class is keyless, including nullable columns on the right of a left join. |
+
+![Node.js script for a range of order cells](studio/integration-selection.png)
+
+**EF Core 10** generates a console example with a DbContext and an untracked read. **Model** provides the class separately. **C# client** uses typed PulseDB reads. **Node.js** uses the source driver. Reference the [local .NET packages](../drivers/dotnet/README.md) or use [the Node.js driver](../drivers/node/README.md). Local examples expect the native loopback port in `PULSE_NATIVE_PORT`, a trusted server.der path in `PULSE_CERT`, and `PULSE_USER` and `PULSE_PASSWORD`. The Studio HTTP port is a different listener.
+
+The table and grid paths return at most 100 rows. A grid selection can use up to 64 rows and 128 parameters. Commit or roll back edits before generating a script. Joined or aliased ad hoc editor results have no reliable table mapping. Build those projections in Query Builder. UUID, temporal and base64 binary values use their stored string representation. JSON fields are marked NotMapped and the script uses the typed client to read the full result. Review CLR precision, JavaScript number limits and the schema before using these read models for writes or migrations.
+
+![EF Core script for a visual join](studio/integration-query.png)
+
+Use **Copy parameter JSON** to set `PULSE_PARAMS`. This copies actual data. Values stay out of scripts unless you explicitly include them. Keep scripts and clipboard content containing sensitive data private.
+
+### Create a Function App or publish one query
+
+Open **Integration builder → Azure Functions** in the Windows desktop build. Studio creates a GET endpoint for the reviewed SELECT. Callers must supply a function key. They cannot change the SQL or pass their own filter values.
+
+The screenshots below use a synthetic retail store and simulated Azure inventory. The controls are from Studio. No live subscription was used for these tests.
+
+#### Create an app
+
+1. Install the Microsoft Azure CLI for Windows using the MSI. Click **Use Azure CLI** to reuse a session or **Sign in** for interactive Microsoft login. Select a subscription.
+2. Enter a function name such as `GetOrders`. Expand **Review SQL and connection settings** and check every projected column. Anyone holding a valid key can read the entire result.
+3. Choose **New app**, an existing resource group and a supported [Flex Consumption region](https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-how-to). Enter globally unique names for the Function App and its new storage account.
+4. Select the approval checkbox, choose **Create app and publish** and review the native Windows confirmation. Studio checks name availability, creates Standard LRS StorageV2 and a Linux Node.js 22 Flex Consumption app with HTTPS Only, and installs the query module with a remote build. Initial provisioning can incur charges. The wizard disables automatic Application Insights creation.
+5. Configure the database settings below in Azure. Check the function list and test the returned URL with an authorized caller. A registered trigger confirms only that Azure can see the function.
+
+![New app preview with a sample subscription, resource group, region and storage account](studio/azure-create.png)
+
+If creation fails, check the resource group, deployment logs and activity log before retrying. Storage or an app may already exist and incur charges. Studio leaves partially created resources for manual recovery.
+
+#### Add or update a function
+
+Choose **Existing app**, select the target and inspect its hostname and function list. **Refresh functions** reads the latest inventory. Published query definitions live in Azure, so other workstations can manage them too.
+
+| What you see | What Studio does |
+|---|---|
+| A new name | **Add function** sets one new query definition. |
+| A matching Studio query | **Update function** requires a separate confirmation. Use the original capitalization. |
+| A protected function or conflicting route | Studio blocks publication. Choose a different name. |
+| An app without Studio support | Studio blocks publication. Create a new app or explicitly adopt the module in the existing project. |
+
+![A new query alongside two managed queries and a protected webhook](studio/azure-add.png)
+
+**How existing functions are preserved.** Only initial provisioning uploads a complete app package. In a configured app, each query has a separate `PULSE_QUERY_<UPPERCASE_NAME>` setting containing its definition. The Node module registers these HTTP triggers when the worker starts. Studio rechecks the inventory after approval, sets the selected definition, requests [trigger synchronization](https://learn.microsoft.com/en-us/azure/azure-functions/functions-deployment-technologies#trigger-syncing) and verifies that the earlier trigger names remain visible. App setting changes can restart the worker. Coordinate concurrent configuration edits and check custom or wildcard routes in mixed applications. An uncertain sync can leave the setting applied. Refresh and check Azure before repeating it.
+
+#### Database access and filters
+
+Configure these application settings in Azure. Keep the local HTTP listener private. Use a protected HTTPS gateway reachable from the Function App, a dedicated read-only database identity and Key Vault references for secrets. All Studio queries in one app share that identity.
+
+| Setting | Value |
+|---|---|
+| `PULSE_DB_URL` | HTTPS origin without a path. The module calls `/login` and `/api` and refuses redirects. |
+| `PULSE_USER`, `PULSE_PASSWORD` | Credentials for that read-only account. Studio never transfers the saved desktop login. |
+| `PULSE_PARAMS_GETORDERS` | For a filtered function named `GetOrders`, paste **Copy parameter JSON** here. Other functions have their own settings. |
+
+Leave **Include filter values** off for sensitive data. If enabled, plain-text values are saved with the definition and override the function's parameter setting. Each managed definition is limited to 16 KiB. Send the function key in the `x-functions-key` header, never in the query string. Azure CLI authenticates the publisher. Use additional access controls for the endpoint as appropriate. Do not expose production data through this prototype.
+
+#### Adopt an existing Node.js project
+
+For an existing Node.js 22 Functions v4 project that already uses `@azure/functions`, copy [pulse.cjs](../ui/desktop/azure-function.cjs) into the project. Load it once from the app entry point with `require("./pulse.cjs")();` or the equivalent default import in an ES module. Review the project and publish it through its normal release process with all existing functions included. Enable HTTPS Only and set `PULSE_STUDIO_V1=1` after the module is installed. This marker is an administrator opt-in. Studio cannot verify an external project's source. Reserve the `PULSE_QUERY_` prefix for Studio. Preserve the module in subsequent app deployments.
+
+**Save ZIP** exports a separate standalone function with `PULSE_PARAMS` for external bindings. Use it on an empty target with remote build enabled. A [full ZIP deployment](https://learn.microsoft.com/en-us/azure/azure-functions/deployment-zip-push) may remove previously deployed functions. Studio never sends that ZIP to an existing app.
+
+### Performance and scope
+
+The [latest S2G TLS comparison](../benchmarks/automation-compiled.md) measures client and database calls. It excludes Studio rendering, Azure startup and network latency to a remote service. On Windows the full editor graph took 1.48 ms p95 on PulseDB and 2.90 ms on PostgreSQL. Loading 50 workflows with 200 nodes took 6.87 and 5.22 ms respectively after warmup. See the [complete comparison](../README.md#pulsedb-vs-postgresql) for cold results, write durability settings and the separate Linux trials.
 
 ## Explore and edit rows
 

@@ -204,6 +204,7 @@ impl Session {
         q: V,
         statement: Option<&Statement>,
         request: Option<&activity::Request>,
+        columns: Option<&mut Vec<String>>,
     ) -> Result<V> {
         let owner = self.db.clone();
         let _migration = if q["op"] == "migrate" {
@@ -339,7 +340,7 @@ impl Session {
         } else {
             None
         };
-        let result = self.run_bound(q, statement, current.clone(), prepared);
+        let result = self.run_bound(q, statement, current.clone(), prepared, columns);
         let outcome = match &result {
             Ok(_) if read => {
                 let live = self.db.snapshot();

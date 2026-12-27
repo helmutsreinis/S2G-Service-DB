@@ -1,3 +1,4 @@
+using PulseDB.Client;
 using System.Data;
 using System.Data.Common;
 using System.Diagnostics.CodeAnalysis;
@@ -33,7 +34,7 @@ public sealed class PulseCommand : DbCommand
     }
     public override void Prepare() => PrepareAsync().GetAwaiter().GetResult();
     public override Task PrepareAsync(CancellationToken cancellationToken = default) => Execute(true, cancellationToken);
-    private async Task<JsonElement> Execute(bool prepare, CancellationToken token)
+    private async Task<JsonElement> Execute(bool prepare, CancellationToken token, ReaderProjection? projection = null)
     {
         var db = connection ?? throw new InvalidOperationException("Set Connection");
         if (db.Transaction != DbTransaction || DbTransaction != null && DbTransaction.Connection != db)
@@ -51,7 +52,10 @@ public sealed class PulseCommand : DbCommand
                 return default;
             }
             bool auto = PrepareOnExecute || (PrepareSetOnExecute && db.Client.SupportsPreparedSets);
-            return sql == prepared || (auto && sql.Length <= 8192)
+            bool usePrepared = sql == prepared || (auto && sql.Length <= 8192);
+            if (projection != null)
+                return await db.Client.ExecuteReaderAsync(sql, args.Bind(), usePrepared, projection, limit.Token).ConfigureAwait(false);
+            return usePrepared
                 ? await db.Client.ExecutePreparedAsync(sql, args.Bind(), limit.Token).ConfigureAwait(false)
                 : await db.Client.ExecuteAsync(sql, args.Bind(), limit.Token).ConfigureAwait(false);
         }
@@ -95,9 +99,18 @@ public sealed class PulseCommand : DbCommand
     protected override async Task<DbDataReader> ExecuteDbDataReaderAsync(CommandBehavior behavior, CancellationToken cancellationToken)
     {
         if ((behavior & (CommandBehavior.SchemaOnly | CommandBehavior.KeyInfo)) != 0) throw new NotSupportedException("Schema-only requests unavailable");
-        var result = await Execute(false, cancellationToken).ConfigureAwait(false);
-        if (MaximumRows is int max && result.ValueKind == JsonValueKind.Array && result.GetArrayLength() > max)
-            throw new InvalidOperationException("Result may be truncated. Reduce the query size or use snapshot streaming.");
-        return new PulseReader(result, behavior, connection!);
+        var projection = new ReaderProjection();
+        try
+        {
+            var result = await Execute(false, cancellationToken, projection).ConfigureAwait(false);
+            if (MaximumRows is int max && result.ValueKind == JsonValueKind.Array && result.GetArrayLength() > max)
+                throw new InvalidOperationException("Result may be truncated. Reduce the query size or use snapshot streaming.");
+            return new PulseReader(result, behavior, connection!, projection);
+        }
+        catch
+        {
+            projection.Dispose();
+            throw;
+        }
     }
 }

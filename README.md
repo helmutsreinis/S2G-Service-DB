@@ -2,15 +2,15 @@
 
 <p align="center">
   <a href="https://github.com/helmutsreinis/S2G-Service-DB/actions/workflows/verification.yml"><img alt="Release checks on main" src="https://github.com/helmutsreinis/S2G-Service-DB/actions/workflows/verification.yml/badge.svg?branch=main"></a>
-  <a href="https://github.com/helmutsreinis/S2G-Service-DB/releases/tag/studio-v0.2.0"><img alt="Studio 0.2.0 for Windows x64" src="https://img.shields.io/badge/Studio-0.2.0%20%C2%B7%20Windows%20x64-087f72"></a>
+  <a href="https://github.com/helmutsreinis/S2G-Service-DB/releases/tag/studio-v0.3.0"><img alt="Studio 0.3.0 for Windows x64" src="https://img.shields.io/badge/Studio-0.3.0%20%C2%B7%20Windows%20x64-087f72"></a>
   <a href="rust-toolchain.toml"><img alt="Rust 1.100.1" src="https://img.shields.io/badge/Rust-1.100.1-a84f23?logo=rust"></a>
   <a href="docs/pc17.md"><img alt="Checkpoint format PC17" src="https://img.shields.io/badge/Checkpoint-PC17-285e95"></a>
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/helmutsreinis/S2G-Service-DB/releases/download/studio-v0.2.0/PulseDB-Studio-win-x64.zip">Download signed Studio for Windows x64</a></strong> ·
+  <strong><a href="https://github.com/helmutsreinis/S2G-Service-DB/releases/download/studio-v0.3.0/PulseDB-Studio-win-x64.zip">Download signed Studio for Windows x64</a></strong> ·
   <a href="docs/studio.md#install-the-signed-windows-release">Verify the download</a> ·
-  <a href="https://github.com/helmutsreinis/S2G-Service-DB/releases/tag/studio-v0.2.0">Release notes</a>
+  <a href="https://github.com/helmutsreinis/S2G-Service-DB/releases/tag/studio-v0.3.0">Release notes</a>
 </p>
 
 **PulseDB** stores relational data and JSON documents in one directory. Embed the engine in a Rust application, connect a .NET or Node.js backend over TLS, or open a store in **PulseDB Studio** on Windows.
@@ -21,6 +21,8 @@
 > PulseDB is a development prototype. Use synthetic data on an isolated machine. Store files contain plaintext records and password hashes. Keep the HTTP listener private. See [implementation status](IMPLEMENTATION_STATUS.md) and [operating limits](docs/architecture.md).
 
 ## Studio tour
+
+**New in Studio 0.3.0.** [Integration builder](docs/studio.md#integration-builder) generates EF Core 10 models and C# or Node.js examples from a table, selected cells or a visual query. The [Azure Functions workflow](docs/studio.md#create-a-function-app-or-publish-one-query) can provision a new app and add queries individually to compatible apps.
 
 [![PulseDB Studio in light mode with the database navigator, SQL editor, orders grid and object inspector](docs/studio/orders-light.png)](docs/studio.md)
 
@@ -44,39 +46,38 @@
 
 ## PulseDB vs PostgreSQL
 
-**Which database was faster depended on the query.** PulseDB loaded a complete workflow graph in **1.413 ms** versus **3.107 ms** for PostgreSQL, a 55% reduction in median latency. For a list of 50 workflows with 200 nodes, PostgreSQL finished in **8.111 ms** versus **10.893 ms** for PulseDB.
+PulseDB delivered higher median throughput in **11 of 15** workloads in the latest [S2G comparison](benchmarks/automation-compiled.md). It loaded a full editor graph at about twice PostgreSQL’s rate. PostgreSQL handled **230.7 personal workflow lists/s** versus **186.7** on PulseDB. Each list materialized 50 workflows and 200 nodes with EF tracking.
 
-![Read latency and concurrent write throughput for PulseDB and PostgreSQL. PulseDB led on individual lookups and graph loads. PostgreSQL led on bulk reads and default-setting writes.](docs/automation-comparison.svg)
+![S2G Windows TLS results showing p95 latency for three reads and throughput for three durable write workloads](docs/automation-comparison.svg)
 
-**Writes were sensitive to the host and WAL sync method.** With four concurrent lease renewals, PulseDB reached 78% of PostgreSQL throughput on WSL2 and 26% on Windows at PostgreSQL defaults. In a separate Windows run with PostgreSQL set to `fsync_writethrough`, PulseDB completed 31% more renewals per second. PostgreSQL still had slightly lower p99 latency in that run, at 7.61 ms versus 7.89 ms.
+### Windows TLS results
 
-<details>
-<summary><strong>See the numbers, including tracked saves and counter updates</strong></summary>
+The table shows medians across four runs after warmup. Throughput counts completed operations per second. The p95 is the time by which 95% of requests finished within a run. Lower latency and higher throughput are better.
 
-**Windows reads** · Median latency in milliseconds. Lower is better.
+| Workload | PulseDB ops/s | PostgreSQL ops/s | PulseDB p95 ms | PostgreSQL p95 ms |
+|---|---:|---:|---:|---:|
+| Execution lookup | 2,418.8 | 1,965.9 | 0.52 | 0.67 |
+| Full editor graph | 867.2 | 432.7 | 1.48 | 2.90 |
+| Personal workflow list | 186.7 | 230.7 | 6.87 | 5.22 |
+| Group counts and totals | 2,404.7 | 1,198.6 | 0.56 | 1.09 |
+| Lease renewal | 305.7 | 274.3 | 3.88 | 4.24 |
+| Tracked save | 274.3 | 238.6 | 4.17 | 4.96 |
+| Four counter writers | 915.0 | 597.2 | 5.80 | 5.89 |
+| Four concurrent lease renewals | 1,109.6 | 755.3 | 4.37 | 5.55 |
 
-| Operation | PulseDB | PostgreSQL |
-| --- | ---: | ---: |
-| Execution lookup by workflow ID | **0.435** | 0.706 |
-| Complete editor graph in one statement | **1.413** | 3.107 |
-| 50 workflows with 200 nodes | 10.893 | **8.111** |
-| Counts and sums grouped by status | 0.889 | **0.798** |
+**Tail latency matters.** Four counter writers had similar p95 results, but PulseDB took **13.44 ms** at p99 compared with **6.87 ms** on PostgreSQL. The [full table](benchmarks/automation-compiled.md#all-15-workloads) includes all 15 workloads and percentiles.
 
-**Writes** · Operations per second across all writers. Higher is better. Each pair is **PulseDB / PostgreSQL**. The column headings identify PostgreSQL's WAL sync method.
+**Cold workflow lists.** With a prepared query, server GC and tiering disabled, PulseDB cleared 7 ms p95 in seven of eight runs. Across 320 loads per database the pooled p95 was **7.08 ms** on PulseDB and **6.11 ms** on PostgreSQL. These measurements include the first 40 queries per run after model setup and seeding. Preparation is charged to the first request. The [startup comparison](benchmarks/automation-compiled.md#cold-confirmation-with-the-prepared-query) shows the additional first-request cost and the ReadyToRun trade-off.
 
-| Workload | WSL2 ext4 · fdatasync | Windows · open_datasync | Windows · fsync_writethrough |
-| --- | ---: | ---: | ---: |
-| Lease renewal | 130.4 / 225.6 | 277.6 / 918.3 | 264.3 / 242.3 |
-| EF tracked save with lookup | 121.3 / 196.8 | 241.3 / 649.4 | 239.5 / 224.5 |
-| Four counter writers | 435.8 / 633.3 | 855.1 / 1412.9 | 852.0 / 522.1 |
-| Four leases renewed serially | 138.8 / 251.4 | 289.9 / 1100.5 | 274.8 / 270.8 |
-| Four leases renewed concurrently | 543.1 / 692.8 | 973.6 / 3693.1 | 970.3 / 741.3 |
+**Scope.** Both clients used .NET 10, EF Core 10, fresh contexts for tracked lists, synthetic S2G data and loopback TLS on Windows NTFS. PulseDB used adaptive durable group commit. PostgreSQL 16.16 used `fsync_writethrough` with fsync, synchronous commit and full-page writes enabled. The harness links selected application code. It excludes the web UI, Studio rendering, cloud services and wide-area network time.
 
-</details>
+### Other workloads and platforms
 
-**How to read these results.** Two published S2G Automation benchmark series measured specific .NET 10 calls over local TLS with four pooled connections, 1,000 seeded workflows and PostgreSQL 16.16. Values are medians of four trial summaries. The write series enabled PulseDB's opt-in adaptive group commit. WSL2 used virtual storage backed by Windows. These runs do not establish native Linux performance, equivalent power-loss protection or whole-application capacity.
+- [Linux writes on WSL2 ext4](benchmarks/automation-linux-writes.md) used PostgreSQL’s default `fdatasync`. PulseDB reached 566.4 concurrent lease renewals/s versus 704.5 on PostgreSQL in the standard run. No workload consistently reached 90%. These results use virtual storage and a different build.
+- [Windows WAL settings](benchmarks/automation-tail.md) show how changing PostgreSQL’s sync method affected earlier comparisons. The results cannot establish equivalent hardware power-loss protection.
+- [Ecommerce and background checkpoints](benchmarks/checkpoint-reads.md) cover .NET and Node.js under contention. Seventeen of 18 PulseDB checkpoints finished within two seconds. Node payment lookup p95 was 0.479 ms with eight workers and 1.272 ms on a single event loop in the pipeline runs.
 
-[Read benchmark and methodology](benchmarks/automation-perf.md) · [Write throughput and p99](benchmarks/automation-tail.md) · [Raw reads](benchmarks/automation-perf.jsonl) · [Raw writes](benchmarks/automation-tail.jsonl) · [Harness](drivers/dotnet/Automation/README.md)
+[All measurements](benchmarks/README.md) · [Raw standard trials](benchmarks/automation-compiled.jsonl) · [Cold timings](benchmarks/automation-compiled-cold.jsonl) · [Confirmation timings](benchmarks/automation-compiled-confirm.jsonl) · [Reproduce the comparison](drivers/dotnet/Automation/README.md#compiled-query-and-runtime-options)
 
 ## Architecture
 
@@ -97,7 +98,7 @@ Choose **server mode** when several clients need the same data. Choose **embedde
 
 ## Hosting options
 
-Studio 0.2.0 includes [Deploy over SSH](docs/studio.md#deploy-over-ssh) for new Linux systemd and Windows services. Both listeners stay on loopback. Studio gives you an SSH tunnel command after the service passes its health check.
+Studio 0.3.0 includes [Deploy over SSH](docs/studio.md#deploy-over-ssh) for new Linux systemd and Windows services. Both listeners stay on loopback. Studio gives you an SSH tunnel command after the service passes its health check.
 
 | Where you want to run PulseDB | How to start | How clients connect |
 | --- | --- | --- |

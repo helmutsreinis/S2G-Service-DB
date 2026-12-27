@@ -215,6 +215,20 @@ fn probe<'a>(tab: &'a Table, column: &str, value: &V) -> Result<Records<'a>> {
         };
         return Ok(Box::new(hit.into_iter().map(Ok)));
     }
+    if !value.is_null()
+        && !column.contains(',')
+        && tab.schema.unique.contains(column)
+        && let Some(pk) = tab
+            .idx
+            .get(column)
+            .and_then(|i| i.recent_member(&value.to_string()))
+    {
+        let row = tab
+            .rows
+            .get(&pk)?
+            .ok_or_else(|| invalid("missing index row"))?;
+        return Ok(Box::new(std::iter::once(Ok(row))));
+    }
     let keys = tab.lookup(column, value)?;
     Ok(Box::new(keys.map(|k| {
         tab.rows
@@ -419,16 +433,22 @@ impl Txn {
     }
 
     pub fn query(&self, q: &V) -> Result<V> {
-        self.query_cached(q, None)
+        self.query_cached(q, None, None)
     }
-    pub fn query_cached(&self, q: &V, cache: Option<&mut PlanCache>) -> Result<V> {
-        self.query_level(q, cache, 0, None)
+    pub fn query_cached(
+        &self,
+        q: &V,
+        cache: Option<&mut PlanCache>,
+        columns: Option<&mut Vec<String>>,
+    ) -> Result<V> {
+        self.query_level(q, cache, 0, columns, None)
     }
     fn query_level(
         &self,
         q: &V,
         cache: Option<&mut PlanCache>,
         depth: u8,
+        columns: Option<&mut Vec<String>>,
         mut sink: Option<&mut dyn FnMut(V) -> Result<()>>,
     ) -> Result<V> {
         let mut charge = crate::budget::QueryCharge::default();
@@ -762,9 +782,10 @@ impl Txn {
                 if q["op"] == "explain" && !analyze {
                     inner["op"] = json!("explain");
                     inner["analyze"] = json!(false);
-                    self.query_level(&inner, None, depth + 1, None)?;
+                    self.query_level(&inner, None, depth + 1, None, None)?;
                 } else {
-                    let V::Array(rows) = self.query_level(&inner, None, depth + 1, None)? else {
+                    let V::Array(rows) = self.query_level(&inner, None, depth + 1, None, None)?
+                    else {
                         fail!("subquery rows")
                     };
                     if rows.len() > 65536 {
@@ -1385,6 +1406,66 @@ impl Txn {
                 .and_then(|n| usize::try_from(n).ok()?.checked_add(offset))
                 .filter(|n| *n <= 1024);
         }
+        // Wide, already ordered projections (including EF aliases) can
+        // clone one key layout and fill it in ordinal order. Keep the
+        // general reader for paths, expressions, and charged queries.
+        let mut wide = if projection.len() >= 8
+            && self.s.pool.memory.is_none()
+            && projection.windows(2).all(|p| p[0].0 < p[1].0)
+            && projection.iter().all(|(_, f, source)| {
+                f.is_empty()
+                    && source.as_ref().is_some_and(|(_, c)| {
+                        !c.contains('.')
+                            && c.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+                    })
+            }) {
+            let mut shape = serde_json::Map::new();
+            let mut fields = Vec::with_capacity(projection.len());
+            for (alias, _, source) in &projection {
+                shape.insert((*alias).to_owned(), V::Null);
+                let (right, c) = source.as_ref().expect("plain projection");
+                let name = if *right && single_right {
+                    c.strip_prefix("1:")
+                        .ok_or_else(|| invalid("joined column"))?
+                } else {
+                    c.as_str()
+                };
+                fields.push((*right, name, usize::MAX));
+            }
+            Some((shape, fields))
+        } else {
+            None
+        };
+        // Only a negotiated, top-level join can return positional rows.
+        // ORDER BY still sees hidden keys. Charge the exact object size
+        // (encoded names and colons) against both sort and result limits.
+        let positional = columns.filter(|_| {
+            wide.is_some()
+                && has_join
+                && !grouped
+                && !paged
+                && !stream
+                && compact.is_none()
+                && number.is_none()
+                && count.is_none()
+                && having.is_empty()
+                && q["op"] == "select"
+                && q["distinct"] != true
+                && depth == 0
+                && sink.is_none()
+        });
+        let mut names_size = 0;
+        if positional.is_some() {
+            for (name, _, _) in &projection {
+                names_size += serde_json::to_string(name)?.len() + 1;
+            }
+            sorted.sorter.names_size = names_size;
+            sorted.positions = ordered
+                .into_iter()
+                .flatten()
+                .map(|term| projection.iter().position(|(name, _, _)| term[0] == *name))
+                .collect();
+        }
         let mut output = vec![];
         let mut work = 0;
         let max = if stream || sink.is_some() {
@@ -1649,16 +1730,45 @@ impl Txn {
                         sorted.sorter.push(self, vec![self.field(r, col)?], pk)?;
                         continue 'outer;
                     }
-                    let mut row = json!({});
-                    for (i, (alias, fun, source)) in projection.iter().enumerate() {
-                        if let Some(bound) = source {
-                            row[*alias] = project_value(fun, read(r, o, bound)?)?
-                        } else if let Some(expr) = expressions.get(&i) {
-                            row[*alias] = expr.eval(&|field| read(r, o, field))?;
+                    let mut row = if let Some((shape, fields)) = &mut wide {
+                        let cell = |(right, name, slot): &mut (bool, &str, usize)| -> Result<V> {
+                            let record = if *right { o } else { Some(r) };
+                            match record.and_then(|src| src.get_with_hint(name, slot)) {
+                                Some(v) if v.is_object() => crate::model::expand_charged(
+                                    &self.dir,
+                                    v,
+                                    Some(&self.s.pool.transient),
+                                ),
+                                Some(v) => Ok(v.clone()),
+                                None => Ok(V::Null),
+                            }
+                        };
+                        if positional.is_some() {
+                            let mut values = Vec::with_capacity(fields.len());
+                            for field in fields {
+                                values.push(cell(field)?);
+                            }
+                            V::Array(values)
                         } else {
-                            row = access.project(self, r, &q["select"])?
+                            let mut values = shape.clone();
+                            for (dst, field) in values.values_mut().zip(fields) {
+                                *dst = cell(field)?;
+                            }
+                            V::Object(values)
                         }
-                    }
+                    } else {
+                        let mut row = json!({});
+                        for (i, (alias, fun, source)) in projection.iter().enumerate() {
+                            if let Some(bound) = source {
+                                row[*alias] = project_value(fun, read(r, o, bound)?)?
+                            } else if let Some(expr) = expressions.get(&i) {
+                                row[*alias] = expr.eval(&|field| read(r, o, field))?;
+                            } else {
+                                row = access.project(self, r, &q["select"])?
+                            }
+                        }
+                        row
+                    };
                     if !has_join
                         && self.s.pool.layout == crate::RowLayout::Adaptive
                         && let Some(pk) = tuple(&tab.schema.pk, |c| r.get(c))
@@ -1689,7 +1799,7 @@ impl Txn {
                         emit(row)?;
                         continue 'outer;
                     }
-                    let size = result_size(&row)? + usize::from(!output.is_empty());
+                    let size = names_size + result_size(&row)? + usize::from(!output.is_empty());
                     if result_bytes + size > budget {
                         if paged && !output.is_empty() {
                             more = true;
@@ -1826,7 +1936,8 @@ impl Txn {
                     emit(projected.unwrap_or(entry.1))?;
                     continue;
                 }
-                let size = result_size(projected.as_ref().unwrap_or(&entry.1))?
+                let size = names_size
+                    + result_size(projected.as_ref().unwrap_or(&entry.1))?
                     + usize::from(!output.is_empty());
                 if stream
                     && (output.len() == page_size
@@ -1878,11 +1989,56 @@ impl Txn {
             }
             return Ok(report);
         }
+        if !output.is_empty()
+            && let Some(names) = positional
+        {
+            names.extend(projection.iter().map(|(name, _, _)| (*name).to_owned()));
+        }
         Ok(V::Array(output))
     }
 }
 
+// Measure a positional projection without running a serializer for every
+// scalar. Nested data and strings needing escapes keep serde's exact rules.
+fn array_size(values: &[V]) -> Result<usize> {
+    let mut bytes = 2 + values.len().saturating_sub(1);
+    for v in values {
+        bytes += match v {
+            V::Null | V::Bool(true) => 4,
+            V::Bool(false) => 5,
+            V::Number(n) => n.as_str().len(),
+            V::String(s) if !s.bytes().any(|b| b < 32 || b == b'"' || b == b'\\') => s.len() + 2,
+            _ => encoded_size(v)?,
+        };
+    }
+    Ok(bytes)
+}
+
+#[test]
+fn positional_result_budget_matches_named_rows() {
+    let cells = json!([null,true,false,-32,1.25,9007199254740993_i64,"Rīga ✓", "a\n\"\\\u{1}", [1,2], {"a":"b"}]);
+    let mut object = json!({});
+    let mut overhead = 0;
+    for (i, v) in cells.as_array().unwrap().iter().enumerate() {
+        let name = format!("p\"\n{i}");
+        overhead += serde_json::to_string(&name).unwrap().len() + 1;
+        object[name] = v.clone();
+    }
+    assert_eq!(
+        result_size(&cells).unwrap() + overhead,
+        serde_json::to_vec(&object).unwrap().len()
+    );
+    assert_eq!(array_size(&[]).unwrap(), 2);
+}
+
 fn result_size(row: &V) -> Result<usize> {
+    match row {
+        V::Array(values) => array_size(values),
+        _ => encoded_size(row),
+    }
+}
+
+fn encoded_size(row: &V) -> Result<usize> {
     let mut size = crate::snapshots::Count::default();
     serde_json::to_writer(&mut size, row)?;
     Ok(size.0 as usize)
@@ -2010,6 +2166,7 @@ impl Txn {
                 &branch,
                 None,
                 0,
+                None,
                 Some(&mut |mut row| {
                     self.check_cancel()?;
                     let mut mapped = json!({});

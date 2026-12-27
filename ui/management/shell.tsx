@@ -5,6 +5,7 @@ import { TraceButton } from "./trace-task";
 import { credentials, profileUser } from "./desktop";
 import { Api } from "./schema";
 import { Designer } from "./designer";
+import { TableIntegration } from "./integration-dialog";
 import { TablePoint, TableMenu, TableRelations } from "./table-relations";
 import {
   Activity,
@@ -513,6 +514,7 @@ export function Navigator({
   api: Api;
   diagram: (name: string) => void;
 }) {
+  const [integration, script] = useState("");
   const [menu, point] = useState<TablePoint>();
   const [inspect, view] = useState("");
   const [filter, search] = useState(""),
@@ -555,11 +557,13 @@ export function Navigator({
   }
   return (
     <aside className="navigator">
+      {integration && <TableIntegration table={integration} api={api} close={() => script("")} />}
       {menu && !busy && (
         <TableMenu
           point={menu}
           close={() => point(undefined)}
           inspect={() => view(menu.table)}
+          integrate={() => script(menu.table)}
           browse={browse}
           diagram={diagram}
           prepare={prepare}

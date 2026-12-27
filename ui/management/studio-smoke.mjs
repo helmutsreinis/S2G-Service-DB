@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { azureScreens } from "./azure-smoke.mjs";
 import { spawn, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -64,6 +65,7 @@ try {
   browser = await chromium.launch({
     channel: process.env.BROWSER_CHANNEL || "chrome",
   });
+  await azureScreens(browser, url, password);
   const page = await browser.newPage({
     viewport: { width: 1440, height: 925 },
   });
@@ -103,6 +105,18 @@ try {
     ["Query", "Data flow", "Access", "Operations"],
   );
   await shot("catalog");
+  const builderDialog = page.getByRole("dialog", {name:"Integration builder"});
+  const scripts = page.getByRole("menuitem", {name:"Integration builder"});
+  const codeView = builderDialog.locator(".ig-code");
+  await orders.click({button:"right"});
+  await scripts.click();
+  await builderDialog.getByRole("button",{name:"Model",exact:true}).click();
+  assert.match(await codeView.innerText(), /PrimaryKey\("Id"\)/);
+  await builderDialog.getByLabel("Class name").fill("OrderRecord");
+  assert.match(await codeView.innerText(), /public sealed class OrderRecord/);
+  await builderDialog.getByRole("button",{name:"Azure Functions"}).click();
+  await builderDialog.getByText(/Open the Windows desktop/).waitFor();
+  await page.keyboard.press("Escape");
   const dependencyMenu = page.getByRole("menuitem", { name: "Dependencies & relations" });
   const deps = page.getByRole("dialog", { name: "Dependencies and relations" });
   await orders.click({button:"right"});
@@ -356,6 +370,17 @@ try {
     { status: "Completed", total: 29.99 },
     { status: "Completed", total: 10 },
   ]);
+  await cells(1).nth(5).click({ button: "right" });
+  await scripts.click();
+  assert.match(await codeView.innerText(),/SELECT status, total/);
+  assert.match(await codeView.innerText(),/id = @p2/);
+  await builderDialog.getByLabel("Match rows by").selectOption("values");
+  await builderDialog.getByRole("button",{name:"Node.js"}).click();
+  assert.doesNotMatch(await codeView.innerText(), /Completed/);
+  await builderDialog.getByLabel("Include actual values in code").check();
+  assert.match(await codeView.innerText(), /Completed/);
+  await shot("integration-selection");
+  await page.keyboard.press("Escape");
   await cells(1).nth(5).click({ button: "right" });
   await page.getByRole("menuitem", { name: /Advanced Copy · 4 cells/ }).click();
   const updates = await readCopy("SQL UPDATE");
@@ -659,6 +684,11 @@ try {
     await page.getByLabel("Operator 1").selectOption(">");
     await page.getByLabel("Filter value 1").fill("25");
     await shot("builder");
+    await button("Integration builder").click();
+    assert.match(await codeView.innerText(), /Keyless/);
+    assert.match(await codeView.innerText(), /t2_name/);
+    await shot("integration-query");
+    await page.keyboard.press("Escape");
     await button("Run query").click();
     await grid.getByText("Jānis", { exact: true }).first().waitFor();
     await button("Explain").click();

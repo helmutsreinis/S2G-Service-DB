@@ -118,7 +118,17 @@ impl Session {
             .is_some_and(Statement::cancel))
     }
 
-    pub fn run(&mut self, mut q: V) -> Result<V> {
+    pub fn run(&mut self, q: V) -> Result<V> {
+        self.run_projected(q, None)
+    }
+
+    /// The native transport may request positional rows. Metadata is
+    /// local to this one execution, never stored on a session or plan.
+    pub(crate) fn run_projected(
+        &mut self,
+        mut q: V,
+        columns: Option<&mut Vec<String>>,
+    ) -> Result<V> {
         let _permit = self.db.enter()?;
         if self.disconnected() {
             self.tx = None;
@@ -141,9 +151,9 @@ impl Session {
                     )
                 )
             {
-                return self.controlled(q, &Statement::new());
+                return self.controlled(q, &Statement::new(), columns);
             }
-            return self.run_inner(q, None);
+            return self.run_inner(q, None, columns);
         }
         let fields = q
             .as_object_mut()
@@ -168,16 +178,21 @@ impl Session {
         } else {
             None
         };
-        self.controlled(q, &statement)
+        self.controlled(q, &statement, columns)
     }
 
     /// Cancellation discards an explicit transaction, including its private
     /// writes and snapshot pin. Use a fresh handle for each statement.
     pub fn run_cancellable(&mut self, q: V, statement: &Statement) -> Result<V> {
         let _permit = self.db.enter()?;
-        self.controlled(q, statement)
+        self.controlled(q, statement, None)
     }
-    fn controlled(&mut self, q: V, statement: &Statement) -> Result<V> {
+    fn controlled(
+        &mut self,
+        q: V,
+        statement: &Statement,
+        columns: Option<&mut Vec<String>>,
+    ) -> Result<V> {
         if q.get("statement_timeout_ms").is_some() || q.get("statement_id").is_some() {
             fail!("supply either a handle or statement options")
         }
@@ -186,7 +201,7 @@ impl Session {
         }
         let result = statement
             .check()
-            .and_then(|_| self.run_inner(q, Some(statement)));
+            .and_then(|_| self.run_inner(q, Some(statement), columns));
         if statement.seal().is_err() {
             self.tx = None;
             if let Some(c) = &self.live {

@@ -14,6 +14,8 @@ import {
   Table2,
   X,
 } from "lucide-react";
+import { IntegrationDialog } from "./integration-dialog";
+import { projection, Source } from "./integration";
 import { Catalog, OpenQuery, Row, parseInput } from "./schema";
 
 type Join = { name: string; kind: string; source: string; target: string };
@@ -81,6 +83,7 @@ export function Builder({
   initial: string;
   prepare: OpenQuery;
 }) {
+  const [script, integrate] = useState<Source>();
   const names = Object.keys(schema);
   const [root, start] = useState(initial),
     [joins, join] = useState<Join[]>([]);
@@ -217,6 +220,7 @@ export function Builder({
   );
   return (
     <div hidden={!active} className="builder">
+      {script && <IntegrationDialog source={script} close={() => integrate(undefined)} />}
       <div className="builder-config">
         <div className="builder-line">
           <Table2 />
@@ -518,6 +522,18 @@ export function Builder({
         )}
         {error && <p role="alert">{error}</p>}
         <div className="spacer" />
+        <button className="ig-launch" disabled={!!error || schema[root].collection}
+          onClick={() => {
+            const columns = fields.length ? fields.map((f,i) => {
+              const [alias, key] = f.col.split(".");
+              const index = Number(alias.slice(1)) - 1;
+              return projection(schema[sources[index]], key, output[i], f.fn,
+                index > 0 && joins[index - 1].kind === "LEFT");
+            }) : Object.keys(schema[root].fields).map(k => projection(schema[root],k,k,"",false));
+            integrate({ table: root, schema: schema[root], query: { sql, params, columns } });
+          }}>
+          <Code2 /> Integration builder
+        </button>
         <div className="preview-actions">
           <button
             disabled={!!error}

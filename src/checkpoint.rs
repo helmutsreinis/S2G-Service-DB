@@ -16,8 +16,144 @@ use tempfile::TempPath;
 pub(crate) const CHUNK: usize = 128 << 10;
 const LIMIT: u64 = 256 << 20;
 
+// Start draining dirty pages while the next blocks are encoded. A busy
+// flusher skips requests. The final mandatory sync still covers all bytes.
+#[cfg(windows)]
+struct Preflush {
+    tx: Option<std::sync::mpsc::SyncSender<()>>,
+    worker: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+}
+#[cfg(windows)]
+impl Preflush {
+    fn start(path: &Path) -> std::io::Result<Self> {
+        // A cloned Windows handle would share the writer's synchronous
+        // file object, serializing writes behind every opportunistic flush.
+        let handle = OpenOptions::new().write(true).open(path)?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        let worker = std::thread::Builder::new().spawn(move || {
+            for () in rx {
+                handle.sync_all()?;
+            }
+            Ok(())
+        })?;
+        Ok(Self {
+            tx: Some(tx),
+            worker: Some(worker),
+        })
+    }
+    fn finish(&mut self) -> std::io::Result<()> {
+        self.tx.take();
+        if let Some(worker) = self.worker.take() {
+            worker
+                .join()
+                .map_err(|_| std::io::Error::other("segment preflush failed"))??;
+        }
+        Ok(())
+    }
+}
+#[cfg(windows)]
+impl Drop for Preflush {
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+// Stream the first element of the existing [state, layout] JSON tuple in
+// parallel with page encoding. The consumer hashes and writes every byte
+// in order. Never queue more than 100 MiB, even for an oversized catalog.
+struct Blocks(std::sync::mpsc::SyncSender<Vec<u8>>);
+impl Write for Blocks {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let n = data.len().min(1 << 20);
+        self.0
+            .send(data[..n].to_vec())
+            .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode_pages_and_state<W: Write>(
+    view: &mut State,
+    out: &mut W,
+    incremental: bool,
+    compact: bool,
+) -> Result<pages::Plan> {
+    fn upgrade(view: &mut State) -> Result<u64> {
+        let ranks = Instant::now();
+        // Upgrade existing stores off the writer path at their next checkpoint.
+        for table in view.tables.values_mut() {
+            if table.composites.values().any(|i| !i.compact) {
+                for index in Arc::make_mut(table).composites.values_mut() {
+                    index.compact_fences()?;
+                }
+            }
+            if table.rows.len() >= crate::rank::START
+                && table.secondary_ranks.len() < table.idx.len()
+            {
+                Arc::make_mut(table).build_secondary_ranks(&view.pool.metadata)?;
+            }
+            if table.rank.is_none() && table.rows.len() >= crate::rank::START {
+                Arc::make_mut(table).build_rank(&view.pool.metadata)?;
+            }
+        }
+        let rank_us = ranks.elapsed().as_micros() as u64;
+
+        Ok(rank_us)
+    }
+    let start = Instant::now();
+    if view.events.len() < 100_000
+        || view.pool.memory.is_some()
+        || view.pool.metadata.ceiling() != u64::MAX
+    {
+        let mut plan = pages::write_pages(view, out, incremental, compact)?;
+        plan.stats.encode_pages_us = start.elapsed().as_micros() as u64;
+        plan.stats.rank_us = upgrade(view)?;
+        out.write_all(b"[")?;
+        serde_json::to_writer(out, view)?;
+        return Ok(plan);
+    }
+    // Page generation must see the old composite encoding. Upgrading
+    // the catalog changes the fence format, not the source page keys.
+    let source = view.clone();
+    let rank_us = upgrade(view)?;
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(96);
+        let catalog = std::thread::Builder::new().spawn_scoped(scope, move || -> Result<()> {
+            let mut chunks = BufWriter::with_capacity(1 << 20, Blocks(tx));
+            serde_json::to_writer(&mut chunks, view)?;
+            chunks.flush()?;
+            Ok(())
+        })?;
+        let (pages_tx, pages_rx) = std::sync::mpsc::sync_channel(4);
+        let pages = std::thread::Builder::new().spawn_scoped(scope, move || -> Result<_> {
+            let mut chunks = BufWriter::with_capacity(1 << 20, Blocks(pages_tx));
+            let plan = pages::write_pages(&source, &mut chunks, incremental, compact)?;
+            chunks.flush()?;
+            Ok(plan)
+        })?;
+        // Closing either receiver releases a blocked producer on error.
+        for chunk in pages_rx {
+            out.write_all(&chunk)?;
+        }
+        let mut plan = pages.join().map_err(|_| Error::Unknown)??;
+        plan.stats.rank_us = rank_us;
+        plan.stats.encode_pages_us = (start.elapsed().as_micros() as u64).saturating_sub(rank_us);
+        out.write_all(b"[")?;
+        for chunk in rx {
+            out.write_all(&chunk)?;
+        }
+        catalog.join().map_err(|_| Error::Unknown)??;
+        Ok(plan)
+    })
+}
+
 // Buffer outside the checksum adapter so the digest sees large chunks.
 struct Segment<T> {
+    #[cfg(windows)]
+    preflush: Option<Preflush>,
     pacer: Option<Pacer>,
     file: T,
     hash: Sha256,
@@ -28,11 +164,19 @@ impl<T> Segment<T> {
         Self {
             pacer,
             file,
+            #[cfg(windows)]
+            preflush: None,
             hash: Sha256::new(),
             bytes: 0,
         }
     }
     fn account(&mut self, data: &[u8]) {
+        #[cfg(windows)]
+        if let Some(tx) = self.preflush.as_ref().and_then(|f| f.tx.as_ref())
+            && (self.bytes >> 24) != ((self.bytes + data.len() as u64) >> 24)
+        {
+            let _ = tx.try_send(());
+        }
         self.bytes += data.len() as u64;
         self.hash.update(data);
         if let Some(pacer) = &mut self.pacer {
@@ -308,6 +452,10 @@ impl Checkpoint {
         let mut file = options.open(&segment_path)?;
         let segment_guard = TempPath::try_from_path(segment_path)?;
         let mut segment = Segment::new(&mut file, pacer);
+        #[cfg(windows)]
+        if s.events.len() >= 100_000 && segment.pacer.is_none() {
+            segment.preflush = Some(Preflush::start(&segment_guard)?);
+        }
         // Coalesce small index pages and the catalog before hashing and I/O.
         let _buffer = s.pool.transient.transient(CHUNK)?;
         let mut buffered = BufWriter::with_capacity(CHUNK, &mut segment);
@@ -319,7 +467,9 @@ impl Checkpoint {
                 Arc::make_mut(table).build_composites(s.seq, &s.pool, None)?;
             }
         }
-        let mut plan = pages::write_pages(&view, &mut buffered, incremental, compact)?;
+
+        let encode = Instant::now();
+        let mut plan = encode_pages_and_state(&mut view, &mut buffered, incremental, compact)?;
         // An open handle may outlive its directory entry. Never knowingly
         // publish references to absent or truncated files. Reopen checks
         // full digests, including same-length damage.
@@ -329,22 +479,6 @@ impl Checkpoint {
             }
         }
         let offset = plan.offset;
-        // Upgrade existing stores off the writer path at their next checkpoint.
-        for table in view.tables.values_mut() {
-            if table.composites.values().any(|i| !i.compact) {
-                for index in Arc::make_mut(table).composites.values_mut() {
-                    index.compact_fences()?;
-                }
-            }
-            if table.rows.len() >= crate::rank::START
-                && table.secondary_ranks.len() < table.idx.len()
-            {
-                Arc::make_mut(table).build_secondary_ranks(&s.pool.metadata)?;
-            }
-            if table.rank.is_none() && table.rows.len() >= crate::rank::START {
-                Arc::make_mut(table).build_rank(&s.pool.metadata)?;
-            }
-        }
         // Old readers must not reinterpret a managed hook as a legacy insert.
         let version = if !s.jobs.is_empty() {
             "PC15"
@@ -380,9 +514,13 @@ impl Checkpoint {
         if !FORMATS.contains(&version) {
             fail!("unsupported checkpoint writer")
         }
-        serde_json::to_writer(&mut buffered, &(&view, &plan.layout))?;
+        buffered.write_all(b",")?;
+        serde_json::to_writer(&mut buffered, &plan.layout)?;
+        buffered.write_all(b"]")?;
         buffered.flush()?;
         drop(buffered);
+        plan.stats.encode_catalog_us = (encode.elapsed().as_micros() as u64)
+            .saturating_sub(plan.stats.encode_pages_us + plan.stats.rank_us);
         let size = segment.bytes - offset;
         if size > LIMIT {
             fail!("checkpoint catalog exceeds 256 MiB")
@@ -390,6 +528,10 @@ impl Checkpoint {
         segment.write_all(&size.to_le_bytes())?;
         segment.write_all(version.as_bytes())?;
         let segment_bytes = segment.bytes;
+        #[cfg(windows)]
+        if let Some(mut pending) = segment.preflush.take() {
+            pending.finish()?;
+        }
         let digest = hex::encode(segment.hash.finalize());
         // Both files remain private until their syncs succeed. The manifest
         // name is published only after the continuation and directory barrier.
@@ -662,6 +804,73 @@ mod tests {
         model::{Schema, Table},
     };
     use serde_json::json;
+    #[test]
+    fn parallel_catalog_matches_tuple_bytes_and_reports_output_failure() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pw = "local test checkpoint phrase";
+        let db = crate::Database::create(dir.path().join("store"), pw)?;
+        let mut session = db.login("admin", pw)?;
+        session.sql("create database d", serde_json::Value::Null)?;
+        session.sql(
+            "create table d.t(id bigint primary key,site int not null,score bigint not null)",
+            serde_json::Value::Null,
+        )?;
+        session.sql(
+            "create index ix on d.t(site,score)",
+            serde_json::Value::Null,
+        )?;
+        for batch in 0..5 {
+            let rows = (0..1000)
+                .map(|i| {
+                    let id = batch * 1000 + i;
+                    json!([id, id % 3, id - 2500])
+                })
+                .collect::<Vec<_>>();
+            session.sql(
+                "bulk insert into d.t(id,site,score) values @rows",
+                json!({"rows":rows}),
+            )?;
+        }
+        let mut state = (*db.snapshot()).clone();
+        let table = Arc::make_mut(state.tables.get_mut("d.t").unwrap());
+        for (c, index) in &mut table.composites {
+            index.make_legacy(&table.idx[c], state.seq, &state.pool)?;
+        }
+        let event = Arc::new(crate::model::RowEvent {
+            tenant: Some("Rīga".into()),
+            id: "8-1".into(),
+            key: json!("a\"b"),
+            operation: "insert".into(),
+            seq: 8,
+            table: "d.t".into(),
+        });
+        state.events = std::iter::repeat_n(event, 100_000).collect();
+        let mut expected = Vec::new();
+        let serial = pages::write_pages(&state, &mut expected, false, false)?;
+        assert_eq!(serial.stats.compacted_ranks, 1);
+        let mut parallel = state.clone();
+        let mut bytes = Vec::new();
+        let plan = encode_pages_and_state(&mut parallel, &mut bytes, false, false)?;
+        assert_eq!(plan.stats.compacted_ranks, 1);
+        assert!(
+            parallel.tables["d.t"]
+                .composites
+                .values()
+                .all(|index| index.compact)
+        );
+        serde_json::to_writer(&mut expected, &(&parallel, &serial.layout))?;
+        bytes.push(b',');
+        serde_json::to_writer(&mut bytes, &plan.layout)?;
+        bytes.push(b']');
+        assert!(
+            bytes == expected,
+            "parallel output differs from serial checkpoint"
+        );
+        let mut short = [0; 2];
+        assert!(encode_pages_and_state(&mut state, &mut &mut short[..], false, false).is_err());
+        Ok(())
+    }
+
     #[test]
     fn legacy_manifest_migrates_with_continuation_and_retention() -> Result<()> {
         for version in ["PC01", "PC02"] {

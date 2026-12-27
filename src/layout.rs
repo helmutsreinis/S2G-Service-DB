@@ -266,6 +266,9 @@ pub(crate) fn attach(
 pub(crate) struct PageStats {
     pub file_sync_us: u64,
     pub stage_us: u64,
+    pub encode_pages_us: u64,
+    pub encode_catalog_us: u64,
+    pub rank_us: u64,
     pub continuation_sync_us: u64,
     pub publish_us: u64,
     pub manifest_move_us: u64,

@@ -164,7 +164,24 @@ impl Drop for Handoff<'_> {
         }
     }
 }
+// Memory reclamation may outlive durable publication. Bound that work
+// to one generation and join before reclaim, rotation or close.
+#[derive(Default)]
+struct Retired(Mutex<Option<std::thread::JoinHandle<()>>>);
+impl Retired {
+    fn drain(&self) {
+        if let Some(worker) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = worker.join();
+        }
+    }
+}
+impl Drop for Retired {
+    fn drop(&mut self) {
+        self.drain();
+    }
+}
 struct Inner {
+    retired: Retired,
     activity: activity::Registry,
     drain: drain::Drain,
     statements: statement::Registry,
@@ -438,6 +455,7 @@ impl Database {
             let _ = s.pool.run_dir.set(log.dir.clone());
         }
         Self(Arc::new(Inner {
+            retired: Retired::default(),
             drain: Default::default(),
             activity: Default::default(),
             statements: Default::default(),
@@ -1283,10 +1301,12 @@ impl Session {
 impl Database {
     // Never pin another snapshot waiting for a competing rotation or reclaim.
     fn checkpoint_guard(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
-        self.0.checkpoint.try_lock().map_err(|error| match error {
+        let guard = self.0.checkpoint.try_lock().map_err(|error| match error {
             std::sync::TryLockError::WouldBlock => Error::MaintenanceBusy,
             std::sync::TryLockError::Poisoned(_) => Error::Unknown,
-        })
+        })?;
+        self.0.retired.drain();
+        Ok(guard)
     }
     fn reclaim_with_authority(
         &self,
@@ -1362,7 +1382,14 @@ impl Database {
         stage.pages.stage_us = started.elapsed().as_micros() as u64;
         let mut synced_names = false;
         let mut carried = state.clone();
-        let mut buf = vec![0; CHUNK];
+        // Amortize waits for the writer mutex when catching up a long
+        // WAL. Keep the final locked copy at the original CHUNK ceiling.
+        let copy_size = if stage.segment_bytes >= 8 << 20 && state.pool.memory.is_none() {
+            1 << 20
+        } else {
+            CHUNK
+        };
+        let mut buf = vec![0; copy_size];
         let mut through = offset;
         let mut hook = Some(before_switch);
         // Copy immutable committed bytes in bounded pieces. The current WAL
@@ -1384,7 +1411,7 @@ impl Database {
             held += begin.elapsed();
             stage.append(&buf[..len])?;
             through += len as u64;
-            if len == CHUNK {
+            if len == buf.len() {
                 continue;
             }
             let sync_start = Instant::now();
@@ -1480,7 +1507,20 @@ impl Database {
         };
         drop(log);
         state.retire_runs(&inner.dir);
-        Ok(state.seq)
+        let seq = state.seq;
+        if segment_bytes >= 8 << 20
+            && state.pool.metadata.ceiling() == u64::MAX
+            && state.pool.memory.is_none()
+        {
+            drop(_pin);
+            // Publication, mirror teardown and run retirement are complete.
+            // If spawning fails the closure is dropped on this thread.
+            let task = std::thread::Builder::new()
+                .name("pulse-retire".into())
+                .spawn(move || drop((latest_view, carried, state)));
+            *inner.retired.0.lock().unwrap_or_else(|e| e.into_inner()) = task.ok();
+        }
+        Ok(seq)
     }
 }
 impl Session {
@@ -1643,6 +1683,7 @@ impl Session {
         statement: Option<&Statement>,
         current: Arc<State>,
         prepared: Option<String>,
+        columns: Option<&mut Vec<String>>,
     ) -> Result<V> {
         let u = current.users.get(&self.actor).ok_or(Error::Denied)?;
         if let Some(id) = self.worker {
@@ -1941,9 +1982,9 @@ impl Session {
                     && let Some(entry) = prepared.and_then(|id| self.prepared.get_mut(&id))
                 {
                     tx.check_cancel()?;
-                    tx.query_cached(&q, Some(&mut entry.plan))?
+                    tx.query_cached(&q, Some(&mut entry.plan), columns)?
                 } else {
-                    match tx.execute(&q) {
+                    match tx.execute_projected(&q, columns) {
                         Ok(result) => result,
                         Err(err)
                             if open
@@ -2059,6 +2100,9 @@ impl Txn {
         table(&self.db, text(q, "table")?)
     }
     pub fn execute(&mut self, q: &V) -> Result<V> {
+        self.execute_projected(q, None)
+    }
+    fn execute_projected(&mut self, q: &V, columns: Option<&mut Vec<String>>) -> Result<V> {
         self.check_cancel()?;
         let op = text(q, "op")?;
         let admin = self.user().admin;
@@ -2179,7 +2223,7 @@ impl Txn {
                 Ok(V::Array(rows))
             }
             "read_batch" if !self.agent => self.read_batch(q),
-            "select" | "explain" => self.query(q),
+            "select" | "explain" => self.query_cached(q, None, columns),
             "atomic" => self.atomic(q),
             "update_set" | "delete_set" if !self.agent => self.mutate_set(q),
             "decrement" | "increment" => self.adjust_integer(q),

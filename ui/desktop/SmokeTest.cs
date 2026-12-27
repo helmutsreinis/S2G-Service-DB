@@ -59,6 +59,23 @@ public partial class MainWindow
 
     async Task Exercise()
     {
+        await AzurePublishChecks.Run();
+        var zip = AzureFunctions.Package(AzureFunctions.Definition("GetOrders", "SELECT id\nFROM test.orders\nWHERE id = @p1\nLIMIT 100;"));
+        using (var file = new System.IO.Compression.ZipArchive(new MemoryStream(zip)))
+        {
+            if (file.Entries.Count != 5 || file.GetEntry("pulse.cjs") == null || file.GetEntry("index.js") == null ||
+                file.GetEntry("host.json") == null || file.GetEntry("package.json") == null)
+                throw new InvalidDataException("Invalid Azure package");
+            using var query = JsonDocument.Parse(file.GetEntry("query.json")!.Open());
+            if (query.RootElement.GetProperty("parameters")[0].GetString() != "p1")
+                throw new InvalidDataException("Missing filter binding");
+        }
+        try
+        {
+            AzureFunctions.Definition("Bad", "SELECT * FROM test.orders; DELETE FROM test.orders ALL\nLIMIT 10");
+            throw new InvalidDataException("Unexpected script accepted");
+        }
+        catch (AzureFunctions.PublishError) { }
         var pastedUrl = PostgresSource.Parse("postgresql://test%40example:a%3Bb%3D%40%2B@pg.example.org:5544/test%20db?sslmode=require&channel_binding=require");
         var pastedNet = PostgresSource.Parse("Host=pg.example.org;Database=test db;User ID=test@example;Password='a;b=@+';Channel Binding=Require;Pooling=true");
         if (pastedUrl.Password != "a;b=@+" || pastedNet.Password != pastedUrl.Password || pastedNet.Login != pastedUrl.Login ||
@@ -151,6 +168,16 @@ public partial class MainWindow
         if (Vault.Read(first.Profile) != password || Vault.Read(first.Profile with {User="other"}) != null)
             throw new Exception("Saved credential scope mismatch.");
         await Until(first, "document.querySelector('.tree [title=\"retail.orders\"]:enabled')");
+        await first.View.ExecuteScriptAsync("document.querySelector('.tree [title=\"retail.orders\"]').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true}))");
+        await Until(first, "document.querySelector('.table-menu')?.textContent.includes('Integration builder')");
+        await first.View.ExecuteScriptAsync("[...document.querySelectorAll('.table-menu button')].find(x=>x.textContent.includes('Integration builder')).click()");
+        await Until(first, "document.querySelector('.ig-code')?.textContent.includes('PulseContext')");
+        await first.View.ExecuteScriptAsync("[...document.querySelectorAll('.ig-fields label')].find(x=>x.textContent.includes('originalrequest'))?.querySelector('input:checked')?.click()");
+        await Until(first, "document.querySelector('.ig-code')?.textContent.includes('FromSqlRaw')");
+        await first.View.ExecuteScriptAsync("[...document.querySelectorAll('.ig-tabs button')].find(x=>x.textContent.includes('Azure Functions')).click()");
+        await Until(first, "document.querySelector('.ig-azure')?.textContent.includes('Use Azure CLI') && document.querySelector('.ig-azure button.primary').disabled");
+        await first.View.ExecuteScriptAsync("document.querySelector('.ig-foot button').click()");
+        await Until(first, "!document.querySelector('.integration')");
         await first.View.ExecuteScriptAsync("document.querySelector('[aria-label=\"Find tables and tools\"]').click()");
         await Until(first, "document.querySelector('.finder[open] .finder-list')?.textContent.includes('retail.orders')");
         await first.View.ExecuteScriptAsync("document.querySelector('.finder[open]').close()");

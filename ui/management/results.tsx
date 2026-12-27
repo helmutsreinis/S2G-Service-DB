@@ -1,3 +1,5 @@
+import { IntegrationDialog } from "./integration-dialog";
+import type { Source } from "./integration";
 import { RowReferences } from "./row-references";
 import { useSelection } from "./grid-selection";
 import { generateSql, Statement } from "./copy-sql";
@@ -174,6 +176,7 @@ export function VirtualGrid({
   const [sort, order] = useState<{ field: string; dir: number } | null>(null);
   const [copy, setCopy] = useState("Copy value");
   const [context, menu] = useState<Context | null>(null);
+  const [script, integrate] = useState<Source>();
   const [record, lookup] = useState<Context>();
   const [cascade, review] = useState<Data>();
   const fields = React.useMemo(
@@ -342,6 +345,7 @@ export function VirtualGrid({
           }}
         />
       )}
+      {script && <IntegrationDialog source={script} close={() => integrate(undefined)} />}
       {record && relations && <RowReferences relations={relations} context={record} close={() => lookup(undefined)} />}
       {context && (
         <ForeignMenu
@@ -349,6 +353,12 @@ export function VirtualGrid({
           partial={partial}
           copyRows={copyRows}
           referencing={() => lookup(context)}
+          integrate={() => relations && integrate({
+            table: relations.table, schema: relations.schema,
+            selection: selection.items().map(({row,index}) => ({
+              cells: row, original: source[index - start - 1] ?? {},
+            })),
+          })}
           cascade={(id) => relations && review({ table: relations.table, id })}
           context={context}
           relations={relations}

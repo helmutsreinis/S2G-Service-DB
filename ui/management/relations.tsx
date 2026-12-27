@@ -75,6 +75,7 @@ export function ForeignMenu({
   inspect,
   copy,
   referencing,
+  integrate,
   cascade,
   count,
   partial,
@@ -91,6 +92,7 @@ export function ForeignMenu({
   inspect: () => void;
   copy: () => void;
   referencing: () => void;
+  integrate: () => void;
   cascade: (id: unknown) => void;
 }) {
   const menu = useRef<HTMLDivElement>(null);
@@ -296,6 +298,14 @@ export function ForeignMenu({
               onClick={() => { close(); referencing(); }}>
               <Table2 />
               View referencing rows
+            </button>
+          )}
+          {relations && !relations.schema.collection && (
+            <button role="menuitem" disabled={blocked || relations.busy || !count}
+              title={blocked ? "Commit or roll back grid edits first" : "Build a parameterized query for this selection"}
+              onClick={() => { close(); integrate(); }}>
+              <CodeXml />
+              Integration builder
             </button>
           )}
           {relations && complete && (

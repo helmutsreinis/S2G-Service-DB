@@ -1,5 +1,7 @@
 # S2G automation comparison
 
+Start with the [latest Windows comparison](../../../benchmarks/automation-compiled.md) for all 15 cases and the [WSL2 write comparison](../../../benchmarks/automation-linux-writes.md) for Linux. To reproduce the Windows server profile, use the [compiled query options](#compiled-query-and-runtime-options) with `BENCH_PROFILE=1`, `BENCH_ADAPTIVE=1` and `BENCH_WAL_SYNC=fsync_writethrough`. Run the cold mode in separate fresh processes.
+
 This optional .NET 10 console project links selected source files from a local S2G-Pulse-Web checkout. It starts PulseDB and PostgreSQL on loopback with fresh data directories and per-run credentials. The program accepts only the PulseDB executable and PostgreSQL bin directory. It never loads web configuration, resolves saved connections or starts a workflow listener.
 
 Use a development account, a .NET SDK able to build net10.0, the .NET 10 runtime, a release PulseDB binary and TLS-enabled PostgreSQL 16 binaries including initdb and pg_ctl. The default S2G checkout is a sibling of the PulseDB directory. Override `S2GWeb` with the absolute path to the S2GPulseWeb.Web project directory if needed. The comparison uses the .NET driver projects in this tree. The local NuGet feed directory must exist. These examples use PowerShell in the repository root.
@@ -53,6 +55,10 @@ This mode skips the timed reads and query builder, retains correctness checks an
 
 For a separate tail latency check, set `BENCH_LONG_WRITES=1` with the write-only settings. This raises tracked saves from 100 to 1,000 and both four-writer cases from 240 to 2,400. The single-writer lease cases keep their original counts. The harness verifies all counters and both ownership fences. Unset `BENCH_LONG_WRITES` for standard comparisons.
 
+The [Linux indexed-write comparison](../../../benchmarks/automation-linux-writes.md) uses the standard and longer workloads plus a separate pool startup control. Set `BENCH_WARM_POOL=1` only for that control and leave `BENCH_LONG_WRITES` unset. Immediately before counter warm-up, the harness holds four open EF connections concurrently and returns all four to each provider's pool. The `POOL` record includes the elapsed time for this step. No mutations are issued during pool setup. This option is off by default.
+
+Each four-writer `LANES` record shows the first timed operation on each lane and the p99 of subsequent operations. The ordinary `SAMPLE` figures still include the first operations. Each PulseDB `SYNC` record gives the number of flushes in disjoint latency buckets with upper bounds of 1, 2, 4, 8, 16, 32 and 64 ms, followed by overflow. The histogram must sum to the measured flush count. A single flush may serve multiple operations.
+
 For the [reserved WAL experiment](../../../benchmarks/automation-wal-space.md), build the Linux server with `cargo build --locked --release --bin pulsedb --features linux-wal-reserve`. Keep the same .NET harness and PostgreSQL settings. The feature changes only the Linux primary WAL path. It reserves zero-initialized blocks beyond EOF and uses fdatasync for appends. Use a separate target directory for an unmodified control binary or copy it before rebuilding.
 
 ## Optional performance probes
@@ -61,6 +67,43 @@ Set `$env:BENCH_PROFILE = "1"` before the loop for the [optimization run](../../
 
 * Four separate lease keys are renewed first by one caller and then by four concurrent callers with one key per caller. Each phase has 12 warm-ups and 240 timed calls per database. All calls use the linked S2G lease service. Owner and fence readbacks must match all renewals, including warm-ups.
 * PulseDB runs EXPLAIN ANALYZE for a count, a grouped count with sum and an indexed left join with all mapped columns. Each query has five warm-ups followed by 40 samples of the server's elapsed_us field. These probes exclude client work and use independently written queries to measure the relevant engine operations.
+
+See the [tracked workflow comparison](../../../benchmarks/automation-relations.md) for paired release results, allocation measurements and the effect of running each provider first.
+
+## Cold workflow comparison
+
+The [key conversion and tracking benchmark](../../../benchmarks/automation-keys.md) includes a separate mode for the first 40 tracked personal workflow loads after seeding. Both providers use the same query and synthetic data. Each call creates and disposes a context. With the default LINQ path the first call includes query compilation. Database initialization, seeding, opening the initial pooled connection and model initialization have already occurred. No warmup loads are discarded.
+
+Use the same TLS, durability and fixture arguments as the regular run. Set `BENCH_COLD_PERSONAL=1` for the diagnostic process only. Alternate `PULSE_BENCH_FIRST=pulse` and `PULSE_BENCH_FIRST=pg` across fresh processes. This mode skips other workloads. It emits one `COLD` JSON record per provider including all timings, the first load, nearest-rank percentiles and process-wide allocated bytes. The allocation counter includes framework and background allocations. It is not retained memory. Clear `BENCH_COLD_PERSONAL` before running the standard 15 workloads.
+
+## Compiled query and runtime options
+
+[The compiled query comparison](../../../benchmarks/automation-compiled.md) uses the same linked models and workload. `BENCH_QUERY_MODE` selects the personal list path for **both** providers.
+
+| Value | Behavior |
+|---|---|
+| `linq` (default) | Ordinary tracked Include and ToListAsync. |
+| `compiled` | Create the EF compiled delegate ahead of time. The first call compiles the executor. |
+| `prepared` | Invoke the compiled delegate once without enumerating. EF constructs the materializer during initialization. No list is loaded before timing. |
+
+The opt-in `WorkflowServer` build property enables server garbage collection and disables tiered compilation for the benchmark executable. JIT compilation then spends more time optimizing code on first use. Both providers share the same process settings. The default executable and the driver packages retain their usual settings.
+
+After the restore above, build two separate outputs in PowerShell.
+
+```powershell
+dotnet publish drivers/dotnet/Automation -c Release --no-restore -o .run/automation-default
+dotnet publish drivers/dotnet/Automation -c Release --no-restore -p:WorkflowServer=true -o .run/automation-server
+```
+
+The optional Windows ReadyToRun profile adds native code for eligible methods at publish time. It requires the runtime-specific restore and compiler pack. EF still constructs the query executor at runtime.
+
+```powershell
+dotnet publish drivers/dotnet/Automation -c Release -r win-x64 --self-contained false -p:WorkflowServer=true -p:PublishReadyToRun=true -o .run/automation-ready
+```
+
+Use the same server executable and PostgreSQL bin directory for each run. Use the environment flags in the [reproduction instructions](../../../benchmarks/automation-checkpoint.md#reproduction) and remove any process overrides of .NET tiering or GC. Use `linq` for the default output and `prepared` for the server output. Swap these two modes for controls that isolate the runtime from the query change. The `HOST` line reports the observed GC mode and the runtime configuration for tiering.
+
+`INIT` includes the database setup, fixture inserts and count checks for that provider. `PREPARE` is separate. In cold mode, `first_ms` measures the first load and `samples` contains all 40 timings. `inclusive_first_ms`, `inclusive_p95_ms` and `inclusive_per_second` charge preparation to the first request. Neither set includes fixture setup. GC pause time and allocation deltas are process-wide.
 
 ## Scope
 

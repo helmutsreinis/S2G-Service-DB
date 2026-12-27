@@ -90,6 +90,28 @@ fn setup() -> Result<(tempfile::TempDir, Database, Session)> {
     Ok((dir, db, s))
 }
 #[test]
+fn unique_probe_tracks_reassigned_key_across_checkpoint() -> Result<()> {
+    let (_dir, _db, mut s) = setup()?;
+    let read = "select n from d.x where tag='order'";
+    s.sql("insert into d.x(a,b,n,tag) values(1,1,7,'order')", V::Null)?;
+    s.checkpoint()?;
+    assert_eq!(s.sql(read, V::Null)?, json!([{"n":7}]));
+    s.sql("update d.x set tag='old' where tag='order'", V::Null)?;
+    assert_eq!(s.sql(read, V::Null)?, json!([]));
+    s.sql("insert into d.x(a,b,n,tag) values(1,2,9,'order')", V::Null)?;
+    assert_eq!(s.sql(read, V::Null)?, json!([{"n":9}]));
+    assert!(
+        s.sql("insert into d.x(a,b,n,tag) values(1,3,10,'order')", V::Null)
+            .is_err()
+    );
+    s.checkpoint()?;
+    assert_eq!(s.sql(read, V::Null)?, json!([{"n":9}]));
+    s.sql("delete from d.x where tag='order'", V::Null)?;
+    assert_eq!(s.sql(read, V::Null)?, json!([]));
+    Ok(())
+}
+
+#[test]
 fn conflict_targets_and_rollback() -> Result<()> {
     let (_dir, db, mut s) = setup()?;
     let up = "upsert into d.x(a,b,tag,n) values(1,2,'foo',@n)";

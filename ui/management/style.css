@@ -329,6 +329,11 @@ b {
   gap: 8px;
   margin: 28px 0 12px;
 }
+.writes .checkpoint-timings > summary {
+  cursor: pointer;
+  font-weight: 600;
+  padding: 5px 0;
+}
 .writes .report-heading h3 {
   margin: 0;
 }
@@ -2210,3 +2215,61 @@ nav.tool-nav {min-height:37px}
 .row-ref-list .relation-title b{font:600 13px var(--mono);color:var(--green)}
 .row-ref-list .relation-title button{display:flex;align-items:center;gap:6px;padding:5px 9px;margin-left:8px}
 .row-ref-list .relation-card code{margin:0 0 0 23px}
+
+/* Integration builder */
+.ig-launch,.integration button,.ig-head,.ig-tabs,.ig-tools,.ig-foot,.integration .ig-check,.ig-fields label {
+  display:flex;align-items:center;gap:7px
+}
+.ig-launch {align-self:flex-start;margin-top:12px}
+.integration {background:var(--panel);color:inherit;border:1px solid var(--line);border-radius:10px;padding:0;width:min(1010px,96vw);height:min(740px,92dvh);box-shadow:0 20px 70px #0005;font-size:12px}
+.integration[open] {display:flex;flex-direction:column}
+.integration::backdrop {background:#080e1890}
+.integration button {white-space:nowrap;padding:6px 10px}
+.ig-head,.ig-foot,.ig-tools {padding:10px 15px;flex-wrap:wrap}
+.ig-head {padding:13px 15px;border-bottom:1px solid var(--line)}
+.ig-head>svg,.ig-fields svg,.ig-foot strong,.ig-azure [role=status] {color:var(--green)}
+.ig-head strong {font-size:15px}
+.ig-head code {color:var(--dim);margin-left:7px;overflow-wrap:anywhere}
+.ig-head span,.ig-tools span {margin-left:auto;color:var(--dim)}
+.ig-foot {border-top:1px solid var(--line);color:var(--dim)}
+.ig-foot strong {margin-left:auto}
+.ig-body {display:grid;grid-template-columns:235px minmax(0,1fr);flex:1;min-height:0}
+.ig-options,.ig-main {display:flex;flex-direction:column;min-width:0;min-height:0}
+.ig-options {gap:9px;padding:15px;border-right:1px solid var(--line);overflow:auto}
+.ig-options .ig-tools {padding:0;justify-content:space-between}
+.ig-options small,.ig-help,.ig-azure p {font-size:12px;color:var(--dim);line-height:1.55}
+.integration :is(input:not([type=checkbox]),select) {display:block;width:100%;margin-top:4px;padding:6px 8px}
+.integration input[type=checkbox] {margin:0;accent-color:var(--green)}
+.ig-fields {flex:1;min-height:90px;overflow:auto}
+.ig-fields label {padding:5px 3px;cursor:pointer}
+.ig-fields label:hover {background:var(--soft)}
+.ig-fields span {overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.ig-fields small {margin-left:auto;font:11px var(--mono)}
+.ig-tabs {padding:6px 12px 0;gap:1px;flex-wrap:wrap;border-bottom:1px solid var(--line)}
+.ig-tabs button {border:0;border-bottom:2px solid transparent;border-radius:0;padding:10px}
+.ig-tabs button[aria-pressed=true] {border-color:var(--green);color:var(--green)}
+.ig-main {background:var(--bg);overflow:auto}
+.ig-main .ig-tools {background:var(--panel)}
+.integration pre {border:1px solid var(--line);padding:14px;background:var(--bg);white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.65 var(--mono);user-select:text}
+.integration pre.ig-code {margin:0;border-width:1px 0;flex:1;min-height:110px;overflow:auto;padding:16px 21px;tab-size:4}
+.ig-help,.ig-azure,.ig-main>p {padding:12px 16px}
+.ig-azure {overflow:auto}
+.ig-azure p {margin:4px 0}
+.ig-azure fieldset {border:0;display:grid;gap:6px;min-width:0;margin:0;padding:0}
+.ig-azure .ig-tools {padding:0;background:none}
+.ig-azure button.primary {justify-content:center}
+.ig-azure [role=status] {margin-top:10px;overflow-wrap:anywhere;user-select:text}
+@media(max-width:760px){.ig-body{grid-template-columns:180px minmax(0,1fr)}.ig-options{padding:9px}.ig-tabs button{padding:6px}.ig-head code{max-width:45vw}}
+@media(max-height:550px){.ig-body{min-height:390px}.integration{overflow:auto}}
+.ig-azure details {margin:6px 0;color:var(--dim)}
+.ig-azure summary {cursor:pointer}
+.ig-azure small {color:var(--dim);font-size:12px}
+.ig-azure .az-pair {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(235px,100%),1fr));gap:9px}
+.az-pair label,.az-target label {min-width:0}
+.az-pair button {justify-content:center}
+.az-pair button[aria-pressed=true] {border-color:var(--green);color:var(--green);background:var(--soft)}
+.az-target {display:flex;align-items:end;gap:8px;flex-wrap:wrap}
+.az-target label {flex:1 1 190px}
+.az-list {padding:7px 12px;border:1px solid var(--line);border-radius:6px;max-height:150px;overflow:auto;overflow-wrap:anywhere}
+.az-list div {display:flex;justify-content:space-between;border-top:1px solid var(--line);margin-top:3px;padding-top:3px;gap:6px}
+.az-list span {color:var(--dim)}

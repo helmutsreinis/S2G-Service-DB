@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
+  Code2,
   ArrowDownLeft,
   ArrowLeft,
   ArrowUpRight,
@@ -51,11 +52,13 @@ export function TableMenu({
   browse,
   diagram,
   inspect,
+  integrate,
   prepare,
   close,
 }: Actions & {
   point: TablePoint;
   inspect: () => void;
+  integrate: () => void;
   prepare: (sql: string) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -134,6 +137,10 @@ export function TableMenu({
       >
         <FileCode2 />
         Generate SELECT
+      </button>
+      <button role="menuitem" onClick={() => act(integrate)}>
+        <Code2 />
+        Integration builder
       </button>
     </div>
   );

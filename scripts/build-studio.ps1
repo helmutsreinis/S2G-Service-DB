@@ -13,8 +13,10 @@ try {
     if ($LASTEXITCODE) { throw 'Editor build failed.' }
     cargo build --locked --release --features ui --bin pulsedb --bin studio-migrations
     if ($LASTEXITCODE) { throw 'Server build failed.' }
-    $version = (Get-Content Cargo.toml | Select-String '^version = "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
-    dotnet publish ui/desktop -c Release "-p:Version=$version" -o $out
+    # Studio versions independently of the bundled Rust server.
+    $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
+    $server = (Resolve-Path (Join-Path $target 'release/pulsedb.exe')).Path
+    dotnet publish ui/desktop -c Release "-p:ServerBinary=$server" -o $out
     if ($LASTEXITCODE) { throw 'Desktop build failed.' }
     dotnet publish drivers/dotnet/StudioDiscovery -c Release -o (Join-Path $out 'EF')
     if ($LASTEXITCODE) { throw 'EF discovery worker build failed.' }

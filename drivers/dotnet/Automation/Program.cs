@@ -49,17 +49,28 @@ try
         using var pool = new PulsePool(new PulseOptions(port, "admin", secret, cert), 4);
         var pulse = new ContextFactory(new DbContextOptionsBuilder<ApplicationDbContext>().UsePulseDB(pool).Options);
         var local = new ContextFactory(new DbContextOptionsBuilder<ApplicationDbContext>().UseNpgsql(postgres).Options);
+        bool cold = Environment.GetEnvironmentVariable("BENCH_COLD_PERSONAL") == "1";
         bool writesOnly = Environment.GetEnvironmentVariable("BENCH_WRITES_ONLY") == "1";
         var host = OperatingSystem.IsWindows() ? "Windows" : OperatingSystem.IsLinux() ? "Linux" : "other";
         var volume = DriveInfo.GetDrives()
             .Where(d => temp.FullName.StartsWith(d.RootDirectory.FullName, StringComparison.Ordinal))
             .MaxBy(d => d.Name.Length);
-        Console.WriteLine($"HOST {host} runtime={Environment.Version} filesystem={volume?.DriveFormat} writes_only={writesOnly}");
+        Console.WriteLine($"HOST {host} runtime={Environment.Version} filesystem={volume?.DriveFormat} writes_only={writesOnly} server_gc={System.Runtime.GCSettings.IsServerGC} tiered={AppContext.GetData("System.Runtime.TieredCompilation") ?? "default"}");
         var order = Environment.GetEnvironmentVariable("PULSE_BENCH_FIRST") == "pulse" ? new[] { pulse, local } : new[] { local, pulse };
         foreach (var factory in order)
         {
             var suite = new Workload(factory == local ? "pg" : "pulse", factory, factory == local ? null : pool);
+            var initialization = Stopwatch.StartNew();
             await suite.Seed();
+            initialization.Stop();
+            Console.WriteLine($"INIT {(factory == local ? "pg" : "pulse")} {initialization.Elapsed.TotalMilliseconds:F3} ms");
+            if (cold || !writesOnly) suite.InitializePersonal(Environment.GetEnvironmentVariable("BENCH_QUERY_MODE") ?? "linq");
+            if (cold)
+            {
+                await suite.ColdPersonal();
+                if (factory == local) await pg.Verify(postgres, "after");
+                continue;
+            }
             if (!writesOnly)
             {
                 await using (var db = factory.CreateDbContext())
@@ -73,7 +84,7 @@ try
             if (suite.Failures > 0) Environment.ExitCode = 1;
         }
         // Keep optional experiments after both standard workloads.
-        if (writesOnly || Environment.GetEnvironmentVariable("BENCH_PROFILE") == "1")
+        if (!cold && (writesOnly || Environment.GetEnvironmentVariable("BENCH_PROFILE") == "1"))
         {
             foreach (var factory in order)
             {

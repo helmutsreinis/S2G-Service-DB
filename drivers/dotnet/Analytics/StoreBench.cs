@@ -149,6 +149,11 @@ internal static class StoreBench
                         await Checkpoint();
                         history.Add([3,t,Now(),1]);
                         Console.WriteLine($"checkpoint {t:F0}..{Now():F0}");
+                        if (!pg)
+                        {
+                            var stats = await admin.CommandAsync(new { op="write_stats" });
+                            Console.WriteLine("profile " + stats.GetProperty("checkpoint").GetRawText());
+                        }
                     }
                     return history;
                 }

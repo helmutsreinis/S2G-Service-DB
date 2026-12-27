@@ -3,6 +3,11 @@
     <OutputType>Exe</OutputType>
     <S2GWeb Condition="'$(S2GWeb)' == ''">$(MSBuildProjectDirectory)/../../../../S2G-Pulse-Web/S2GPulseWeb.Web</S2GWeb>
   </PropertyGroup>
+  <!-- Opt in per executable. Both TLS providers run under this same host. -->
+  <PropertyGroup Condition="'$(WorkflowServer)' == 'true'">
+    <ServerGarbageCollection>true</ServerGarbageCollection>
+    <TieredCompilation>false</TieredCompilation>
+  </PropertyGroup>
   <ItemGroup>
     <Compile Include="$(S2GWeb)/Data/WorkflowCanvasAsset.cs" Link="Engine/%(Filename).cs" />
     <ProjectReference Include="../PulseDB.EntityFrameworkCore/PulseDB.EntityFrameworkCore.csproj" />

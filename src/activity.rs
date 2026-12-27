@@ -243,7 +243,12 @@ impl Session {
                 .source = source;
         }
     }
-    pub(super) fn run_inner(&mut self, q: V, statement: Option<&Statement>) -> Result<V> {
+    pub(super) fn run_inner(
+        &mut self,
+        q: V,
+        statement: Option<&Statement>,
+        columns: Option<&mut Vec<String>>,
+    ) -> Result<V> {
         let op = q["op"].as_str().unwrap_or_default();
         let mut request = self
             .live
@@ -256,7 +261,7 @@ impl Session {
         }
         let _context =
             Context(CURRENT.replace(request.as_ref().map_or((0, 0), |r| (r.login.id, r.id))));
-        let result = self.run_logged(q, statement, request.as_ref());
+        let result = self.run_logged(q, statement, request.as_ref(), columns);
         if let Some(c) = &self.live {
             c.transaction(self);
         }

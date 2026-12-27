@@ -250,6 +250,7 @@ static void Check(bool ok, string detail)
 
 static async Task Run(PulsePool pool, int port, string secret, byte[] cert, bool migrationBench)
 {
+    await KeyGraphs.Verify(pool);
     await TestWrites(new DbContextOptionsBuilder<Inventory>().UsePulseDB(pool).Options);
     using (var batchPool = new PulsePool(new PulseOptions(port, "admin", secret, cert), 4))
     using (var batchObserver = await pool.RentAsync())
@@ -880,6 +881,37 @@ static async Task TestRelations(Relations db)
     db.Add(new Child { Id = 7, ParentId = 42, Parent = null! });
     try { await db.SaveChangesAsync(); throw new Exception("missing parent allowed"); }
     catch (DbUpdateException e) when (e.InnerException is PulseException) { }
+    db.ChangeTracker.Clear();
+
+    // Exercise repeated parent values across a dense Include and a null
+    // right-hand row. EF must still track separate entities and fix up links.
+    await using var tx = await db.Database.BeginTransactionAsync();
+    for (int i = 0; i < 10; i++)
+    {
+        var item = new Parent { Id = 100 + i, Title = "Shared title " + i / 2 };
+        db.Add(item);
+        if (i % 3 != 0)
+            for (int j = 0; j < 4; j++)
+                db.Add(new Child { Id = 200 + i * 4 + j, Parent = item });
+    }
+    await db.SaveChangesAsync();
+    db.ChangeTracker.Clear();
+    var loaded = await db.Set<Parent>().Where(x => x.Id >= 100).Include(x => x.Children)
+        .OrderBy(x => x.Id).ToListAsync();
+    Check(loaded.Count == 10 && db.ChangeTracker.Entries<Child>().Count() == 24, "tracked graph count");
+    for (int i = 0; i < loaded.Count; i++)
+    {
+        var owner = loaded[i];
+        Check(owner.Id == 100 + i && owner.Title == "Shared title " + i / 2 &&
+            owner.Children.Count == (i % 3 == 0 ? 0 : 4) &&
+            owner.Children.All(c => ReferenceEquals(owner, c.Parent) && c.ParentId == owner.Id),
+            "tracked graph identity and empty children");
+    }
+    loaded[3].Title = "edited";
+    Check(await db.SaveChangesAsync() == 1, "update only one repeated title");
+    db.ChangeTracker.Clear();
+    Check((await db.Set<Parent>().SingleAsync(p => p.Id == 102)).Title == "Shared title 1", "adjacent parent unchanged");
+    await tx.RollbackAsync();
     db.ChangeTracker.Clear();
 }
 

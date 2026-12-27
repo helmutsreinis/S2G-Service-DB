@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using PulseDB.Client;
+using PulseDB.EntityFrameworkCore;
+using System.Linq.Expressions;
 using S2GPulseWeb.Web.Data;
 using S2GPulseWeb.Web.Logic;
 
@@ -9,6 +11,7 @@ internal sealed class Workload(string name, ContextFactory factory, PulsePool? p
 {
     internal const int Size = 1000;
     static readonly bool LongWrites = Environment.GetEnvironmentVariable("BENCH_LONG_WRITES") == "1";
+    static readonly bool WarmPool = Environment.GetEnvironmentVariable("BENCH_WARM_POOL") == "1";
     static readonly int ConcurrentWrites = LongWrites ? 2400 : 240;
     internal static Guid Key(int i) => new(i, 1, 2, new byte[8]);
     static readonly TimeSpan Ttl = TimeSpan.FromMinutes(5);
@@ -61,6 +64,17 @@ internal sealed class Workload(string name, ContextFactory factory, PulsePool? p
             }
             await Task.WhenAll(Enumerable.Range(0, parallel).Select(Lane));
             timer.Stop();
+            if (parallel > 1)
+            {
+                var first = samples[..parallel];
+                var rest = samples[parallel..].Order().ToArray();
+                Console.WriteLine("LANES " + JsonSerializer.Serialize(new
+                {
+                    provider = name, label, warm_pool = WarmPool,
+                    first_ms = first.Select(v => Math.Round(v, 3)),
+                    remaining_p99_ms = Math.Round(rest[(int)Math.Ceiling(rest.Length * .99) - 1], 3)
+                }));
+            }
             if (profile)
             {
                 var after = await Counters();
@@ -68,6 +82,10 @@ internal sealed class Workload(string name, ContextFactory factory, PulsePool? p
                     "apply_ns", "events_ns", "encode_ns", "publish_ns", "waits" }
                     .ToDictionary(key => key, key => after.GetProperty(key).GetInt64() - before.GetProperty(key).GetInt64());
                 Console.WriteLine($"WRITES {label} {JsonSerializer.Serialize(delta)}");
+                var sync = after.GetProperty("sync_histogram").EnumerateArray()
+                    .Zip(before.GetProperty("sync_histogram").EnumerateArray(), (a, b) => a.GetInt64() - b.GetInt64()).ToArray();
+                Require(sync.Length == 8 && sync.Sum() == delta["flushes"], "WAL sync histogram");
+                Console.WriteLine($"SYNC {label} {JsonSerializer.Serialize(sync)}");
             }
             Array.Sort(samples);
             double At(double q) => Math.Round(samples[(int)Math.Ceiling(count * q) - 1], 3);
@@ -286,6 +304,23 @@ internal sealed class Workload(string name, ContextFactory factory, PulsePool? p
             provider = name, context = Stage(stages.Select(x => x.context)), lookup = Stage(stages.Select(x => x.lookup)),
             edit = Stage(stages.Select(x => x.edit)), save = Stage(stages.Select(x => x.save))
         }));
+        if (WarmPool)
+        {
+            // Separate control for connection startup. Hold four physical
+            // leases at once on both providers without executing any updates.
+            var start = Stopwatch.GetTimestamp();
+            var contexts = new List<ApplicationDbContext>();
+            try
+            {
+                for (int i = 0; i < 4; i++) contexts.Add(factory.CreateDbContext());
+                await Task.WhenAll(contexts.Select(db => db.Database.OpenConnectionAsync()));
+            }
+            finally
+            {
+                foreach (var context in contexts) await context.DisposeAsync();
+            }
+            Console.WriteLine($"POOL {name} connections=4 elapsed_ms={Stopwatch.GetElapsedTime(start).TotalMilliseconds:F3}");
+        }
         await Measure("increment4", ConcurrentWrites, async i =>
         {
             await using var db = factory.CreateDbContext();
@@ -456,15 +491,90 @@ internal sealed class Workload(string name, ContextFactory factory, PulsePool? p
             CheckGraph(wf, i);
             await tx.CommitAsync();
         });
-        await Measure("personal", 40, async i =>
+        await Measure("personal", 40, Personal);
+    }
+
+    private Func<ApplicationDbContext, string, IAsyncEnumerable<Workflow>>? personal;
+    private double preparationMs;
+    private long preparationBytes;
+    private string queryMode = "linq";
+
+    // Never share an EF compiled delegate between provider models.
+    internal void InitializePersonal(string mode)
+    {
+        queryMode = mode;
+        if (mode == "linq") return;
+        long bytes = GC.GetTotalAllocatedBytes(true);
+        long start = Stopwatch.GetTimestamp();
+        Expression<Func<ApplicationDbContext, string, IQueryable<Workflow>>> query =
+            (db, user) => db.Workflows.Include(w => w.Nodes)
+                .Where(w => w.OwnerId == user && w.OrganizationId == null)
+                .OrderByDescending(w => w.UpdatedAt);
+        using (var context = factory.CreateDbContext())
         {
-            await using var db = factory.CreateDbContext();
-            var user = $"user{i % 20}";
-            var list = await db.Workflows.Include(w => w.Nodes)
+            personal = mode switch
+            {
+                "prepared" => PulseCompiledQuery.Prepare(context, "compile", query),
+                "compiled" => EF.CompileAsyncQuery(query),
+                _ => throw new ArgumentException("Expected linq, compiled or prepared")
+            };
+        }
+        preparationMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        preparationBytes = GC.GetTotalAllocatedBytes(true) - bytes;
+        Console.WriteLine($"PREPARE {name} {mode} {preparationMs:F4} ms {preparationBytes} bytes");
+    }
+
+    private async Task Personal(int i)
+    {
+        await using var db = factory.CreateDbContext();
+        var user = $"user{i % 20}";
+        List<Workflow> list;
+        if (personal == null)
+            list = await db.Workflows.Include(w => w.Nodes)
                 .Where(w => w.OwnerId == user && w.OrganizationId == null)
                 .OrderByDescending(w => w.UpdatedAt).ToListAsync();
-            Require(list.Count == 50 && list[0].Id == Key(980 + i % 20) &&
-                list.All(w => w.Nodes.Count == 4 && w.OwnerId == user), "personal workflow list");
-        });
+        else
+        {
+            list = [];
+            await foreach (var workflow in personal(db, user)) list.Add(workflow);
+        }
+        Require(list.Count == 50 && list[0].Id == Key(980 + i % 20) &&
+            list.All(w => w.Nodes.Count == 4 && w.OwnerId == user), "personal workflow list");
+    }
+
+    // No query warmups. Also charge opt-in initialization to the first
+    // sample so work moved to startup remains visible.
+    internal async Task ColdPersonal()
+    {
+        const int count = 40;
+        var samples = new double[count];
+        var bytes = GC.GetTotalAllocatedBytes(true);
+        var pauses = GC.GetTotalPauseDuration();
+        int collections = GC.CollectionCount(0);
+        var clock = Stopwatch.StartNew();
+        for (int i = 0; i < count; i++)
+        {
+            long start = Stopwatch.GetTimestamp();
+            await Personal(i);
+            samples[i] = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        }
+        clock.Stop();
+        int gen0 = GC.CollectionCount(0) - collections;
+        var pauseTime = GC.GetTotalPauseDuration() - pauses;
+        var allocated = GC.GetTotalAllocatedBytes(true) - bytes;
+        var sorted = samples.Order().ToArray();
+        var inclusive = (double[])samples.Clone();
+        inclusive[0] += preparationMs;
+        Array.Sort(inclusive);
+        Console.WriteLine("COLD " + JsonSerializer.Serialize(new
+        {
+            provider = name, label = "personal", count, warmups = 0, first_ms = samples[0],
+            p50_ms = sorted[19], p95_ms = sorted[37], p99_ms = sorted[39],
+            per_second = Math.Round(count / clock.Elapsed.TotalSeconds, 1),
+            queryMode, preparation_ms = preparationMs, preparation_bytes = preparationBytes,
+            inclusive_first_ms = samples[0] + preparationMs, inclusive_p95_ms = inclusive[37],
+            inclusive_per_second = Math.Round(1000 * count / (clock.Elapsed.TotalMilliseconds + preparationMs), 1),
+            gen0, pause_ms = pauseTime.TotalMilliseconds, process_allocated_bytes = allocated, samples
+        }));
     }
 }

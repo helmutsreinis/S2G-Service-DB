@@ -160,6 +160,26 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect, retainAudit }
           <p>{cp.pages.depth ? "Incremental" : "Full"} checkpoint · {count(cp.pages.written_pages, "page")} written,
             {" "}{cp.pages.reused_pages.toLocaleString()} reused from {count(cp.pages.source_files, "earlier file")}.
             {" "}{cp.pages.reused_bytes.toLocaleString()} bytes reused.</p>
+          {Number.isFinite(cp.pages.encode_pages_us) && (
+            <details className="checkpoint-timings">
+              <summary>Checkpoint timings</summary>
+              <dl>
+                {([
+                  ["Page output", cp.pages.encode_pages_us],
+                  ["Rank updates", cp.pages.rank_us],
+                  ["Remaining catalog work", cp.pages.encode_catalog_us],
+                  ["Final file sync", cp.pages.file_sync_us],
+                  ["WAL copy wait", cp.copy_wait_us],
+                  ["Continuation sync", cp.pages.continuation_sync_us],
+                  ["Manifest publication", cp.pages.publish_us],
+                ] as [string, number][]).map(([label, us]) => (
+                  <div key={label}><dt>{label}</dt><dd>{Number.isFinite(us) ? avg(us, 1000) + " ms" : "—"}</dd></div>
+                ))}
+              </dl>
+              <p>Catalog encoding can overlap page output. Final file sync excludes earlier background flushes.
+                {" "}Elapsed includes setup and handoff, so these timings may not add up to the total.</p>
+            </details>
+          )}
           <p role="status">Last checkpoint published through sequence {cp.published_seq.toLocaleString()}.
             {" "}{cp.copied_bytes.toLocaleString()} log bytes copied during rotation.</p>
         </>

@@ -25,6 +25,7 @@ internal sealed class Workspace(Connection profile, Server server, bool light) :
     readonly string nonce = Convert.ToBase64String(RandomNumberGenerator.GetBytes(24));
     string settingsRoot = "";
     string traceRoot = "";
+    readonly AzureFunctions azure = new();
 
     public async Task Initialize(string root)
     {
@@ -70,14 +71,27 @@ internal sealed class Workspace(Connection profile, Server server, bool light) :
             var message = data.RootElement;
             id = message.GetProperty("id").GetString();
             if (!Guid.TryParse(id, out _)) return;
-            if (message.GetProperty("action").GetString() == "traces")
+            if (message.GetProperty("action").GetString() == "azure")
+            {
+                if (Window.GetWindow(View) is not Window parent) return;
+                try
+                {
+                    var result = await azure.Apply(parent, message);
+                    if (View.CoreWebView2 == core && core.Source == Address.AbsoluteUri)
+                        core.PostWebMessageAsJson(JsonSerializer.Serialize(new { id, result }));
+                    return;
+                }
+                catch (AzureFunctions.PublishError ex) { error = ex.Message; }
+                catch (Exception) { error = "Azure operation failed. Check CLI installation, permissions and the deployment status."; }
+            }
+            else if (message.GetProperty("action").GetString() == "traces")
             {
                 var result = await Task.Run(() => TraceStorage.Apply(traceRoot, profile, message));
                 if (View.CoreWebView2 == core && core.Source == Address.AbsoluteUri)
                     core.PostWebMessageAsJson(JsonSerializer.Serialize(new { id, result }));
                 return;
             }
-            switch (message.GetProperty("action").GetString())
+            if (error == null) switch (message.GetProperty("action").GetString())
             {
                 case "status": saved = Vault.Read(profile, true) != null; break;
                 case "forget": Vault.Forget(profile); break;

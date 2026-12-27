@@ -115,6 +115,7 @@ impl Run {
 pub(super) struct Sorter {
     charge: crate::budget::QueryCharge,
     pub top: Option<usize>,
+    pub names_size: usize,
     directions: Vec<bool>,
     block: Vec<Entry>,
     bytes: usize,
@@ -139,12 +140,17 @@ impl Sorter {
     }
     pub fn push(&mut self, tx: &Txn, keys: Vec<V>, row: V) -> Result<()> {
         let entry = (keys, row);
-        let mut size = crate::snapshots::Count::default();
-        serde_json::to_writer(&mut size, &entry)?;
-        if size.0 > FRAME as u64 {
+        let size = if self.names_size > 0 {
+            3 + array_size(&entry.0)? + result_size(&entry.1)? + self.names_size
+        } else {
+            let mut size = crate::snapshots::Count::default();
+            serde_json::to_writer(&mut size, &entry)?;
+            size.0 as usize
+        };
+        if size > FRAME {
             fail!("sort record too large")
         }
-        let n = size.0 as usize + size_of::<Entry>() + entry.0.len() * size_of::<V>();
+        let n = size + size_of::<Entry>() + entry.0.len() * size_of::<V>();
         // The global first K cannot contain a record ranked after K
         // in its own run. Stable ordering keeps earlier ties first.
         if let Some(k) = self.top
@@ -156,7 +162,8 @@ impl Sorter {
             let mut retained = crate::snapshots::Count::default();
             for item in &self.block {
                 serde_json::to_writer(&mut retained, item)?;
-                retained.0 += (size_of::<Entry>() + item.0.len() * size_of::<V>()) as u64;
+                retained.0 +=
+                    (self.names_size + size_of::<Entry>() + item.0.len() * size_of::<V>()) as u64;
             }
             self.bytes = retained.0 as usize;
         }
@@ -346,6 +353,7 @@ pub(super) struct Ordered<'a> {
     having: &'a [V],
     kinds: Vec<Option<u8>>,
     pub sorter: Sorter,
+    pub positions: Vec<Option<usize>>,
 }
 impl<'a> Ordered<'a> {
     pub fn new(order: &'a [V], having: &'a [V]) -> Self {
@@ -353,6 +361,7 @@ impl<'a> Ordered<'a> {
             order,
             having,
             kinds: vec![None; order.len()],
+            positions: Vec::new(),
             sorter: Sorter::new(order.iter().map(|term| term[1] == true).collect()),
         }
     }
@@ -390,7 +399,12 @@ impl<'a> Ordered<'a> {
         let mut keys = Vec::with_capacity(self.order.len());
         for (index, (term, kind)) in self.order.iter().zip(&mut self.kinds).enumerate() {
             let name = term[0].as_str().ok_or_else(|| invalid("order"))?;
-            let key = match row.get(name) {
+            let projected = match self.positions.get(index) {
+                Some(Some(slot)) => row.get(*slot),
+                Some(None) => None,
+                None => row.get(name),
+            };
+            let key = match projected {
                 Some(value) => value.clone(),
                 None => hidden(index)?,
             };

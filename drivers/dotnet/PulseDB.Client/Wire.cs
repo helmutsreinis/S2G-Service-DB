@@ -72,6 +72,65 @@ internal sealed class ExchangeProbe
     }
 }
 
+// Per command, never shared by leases. Only ADO readers opt in.
+internal sealed class ReaderProjection : IDisposable
+{
+    internal string[]? Names;
+    internal JsonElement[]? Rows;
+    private byte[]? buffer;
+    private JsonDocument? document;
+
+    // A buffered reader can outlive the connection lease. Never parse
+    // against the wire's reusable frame, even when the lease is pooled.
+    internal Memory<byte> Rent(int length)
+    {
+        buffer = ArrayPool<byte>.Shared.Rent(length);
+        return buffer.AsMemory(0, length);
+    }
+
+    internal JsonElement Parse(ReadOnlyMemory<byte> data, JsonDocumentOptions options)
+    {
+        document = JsonDocument.Parse(data, options);
+        return document.RootElement;
+    }
+
+    public void Dispose()
+    {
+        document?.Dispose();
+        document = null;
+        if (buffer != null) ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        buffer = null;
+    }
+
+    internal void Bind(JsonElement columns, JsonElement rows)
+    {
+        if (columns.ValueKind != JsonValueKind.Array || columns.GetArrayLength() == 0 ||
+            rows.ValueKind != JsonValueKind.Array || rows.GetArrayLength() == 0)
+            throw new InvalidDataException("Invalid projection");
+        var names = new string[columns.GetArrayLength()];
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        int i = 0;
+        foreach (var column in columns.EnumerateArray())
+        {
+            if (column.GetString() is not string name || !seen.Add(name))
+                throw new InvalidDataException("Invalid projection column");
+            names[i++] = name;
+        }
+        var validated = new JsonElement[rows.GetArrayLength()];
+        int index = 0;
+        foreach (var row in rows.EnumerateArray())
+        {
+            if (row.ValueKind != JsonValueKind.Array || row.GetArrayLength() < 1 ||
+                !row[0].TryGetUInt64(out ulong reused) || (names.Length < 64 && (reused >> names.Length) != 0) ||
+                (index == 0 && reused != 0) || row.GetArrayLength() != names.Length - System.Numerics.BitOperations.PopCount(reused) + 1)
+                throw new InvalidDataException("Invalid projection row");
+            validated[index++] = row;
+        }
+        Rows = validated;
+        Names = names;
+    }
+}
+
 internal sealed class Wire : IDisposable
 {
     private readonly TcpClient socket;
@@ -125,6 +184,8 @@ internal sealed class Wire : IDisposable
     internal readonly OrderedDictionary<string, string> Statements = new();
     internal bool Broken { get; private set; }
     internal bool PreparedSets { get; private set; }
+    private const string DeltaRows = "reuse64";
+    private bool deltaRows;
     internal long Created { get; } = Environment.TickCount64;
     internal long LastUsed { get; private set; } = Environment.TickCount64;
 
@@ -155,7 +216,7 @@ internal sealed class Wire : IDisposable
                 EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                 AllowTlsResume = false
             }, limit.Token).ConfigureAwait(false);
-            var auth = new { version = 1, user = options.User, password = options.Password, prepare_sets = true };
+            var auth = new { version = 1, user = options.User, password = options.Password, prepare_sets = true, row_format = DeltaRows };
             var reply = await wire.Exchange(auth, null, limit.Token).ConfigureAwait(false);
             if (reply.GetInt32() != 1) throw new PulseException("VERSION", "Protocol version mismatch");
             return wire;
@@ -169,14 +230,17 @@ internal sealed class Wire : IDisposable
         }
     }
 
-    internal Task<JsonElement> Send(object command, CancellationToken token, ExchangeProbe? probe = null, Action<JsonElement>? validate = null)
+    internal Task<JsonElement> Send(object command, CancellationToken token, ExchangeProbe? probe = null, Action<JsonElement>? validate = null,
+        ReaderProjection? projection = null)
     {
         var request = ++next;
+        if (deltaRows && projection != null)
+            return Exchange(new { request, command, row_format = DeltaRows }, request, token, probe, validate, projection);
         return Exchange(new { request, command }, request, token, probe, validate);
     }
 
     private async Task<JsonElement> Exchange(object envelope, long? request, CancellationToken token,
-        ExchangeProbe? probe = null, Action<JsonElement>? validate = null)
+        ExchangeProbe? probe = null, Action<JsonElement>? validate = null, ReaderProjection? projection = null)
     {
         token.ThrowIfCancellationRequested();
         bool sending = false;
@@ -208,12 +272,13 @@ internal sealed class Wire : IDisposable
             int length = BinaryPrimitives.ReadInt32BigEndian(prefix.Span);
             if (length is <= 0 or > (4 << 20)) throw new InvalidDataException("Invalid PulseDB frame");
             frame.Clear();
-            var data = frame.GetMemory(length)[..length];
-            frame.Advance(length);
+            var owner = length >= 4096 ? projection : null;
+            var data = owner == null ? frame.GetMemory(length)[..length] : owner.Rent(length);
+            if (owner == null) frame.Advance(length);
             await tls.ReadExactlyAsync(data, limit.Token).ConfigureAwait(false);
             if (probe != null) probe.Body = Stopwatch.GetTimestamp();
-            // Parse into an owned element once. The result outlives the reusable TLS buffer.
-            var root = JsonElement.Parse(data.Span, new JsonDocumentOptions { AllowDuplicateProperties = false });
+            var options = new JsonDocumentOptions { AllowDuplicateProperties = false };
+            var root = owner == null ? JsonElement.Parse(data.Span, options) : owner.Parse(data, options);
             if (probe != null) probe.Parsed = Stopwatch.GetTimestamp();
             if (request.HasValue ? root.GetProperty("request").GetInt64() != request : root.TryGetProperty("request", out _))
                 throw new InvalidDataException("Unexpected request ID");
@@ -223,7 +288,15 @@ internal sealed class Wire : IDisposable
             if (success)
             {
                 if (!request.HasValue)
+                {
                     PreparedSets = root.TryGetProperty("prepare_sets", out var sets) && sets.ValueKind == JsonValueKind.True;
+                    deltaRows = root.TryGetProperty("row_format"u8, out var format) && format.ValueEquals(DeltaRows);
+                }
+                if (root.TryGetProperty("row_columns"u8, out var columns))
+                {
+                    if (projection == null) throw new InvalidDataException("Unexpected projection");
+                    projection.Bind(columns, ok);
+                }
                 if (probe != null) probe.Validated = Stopwatch.GetTimestamp();
                 return ok;
             }

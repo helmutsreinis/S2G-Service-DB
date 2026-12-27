@@ -758,6 +758,17 @@ impl Rows {
         self.delta.insert(key, Version { seq, body, _charge });
         Ok(())
     }
+    // A non-null key on a fully unique index can have only one live
+    // membership. Tombstones alone cannot rule out a base hit.
+    pub(crate) fn recent_member(&self, value: &str) -> Option<String> {
+        self.base.as_ref()?;
+        let low = format!("{value}\0");
+        let skip = low.len();
+        self.delta
+            .range::<_, String>((Included(low), Excluded(format!("{value}\x01"))))
+            .take(8)
+            .find_map(|(k, v)| v.body.as_ref().map(|_| k[skip..].to_owned()))
+    }
     pub fn members(&self, value: String) -> impl Iterator<Item = Result<String>> + '_ {
         self.members_after(value, None)
     }
@@ -1161,7 +1172,7 @@ pub(crate) use field_layout::Samples;
 mod index_run;
 #[path = "layout.rs"]
 mod layout;
-pub(crate) use layout::{Layout, MAX_DEPTH, PageStats, attach, write_pages};
+pub(crate) use layout::{Layout, MAX_DEPTH, PageStats, Plan, attach, write_pages};
 
 #[cfg(test)]
 mod tests {

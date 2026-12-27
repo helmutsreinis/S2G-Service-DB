@@ -84,6 +84,38 @@ internal static class Framing
         }
         Console.WriteLine("Fragmented frames, broken replies, cancellation and lost COMMIT passed");
 
+        // A malformed compact shape must fail before EF sees even the first row.
+        foreach (var bad in new[] {
+            """{"row_columns":["x"],"ok":[[1]]}""",
+            """{"row_columns":["a","a"],"ok":[[0,1,2]]}""",
+            """{"row_columns":["x"],"ok":[[0,1],[2,2]]}""",
+            """{"row_columns":["x"],"ok":[[0,1],[0]]}""",
+            """{"row_columns":["x"],"ok":[[0,1],[1,2]]}"""
+        })
+        {
+            async Task BadProjection()
+            {
+                using var tcp = await listener.AcceptTcpClientAsync(token);
+                using var io = new SslStream(tcp.GetStream());
+                await io.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = cert }, token);
+                var auth = await Read(io, token);
+                if (auth.GetProperty("row_format").GetString() != "reuse64") throw new Exception("Projection negotiation");
+                await Reply(io, """{"ok":1,"row_format":"reuse64"}""", token);
+                var frame = await Read(io, token);
+                if (frame.GetProperty("row_format").GetString() != "reuse64") throw new Exception("Projection request");
+                await Reply(io, "{\"request\":" + frame.GetProperty("request").GetRawText() + "," + bad[1..], token);
+            }
+            var invalid = BadProjection();
+            using var db = new PulseDB.Data.PulseConnection(opt);
+            await db.OpenAsync(token);
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "select x from test.items";
+            try { using var reader = await cmd.ExecuteReaderAsync(token); throw new Exception("Bad projection accepted"); }
+            catch (PulseException e) when (e.OutcomeUnknown && db.State == System.Data.ConnectionState.Broken) { }
+            await invalid;
+        }
+        Console.WriteLine("Malformed compact projections rejected");
+
         async Task<(int prepared, int removed, int executed)> CountFrames()
         {
             using var tcp = await listener.AcceptTcpClientAsync(token);

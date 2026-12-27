@@ -1,5 +1,18 @@
 # Measurements
 
+## Current comparisons
+
+| Question | Report | What to look for |
+|---|---|---|
+| How does PulseDB compare with PostgreSQL on S2G workflows? | [EF Core 10 over TLS](automation-compiled.md) | All 15 workloads, prepared queries, cold and warm runs, and the cost of the first request. |
+| How do writes behave on Linux? | [WSL2 ext4 write results](automation-linux-writes.md) | Five standard and sustained write cases, p99 and the remaining throughput gap. |
+| Can reads stay fast during checkpoints? | [Order processing and payment lookup](checkpoint-reads.md) | Node.js and .NET clients, worker counts, indexed lookups and checkpoint timing. |
+| How does concurrency affect tail latency? | [Contended orders](orders-tls.md) | Concurrent reservations and order processing with TLS enabled. |
+
+The S2G series uses synthetic data and linked application source. The [standard trial summaries](automation-compiled.jsonl), [cold samples](automation-compiled-cold.jsonl) and [confirmation samples](automation-compiled-confirm.jsonl) are separate measurements. For the prepared server profile, seven of eight runs cleared 7 ms p95 on personal lists. Pooling all 320 loads produced 7.08 ms. Use the [harness instructions](../drivers/dotnet/Automation/README.md#compiled-query-and-runtime-options) to compare the same runtime and query settings.
+
+## Earlier measurements
+
 See [online publication and million-row tests](online-publication.md), [checkpoint endurance](checkpoint-endurance.md), [checkpoint phase measurements](checkpoint-phases.md), [concurrent checkpoint latency](concurrent-checkpoints.md), [packed fields and longer mixed workloads](packed-storage.md), [mixed workloads and partition-level placement](partition-storage.md), [field placement and cache redistribution](field-storage.md), [adaptive row pages and shared memory budgets](adaptive-storage.md), [automatic rotation, cleanup and audit export](rotation.md), [concurrent durable auditing and storage limits](audit.md), [tenant enforcement and durable auditing](security.md), [transaction conflicts and cancellation](transactions.md), [file publication and recovery](publication.md), [ordered webhook traffic, connection reuse and queue budgets](traffic.md), [parallel webhook delivery and restart checks](workers.md), [webhook commit and delivery measurements](webhooks.md) and [automatic pipeline sizing under sustained TLS load](auto.md) for the latest trials. Earlier results cover [adaptive cleanup, pipelined writes and maintenance order](fair.md), [directory barriers, concurrent blob writes and sustained overload](flow.md), [incremental WAL verification, directory enumeration and adaptive maintenance](delta.md), [blob summaries, common prefixes and disk contention](refs.md), [cleanup under load, external payloads and sparse directory memory](sweep.md), [varied keys, storage limits and online cleanup](limits.md), [temporary space, index recovery and concurrent builds](runs.md), [lookup latency, cache use, index builds and joins](lookups.md), [disk indexes, history limits and incremental checkpoints](indexes.md), [paged recovery and memory limits](paging.md), [concurrent checkpoints](checkpoints.md) and [durable writes](writes.md). The measurements below describe the first release.
 
 These are short synthetic smoke runs, not capacity estimates. The development host ran Windows x64 build 26300 on an AMD Ryzen 5 3600 with six cores, twelve hardware threads and about 32 GiB of RAM. Both client and server used the same host. Rust 1.100.1, optimized release binaries, temporary local files, sync before reply and loopback TLS were used. The Ubuntu 24.04 WSL run shares this hardware. Disk caches were not flushed between tests.

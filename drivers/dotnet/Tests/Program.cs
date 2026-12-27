@@ -136,6 +136,16 @@ try
             await Expect("FRAME_LIMIT", () => db.ExecuteAsync(sql: new string('x', 4 << 20)));
             await Expect("SESSION_CONTROL", () => db.CommandAsync(new { op = "sql", sql = " COMMIT" }));
             await db.ExecuteAsync("create table demo.ids(id bigint primary key,n int)");
+            await db.ExecuteAsync("create table demo.wide(id int primary key, title text, tag text, n bigint)");
+            await db.BulkInsertAsync("demo.wide", ["id","title","tag","n"],
+                Enumerable.Range(0, 32).Select(i => new object?[] {
+                    i, i / 8 % 2 == 0 ? "Rīga\n✓" : "Order", i % 4 < 2 ? null : "tag", 9007199254740993L + i / 4
+                }).ToArray());
+            var native = await db.ExecuteAsync("select id,title,tag,n from demo.wide order by id");
+            Check(native[31].GetProperty("n").GetInt64() == 9007199254741000L, "native rows stay objects");
+            await db.ExecuteAsync("create collection demo.nested");
+            await db.CommandAsync(new { op = "insert", table = "demo.nested",
+                row = new { id = 1, payload = new { body = new string('ā', 5000) } } });
             await db.ExecuteAsync("create collection demo.sparse");
             await db.CommandAsync(new { op = "insert", table = "demo.sparse", row = new { id = 1, a = 1, b = 2, c = 3 } });
             await db.CommandAsync(new { op = "insert", table = "demo.sparse", row = new { id = 2, a = 4, c = 5, d = 6 } });
@@ -262,6 +272,60 @@ static async Task TestProvider(PulsePool pool, string file, string password)
             Check(single.GetInt64(single.GetName(0)) == value && single.GetInt32(single.GetOrdinal("COPY1")) == 0 &&
                 single.GetFieldType(single.GetOrdinal("id")) == typeof(long) && !single.Read(), "single row metadata");
         }
+        // Columns 63 and 64 straddle the reuse mask. Mix repeated, changed
+        // and null values, and exercise both initial prepare and cache hit.
+        probe.CommandText = "select " + string.Join(",", Enumerable.Range(0,65)
+            .Select(i => $"{new[] { "title", "tag", "n", "title" }[i % 4]} as p{i:D3}")) +
+            ",id as p065 from demo.wide order by id";
+        await probe.PrepareAsync();
+        for (int pass = 0; pass < 2; pass++)
+        {
+            using var wide = await probe.ExecuteReaderAsync();
+            Check(wide.FieldCount == 66 && wide.GetFieldType(63) == typeof(string) &&
+                wide.GetFieldType(64) == typeof(string) && wide.GetFieldType(2) == typeof(long), "compact metadata");
+            int i = 0;
+            while (await wide.ReadAsync())
+            {
+                string title = i / 8 % 2 == 0 ? "Rīga\n✓" : "Order";
+                Check(wide.GetString(0) == title && wide.GetString(63) == title && wide.GetString(64) == title &&
+                    wide.GetInt64(2) == 9007199254740993L + i / 4 && wide.GetInt32(65) == i &&
+                    (i % 4 < 2 ? wide.IsDBNull(1) : wide.GetString(1) == "tag"), "compact row reconstruction");
+                i++;
+            }
+            Check(i == 32, "compact row count");
+        }
+        // Positional joins include projected and hidden sort keys, and
+        // a null-extended child. Exercise unprepared and prepared reads.
+        var join = "select a.id as p0,a.title as p1,a.id as p2,a.tag as p3,b.id as p4,b.n as p5,b.title as p6,b.tag as p7 " +
+            "from demo.wide as a left join demo.wide as b on a.id=b.id and a.n<b.n ";
+        probe.CommandText = join + "order by a.n desc,p0 desc";
+        for (int pass = 0; pass < 2; pass++)
+        {
+            if (pass == 1) await probe.PrepareAsync();
+            using var joined = await probe.ExecuteReaderAsync();
+            int id = 31;
+            while (joined.Read())
+            {
+                Check(joined.FieldCount == 8 && joined.GetName(6) == "p6" &&
+                    joined.GetInt32(0) == id && joined.GetInt64(2) == id &&
+                    joined.IsDBNull(4) && joined.IsDBNull(7), "ordered positional left join");
+                id--;
+            }
+            Check(id == -1, "left join count");
+        }
+        probe.CommandText = join + "where a.id=100";
+        using (var empty = await probe.ExecuteReaderAsync())
+            Check(!empty.HasRows && !empty.Read(), "empty positional reply");
+
+        JsonElement kept;
+        probe.CommandText = "select * from demo.nested";
+        using (var buffered = await probe.ExecuteReaderAsync())
+        {
+            Check(buffered.Read(), "nested data");
+            kept = (JsonElement)buffered["payload"];
+        }
+        using (var again = await probe.ExecuteReaderAsync()) Check(again.Read(), "second pooled response");
+        Check(kept.GetProperty("body").GetString() == new string('ā', 5000), "retained nested data");
         probe.CommandText = "select * from demo.sparse order by id";
         using var docs = await probe.ExecuteReaderAsync();
         Check(docs.FieldCount == 5 && docs.GetName(4) == "d", "sparse union");

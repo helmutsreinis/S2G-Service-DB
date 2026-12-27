@@ -104,6 +104,11 @@ try {
     );
     await page.getByRole("button", { name: "Create checkpoint" }).click();
     await page.getByText(/Last checkpoint published through sequence/).waitFor();
+    await page.getByText("Checkpoint timings", {exact: true}).click();
+    for (const stage of ["Page output", "Remaining catalog work", "Final file sync"]) {
+      const reading = page.locator(".checkpoint-timings dl div").filter({hasText:stage}).locator("dd");
+      assert.match(await reading.innerText(), /\d ms$/);
+    }
     await page.getByText("Checkpoint pages", {exact: true}).waitFor();
     await page.getByText(/Page cache uses/).waitFor();
     await page.getByText("Index pages", { exact: true }).waitFor();

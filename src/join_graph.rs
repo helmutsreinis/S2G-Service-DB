@@ -39,6 +39,17 @@ struct Step {
     residual: Vec<(String, String, String)>,
 }
 impl Step {
+    fn exact(&self, tab: &Table, value: &V) -> bool {
+        self.target
+            .split(',')
+            .zip(
+                value
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_else(|| std::slice::from_ref(value)),
+            )
+            .all(|(c, v)| exact(tab.schema.fields.get(c), v))
+    }
     fn reverse(&self) -> Self {
         Self {
             from: self.to,
@@ -454,8 +465,11 @@ impl<'a> Graph<'a> {
             return Ok(true);
         }
         let src = self.rel[s.from].get(&ids[s.from])?;
+        self.residual(s, &src, row)
+    }
+    fn residual(&self, s: &Step, src: &Record, row: &Record) -> Result<bool> {
         for (a, op, b) in &s.residual {
-            if !test(&self.tx.field(&src, a)?, op, &self.tx.field(row, b)?)? {
+            if !test(&self.tx.field(src, a)?, op, &self.tx.field(row, b)?)? {
                 return Ok(false);
             }
         }
@@ -506,18 +520,7 @@ impl<'a> Graph<'a> {
                 let value = self.value(s, &ids)?;
                 let mut hits: Records<'b> = if value.is_null() {
                     Box::new(std::iter::empty())
-                } else if hash.is_none()
-                    && !s
-                        .target
-                        .split(',')
-                        .zip(
-                            value
-                                .as_array()
-                                .map(Vec::as_slice)
-                                .unwrap_or_else(|| std::slice::from_ref(&value)),
-                        )
-                        .all(|(c, v)| exact(tab.schema.fields.get(c), v))
-                {
+                } else if hash.is_none() && !s.exact(tab, &value) {
                     Box::new(tab.rows.values())
                 } else if let Some(keys) = hash.clone() {
                     let k = value.to_string();
@@ -566,6 +569,58 @@ impl<'a> Graph<'a> {
             open().unwrap_or_else(|e| Box::new(std::iter::once(Err(e))))
         }))
     }
+    // A single index edge already has both records in hand. Keep only
+    // the current outer record pinned and stream its matches directly.
+    fn indexed_pairs<'b>(&'b self, base: Records<'b>, s: &'b Step) -> Pairs<'b> {
+        let tab = self.rel[s.to].table;
+        Box::new(base.flat_map(move |input| {
+            let open = || -> Result<Pairs<'b>> {
+                self.tx.check_cancel()?;
+                let src = input?;
+                if !self.accepts(s.from, &src)? {
+                    return Ok(Box::new(std::iter::empty()));
+                }
+                let value = self.join_key(&src, &s.source)?;
+                let mut hits: Records<'b> = if value.is_null() {
+                    Box::new(std::iter::empty())
+                } else if s.exact(tab, &value) {
+                    probe(tab, &s.target, &value)?
+                } else {
+                    Box::new(tab.rows.values())
+                };
+                let mut matched = false;
+                Ok(Box::new(std::iter::from_fn(move || {
+                    for hit in hits.by_ref() {
+                        let check = || -> Result<_> {
+                            self.charge()?;
+                            let row = hit?;
+                            if !self.accepts(s.to, &row)?
+                                || value != self.join_key(&row, &s.target)?
+                                || !self.residual(s, &src, &row)?
+                            {
+                                return Ok(None);
+                            }
+                            matched = true;
+                            Ok(Some(if s.from == 0 {
+                                (src.clone(), Some(row))
+                            } else {
+                                (row, Some(src.clone()))
+                            }))
+                        };
+                        if let Some(result) = check().transpose() {
+                            return Some(result);
+                        }
+                    }
+                    if s.left && !matched {
+                        matched = true;
+                        return Some(Ok((src.clone(), None)));
+                    }
+                    None
+                })))
+            };
+            open().unwrap_or_else(|e| Box::new(std::iter::once(Err(e))))
+        }))
+    }
     pub fn single_right(&self) -> bool {
         self.rel.len() == 2
     }
@@ -576,6 +631,14 @@ impl<'a> Graph<'a> {
             .as_ref()
             .ok_or_else(|| invalid("missing root plan"))?;
         let base = plan.clone().open(r.table, bindings)?;
+        if let [s] = self.steps.as_slice()
+            && self.single_right()
+            && self.method(s) == "indexed"
+            && (!s.left || s.from == 0)
+            && self.tx.s.pool.memory.is_none()
+        {
+            return Ok(self.indexed_pairs(base, s));
+        }
         let mut tuples: Tuples<'b> = Box::new(base.filter_map(move |row| {
             let start = || -> Result<Option<Vec<V>>> {
                 self.tx.check_cancel()?;

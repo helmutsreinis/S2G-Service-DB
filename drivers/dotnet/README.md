@@ -2,7 +2,54 @@
 
 Three optional preview packages connect to the loopback Rust server. **PulseDB.Client** exposes async network operations and typed records. **PulseDB.Data** adds ADO.NET and brings in the client as a NuGet dependency. **PulseDB.EntityFrameworkCore** adds an EF Core 10 relational provider on top of Data. All three use the native Rust server and target `net10.0`.
 
-The optional [automation comparison](Automation/README.md) runs selected S2G workflow code against disposable PostgreSQL 16 and PulseDB stores. See the [latest TLS timings and lease experiment](../../benchmarks/automation-perf.md) and [SQL compatibility checks](../../benchmarks/automation-upgrade.md#correctness-and-compatibility).
+The optional [automation comparison](Automation/README.md) runs selected S2G workflow code against disposable PostgreSQL 16 and PulseDB stores. See the [latest 15-workload TLS benchmark](../../benchmarks/automation-compiled.md), [Linux writes](../../benchmarks/automation-linux-writes.md) and [SQL compatibility checks](../../benchmarks/automation-upgrade.md#correctness-and-compatibility).
+
+## Preparing a collection query
+
+Use [PulseCompiledQuery.Prepare](PulseDB.EntityFrameworkCore/PulseCompiledQuery.cs) at application initialization for a frequent, parameterized EF query. EF compiles the query and its materializer for the supplied model when the delegate is invoked. Preparation constructs the async enumerable without requesting a row. It does not prepare a server statement or load an entity graph.
+
+```csharp
+using Microsoft.EntityFrameworkCore;
+using PulseDB.EntityFrameworkCore;
+
+// Keep the delegate with this model. Dispose the setup context.
+Func<AppDb, string, IAsyncEnumerable<Workflow>> personal;
+await using (var setup = await factory.CreateDbContextAsync(ct))
+{
+    personal = PulseCompiledQuery.Prepare(setup, "compile",
+        (db, owner) => db.Workflows.Include(w => w.Nodes)
+            .Where(w => w.OwnerId == owner && w.OrganizationId == null)
+            .OrderByDescending(w => w.UpdatedAt));
+}
+
+// Use a separate live context per request. Pass the real owner on every call.
+await using var requestDb = await factory.CreateDbContextAsync(ct);
+var workflows = new List<Workflow>();
+await foreach (var workflow in personal(requestDb, ownerId).WithCancellation(ct))
+    workflows.Add(workflow);
+```
+
+Use a simple scalar argument and ordinary translatable LINQ. Keep request data out of closures. As with other EF compiled queries, create a separate delegate for each EF model and provider. Tracking, identity resolution, transactions and cancellation follow the executing context and query. The helper leaves application JIT and garbage collection settings unchanged. Test runtime settings at the executable level. See the [S2G measured trade-offs](../../benchmarks/automation-compiled.md).
+
+## EF relationship materialization
+
+Tracked queries with a single non-nullable GUID key can look up an entry in EF Core's existing typed identity map. A missing child of a left join remains absent. Composite keys and standalone identity resolution keep the general path. For EF's built-in GUID and double text converters, compact ADO.NET readers reuse parsed values while the reply marks a cell unchanged. Noncanonical GUID strings keep the normal CLR parser fallback. Custom value converters retain their own conversion expressions.
+
+EF Core 10 can perform fixup both while changing state and in its subsequent query notification. PulseDB keeps the first pass. For simple snapshot relationships with a single GUID foreign key it checks whether the reference, snapshot and inverse collection are already consistent. Tracked event handlers, waiting dependents, ambiguous shapes or unlinked entities take the standard EF path. A fresh query still reads the database. Entity state belongs to the current context.
+
+The provider uses EF Core 10 tracker interfaces for typed identity lookups and fixup. Recheck the [relationship regression tests](EfTests/KeyGraphs.cs) and [S2G comparison](../../benchmarks/automation-keys.md) when upgrading EF. Keep the Client, Data and EF packages from the same build.
+
+## Wide results and EF includes
+
+With an updated server and matching Client and Data packages, buffered ADO.NET readers (including EF queries) negotiate compact rows over native TLS. There is no model change or connection option to set. Direct `PulseClient.ExecuteAsync` and `ExecutePreparedAsync` calls continue to return ordinary JSON objects. Streaming, HTTP and the on-disk PC17 contract are unchanged. See the [S2G automation measurements](../../benchmarks/automation-graphs.md).
+
+Both peers advertise `row_format` set to `reuse64` during login. Only an explicit reader request with that same field may receive a compact reply. The server can return ordinary rows for any request. This covers older servers, sparse documents, small results and projections with different field names. The driver validates the reply before returning a reader. A repeated scalar can share a previously decoded string, and mutable byte arrays are still materialized independently.
+
+For a wide join with simple ordered aliases, PulseDB can keep rows in ordinal order through the sort. It still charges the original JSON object size against query limits, including escaped column names. A two-table index join streams the matched records to the projection. Outer joins preserve missing children, and order keys may be absent from the returned columns. Other plans can use the existing object path.
+
+For replies of 4 KiB or more the ADO.NET reader owns a pooled response buffer independent of its connection. Dispose readers promptly with `using` or `await using`. Values returned to the application, including nested JSON, remain valid after disposal. EF continues to perform identity resolution, relationship fixup and change tracking according to the original query. The [tracked workflow benchmark](../../benchmarks/automation-relations.md) measures these costs with both drivers.
+
+A compact success carries `row_columns` alongside `request` and `ok`. Names appear once in the same order as ordinary results. Each row in `ok` is an array starting with an unsigned 64-bit integer mask. A set bit reuses the cell at that zero-based ordinal from the previous row in the same reply. Other cells follow in order. The first mask must be zero. Columns from ordinal 64 onward are always included. A consumer needs exact integer handling for the mask. No values are shared between queries. Original query result limits apply before encoding, and the 4 MiB limit applies to the actual frame.
 
 ## Pipeline independent writes
 

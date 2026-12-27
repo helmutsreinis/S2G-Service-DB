@@ -12,6 +12,7 @@ export function credentials(
 }
 export function desktopRequest<T>(
   request: Record<string, unknown>,
+  timeoutMs = 20000,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     if (!bridge || !profileUser)
@@ -31,7 +32,7 @@ export function desktopRequest<T>(
     const timeout = setTimeout(() => {
       cleanup();
       reject(Error("Windows request timed out."));
-    }, 20000);
+    }, timeoutMs);
     bridge.addEventListener("message", receive);
     bridge.postMessage({ id, ...request });
   });
