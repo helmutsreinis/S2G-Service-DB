@@ -94,9 +94,10 @@ async fn background(db: Database, exporting: bool) -> pulsedb::Result<()> {
 async fn supervise(
     db: Database,
     mut services: JoinSet<pulsedb::Result<()>>,
+    stop: tokio::task::JoinHandle<std::io::Result<()>>,
 ) -> pulsedb::Result<()> {
     let mut result = tokio::select! {
-        signal = stop_signal() => signal.map_err(pulsedb::Error::from),
+        signal = stop => signal.unwrap_or_else(|_| Err(std::io::Error::other("shutdown signal unavailable"))).map_err(pulsedb::Error::from),
         first = services.join_next() => first.and_then(Result::ok).unwrap_or(Err(pulsedb::Error::Unknown)),
     };
     db.stop_admission();
@@ -211,7 +212,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{report}");
         return Ok(());
     }
-    let db = if matches!(
+    // Managed Studio can render its embedded sign-in page at the final origin
+    // while the engine opens. Keep the listener bound, but do not serve any
+    // requests until recovery, configuration and schema jobs have completed.
+    // Other launchers still receive exactly one readiness line.
+    let managed = command == "serve"
+        && args.len() == 0
+        && env::var("PULSE_STUDIO_STARTUP").as_deref() == Ok("1")
+        && env::var("PULSE_SHUTDOWN_STDIN").as_deref() == Ok("parent");
+    let mut reserved = None;
+    let mut early_stop = None;
+    let db = if managed {
+        let http = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let stop = tokio::spawn(stop_signal());
+        println!(
+            "{}",
+            json!({"stage":"opening","http":http.local_addr()?.to_string()})
+        );
+        reserved = Some(http);
+        let opened = Database::open_with_progress(&dir, profile, |progress| {
+            if stop.is_finished() {
+                return Err(pulsedb::Error::Cancelled);
+            }
+            println!("{}", json!(progress));
+            Ok(())
+        });
+        if stop.is_finished() {
+            return Ok(());
+        }
+        early_stop = Some(stop);
+        match opened {
+            Ok(db) => {
+                println!("{}", json!({"stage":"services"}));
+                db
+            }
+            Err(error) => {
+                let locked =
+                    matches!(&error, pulsedb::Error::Invalid(s) if s == "directory locked");
+                println!(
+                    "{}",
+                    json!({"stage":"failed","locked":locked,"code":error.code()})
+                );
+                return Err(error.into());
+            }
+        }
+    } else if matches!(
         command.as_str(),
         "check" | "backup" | "restore" | "compact" | "export-audit"
     ) {
@@ -297,11 +342,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 args.next().unwrap_or_else(|| "0".into()).parse::<u16>()?,
             ))
             .await?;
-            let http = TcpListener::bind((
-                "127.0.0.1",
-                args.next().unwrap_or_else(|| "0".into()).parse::<u16>()?,
-            ))
-            .await?;
+            let http = match reserved {
+                Some(listener) => listener,
+                None => {
+                    TcpListener::bind((
+                        "127.0.0.1",
+                        args.next().unwrap_or_else(|| "0".into()).parse::<u16>()?,
+                    ))
+                    .await?
+                }
+            };
             let policy = pulsedb::WebhookRegistry::from_env()?;
             let fixture = policy.has_fixture();
             let endpoints = policy.endpoint_count();
@@ -370,7 +420,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Ok(())
             });
             println!("{addresses}");
-            supervise(db, services).await?;
+            supervise(
+                db,
+                services,
+                early_stop.unwrap_or_else(|| tokio::spawn(stop_signal())),
+            )
+            .await?;
         }
         _ => return Err("unknown command".into()),
     }

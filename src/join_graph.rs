@@ -120,6 +120,7 @@ impl<'a> Graph<'a> {
         base: &'a Table,
         alias: &str,
         access: Access<'a>,
+        views: &'a crate::views::Sources,
     ) -> Result<Option<Self>> {
         let j = &q["join"];
         if j.is_null() {
@@ -154,8 +155,7 @@ impl<'a> Graph<'a> {
         };
         for link in joins {
             let t = tx.target(link)?;
-            let permission = tx.access(&t, READ)?;
-            let tab = tx.s.get(&t)?;
+            let (tab, permission) = tx.source(views, &t)?;
             if !many && (!filtered || tab.schema.collection) && tab.rows.len() <= 8192 {
                 return Ok(None);
             }

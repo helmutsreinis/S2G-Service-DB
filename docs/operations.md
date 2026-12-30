@@ -1,6 +1,6 @@
 # Operations and API reference
 
-See the [PC17 format freeze and recovery tests](pc17.md) for compatibility, interrupted checkpoint cleanup and power-loss test limits.
+See the [checkpoint compatibility and recovery guide](pc17.md) for the PC18 view catalog, interrupted checkpoint cleanup and power-loss test limits.
 
 See [tenant access and auditing](security.md) for tenant and column rules, scoped service keys, timed grants, session invalidation, permission previews and audit queries. Upgrade all readers and keep a verified backup before enabling these controls.
 
@@ -133,6 +133,7 @@ Use qualified database.table names or select a database with USE. Identifiers ar
 | Area | Supported subset |
 | --- | --- |
 | Catalog | CREATE DATABASE, USE, CREATE TABLE, CREATE COLLECTION, CREATE INDEX, SHOW TABLES |
+| [Views](#native-sql-views) | CREATE VIEW, SHOW VIEWS, DESCRIBE VIEW, DROP VIEW and read-only views in FROM or JOIN |
 | Columns | INT, BIGINT, BOOL, BOOLEAN, DECIMAL up to 28 declared digits, DOUBLE, VARCHAR, TEXT, JSON, base64 BINARY and BLOB. DATE, DATETIME, TIMESTAMP and UUID are strings without semantic validation. |
 | Constraints | Single and composite primary, unique and foreign keys, NOT NULL, CHECK, enums, generators and [cascading key updates](migrations.md). |
 | Reads | SELECT, dotted JSON fields, AS aliases, up to seven INNER or LEFT joins with [compound conditions](optimizer.md#compound-joins-and-predicate-pushdown), WHERE comparisons with AND and OR, IN lists, IS NULL, IS NOT NULL, GROUP BY, COUNT, SUM, AVG, MIN, MAX, [ORDER BY and computed columns](#computed-columns-and-sorting), LIMIT, OFFSET, HAS_ROWS(*), SUM_ZERO and EXPLAIN SELECT. Qualify both sides of a join and project explicit fields. |
@@ -223,6 +224,24 @@ For eligible composite primary keys or secondary indexes on two to four required
 New composite directories use a signed length and variable-width digits per integer, with 1 to 12 bytes per component. The next checkpoint that creates a generation converts existing fixed-width composite ranks automatically. A checkpoint that finds the same active sequence is a no-op. The writer streams converted keys into new pages, translates the sparse fences and carries concurrent writes across the switch. Readers pinned to older generations keep the old pages. Even incremental checkpoints rewrite each legacy directory once, so allow temporary disk space and extra I/O. Inspect `write_stats.pages.legacy_composite_ranks` for the remaining count and `write_stats.checkpoint.pages.compacted_ranks` for the last checkpoint. Reclamation releases older files after retention and reader pins allow it. Mixed ordering shares the same directory. Allow extra disk, checkpoint space and write memory for the ordered keys alongside equality postings. Upgrade all binaries together and use the pre-upgrade backup for downgrade. Eligible tables start at 4,096 rows. Existing large tables can build missing directories on checkpoint. Back up before upgrading. Older binaries may be unable to read checkpoints with companion pages or WAL entries that change job recovery mode.
 
 When concurrent transactions update different existing rows, commit checks the entire affected unique tuple against current data and earlier writes in the transaction. A competing claim can cause CONFLICT. Primary-key, relationship and generation dependencies still limit which changes can merge.
+
+### Studio value search, SQL impact and data generation
+
+The following authenticated reads require autocommit and a non-agent session. All accept the standard cancellation and timeout options. Protected stores audit reads and recheck permissions before returning results.
+
+```json
+{"op":"search_values","table":"retail.orders","term":"Rīga","case_sensitive":false,"exact":false,"limit":100}
+{"op":"sql_impact","sql":"UPDATE retail.orders SET status=@status WHERE id=@id","params":{"status":"Shipped","id":11}}
+{"op":"generate_rows","table":"retail.orders","count":5,"seed":42,"rules":{"status":{"mode":"fixed","value":"Pending"},"attachment":{"mode":"null"}}}
+```
+
+`search_values` scans one readable table or collection. Studio enumerates visible tables and combines the replies. The literal term must be 1–512 UTF-8 bytes. The result includes `pk`, `hits` and `truncated`. Each hit contains the path, a highlighted excerpt split into `prefix`, `match` and `suffix`, and the JSON-encoded key when readable. The default and maximum limit is 100 scalar matches. The hit payload is bounded to 1 MiB per table.
+
+`sql_impact` accepts one supported UPDATE or DELETE. The engine binds the SQL normally and evaluates the mutation on a private snapshot. It skips publication, event delivery and shared version reservations. The reply includes the snapshot sequence, direct match count and rows with key, table, direct or related status, effect and field changes. Keys and field values use JSON text to preserve numeric precision. A missing field is encoded as JSON null while a stored null is the string `"null"`. Generated versions are flagged. The command fails if the complete review would exceed 500 rows or 2 MiB. This read supplies no execution token or guarantee about a later commit.
+
+`generate_rows` requires full read and insert access to a typed table, a count of 1–64 and an unsigned 32-bit seed. It returns `table`, snapshot `sequence` and the validated insert inputs in `rows`. The inputs are limited to 1 MiB. The server validates the rows in order on a private snapshot, including checks and uniqueness within the batch. It leaves generated values and scoped tenant labels to the actual insert. Automatic references require read access to the referenced columns and sample up to 64 visible parent tuples per foreign key.
+
+Omit a column for automatic generation. Supported rules include `{"mode":"fixed","value":12}`, `{"mode":"sequence","start":100}` for integers, `{"mode":"pattern","text":"sku-{n}"}` for text (1-based counter, 512-byte pattern limit), `{"mode":"default"}` for declared defaults and `{"mode":"null"}`. Use a separate versioned `atomic` request to commit reviewed rows. Preview does not reserve keys.
 
 ### Filters and execution measurements
 
@@ -320,6 +339,34 @@ In the CLI pass a structured command on one line to bind the parameters.
 ```
 
 An autocommit multirow insert returns `{"ids":[1,2]}` and commits once. A single VALUES tuple keeps the original `{"id":1}` response. The structured equivalent is `{"op":"insert_many","table":"sample.parts","rows":[{"id":1,"label":"red"},{"id":2,"label":"blue"}]}`. The structured operation accepts one operation ID for the entire mutation. Rows are checked in order and can refer to parents inserted earlier in the statement. A failed constraint cancels the whole statement. An execution error inside an explicit transaction discards the transaction. A parse error occurs before execution. Limits include 1,024 tuples, 16 MiB for expanded SQL column/value pairs, the existing SQL token and frame limits and the transaction's encoded WAL limit. Multirow inserts require a non-agent session.
+
+### Native SQL views
+
+**Upgrade all readers and make a verified backup before creating the first view.** Creating or dropping a view commits a schema edit to the WAL. Checkpoints with saved views use [PC18](pc17.md#pc18-view-catalog). An older build needs the pre-upgrade backup for rollback.
+
+Run each statement separately. The following example uses the retail sample.
+
+```sql
+CREATE VIEW retail.customer_orders AS
+  SELECT o.id AS order_id, c.name AS customer, o.status, o.total
+  FROM retail.orders o
+  JOIN retail.customers c ON o.customerid = c.id;
+
+SHOW VIEWS;
+DESCRIBE VIEW retail.customer_orders;
+SELECT * FROM retail.customer_orders WHERE status = 'Completed' ORDER BY order_id;
+SELECT customer, COUNT(*) AS orders FROM retail.customer_orders GROUP BY customer;
+```
+
+The database stores the SELECT and its column definitions. Each query reads the caller’s current transaction snapshot, including that transaction’s pending changes. Updates to either source appear on the next read that can see them. Each reader needs the source grants for every referenced column, including join and filter keys. Tenant and column restrictions still apply. The result is read-only. Source tables and views share a namespace.
+
+Only administrators can create or drop views. `CREATE VIEW IF NOT EXISTS` leaves an existing view unchanged. `DROP VIEW IF EXISTS retail.customer_orders` removes the definition and leaves source rows intact. Use fully qualified view names in migrations. Outside migrations, `USE retail` permits a short view name. Unqualified **source** names always resolve relative to the view’s database. Drop a dependent view before a schema change that would break its definition, then recreate it with the updated SELECT.
+
+Use one SELECT over typed base tables. Filters, explicit joins, grouping, aggregate aliases, ordering and limits are supported. Give columns unique names with AS. For a single table, `SELECT *` captures the column set at creation. Later columns stay outside the view. List columns explicitly for joins. Saved definitions exclude other views, collections, subqueries, set operations and window functions. A scalar parameter supplied at creation becomes a fixed literal. For variable lookups, put the parameter on the outer SELECT. Keep secrets out of definitions.
+
+The catalog holds up to 128 views per store, 256 output columns per view and 64 KiB of SQL per definition. The executor builds temporary results for the current statement. The limit is 65,536 rows per view and 32 MiB of encoded intermediate data across views in one SELECT. A larger result returns an error. Narrow the saved query at its source. Client result and paging limits still apply to the outer query.
+
+Applications can send these statements via `op: "sql"`. The JSON commands `views` and `describe_view` (with `name`) expose readable names and columns. Only administrators receive the definition SQL. `{"op":"list","include_views":true}` returns separate `tables` and `views` arrays plus `can_create_view`. Plain `list` and `SHOW TABLES` keep their table-only response.
 
 ### Restricted stored procedures
 
@@ -739,6 +786,14 @@ R grants read access. RW grants read, insert, update and delete. WRITE covers on
 | execute_approved_delete | plan. Revalidates, consumes approval and deletes atomically. |
 
 Tool responses are JSON text limited to 64 KiB. Only a separate administrator in the console or the native API can approve a pending plan. Normal MCP identities are read-only. There is no unrestricted SQL or webhook configuration tool. Resources, prompts and delegated authorization are pending.
+
+### Follow an MCP login in Orbit
+
+On the server handling the MCP requests, a human administrator can open [MCP Orbit](studio.md#watch-mcp-calls-in-orbit) from **Live sessions**. For a Studio workspace, connect the MCP client over Streamable HTTP and reuse the same bearer for the calls you want to follow. A new login creates a separate history. A standalone stdio process owns its own store and does not send its events to another server.
+
+The administrative request `{"op":"sessions","orbit":true}` lists logins with MCP activity. Add the numeric `session` from that list to request its most recent 64 events, newest first. Subsequent requests can include the last `revision`. An unchanged revision omits `events`. If the selected login disappears, clear its history. Ordinary accounts and AI identities cannot read this report.
+
+The history lives in memory. It shows operation, timing, outcome, masked SQL, source tables and join conditions. Match counts come from explicit count projections in the query. Orbit does not issue extra SQL to infer them. Parameter values and result records stay out of the report. Use the audit log for durable history. Monitoring grants no write or approval permissions.
 
 ## Webhook capacity
 

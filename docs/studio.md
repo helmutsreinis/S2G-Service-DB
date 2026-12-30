@@ -1,12 +1,12 @@
 # PulseDB Studio for Windows
 
-Use this guide to set up a workspace, investigate a slow query, transfer PostgreSQL data or recover a local store. The screenshots use disposable sample data. Your ports, row counts and permissions will differ.
+Use this guide to set up a workspace, investigate a slow query, transfer PostgreSQL data or recover a local store. The screenshots use disposable sample data. Your ports, row counts and permissions will differ. The browser console shows the server version in its header. The Windows application shows the Studio version.
 
-[Connect](#connect) · [Deploy over SSH](#deploy-over-ssh) · [Back up and restore](#back-up-and-restore) · [Import PostgreSQL](#import-postgresql) · [Investigate a slow query](#investigate-a-slow-query) · [Find](#find-tables-and-tools) · [Compare schemas](#compare-table-schemas) · [Integration builder](#integration-builder) · [Explore and edit rows](#explore-and-edit-rows) · [Review a cascade](#review-a-cascade) · [Manage access](#manage-access)
+[Tutorials](#guided-tutorials) · [Save as View](#save-a-query-as-a-view) · [MCP Orbit](#watch-mcp-calls-in-orbit) · [Connect](#connect) · [Deploy over SSH](#deploy-over-ssh) · [Back up and restore](#back-up-and-restore) · [Import PostgreSQL](#import-postgresql) · [Investigate a slow query](#investigate-a-slow-query) · [Find](#find-tables-and-tools) · [Compare schemas](#compare-table-schemas) · [Integration builder](#integration-builder) · [Explore and edit rows](#explore-and-edit-rows) · [Review a cascade](#review-a-cascade) · [Manage access](#manage-access)
 
 ## Install the signed Windows release
 
-1. Download **PulseDB-Studio-win-x64.zip** and **SHA256SUMS.txt** from the [Studio 0.3.0 release](https://github.com/helmutsreinis/S2G-Service-DB/releases/tag/studio-v0.3.0). Choose the portable ZIP under **Assets**. The source archives require a build.
+1. Download **PulseDB-Studio-win-x64.zip** and **SHA256SUMS.txt** from the [Studio 0.4.0 release](https://github.com/helmutsreinis/S2G-Service-DB/releases/tag/studio-v0.4.0). Choose the portable ZIP under **Assets**. The source archives require a build.
 2. In PowerShell, open the download directory and run the checks below. Use a fresh extraction folder. The ZIP checksum covers the whole package. Windows Authenticode verifies the publisher and timestamp on the Studio executable.
 
 ```powershell
@@ -14,8 +14,8 @@ $expected = ((Get-Content .\SHA256SUMS.txt -First 1) -split '\s+')[0]
 if ((Get-FileHash .\PulseDB-Studio-win-x64.zip -Algorithm SHA256).Hash -ne $expected) {
     throw 'Archive checksum mismatch'
 }
-Expand-Archive .\PulseDB-Studio-win-x64.zip -DestinationPath .\Studio-0.3.0
-$app = '.\Studio-0.3.0\PulseDB-Studio\PulseDB Studio.exe'
+Expand-Archive .\PulseDB-Studio-win-x64.zip -DestinationPath .\Studio-0.4.0
+$app = '.\Studio-0.4.0\PulseDB-Studio\PulseDB Studio.exe'
 $sig = Get-AuthenticodeSignature -LiteralPath $app
 if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or
     $sig.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'SIA S2G') {
@@ -35,7 +35,7 @@ Use the four groups across the top of the workspace. Choosing a group opens its 
 
 | Group | Tools |
 | --- | --- |
-| **Query** | SQL Editor, ER Diagram, Query Builder, Procedures |
+| **Query** | SQL Editor, Search data, ER Diagram, Query Builder, Procedures |
 | **Data flow** | Webhooks, Deliveries, MCP |
 | **Access** | Users, Approvals |
 | **Operations** | Monitor, Sessions, Activity, Writes |
@@ -45,6 +45,50 @@ Choose **Light mode** in the top-right corner of the Windows toolbar. Choose **D
 ![Windows connection manager in light mode](studio/connections-light.png)
 
 ![Query group with the SQL editor, navigator, results and inspector in light mode](studio/orders-light.png)
+
+## Guided tutorials
+
+Hover over the **?** beside the active tool or focus it with the keyboard to see what the tool does. Select **?** for a step-by-step guide, or open **Tutorials** in the top toolbar to choose from all fourteen tools. The separate **Studio help** button lists keyboard shortcuts.
+
+![Studio tutorials organized by Query, Data flow, Access and Operations](studio/tutorial-library.png)
+
+Use **Next** and **Back** to follow the highlights. With the guide in focus, the right and left arrow keys also move between steps. Minimize the card to see the entire workspace, then select **Resume** to return to the same step. **Esc** closes the guide.
+
+Select the step counter to jump to a topic, such as **Save the joined SELECT as a view** or **Resolve competing edits**. Expand **How it works** for practical details about the highlighted control. Studio 0.4.0 has 101 steps and 61 expandable explanations across fourteen guides.
+
+![SQL Editor tutorial showing the Save as View control and its explanation](studio/tutorial-view.png)
+
+You can read every step without performing the actions. **Next** can switch tools, but it never runs the example. **Copy example** copies text to the clipboard. The highlighted controls operate on your current database, so use **Open retail sample** in a disposable workspace to practice.
+
+For example, choose **Query → Procedures** and select **?**. The guide shows how to define a product lookup in a new SQL tab, find it under Procedures and select **Prepare call**. With the sample data, passing product ID 42 returns Atlas. Running the definition creates a stored procedure in the practice database.
+
+![The Procedures guide highlighting the SQL editor and showing a product lookup definition](studio/tutorial-procedure.png)
+
+## Save a query as a view
+
+**Before the first save**, make a [verified backup](#back-up-and-restore) and upgrade every PulseDB reader for this store. The first view requires the new log record and PC18 checkpoint support. Older builds cannot reopen the store. Practice in a fresh retail sample if you still use an older version of Studio.
+
+1. In **SQL Editor**, enter the query below and run it. Check the names and totals. To save one statement from a longer tab, select just that SELECT.
+
+   ```sql
+   SELECT o.id AS order_id, c.name AS customer, o.total
+   FROM retail.orders o
+   JOIN retail.customers c ON o.customerid = c.id
+   ```
+
+2. As an administrator, choose **Save as View**, pick **retail**, enter **customer_orders** and review the definition. Choose **Create view**. The original tab stays open. Choose **Open view** for a new results tab or **Done** to keep working.
+
+   ![SQL Editor showing the definition before saving a join](studio/view-editor.png)
+
+3. In **Query Builder**, start with **orders**, join **customers** and select the columns to return. Choose **Save as View** in the SQL preview. Use a different name for this second example. Clear **Keep the builder’s row limit and offset** to include all matching rows. Leaving it selected saves the limit and offset as part of the definition. Both tools store referenced parameter values as fixed literals. Leave secrets out of the query.
+
+   ![Saving a filtered query from Query Builder without a row limit](studio/view-builder.png)
+
+4. Open **Database Navigator → retail → Views → customer_orders**. Run the SELECT again to see current data. To filter the result, run `SELECT * FROM retail.customer_orders WHERE order_id = 11`. Edit records through the source tables. Readers need access to the underlying data.
+
+   ![Read-only view and its results in SQL Editor](studio/view-results.png)
+
+Use `SHOW VIEWS` to discover views and `DESCRIBE VIEW retail.customer_orders` to inspect one. See [native SQL views](operations.md#native-sql-views) for permissions, supported queries, limits and removal.
 
 ## Connect
 
@@ -71,7 +115,23 @@ For a local folder or new store, select **Allow up to 256 MiB for analytical sca
 
 For multiple simultaneous writers, select **Enable adaptive group commit for concurrent writes** on a local profile. Disconnect before editing and reconnect to apply. The bundled server can collect up to 64 requests into one durable flush. This may add waiting time at low concurrency. The option is off by default and has no effect on a separately hosted server.
 
-**Test connection** checks readiness. Authentication happens when you open the workspace. If a folder is already in use, attach to the running server. Local ports may change after a restart.
+**Test connection** checks readiness. Authentication happens at sign-in. If a folder is already in use, attach to the running server. Local ports may change after a restart.
+
+### Local workspace startup
+
+When opening a local store, Studio loads the sign-in form while the bundled server recovers the database. You can type your credentials during recovery. **Sign in** and **Use saved password** become available after the local server passes its health check. Studio keeps what you typed and waits for you to sign in.
+
+![Sign-in screen showing elapsed time and verified transaction log replay progress](studio/startup-recovery.png)
+
+The progress percentage measures the bytes of the active write-ahead log (WAL) that the engine has verified and applied. It covers log replay only. Loading a checkpoint, finalizing recovery, starting services and checking server health have separate phases. **Disconnect** closes the workspace and requests a safe stop.
+
+Choose **Startup diagnostics** on the sign-in screen or under **Operations → Writes** after signing in. The report shows the current opening's server timings, checkpoint status, log bytes and transaction count. If replay dominates and there was no checkpoint, the server had to apply the entire log. The first open can still take time.
+
+![Startup diagnostics showing replay time, log size and checkpoint settings](studio/startup-diagnostics.png)
+
+In **Connections**, disconnect the local workspace, edit **Auto checkpoint after**, and save and reconnect. New profiles and existing profiles without a saved value default to **128 MiB**. Set **0** for manual checkpoints. The bundled server schedules a checkpoint in the background when the log reaches the threshold, including when a recovered store already exceeds it. Keep the workspace open until **Operations → Writes → Checkpoints** shows that publication has finished. The next open starts from that checkpoint and replays only newer changes.
+
+Checkpoints use disk space. Automatic checkpointing leaves cleanup under your control. This setting applies only to local servers started by Studio. Attached servers keep their own maintenance settings.
 
 ### Configure a remote endpoint
 
@@ -88,7 +148,7 @@ Keep credentials out of the endpoint URL. If readiness succeeds but login return
 
 ## Deploy over SSH
 
-In Studio 0.3.0 for Windows, open **Connection Manager → Deploy over SSH**. Each install creates a fresh store, a named database and a dedicated service. Use an isolated development machine with synthetic data. This workflow does not upgrade existing services or copy your local database.
+In Studio for Windows, open **Connection Manager → Deploy over SSH**. Each install creates a fresh store, a named database and a dedicated service. Use an isolated development machine with synthetic data. This workflow does not upgrade existing services or copy your local database.
 
 ![Deploy over SSH with the Windows service option selected](studio/deploy-ssh.png)
 
@@ -254,6 +314,44 @@ Open **Operations → Sessions** as a human administrator. **Live sessions** doc
 
 The report covers up to 512 valid logins. Polling can miss short statements. The wait links cover group commits and migrations only. HTTP logins can remain visible after a client closes until logout or expiry. **Activity** is the separate audit view.
 
+### Watch MCP calls in Orbit
+
+For a guided local example, start `PulseDB Studio.exe` with `--orbit-demo`. This opens a fresh retail sample in a separate temporary profile. Studio runs two read-only MCP statements and opens Orbit. Select the earlier call to see all four order items. Choose **Follow live** to see the unpaid item. The sample uses a generated login for this run and leaves saved connections alone.
+
+From PowerShell in the extracted **PulseDB-Studio** folder, run
+
+```powershell
+& '.\PulseDB Studio.exe' --orbit-demo
+```
+
+In the seven-table example, the unpaid item still has a product and inventory match. Its payment and customer address branches are amber. The left joins keep the item in the result even though both matches are missing.
+
+![Orbit highlights the missing payment and customer address for the unpaid item in a seven-table query](studio/orbit-seven.png)
+
+Sign in to Studio as a human administrator. Choose **Data flow → MCP → Open Orbit** or open it from **Live sessions**. The window uses the current workspace and follows Studio’s light or dark theme. If the browser blocks popups, Orbit opens inside Studio. Closing Orbit leaves the client connected.
+
+1. Connect the client at the MCP endpoint shown for this workspace. Run a query. Choose its login in Orbit by account, session number and sign-in time. HTTP requests using the same bearer token appear together.
+2. Read the diagram from the starting table. Solid lines connect inner joins. Dashed blue lines mark left joins. Select a table to highlight its statement line and inspect its keys. Use the **+** on either side to add related tables in purple. These links come from the schema. Exploring them never reruns or changes the statement.
+3. Drag the background or use the arrow keys to pan. **Center query** restores the original framing. **Clear extras** removes the added branches. The statement and result remain docked as the catalog and event list scroll.
+4. Choose an earlier event to inspect it. **Follow live** returns to the newest call. A disconnected or expired login clears the display. Select a new login to resume.
+
+For example, ask the client to run this query against the retail sample.
+
+```sql
+SELECT COUNT(*) AS items, COUNT(p.orderid) AS paid
+FROM retail.orderitems i
+JOIN retail.orders o ON i.orderid = o.id
+LEFT JOIN retail.payments p ON p.orderid = o.id
+```
+
+In the original sample, four joined rows include three payment matches. Add `WHERE p.orderid IS NULL` to see the one unmatched item. An amber line indicates zero matches. These counts describe the final joined rows, which can include repeated source rows. Orbit displays counts when the statement explicitly returns an ungrouped `COUNT(*)` and counts of joined keys. Otherwise it reports result size and shows the join type without estimating match counts.
+
+Orbit is a read-only inspector. The server keeps up to 64 calls per active MCP login in memory, including short calls between refreshes. The display shows masked SQL, timing, status and counts. It excludes result records, parameter values and rejected SQL text. Long previews can be shortened. The map shows the main join tree, and views appear as named sources. Related tables reflect the Studio administrator’s visible catalog. Use **Activity** for audit history.
+
+![Orbit in dark mode showing three matches and one missing payment across four order items](studio/orbit-join.png)
+
+### Monitor server performance
+
 ![Monitor displaying write, flush, queue and webhook trends](studio/monitor.png)
 
 Open **Operations → Monitor** to correlate wait spikes with queued writers and sync time. If the oldest snapshot is growing, check **Writes** and compare it with the age of idle transactions.
@@ -275,6 +373,17 @@ Press **Ctrl+K** or choose **Find**. Type part of a table, database or tool name
 ![Quick finder with a pinned orders table](studio/finder.png)
 
 Pin frequently used tables with the pin button. Pinned tables appear first, followed by recently selected tables. The finder lists up to 80 matches at a time. Narrow the search to see others. Pins and recent selections are local to the current workspace session.
+
+## Search data
+
+Open **Query → Search data** or press **Ctrl+Shift+F**. In the retail sample, search for `Rīga`. The same value appears in a customer profile, an order and a document. Select a table on the left to narrow the results. **Open row** runs a new parameterized SELECT using the primary key. Return to **Search data** to continue reviewing matches.
+
+![Search results showing the matching JSON paths and primary keys](studio/search-data.png)
+
+* Search all accessible databases or choose a database and table. **Exact value** matches the entire scalar. **Match case** makes the comparison case-sensitive. Punctuation is literal. Nested JSON objects and arrays show their paths. Property names are excluded.
+* Each match shows the first occurrence in one field or JSON value. The server checks table, tenant and column access before searching. A hidden key or an integer outside JavaScript’s safe range disables **Open row**.
+* Each table is scanned separately, with a 30-second timeout. Studio shows up to 100 matches per table and 500 overall. A warning identifies partial results or failed tables. **Stop** interrupts the search. **Clear** removes the results and resets the filters.
+* Results stay in the workspace until cleared or replaced. Scans can observe different commits, and a row may change before you open it. Finish any editor transaction first. Search and SQL impact preview require a server built with these commands.
 
 ## Explore table dependencies
 
@@ -315,7 +424,7 @@ This check reads visible schema metadata only. It covers column types, sizes, nu
 
 ## Integration builder
 
-In Studio 0.3.0, open **Integration builder** from the table context menu, a selection in a single-table data grid, or the SQL preview in **Query Builder**. Opening it does not execute the query. Use **Copy code** or **Save file**.
+Open **Integration builder** from the table context menu, a selection in a single-table data grid, or the SQL preview in **Query Builder**. Opening it does not execute the query. Use **Copy code** or **Save file**.
 
 | Start with | What Studio generates |
 |---|---|
@@ -396,7 +505,33 @@ Select **retail.orders** in the navigator. Right-click a linked **customerid** o
 
 Use a simple single-table query with complete keys for row actions. Finish staged edits before following a reference. Null keys, ambiguous joins and missing composite key columns can prevent navigation.
 
-Double-click an editable cell, press F2 or right-click and choose **Edit in cell**. To replace a value, click one editable cell and start typing. Enter stages a change, Shift+Enter inserts a line break and Escape cancels the current edit. **Rollback** discards the local draft. **Commit** lets you review up to 64 changes before they are sent atomically. If a row has changed since loading, refresh it and reapply the intended edit. SQL tabs in one workspace share a transaction.
+Double-click an editable cell, press F2 or right-click and choose **Edit in cell**. To replace a value, click one editable cell and start typing. Enter stages a change, Shift+Enter inserts a line break and Escape cancels the current edit. **Rollback** discards the local draft. **Commit** lets you review up to 64 changes before they are sent atomically. SQL tabs in one workspace share a transaction.
+
+### Smart conflict resolution
+
+If another session changes a row and a guard rejects your batch, the entire draft stays in the grid. Choose **Resolve conflicts**. Studio looks up staged rows by primary key and compares **Original**, **My draft** and **Current database**. In the example below, another operator changed the city and status. Studio keeps their city and your units. You decide which status to keep.
+
+![Conflict review showing an overlapping status edit and automatic merges on other columns](studio/resolve-conflicts.png)
+
+* Choose **Keep mine** or **Use database** for each overlapping edit. When both sides already match, Studio removes the redundant change. **Refresh** rereads the rows and clears your choices.
+* For a changed row marked for deletion, choose **Keep row** or **Delete latest**. If the row disappeared or is no longer visible, you can discard that draft. For an insert whose explicit primary key is already taken, discard the insert or cancel and edit its key. Other unique constraints can require manual edits.
+* **Apply to draft** preserves unrelated staged changes. Review the result with **Commit**. Studio checks the updated row versions or original values again. A new concurrent edit can trigger another review. **Cancel** leaves the draft untouched.
+
+If Studio loses the commit reply, **Retry commit** resends the same batch with the same operation ID. Use **Reload** to check the stored rows instead if the outcome is uncertain.
+
+### Data generator
+
+Open a typed table in an editable grid with no pending edits, then choose **Generate data**. This requires a matching server, full read and insert access to the table and an SQL session outside an explicit transaction. Try **retail.orders** in a disposable sample store.
+
+1. Choose 1–64 rows and a seed. **Shuffle** picks a new seed. Automatic rules use column names, data types, enum values, defaults and keys. For foreign keys, Studio samples up to 64 visible parent rows. Composite references keep the values from the same parent together.
+2. Set overrides as needed. **Fixed value** repeats one typed value. **Sequence** counts up from the specified integer. A text pattern such as `BOX-{n}` produces `BOX-1`, `BOX-2` and so on. Nullable columns also offer **NULL**. Override every column in a composite reference together.
+
+![Generator rules with an integer sequence, a text pattern and a customer reference](studio/generator-rules.png)
+
+3. Choose **Preview rows**. The server validates the batch on a private snapshot. A failed check, unavailable parent, duplicate key or oversized preview may require different rules or fewer rows. Reusing the seed and settings repeats the proposed inputs on unchanged data. **On insert** marks values the database supplies at commit.
+4. Choose **Stage** to bring the rows into the grid. Edit or undo individual rows, discard them with **Rollback**, or review them with **Commit**. Only a commit inserts data and can trigger configured webhooks. Preview reserves no keys, so a later commit can still fail.
+
+![Five validated insert drafts with generated versions deferred to commit](studio/generate-data.png)
 
 ### Trace related changes
 
@@ -491,6 +626,25 @@ Choose **Explain** to inspect the plan. **Analyze query** executes the SELECT. C
 
 ![Graphical execution plan in the SQL workspace](studio/plan.png)
 
+## Preview SQL impact
+
+In the SQL editor, select a single UPDATE or DELETE and choose **Preview impact** next to **Explain**. With no selection, Studio uses the entire editor. The preview uses the same JSON parameters as **Run SQL**. Try these statements one at a time in the retail sample.
+
+```sql
+UPDATE retail.orders SET status = 'Shipped', total = 31.25 WHERE id = 11;
+DELETE FROM retail.orders WHERE id = 11;
+```
+
+![An order update showing the old and proposed values](studio/impact-update.png)
+
+The update shows the changed fields. The delete affects the order, two order items and one payment. Choose a table to examine the rows or filter by key, column or value. **Direct** marks a target of the statement. **Related** marks a row reached through a foreign key. Counts for deletes and updates include related rows. An unchanged assignment can match a row without changing it. Generated versions are assigned on write.
+
+![Related order items in the delete preview](studio/impact-delete.png)
+
+**Recheck** takes a fresh snapshot. **Back to editor** closes the review. The preview cannot apply changes or approve a cascade. Running the SQL separately can produce a different outcome if data or permissions have changed. The existing [cascade approval workflow](#review-a-cascade) remains separate.
+
+The server requires autocommit, read access to reviewed values and the normal mutation permissions. It reports invalid SQL, restricted references and constraint failures. Studio requires a complete preview within 500 rows and 2 MiB. Narrow the filter if the preview exceeds a limit. No data changes or webhook deliveries are committed. Protected stores still record read access.
+
 ## Review a cascade
 
 Right-click a row with a complete primary key and choose **Preview cascade delete**. Review each table, including rows marked **Set null**. The example shows nine deletions across five tables. Filtering changes only the preview display.
@@ -515,6 +669,7 @@ Choose **Access → Users → New operator** to create a login without table gra
 | --- | --- |
 | Ctrl+1 | Open Connections |
 | Ctrl+K | Find a table or workspace tool |
+| Ctrl+Shift+F | Search values across tables |
 | Ctrl+N | New connection |
 | Ctrl+Tab | Switch workspaces |
 | Ctrl+W | Disconnect the workspace |

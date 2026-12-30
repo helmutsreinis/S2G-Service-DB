@@ -1264,7 +1264,7 @@ function Editor({
             </label>
           )}
           <div className="wh-line">
-            <button onClick={sample} disabled={!table || !event || !selected || scopeMismatch}>
+            <button data-guide="payload" onClick={sample} disabled={!table || !event || !selected || scopeMismatch}>
               Preview payload
             </button>
             <button

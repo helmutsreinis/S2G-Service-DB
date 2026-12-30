@@ -4,6 +4,7 @@ export type Schema = {
   sizes: Record<string, [number, number]>;
   pk: string;
   required: string[];
+  defaults?: Row;
   unique: string[];
   foreign: {
     col: string;
@@ -14,7 +15,12 @@ export type Schema = {
     name?: string;
   }[];
   collection: boolean;
-  rules?: { generate?: Record<string, string>; row_version?: string };
+  rules?: {
+    generate?: Record<string, string>;
+    row_version?: string;
+    enums?: Record<string, string[]>;
+    literals?: Row;
+  };
 };
 export type Catalog = Record<string, Schema>;
 export type Api = (q: Row, signal?: AbortSignal) => Promise<any>;
@@ -28,7 +34,35 @@ export function valueText(v: unknown) {
   return v == null ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
 }
 
-function checkNumbers(value: unknown) {
+export function readValue(v: unknown) {
+  return v == null
+    ? "NULL"
+    : typeof v === "string"
+      ? JSON.stringify(v)
+      : valueText(v);
+}
+
+export function generated(schema: Schema, k: string) {
+  return (
+    schema.rules?.row_version === k ||
+    !!(schema.rules?.generate && Object.hasOwn(schema.rules.generate, k))
+  );
+}
+
+export async function checkSchema(
+  api: Api,
+  table: string,
+  schema: Schema,
+  signal: AbortSignal,
+) {
+  const live = await api({ op: "describe", table }, signal);
+  if (JSON.stringify(live) !== JSON.stringify(schema))
+    throw Error(
+      "The table definition or your access changed. Reopen this table before continuing.",
+    );
+}
+
+export function checkNumbers(value: unknown) {
   if (
     typeof value === "number" &&
     (!Number.isFinite(value) ||

@@ -143,6 +143,9 @@ impl Session {
                     q["op"].as_str(),
                     Some(
                         "sql"
+                            | "sql_impact"
+                            | "generate_rows"
+                            | "search_values"
                             | "select"
                             | "execute_prepared"
                             | "stream_page"

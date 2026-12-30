@@ -80,6 +80,9 @@ pub(super) fn action(op: &str) -> &str {
         | "submit"
         | "preview"
         | "cascade_preview"
+        | "search_values"
+        | "sql_impact"
+        | "generate_rows"
         | "cascade_plans"
         | "tree"
         | "delete"
@@ -115,6 +118,10 @@ pub(super) fn action(op: &str) -> &str {
         | "delivery_history"
         | "webhook_workspace"
         | "create_procedure"
+        | "create_view"
+        | "drop_view"
+        | "views"
+        | "describe_view"
         | "drop_procedure"
         | "grant_execute"
         | "revoke_execute"
@@ -232,7 +239,8 @@ impl Session {
         let mut prepared = None;
         let mut preview = None;
         let stream = q["op"] == "stream_page";
-        let q = if q["op"] == "execute_prepared" || q["op"] == "sql" || stream {
+        let impact = q["op"] == "sql_impact";
+        let q = if q["op"] == "execute_prepared" || q["op"] == "sql" || stream || impact {
             let parsed = if q["op"] == "execute_prepared" {
                 self.bind_prepared(&q).map(|(id, cmd)| {
                     preview = self.prepared.get(&id).and_then(|p| p.preview.clone());
@@ -269,7 +277,11 @@ impl Session {
                             }
                         }
                     }
-                    bound
+                    if impact {
+                        json!({"op":"sql_impact","table":bound["table"],"statement":bound})
+                    } else {
+                        bound
+                    }
                 }
                 Err(e) => {
                     if current.policy.is_some() {
@@ -315,8 +327,13 @@ impl Session {
                     | "tree"
                     | "preview"
                     | "cascade_preview"
+                    | "search_values"
+                    | "sql_impact"
+                    | "generate_rows"
                     | "cascade_plans"
                     | "describe"
+                    | "describe_view"
+                    | "views"
                     | "delivery_history"
                     | "webhook_workspace"
                     | "deliveries"
@@ -326,7 +343,7 @@ impl Session {
                     | "audit"
             );
         let sensitive =
-            read && current.policy.is_some() && !matches!(op.as_str(), "list" | "audit");
+            read && current.policy.is_some() && !matches!(op.as_str(), "list" | "views" | "audit");
         let deadline = if read {
             current.grant_deadline(actor)
         } else {

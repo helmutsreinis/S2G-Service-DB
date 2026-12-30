@@ -34,6 +34,7 @@ mod rank;
 pub use pipeline::WritePipeline;
 mod pool;
 mod procedure;
+mod views;
 pub use pool::PageOptions;
 mod relations;
 mod security;
@@ -47,12 +48,14 @@ pub use webhooks::{dispatch as dispatch_webhooks, dispatch_fixture, verify_signa
 mod query;
 mod record;
 mod sql;
-pub use engine::{AutomaticMaintenance, Database, Session, Statement};
+pub use engine::{AutomaticMaintenance, Database, OpenProgress, Session, Statement};
 pub mod demo;
 #[cfg(feature = "network")]
 pub mod http;
 #[cfg(feature = "network")]
 pub mod net;
+#[cfg(feature = "network")]
+mod orbit;
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

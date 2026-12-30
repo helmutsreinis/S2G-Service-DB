@@ -7,8 +7,9 @@ using System.Text.Json;
 namespace PulseDB.Studio;
 
 // Only connection metadata belongs here. Optional credentials live in Windows Credential Manager.
-internal sealed record Connection(Guid Id, string Name, string User, string Folder, ushort Port, string Color, string Host = "127.0.0.1", bool LargeScanCache = false, bool AdaptiveCommit = false)
+internal sealed record Connection(Guid Id, string Name, string User, string Folder, ushort Port, string Color, string Host = "127.0.0.1", bool LargeScanCache = false, bool AdaptiveCommit = false, int CheckpointMiB = Connection.DefaultCheckpointMiB)
 {
+    public const int DefaultCheckpointMiB = 128;
     public bool Local => Port == 0;
     public string Endpoint => Local ? Folder : Address.GetLeftPart(UriPartial.Authority);
     public Uri Address => Resolve(Host, Port);
@@ -58,10 +59,13 @@ internal sealed class Server : IAsyncDisposable
     };
 
     Process? owned;
+    public Startup? Startup { get; private set; }
+    public Task Opening { get; private set; } = Task.CompletedTask;
+    public bool Ready => Startup?.Ready ?? true;
     public Uri Address { get; private set; } = null!;
     public string? NativeAddress { get; private set; }
 
-    static Process Launch(string command, string folder, string? password = null, string? destination = null, bool largeScanCache = false, bool adaptiveCommit = false)
+    static Process Launch(string command, string folder, string? password = null, string? destination = null, Connection? profile = null)
     {
         var info = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "pulsedb.exe"))
         {
@@ -75,11 +79,15 @@ internal sealed class Server : IAsyncDisposable
             if (key.StartsWith("PULSE_", StringComparison.OrdinalIgnoreCase) || key.Equals("DATABASE_URL", StringComparison.OrdinalIgnoreCase))
                 info.Environment.Remove(key);
         if (password != null) info.Environment["PULSE_PASSWORD"] = password;
-        if (command == "serve")
+        if (command == "serve" && profile != null)
         {
             info.Environment["PULSE_SHUTDOWN_STDIN"] = "parent";
-            if (largeScanCache) info.Environment["PULSE_SCAN_CACHE_BYTES"] = "268435456";
-            if (adaptiveCommit) info.Environment["PULSE_GROUP_ADAPTIVE"] = "1";
+            info.Environment["PULSE_STUDIO_STARTUP"] = "1";
+            if (profile.CheckpointMiB < 0) throw new ArgumentException("Enter a nonnegative checkpoint threshold.");
+            if (profile.CheckpointMiB > 0) info.Environment["PULSE_AUTO_CHECKPOINT_BYTES"] =
+                ((long)profile.CheckpointMiB << 20).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (profile.LargeScanCache) info.Environment["PULSE_SCAN_CACHE_BYTES"] = "268435456";
+            if (profile.AdaptiveCommit) info.Environment["PULSE_GROUP_ADAPTIVE"] = "1";
         }
         var proc = Process.Start(info) ?? throw new IOException("Unable to start the bundled server.");
         info.Environment.Remove("PULSE_PASSWORD");
@@ -167,19 +175,61 @@ internal sealed class Server : IAsyncDisposable
         if (profile.Local)
         {
             if (!Directory.Exists(profile.Folder)) throw new IOException("Select an existing database folder.");
-            owned = Launch("serve", profile.Folder, largeScanCache: profile.LargeScanCache, adaptiveCommit: profile.AdaptiveCommit);
+            Startup = new Startup(profile.CheckpointMiB);
+            owned = Launch("serve", profile.Folder, profile: profile);
             var line = await owned.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(45));
             if (line == null)
                 throw new IOException("Could not open this store. Check its format and whether another process is using it. For custom server settings, attach to a running server.");
             using var message = JsonDocument.Parse(line);
             var http = message.RootElement.GetProperty("http").GetString();
-            NativeAddress = message.RootElement.GetProperty("native").GetString();
             const string prefix = "127.0.0.1:";
             if (http == null || !http.StartsWith(prefix) || !ushort.TryParse(http[prefix.Length..], out port) || port == 0)
                 throw new IOException("Invalid management address.");
+            Address = new Uri($"http://127.0.0.1:{port}/");
+            if (message.RootElement.TryGetProperty("stage", out var stage) && stage.GetString() == "opening")
+            {
+                Opening = FinishOpening(owned, Startup);
+                return;
+            }
+            // Older bundled servers send only the final address line.
+            NativeAddress = message.RootElement.GetProperty("native").GetString();
+            Startup.Move("health");
         }
-        Address = profile.Local ? new Uri($"http://127.0.0.1:{port}/") : profile.Address;
+        else Address = profile.Address;
         await Check(Address);
+        Startup?.Move("ready");
+    }
+
+    async Task FinishOpening(Process process, Startup startup)
+    {
+        try
+        {
+            while (await process.StandardOutput.ReadLineAsync() is { } line)
+            {
+                using var message = JsonDocument.Parse(line);
+                var data = message.RootElement;
+                if (data.TryGetProperty("stage", out _))
+                {
+                    startup.Read(data);
+                    if (startup.Failed) return;
+                    continue;
+                }
+                if (data.GetProperty("http").GetString() != Address.Authority)
+                    throw new InvalidDataException("Management address changed during startup.");
+                var native = data.GetProperty("native").GetString();
+                startup.Move("health");
+                await Check(Address);
+                if (process != owned || process.HasExited) break;
+                NativeAddress = native;
+                startup.Move("ready");
+                return;
+            }
+            startup.Fail("The server stopped during startup. Disconnect and check the store and server settings.");
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or JsonException or KeyNotFoundException or InvalidDataException)
+        {
+            startup.Fail("The local server did not become ready. Disconnect and reopen this workspace.");
+        }
     }
 
     public async ValueTask DisposeAsync()
@@ -197,6 +247,7 @@ internal sealed class Server : IAsyncDisposable
             catch (IOException) { /* Already closing. */ }
         }
         await proc.WaitForExitAsync();
-        if (proc.ExitCode != 0) throw new IOException("Local server exited with an error. Verify the store before retrying writes.");
+        await Opening;
+        if (proc.ExitCode != 0 && Startup?.Failed != true) throw new IOException("Local server exited with an error. Verify the store before retrying writes.");
     }
 }

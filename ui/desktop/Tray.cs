@@ -104,6 +104,7 @@ public partial class MainWindow
             foreach (var tab in workspaces.ToArray())
             {
                 if (tray != current) return;
+                if (!tab.Ready) continue;
                 int[] ids;
                 try
                 {

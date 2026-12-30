@@ -15,7 +15,7 @@
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <DebugType>embedded</DebugType>
-    <Version>0.3.0</Version>
+    <Version>0.4.0</Version>
     <ServerBinary Condition="'$(ServerBinary)' == ''">../../target/release/pulsedb.exe</ServerBinary>
   </PropertyGroup>
   <ItemGroup>

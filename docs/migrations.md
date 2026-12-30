@@ -128,6 +128,8 @@ The ledger and changes commit together. The response includes `applied` and a mi
 
 ## Schema inspection and changes
 
+Use `SHOW VIEWS` and `DESCRIBE VIEW shop.product_summary` for [native SQL views](operations.md#native-sql-views). The engine accepts fully qualified `CREATE VIEW` and `DROP VIEW` in migration statements. Drop an affected view before removing or renaming its source columns and recreate it in the same migration. Back up the store and upgrade all readers before the first view migration.
+
 Use `SHOW DATABASES`, `SHOW TABLES`, `DESCRIBE TABLE shop.products` and `{"op":"indexes","table":"shop.products"}`. Read permissions filter table and column visibility. Administrators can inspect the ledger and index names. Guarded creation returns false without another change for a matching definition. A different table definition raises `SCHEMA_MISMATCH`. The table check compares the entire stored definition, including added columns. Use the ledger to avoid rerunning earlier definitions after evolution.
 
 ```sql

@@ -72,6 +72,7 @@ impl Summaries {
                     | "PC15"
                     | "PC16"
                     | "PC17"
+                    | "PC18"
             ) || m.stem != *name
                 || self.segments.get(name).is_none_or(|g| g.digest != m.digest)
             {

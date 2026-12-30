@@ -10,8 +10,9 @@ static class Program
     {
         var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PulseDB", "Studio");
         bool smoke = args.SequenceEqual(new[] { "--smoke-test" });
-        if (smoke) root = Directory.CreateTempSubdirectory("pulsedb-studio-").FullName;
-        using var mutex = new Mutex(true, smoke ? null : @"Local\PulseDB.Studio.Connections", out bool first);
+        bool demo = args.SequenceEqual(new[] { "--orbit-demo" });
+        if (smoke || demo) root = Directory.CreateTempSubdirectory("pulsedb-studio-").FullName;
+        using var mutex = new Mutex(true, smoke || demo ? null : @"Local\PulseDB.Studio.Connections", out bool first);
         if (!first)
         {
             if (EventWaitHandle.TryOpenExisting(@"Local\PulseDB.Studio.Restore", out var signal))
@@ -25,10 +26,11 @@ static class Program
         {
             var app = new Application();
             var main = new MainWindow(root);
-            using var restore = new EventWaitHandle(false, EventResetMode.AutoReset, smoke ? null : @"Local\PulseDB.Studio.Restore");
+            using var restore = new EventWaitHandle(false, EventResetMode.AutoReset, smoke || demo ? null : @"Local\PulseDB.Studio.Restore");
             var listener = ThreadPool.RegisterWaitForSingleObject(restore,
                 (_,_) => main.Dispatcher.BeginInvoke(main.RestoreStudio), null, Timeout.Infinite, false);
             if (smoke) main.ConfigureSmokeTest();
+            if (demo) main.OpenOrbitDemo();
             try { return app.Run(main); }
             finally { listener.Unregister(null); }
         }

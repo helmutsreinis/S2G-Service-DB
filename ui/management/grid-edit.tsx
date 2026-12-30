@@ -3,6 +3,8 @@ import {
   Check,
   CornerUpLeft,
   DatabaseZap,
+  GitMerge,
+  WandSparkles,
   Plus,
   RotateCcw,
   Trash2,
@@ -10,12 +12,16 @@ import {
 } from "lucide-react";
 import {
   Api,
+  generated,
+  readValue,
   Row,
   Schema,
   parseInput,
   validateOriginal,
   valueText,
 } from "./schema";
+import { ConflictReview } from "./conflict-review";
+import { DataGenerator } from "./data-generator";
 
 export type GridConfig = {
   table: string;
@@ -25,16 +31,9 @@ export type GridConfig = {
   lock: (flag: boolean) => void;
   reload: () => void;
 };
-type Change = { kind: "insert" | "update" | "delete"; row: Row };
+export type Change = { kind: "insert" | "update" | "delete"; row: Row };
 type Cell = { i: number; key: string; text: string };
 
-function readValue(v: unknown) {
-  return v == null
-    ? "NULL"
-    : typeof v === "string"
-      ? JSON.stringify(v)
-      : valueText(v);
-}
 function command(table: string, schema: Schema, old: Row, change: Change) {
   if (change.kind === "insert") return { op: "insert", table, row: change.row };
   validateOriginal(old, schema);
@@ -64,12 +63,6 @@ function command(table: string, schema: Schema, old: Row, change: Change) {
     equals: Object.fromEntries(guard.map((k) => [k, old[k] ?? null])),
     ...(change.kind === "delete" ? {} : { row: change.row }),
   };
-}
-function generated(schema: Schema, k: string) {
-  return (
-    schema.rules?.row_version === k ||
-    !!(schema.rules?.generate && Object.hasOwn(schema.rules.generate, k))
-  );
 }
 
 function InsertRow({
@@ -156,9 +149,14 @@ function InsertRow({
   );
 }
 
-export function useGridEdits(source: Row[], config?: GridConfig) {
+export function useGridEdits(loaded: Row[], config?: GridConfig) {
+  const [rebased, setRebased] = useState<Row[]>();
+  const source = rebased ?? loaded;
   const [changes, set] = useState<Map<number, Change>>(new Map()),
     [cell, edit] = useState<Cell | null>(null),
+    [conflict, setConflict] = useState(false),
+    [resolving, resolve] = useState(false),
+    [generating, generate] = useState(false),
     [adding, insert] = useState(false);
   const [error, warn] = useState(""),
     [posting, post] = useState(false),
@@ -172,7 +170,14 @@ export function useGridEdits(source: Row[], config?: GridConfig) {
       if (c.kind !== "delete") next[i] = { ...source[i], ...c.row };
     return next;
   }, [source, changes]);
-  const pending = !!(changes.size || cell || adding || posting);
+  const pending = !!(
+    changes.size ||
+    cell ||
+    adding ||
+    posting ||
+    resolving ||
+    generating
+  );
   const lock = config?.lock;
   useEffect(() => {
     lock?.(pending);
@@ -187,7 +192,7 @@ export function useGridEdits(source: Row[], config?: GridConfig) {
     window.addEventListener("beforeunload", prevent);
     return () => window.removeEventListener("beforeunload", prevent);
   }, [pending]);
-  const base = { rows, changes, cell, pending };
+  const base = { source, rows, changes, cell, pending };
   if (!config)
     return {
       ...base,
@@ -213,6 +218,7 @@ export function useGridEdits(source: Row[], config?: GridConfig) {
       }
     }
     set(items);
+    if (!items.size) setConflict(false);
     warn("");
     opId.current = "";
   }
@@ -237,7 +243,9 @@ export function useGridEdits(source: Row[], config?: GridConfig) {
     edit({
       i,
       key,
-      text: initial ?? (schema.fields[key] === "json" && value != null
+      text:
+        initial ??
+        (schema.fields[key] === "json" && value != null
           ? JSON.stringify(value)
           : valueText(value)),
     });
@@ -266,6 +274,7 @@ export function useGridEdits(source: Row[], config?: GridConfig) {
   }
   function rollback() {
     set(new Map());
+    setConflict(false);
     edit(null);
     insert(false);
     warn("");
@@ -303,9 +312,22 @@ export function useGridEdits(source: Row[], config?: GridConfig) {
         warn(
           "Commit outcome unknown. Retry this exact batch or reload to verify the stored rows.",
         );
-      } else if (err.code === "GUARD_FAILED" || err.code === "CONFLICT") {
+      } else if (
+        !uncertain &&
+        (err.code === "GUARD_FAILED" || err.code === "CONFLICT")
+      ) {
+        setConflict(true);
         warn(
-          "Row changed or disappeared since it was loaded. The entire batch was rejected. Roll back and reload before editing again.",
+          "A row changed or disappeared. The entire batch was rejected. Resolve conflicts to review your draft.",
+        );
+      } else if (
+        !uncertain &&
+        err.code === "DUPLICATE_KEY" &&
+        [...changes.values()].some((c) => c.kind === "insert")
+      ) {
+        setConflict(true);
+        warn(
+          "Duplicate key. Check your draft or resolve conflicts to compare existing primary keys.",
         );
       } else if (err.message.includes("operation IDs require")) {
         warn(
@@ -317,6 +339,7 @@ export function useGridEdits(source: Row[], config?: GridConfig) {
     }
     post(false);
     unknown(false);
+    setConflict(false);
     set(new Map());
     reload();
   }
@@ -378,6 +401,23 @@ export function useGridEdits(source: Row[], config?: GridConfig) {
         <Plus />
         Add row
       </button>
+      {conflict && !uncertain ? (
+        <button data-guide="resolve-conflicts" onClick={() => resolve(true)} disabled={blocked || !!cell}>
+          <GitMerge /> Resolve conflicts
+        </button>
+      ) : (
+        !schema.collection &&
+        !changes.size && (
+          <button
+            className="quiet"
+            onClick={() => generate(true)}
+            data-guide="generate-data"
+            disabled={blocked || pending}
+          >
+            <WandSparkles /> Generate data
+          </button>
+        )
+      )}
       <button
         className="icon"
         title="Reload table"
@@ -389,7 +429,9 @@ export function useGridEdits(source: Row[], config?: GridConfig) {
       <span>
         {changes.size
           ? changes.size + " staged"
-          : cell ? "Enter to stage · Esc to cancel" : "Double-click, F2 or type to edit"}
+          : cell
+            ? "Enter to stage · Esc to cancel"
+            : "Double-click, F2 or type to edit"}
       </span>
       <div className="spacer" />
       <button
@@ -451,6 +493,42 @@ export function useGridEdits(source: Row[], config?: GridConfig) {
           add={(row) => {
             stage(rows.length, { kind: "insert", row });
             insert(false);
+          }}
+        />
+      )}
+      {generating && (
+        <DataGenerator
+          config={config}
+          close={() => generate(false)}
+          stage={(rows) => {
+            set(
+              new Map(
+                rows.map((row, i) => [
+                  source.length + i,
+                  { kind: "insert", row },
+                ]),
+              ),
+            );
+            opId.current = "";
+            warn("");
+            generate(false);
+          }}
+        />
+      )}
+      {resolving && (
+        <ConflictReview
+          config={config}
+          source={source}
+          changes={changes}
+          close={() => resolve(false)}
+          apply={(fresh, draft) => {
+            setRebased(fresh);
+            set(draft);
+            opId.current = "";
+            warn("");
+            resolve(false);
+            setConflict(false);
+            if (!draft.size) reload();
           }}
         />
       )}

@@ -1,7 +1,10 @@
 import React, { useState, useRef } from "react";
 import { Finder } from "./finder";
 import { Alerts } from "./alerts";
+import { Startup, StartupPanel } from "./startup";
 import { TraceButton } from "./trace-task";
+import { GuideButton, Tutorial, TutorialLibrary } from "./tutorials";
+import { GuidePage, pageLabel } from "./guides";
 import { credentials, profileUser } from "./desktop";
 import { Api } from "./schema";
 import { Designer } from "./designer";
@@ -127,6 +130,7 @@ function Artwork() {
 }
 
 export function Login({
+  startup,
   submit,
   savedLogin,
   username,
@@ -135,6 +139,7 @@ export function Login({
   busy,
 }: {
   submit: React.FormEventHandler<HTMLFormElement>;
+  startup?: Startup;
   savedLogin: () => void;
   username: string;
   user: (s: string) => void;
@@ -142,6 +147,7 @@ export function Login({
   busy: boolean;
 }) {
   const [visible, toggle] = useState(false);
+  const waiting = !!startup && startup.stage !== "ready";
   const [stored, remember] = useState(false);
   const [warning, warn] = useState("");
   React.useEffect(() => {
@@ -164,13 +170,13 @@ export function Login({
             <code>{location.host}</code>
           </div>
         </div>
-        <form onSubmit={submit}>
+        <form onSubmit={(e) => waiting ? e.preventDefault() : submit(e)}>
           <Brand />
           <div className="login-icon">
             <Database />
           </div>
           <h2>Connect to PulseDB</h2>
-          <p>Sign in with your database account.</p>
+          {startup ? <StartupPanel state={startup} /> : <p>Sign in with your database account.</p>}
           <label htmlFor="account">Database user</label>
           <div className="login-field">
             <UserRound />
@@ -189,7 +195,7 @@ export function Login({
                 type="button"
                 onClick={savedLogin}
                 id="use-saved"
-                disabled={busy}
+                disabled={busy || waiting}
               >
                 Use saved password
               </button>
@@ -241,8 +247,8 @@ export function Login({
             </label>
           )}
           {(err || warning) && <p role="alert">{err || warning}</p>}
-          <button disabled={busy} className="primary">
-            {busy ? "Connecting…" : "Sign in"}
+          <button disabled={busy || waiting} className="primary">
+            {busy ? "Connecting…" : waiting && startup.stage !== "failed" ? "Waiting for server…" : "Sign in"}
             <ArrowRight />
           </button>
           <ThemeButton />
@@ -257,6 +263,7 @@ export function Login({
 
 const tools = {
   Query: SquareTerminal,
+  "Search data": Search,
   "ER Diagram": Workflow,
   "Query Builder": ListFilter,
   Procedures: SquareFunction,
@@ -274,7 +281,7 @@ const groups = [
   {
     title: "Query",
     icon: SquareTerminal,
-    pages: ["Query", "ER Diagram", "Query Builder", "Procedures"],
+    pages: ["Query", "Search data", "ER Diagram", "Query Builder", "Procedures"],
   },
   {
     title: "Data flow",
@@ -352,6 +359,11 @@ export function Header({
   toggle: () => void;
 }) {
   const help = useRef<HTMLDialogElement>(null);
+  const [tutorial, setTutorial] = useState<{name: GuidePage; id: number}>();
+  function startTutorial(name: GuidePage) {
+    if (page !== name) open(name);
+    setTutorial(previous => ({ name, id: (previous?.id ?? 0) + 1 }));
+  }
   const current =
     groups.find((g) => g.pages.some((name) => name === page)) ?? groups[0];
   return (
@@ -395,6 +407,7 @@ export function Header({
             <span>Live sessions</span>
           </button>
         )}
+        <TutorialLibrary groups={groups} page={page} locked={locked} start={startTutorial} />
         <button
           className="icon"
           title="Studio help"
@@ -438,24 +451,28 @@ export function Header({
         >
           {current.pages.map((name) => {
             const Icon = tools[name];
-            const label = name === "Query" ? "SQL Editor" : name;
+            const label = pageLabel(name);
             return (
-              <button
-                key={name}
-                disabled={locked}
-                aria-label={label}
-                title={label}
-                aria-current={page === name ? "page" : undefined}
-                className={page === name ? "active" : ""}
-                onClick={() => open(name)}
-              >
-                <Icon />
-                {label}
-              </button>
+              <React.Fragment key={name}>
+                <button
+                  disabled={locked}
+                  aria-label={label}
+                  title={label}
+                  aria-current={page === name ? "page" : undefined}
+                  className={page === name ? "active" : ""}
+                  onClick={() => open(name)}
+                >
+                  <Icon />
+                  {label}
+                </button>
+                {page === name && <GuideButton name={name} start={startTutorial} />}
+              </React.Fragment>
             );
           })}
         </div>
       </nav>
+      {tutorial && <Tutorial key={tutorial.id} name={tutorial.name} page={page}
+        open={open} locked={locked} close={() => setTutorial(undefined)} />}
       <dialog ref={help} className="help">
         <button
           className="icon"
@@ -468,6 +485,7 @@ export function Header({
         <h3>SQL editor</h3>
         {Object.entries({
           "Find tables and tools": "Ctrl + K",
+          "Search data": "Ctrl + Shift + F",
           "Run selection or editor": "Ctrl + Enter",
           "New SQL tab": "Alt + N",
           "Complete SQL": "Ctrl + Space",
@@ -499,6 +517,7 @@ export function Navigator({
   api,
   diagram,
   tables,
+  views,
   selected,
   browse,
   refresh,
@@ -506,6 +525,7 @@ export function Navigator({
   prepare,
 }: {
   tables: string[];
+  views: string[];
   selected: string;
   browse: (name: string) => void;
   refresh: () => void;
@@ -519,12 +539,14 @@ export function Navigator({
   const [inspect, view] = useState("");
   const [filter, search] = useState(""),
     [collapsed, set] = useState<string[]>([]);
-  const groups = new Map<string, string[]>();
-  for (const name of tables) {
+  const groups = new Map<string, { tables: string[]; views: string[] }>();
+  const objects = [...tables, ...views];
+  for (const name of objects) {
     if (!name.toLowerCase().includes(filter.trim().toLowerCase())) continue;
     const db = name.split(".")[0];
-    if (!groups.has(db)) groups.set(db, []);
-    groups.get(db)!.push(name);
+    if (!groups.has(db)) groups.set(db, { tables: [], views: [] });
+    const group = groups.get(db)!;
+    (views.includes(name) ? group.views : group.tables).push(name);
   }
   function branch(
     id: string,
@@ -538,6 +560,7 @@ export function Navigator({
       <div key={id}>
         <button
           className="node"
+          data-view-folder={label === "Views" ? id : undefined}
           aria-expanded={expanded}
           onClick={() => {
             search("");
@@ -588,7 +611,7 @@ export function Navigator({
           title="Collapse databases"
           onClick={() => {
             search("");
-            set(tables.map((t) => t.split(".")[0]));
+            set(objects.map((t) => t.split(".")[0]));
           }}
         >
           <ChevronsDownUp />
@@ -627,13 +650,14 @@ export function Navigator({
           <Server className="mint" />,
           location.protocol === "https:" ? location.host : "Local server",
           groups.size,
-          [...groups].map(([db, names]) =>
+          [...groups].map(([db, { tables: names, views: saved }]) =>
             branch(
               db,
               <Database className="gold" />,
               db,
-              names.length,
-              branch(
+              names.length + saved.length,
+              <>
+              {branch(
                 db + ".",
                 collapsed.includes(db + ".") && !filter ? (
                   <Folder className="gold" />
@@ -681,18 +705,32 @@ export function Navigator({
                     <span>{t.slice(db.length + 1)}</span>
                   </button>
                 )),
-              ),
+              )}
+              {branch(db + ".views", <Eye className="mint" />, "Views", saved.length,
+                saved.map(t => (
+                  <button
+                    className={"node leaf view-leaf " + (selected === t ? "selected" : "")}
+                    title={t}
+                    key={t}
+                    disabled={busy}
+                    onClick={() => browse(t)}
+                  >
+                    <Eye /><span>{t.slice(db.length + 1)}</span>
+                  </button>
+                )))}
+              </>,
             ),
           ),
         )}
         {!groups.size && !busy && (
-          <p>{filter ? "No matching objects" : "No visible tables"}</p>
+          <p>{filter ? "No matching objects" : "No visible tables or views"}</p>
         )}
       </div>
       <div className="nav-foot">
         <Database />
-        {new Set(tables.map((t) => t.split(".")[0])).size} databases{" "}
+        {new Set(objects.map((t) => t.split(".")[0])).size} databases{" "}
         <span>·</span> {tables.length} tables
+        {!!views.length && <> · {views.length} {views.length === 1 ? "view" : "views"}</>}
       </div>
     </aside>
   );

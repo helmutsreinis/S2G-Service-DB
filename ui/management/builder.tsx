@@ -12,11 +12,13 @@ import {
   Play,
   Plus,
   Table2,
+  TableProperties,
   X,
 } from "lucide-react";
 import { IntegrationDialog } from "./integration-dialog";
 import { projection, Source } from "./integration";
 import { Catalog, OpenQuery, Row, parseInput } from "./schema";
+import type { ViewAction } from "./save-view";
 
 type Join = { name: string; kind: string; source: string; target: string };
 type Field = { col: string; fn: string; alias: string; sort: string };
@@ -73,12 +75,14 @@ function highlight(sql: string) {
 }
 
 export function Builder({
+  viewAction,
   active,
   schema,
   initial,
   prepare,
 }: {
   active: boolean;
+  viewAction: ViewAction;
   schema: Catalog;
   initial: string;
   prepare: OpenQuery;
@@ -438,6 +442,7 @@ export function Builder({
           <div className="spacer" />
           <button
             className="quiet"
+            data-guide="add-filter"
             disabled={!cols.length}
             onClick={() =>
               filter([...conditions, { col: cols[0], op: "=", text: "" }])
@@ -535,6 +540,14 @@ export function Builder({
           <Code2 /> Integration builder
         </button>
         <div className="preview-actions">
+          <button
+            data-guide="save-builder-view"
+            title={viewAction.unavailable || error || "Save this query as a live, read-only view"}
+            disabled={!!error || !!viewAction.unavailable || schema[root].collection}
+            onClick={() => viewAction.open({ sql, params: JSON.stringify(params), builderTable: root })}
+          >
+            <TableProperties /> Save as View
+          </button>
           <button
             disabled={!!error}
             onClick={() => prepare(sql, JSON.stringify(params))}

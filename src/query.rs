@@ -443,7 +443,7 @@ impl Txn {
     ) -> Result<V> {
         self.query_level(q, cache, 0, columns, None)
     }
-    fn query_level(
+    pub(crate) fn query_level(
         &self,
         q: &V,
         cache: Option<&mut PlanCache>,
@@ -486,19 +486,21 @@ impl Txn {
                 .map_err(|_| invalid("offset"))?,
         };
         let t = self.target(q)?;
-        let access = self.access(&t, READ)?;
-        let tab = self.s.get(&t)?;
+        let views = self.view_sources(q)?;
+        let (tab, access) = self.source(&views, &t)?;
+        let cache = if views.is_empty() { cache } else { None };
         let a = q["alias"]
             .as_str()
             .unwrap_or(t.split('.').next_back().unwrap_or(""));
         let j = &q["join"];
-        let graph = join_graph::Graph::bind(self, q, tab, a, access)?;
+        let graph = join_graph::Graph::bind(self, q, tab, a, access, &views)?;
         let has_join = !j.is_null();
         let mut right_access = crate::security::Access::default();
         let join = if has_join && graph.is_none() {
             let jt = self.target(j)?;
-            right_access = self.access(&jt, READ)?;
-            Some(self.s.get(&jt)?)
+            let (right, permission) = self.source(&views, &jt)?;
+            right_access = permission;
+            Some(right)
         } else {
             None
         };
@@ -1044,6 +1046,7 @@ impl Txn {
         }
         if let Some(terms) = ordered
             && composite.is_none()
+            && !views.contains_key(&t)
             && terms.len() == 1
             && !grouped
             && !has_join
@@ -1181,6 +1184,9 @@ impl Txn {
         let mut report = V::Null;
         if q["op"] == "explain" {
             let mut description = plan.describe(self.user().admin && !self.agent);
+            if !views.is_empty() {
+                description["views"] = json!(views.keys().collect::<Vec<_>>());
+            }
             if union_keys.is_some() {
                 description["method"] = json!("index_union");
             }
@@ -1562,9 +1568,10 @@ impl Txn {
         } else {
             Box::new(rows.map(|r| Ok((r?, None))))
         };
+        let mut emitted = 0;
         'scan: for pair in pairs {
             self.check_cancel()?;
-            if unordered && output.len() >= max {
+            if unordered && output.len() + emitted >= max {
                 break;
             }
             let (base, mut extra) = pair?;
@@ -1764,7 +1771,10 @@ impl Txn {
                             } else if let Some(expr) = expressions.get(&i) {
                                 row[*alias] = expr.eval(&|field| read(r, o, field))?;
                             } else {
-                                row = access.project(self, r, &q["select"])?
+                                row = access.project(self, r, &q["select"])?;
+                                if views.contains_key(&t) {
+                                    row.as_object_mut().unwrap().remove(crate::views::ORDINAL);
+                                }
                             }
                         }
                         row
@@ -1797,6 +1807,10 @@ impl Txn {
                     assign_number(&mut row, output.len())?;
                     if let Some(emit) = sink.as_mut() {
                         emit(row)?;
+                        emitted += 1;
+                        if emitted == max {
+                            break 'scan;
+                        }
                         continue 'outer;
                     }
                     let size = names_size + result_size(&row)? + usize::from(!output.is_empty());
@@ -1889,7 +1903,7 @@ impl Txn {
                 }
                 return Ok(json!([{(alias):n}]));
             }
-            while output.len() < max {
+            while output.len() + emitted < max {
                 self.check_cancel()?;
                 let Some(mut entry) = cursor.next()? else {
                     break;
@@ -1934,6 +1948,7 @@ impl Txn {
                 assign_number(projected.as_mut().unwrap_or(&mut entry.1), output.len())?;
                 if let Some(emit) = sink.as_mut() {
                     emit(projected.unwrap_or(entry.1))?;
+                    emitted += 1;
                     continue;
                 }
                 let size = names_size
@@ -2038,7 +2053,7 @@ fn result_size(row: &V) -> Result<usize> {
     }
 }
 
-fn encoded_size(row: &V) -> Result<usize> {
+pub(crate) fn encoded_size(row: &V) -> Result<usize> {
     let mut size = crate::snapshots::Count::default();
     serde_json::to_writer(&mut size, row)?;
     Ok(size.0 as usize)
@@ -2122,8 +2137,9 @@ impl Txn {
                 fail!("UNION requires two simple selects")
             }
             let table = self.target(&branch)?;
-            let access = self.access(&table, READ)?;
-            let schema = &self.s.get(&table)?.schema;
+            let views = self.view_sources(&json!({"op":"explain","table":table}))?;
+            let (tab, access) = self.source(&views, &table)?;
+            let schema = &tab.schema;
             let mut aliases = Vec::new();
             let mut kinds = Vec::new();
             for c in branch["cols"]

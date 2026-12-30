@@ -65,6 +65,8 @@ struct Login {
     generation: u64,
     since: u64,
     expires: u64,
+    #[cfg(feature = "network")]
+    orbit: crate::orbit::Recorder,
     info: Mutex<Info>,
 }
 
@@ -128,6 +130,8 @@ impl Client {
             generation,
             since: now(),
             expires,
+            #[cfg(feature = "network")]
+            orbit: Default::default(),
             info: Mutex::new(Info {
                 source: "Embedded",
                 database: String::new(),
@@ -234,6 +238,14 @@ impl Drop for Request {
 
 impl Session {
     #[cfg(feature = "network")]
+    pub(crate) fn mcp_recorder(&self) -> crate::orbit::Recorder {
+        self.live
+            .as_ref()
+            .map(|c| c.login.orbit.clone())
+            .unwrap_or_default()
+    }
+
+    #[cfg(feature = "network")]
     pub(crate) fn set_source(&self, source: &'static str) {
         if let Some(c) = &self.live {
             c.login
@@ -324,7 +336,7 @@ impl Session {
         login.stop.send_replace(true);
         Ok(json!({"disconnected":true}))
     }
-    pub(super) fn session_report(&self, current: &State) -> V {
+    pub(super) fn session_report(&self, current: &State, _request: &V) -> V {
         let own = self.live.as_ref().map(|c| c.login.id);
         let registry = &self.db.0.activity;
         // Never drop a last strong reference under the registry lock.
@@ -336,6 +348,8 @@ impl Session {
             .filter_map(Weak::upgrade)
             .collect();
         let mut rows = Vec::new();
+        #[cfg(feature = "network")]
+        let mut orbit = crate::orbit::Report::default();
         let mut truncated = false;
         let time = now();
         for login in clients {
@@ -347,6 +361,11 @@ impl Session {
                     .get(&login.user)
                     .is_none_or(|u| !u.active || u.generation != login.generation)
             {
+                continue;
+            }
+            #[cfg(feature = "network")]
+            if _request["orbit"] == true {
+                orbit.include(&login.orbit, login.id, &login.user, login.since, _request);
                 continue;
             }
             if rows.len() == 512 {
@@ -389,6 +408,10 @@ impl Session {
                 "transaction_ms":tx.map(|t|t.elapsed().as_millis()),"rollback_required":rollback,
                 "requests":requests,"last_query":previous
             }));
+        }
+        #[cfg(feature = "network")]
+        if _request["orbit"] == true {
+            return json!(orbit);
         }
         json!({"sessions":rows,"truncated":truncated})
     }

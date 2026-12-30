@@ -132,13 +132,22 @@ pub(crate) fn observed(
     args: Option<&V>,
     preview: &mut Option<std::sync::Arc<str>>,
 ) -> Result<V> {
-    compile_inner(sql, args, Some(preview))
+    compile_inner(sql, args, Some((preview, 508)))
+}
+
+// MCP statements with multiple joins can exceed the short Sessions preview.
+// Both displays use the same validated tokens and never see bound parameters.
+#[cfg(feature = "network")]
+pub(crate) fn observed_mcp(sql: &str, args: &V) -> Result<(V, Option<std::sync::Arc<str>>)> {
+    let mut preview = None;
+    let q = compile_inner(sql, Some(args), Some((&mut preview, 4092)))?;
+    Ok((q, preview))
 }
 
 fn compile_inner(
     sql: &str,
     args: Option<&V>,
-    preview: Option<&mut Option<std::sync::Arc<str>>>,
+    preview: Option<(&mut Option<std::sync::Arc<str>>, usize)>,
 ) -> Result<V> {
     if sql.len() > 1048576 {
         fail!("SQL too large")
@@ -214,7 +223,7 @@ fn compile_inner(
     }
     // Use validated lexer tokens, never the input buffer or bound values.
     // Exclude security commands, procedure definitions and rejected input.
-    if let Some(out) = preview
+    if let Some((out, limit)) = preview
         && matches!(
             q["op"].as_str(),
             Some(
@@ -239,11 +248,14 @@ fn compile_inner(
             let word = match token.as_bytes().first() {
                 Some(b'\'' | b'@' | b'-' | b'0'..=b'9') => "?",
                 Some(b'"') => &token[1..],
+                _ if token == "null" && (shape.ends_with(" is") || shape.ends_with(" is not")) => {
+                    "null"
+                }
                 _ if matches!(token.as_str(), "true" | "false" | "null") => "?",
                 _ => token.as_str(),
             };
             // Reserve a separator and the three UTF-8 bytes of the ellipsis.
-            if shape.len() + word.len() > 508 {
+            if shape.len() + word.len() > limit {
                 shape.push('…');
                 break;
             }
@@ -410,6 +422,9 @@ impl Parser<'_> {
             "drop" if self.eat("table") => {
                 json!({"op":"drop_table","if_exists":self.guard(false)?,"table":self.next()?})
             }
+            "drop" if self.eat("view") => {
+                json!({"op":"drop_view","if_exists":self.guard(false)?,"name":self.identifier()?})
+            }
             "drop" if self.eat("index") => {
                 let guard = self.guard(false)?;
                 let index = self.next()?;
@@ -549,6 +564,10 @@ impl Parser<'_> {
                 }
             }
             "show" if self.eat("databases") => json!({"op":"databases"}),
+            "show" if self.eat("views") => json!({"op":"views"}),
+            "describe" if self.eat("view") => {
+                json!({"op":"describe_view","name":self.identifier()?})
+            }
             "analyze" => json!({"op":"analyze","table":self.next()?}),
             "show" if self.eat("statistics") => json!({"op":"statistics","table":self.next()?}),
             "show" if self.eat("migrations") => json!({"op":"migrations"}),
@@ -1134,6 +1153,43 @@ impl Parser<'_> {
     }
     fn create(&mut self) -> Result<V> {
         let kind = self.next()?;
+        if kind == "view" {
+            let guard = self.guard(true)?;
+            let id = self.identifier()?;
+            self.need("as")?;
+            let start = self.pos;
+            self.need("select")?;
+            let query = self.set_select(0)?;
+            // Freeze only referenced scalar parameters. Render from lexer tokens
+            // and require an identical parse, including strings and quoted names.
+            let mut sql = String::new();
+            for word in &self.words[start..self.pos] {
+                if !sql.is_empty() {
+                    sql.push(' ');
+                }
+                if let Some(p) = word.strip_prefix('@') {
+                    match self.args.and_then(|a| a.get(p)) {
+                        Some(V::String(s)) => sql.push_str(&format!("'{}'", s.replace('\'', "''"))),
+                        Some(v) if !v.is_object() && !v.is_array() => sql.push_str(&v.to_string()),
+                        _ => fail!("views require scalar parameter values"),
+                    }
+                } else if let Some(s) = word.strip_prefix('\'') {
+                    sql.push_str(&format!("'{}'", s.replace('\'', "''")));
+                } else {
+                    sql.push_str(word);
+                    if word.starts_with('"') {
+                        sql.push('"');
+                    }
+                }
+                if sql.len() > 65536 {
+                    fail!("view definition exceeds 64 KiB")
+                }
+            }
+            if parse(&sql, &V::Null)? != query {
+                fail!("view parameters must be scalar literals")
+            }
+            return Ok(json!({"op":"create_view","name":id,"sql":sql,"if_not_exists":guard}));
+        }
         let guard = matches!(kind.as_str(), "database" | "table" | "collection" | "index")
             && self.guard(true)?;
         let t = self.next()?;

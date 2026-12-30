@@ -41,6 +41,14 @@ The first integration path runs through the engine, native protocol, console and
 
 The memory-resident catalog, uncheckpointed keys, pending deliveries and single writer limit this prototype to development stores. New stores have [audit budgets](docs/security.md#audit-storage). Wider [history limits](docs/operations.md#history-limits-and-safe-retries) require explicit activation. Active approvals are protected. Choose how to retain [audit files](docs/security.md#external-audit-export) and dead letters. Old manifests and WAL files remain until manual or [scheduled cleanup](docs/operations.md#automatic-maintenance). External values require a blob sweep or offline compaction. The original WAL stays in place. Old readers or new blob writes can defer collection. Desktop and mobile-width UI tests use Chrome on Windows. The Linux target is Ubuntu 24.04 under WSL. There is no Windows service installer, MySQL wire adapter, distributed transaction manager, replication or automatic failover.
 
+## Studio 0.4.0
+
+[MCP Orbit](docs/studio.md#watch-mcp-calls-in-orbit) follows one active login in a separate read-only window. Administrators can inspect recent calls, trace inner and left joins, and expand foreign keys without changing the query. The [server report](docs/operations.md#follow-an-mcp-login-in-orbit) retains up to 64 calls per active login. The [browser checks](ui/management/orbit-smoke.mjs) cover session switching, history, resizing and null matches.
+
+PulseDB supports [live, read-only SQL views](docs/operations.md#native-sql-views). Studio’s SQL Editor and Query Builder offer [Save as View](docs/studio.md#save-a-query-as-a-view). The navigator lists readable views under each database. The engine checks source permissions for every read and rejects schema edits that would invalidate a view. `tests/views.rs` covers a joined orders and customers report across restart, backup and changes to either table. The first saved view requires an upgraded reader and a verified pre-upgrade backup for rollback.
+
+The [local sign-in screen](docs/studio.md#local-workspace-startup) opens during recovery and reports progress. Studio can [search across tables](docs/studio.md#search-data), [preview an update or delete](docs/studio.md#preview-sql-impact), [resolve conflicting edits](docs/studio.md#smart-conflict-resolution) and [generate sample rows](docs/studio.md#data-generator). The fourteen [Studio tutorials](docs/studio.md#guided-tutorials) include 101 steps and 61 optional explanations.
+
 ## Prioritized next work
 
 1. Repeat sustained TLS tests with several producers and steady arrival rates above capacity. Measure queue delay separately from service time and test feedback that can distinguish a slow flush from an oversized batch.

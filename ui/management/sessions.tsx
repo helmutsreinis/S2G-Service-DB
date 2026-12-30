@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { Api } from "./schema";
+import { OrbitButton } from "./orbit";
 
 type Query = {
   id: number;
@@ -58,7 +59,7 @@ function preview(s: Session) {
 }
 const localTime = (s: number) => new Date(s * 1000).toLocaleTimeString();
 
-export function Sessions({ api, close }: { api: Api; close?: () => void }) {
+export function Sessions({ api, close, orbit }: { api: Api; close?: () => void; orbit: () => void }) {
   const [history, record] = useState<
     { at: string; running: number; waiting: number; idleTx: number }[]
   >([]);
@@ -269,6 +270,7 @@ export function Sessions({ api, close }: { api: Api; close?: () => void }) {
           <Activity />
           Live sessions
         </h2>
+        <OrbitButton open={orbit}/>
         <span className={!paused && !error && !hidden ? "mint" : ""}>
           {error
             ? "Unavailable"

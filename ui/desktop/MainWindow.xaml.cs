@@ -122,6 +122,7 @@ public partial class MainWindow : Window
         Folder.Text = p?.Folder ?? "";
         LargeScanCache.IsChecked = p is { Local: true, LargeScanCache: true };
         AdaptiveCommit.IsChecked = p is { Local: true, AdaptiveCommit: true };
+        CheckpointSize.Text = (p?.CheckpointMiB ?? Connection.DefaultCheckpointMiB).ToString();
         ServerHost.Text = p?.Host ?? "127.0.0.1";
         Port.Text = p is { Local: false } ? p.Port.ToString() : "";
         User.Text = p?.User ?? "admin";
@@ -170,6 +171,7 @@ public partial class MainWindow : Window
         if (profiles.Any(p => p.Id != editing && p.Name.Equals(name, StringComparison.OrdinalIgnoreCase)))
             throw new ArgumentException("Choose a unique connection name.");
         ushort port = 0;
+        int checkpointMiB = Connection.DefaultCheckpointMiB;
         var folder = "";
         if (Remote.IsChecked == true) port = (ushort)ReadAddress().Port;
         else
@@ -178,9 +180,11 @@ public partial class MainWindow : Window
             if (!Path.IsPathFullyQualified(folder) || folder.StartsWith(@"\\"))
                 throw new ArgumentException("Select a local folder using its full path.");
             folder = Path.GetFullPath(folder);
+            if (!int.TryParse(CheckpointSize.Text, out checkpointMiB) || checkpointMiB < 0)
+                throw new ArgumentException("Enter a whole number of MiB or 0 for manual checkpoints.");
         }
         return new(editing == Guid.Empty ? Guid.NewGuid() : editing, name, user, folder, port, accent, port == 0 ? "127.0.0.1" : ReadAddress().GetLeftPart(UriPartial.Scheme) + ReadAddress().Host,
-            port == 0 && LargeScanCache.IsChecked == true, port == 0 && AdaptiveCommit.IsChecked == true);
+            port == 0 && LargeScanCache.IsChecked == true, port == 0 && AdaptiveCommit.IsChecked == true, checkpointMiB);
     }
 
     Uri ReadAddress()
@@ -252,6 +256,14 @@ public partial class MainWindow : Window
         Tabs.Children.Add(tab.Tab);
         workspaces.Add(tab);
         Display(tab);
+        if (!tab.Opening.IsCompleted) _ = RefreshWhenOpen(tab);
+    }
+
+    async Task RefreshWhenOpen(Workspace tab)
+    {
+        await tab.Opening;
+        if (!busy && workspaces.Contains(tab) && (active == tab || active == null))
+            Display(active);
     }
 
     void Display(Workspace? current)
@@ -260,11 +272,11 @@ public partial class MainWindow : Window
         Manager.Visibility = ShowIf(current == null);
         Home.BorderBrush = (Brush)Resources[current == null ? "Mint" : "Edge"];
         CloseTab.Visibility = ShowIf(current != null);
-        HttpEndpoint.Visibility = ShowIf(current != null);
+        HttpEndpoint.Visibility = ShowIf(current?.Ready == true);
         Managed.Children.Clear();
         if (current == null)
         {
-            foreach (var item in workspaces.Where(w => w.Profile.Local))
+            foreach (var item in workspaces.Where(w => w.Profile.Local && w.Ready))
             {
                 var button = new Button { Content = $"{item.Profile.Name}  ·  HTTP {item.Address.Port}",
                     ToolTip = "Use this running server's HTTP port", Padding = new Thickness(9,4,9,4),
@@ -273,7 +285,7 @@ public partial class MainWindow : Window
                 Managed.Children.Add(button);
             }
         }
-        ImportPg.Visibility = ShowIf(current?.Profile.Local == true);
+        ImportPg.Visibility = ShowIf(current is { Ready: true, Profile.Local: true });
         TlsEndpoint.Visibility = ShowIf(current?.NativeAddress != null);
         HttpEndpoint.Content = $"{current?.Address.Scheme.ToUpperInvariant()}  {current?.Address.Authority}";
         TlsEndpoint.Content = $"Native TLS  {current?.NativeAddress}";
@@ -287,7 +299,7 @@ public partial class MainWindow : Window
         current?.Tab.BringIntoView();
         Title = current == null ? "PulseDB Studio" : $"{current.Profile.Name}  —  PulseDB Studio";
         Status.Text = current == null ? $"{workspaces.Count} open   •   Ctrl+N  New connection     Ctrl+Tab  Switch workspace"
-            : $"{current.Profile.Name}    •    {(current.Profile.Local ? "Managed server" : "Attached server")}";
+            : $"{current.Profile.Name}    •    {(!current.Ready ? current.Opening.IsCompleted ? "Startup failed" : "Opening store…" : current.Profile.Local ? "Managed server" : "Attached server")}";
     }
 
     void CopyEndpoint(object sender, RoutedEventArgs args)
@@ -417,6 +429,7 @@ public partial class MainWindow : Window
             Folder.Text = p.Folder;
             LargeScanCache.IsChecked = p.LargeScanCache;
             AdaptiveCommit.IsChecked = p.AdaptiveCommit;
+            CheckpointSize.Text = p.CheckpointMiB.ToString();
         }
         else { ServerHost.Text = p.Host; Port.Text = p.Port.ToString(); }
     }

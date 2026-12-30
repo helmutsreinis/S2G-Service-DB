@@ -94,6 +94,9 @@ impl Txn {
             .unwrap_or(if tree { 100 } else { 50000 })
             .min(if tree { 1000 } else { 100000 }) as usize;
         let root = (t.clone(), key(&id)?);
+        if op == "delete" {
+            self.impact_target(&t, &root.1)?;
+        }
         let mut queue = VecDeque::from([root]);
         let mut seen = Set::new();
         let mut pending = Vec::new();

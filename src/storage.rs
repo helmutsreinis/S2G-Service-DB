@@ -70,10 +70,10 @@ pub(crate) struct Log {
     pub fault: Option<Fault>,
 }
 // Parse a complete generated file stem before using it as a relative path.
-// Frozen PC17 ceiling. A new encoding requires an explicit compatibility review.
-const FORMATS: [&str; 17] = [
+// PC18 adds a view catalog. Stores without views retain their prior encoding.
+const FORMATS: [&str; 18] = [
     "PC01", "PC02", "PC03", "PC04", "PC05", "PC06", "PC07", "PC08", "PC09", "PC10", "PC11", "PC12",
-    "PC13", "PC14", "PC15", "PC16", "PC17",
+    "PC13", "PC14", "PC15", "PC16", "PC17", "PC18",
 ];
 fn generation(name: &str) -> Result<u64> {
     let bad = || Error::Invalid("invalid generation name".into());
@@ -254,6 +254,7 @@ impl Log {
                 | "PC15"
                 | "PC16"
                 | "PC17"
+                | "PC18"
         ) && state.manifest_version() != pieces[0]
         {
             fail!("checkpoint version mismatch")
@@ -294,7 +295,39 @@ impl Log {
         &mut self,
         apply: impl FnMut(T, u64) -> Result<()>,
     ) -> Result<()> {
-        self.replay_inner(false, apply).map(|_| ())
+        self.replay_inner(false, apply, None).map(|_| ())
+    }
+
+    pub fn replay_with_progress<T: DeserializeOwned>(
+        &mut self,
+        apply: impl FnMut(T, u64) -> Result<()>,
+        notify: &mut dyn FnMut(crate::OpenProgress) -> Result<()>,
+    ) -> Result<()> {
+        let start = self.seq;
+        let checkpoint = self.head.is_some();
+        let total = self.bytes.saturating_sub(8);
+        let mut report = |pos: u64, seq: u64| {
+            notify(crate::OpenProgress::Replay {
+                bytes: pos.saturating_sub(8),
+                total,
+                frames: seq - start,
+                checkpoint,
+            })
+        };
+        report(8, start)?;
+        let mut last = std::time::Instant::now();
+        self.replay_inner(
+            false,
+            apply,
+            Some(&mut |pos, seq| {
+                if last.elapsed().as_millis() >= 125 {
+                    report(pos, seq)?;
+                    last = std::time::Instant::now();
+                }
+                Ok(())
+            }),
+        )?;
+        report(self.bytes, self.seq)
     }
 
     // Explicit offline salvage only. Never change the physical length or
@@ -306,7 +339,7 @@ impl Log {
         if !self.readonly {
             fail!("recovery requires a read-only source")
         }
-        self.replay_inner(true, apply)
+        self.replay_inner(true, apply, None)
     }
 
     fn zero_suffix(&mut self, pos: u64) -> Result<u64> {
@@ -331,6 +364,7 @@ impl Log {
         &mut self,
         recover: bool,
         mut apply: impl FnMut(T, u64) -> Result<()>,
+        mut report: Option<&mut dyn FnMut(u64, u64) -> Result<()>>,
     ) -> Result<u64> {
         let mut pos = 8;
         while pos < self.bytes {
@@ -365,6 +399,9 @@ impl Log {
             self.seq += 1;
             apply(serde_json::from_slice(&body)?, self.seq)?;
             pos += 28 + len as u64;
+            if let Some(notify) = &mut report {
+                notify(pos, self.seq)?;
+            }
         }
         if pos < self.bytes {
             if self.readonly {

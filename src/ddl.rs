@@ -30,6 +30,7 @@ pub(crate) struct UniqueBinding {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum Edit {
+    View(String, Option<crate::views::View>),
     Defaults,
     Extended,
     Rules,
@@ -179,6 +180,20 @@ impl State {
         let cat = Arc::make_mut(self.ddl.get_or_insert_with(Default::default));
         let bad = || invalid("invalid schema edit");
         match e {
+            Edit::View(id, Some(view)) => {
+                if self.tables.contains_key(id) || self.views.contains_key(id) {
+                    return Err(Error::TableExists);
+                }
+                if self.views.len() >= 128 {
+                    fail!("view capacity reached")
+                }
+                self.views.insert(id.clone(), Arc::new(view.clone()));
+            }
+            Edit::View(id, None) => {
+                self.views
+                    .remove(id)
+                    .ok_or_else(|| invalid("unknown view"))?;
+            }
             Edit::Sequence(id, start) => {
                 cat.rules = true;
                 cat.extended = true;
@@ -512,6 +527,8 @@ impl Txn {
                 text(&stmt, "op")?,
                 "database"
                     | "create_sequence"
+                    | "create_view"
+                    | "drop_view"
                     | "create"
                     | "collection"
                     | "index"
@@ -533,7 +550,12 @@ impl Txn {
             ) {
                 fail!("migration expects schema statements only")
             }
-            if let Some(t) = stmt["table"].as_str()
+            let target = if matches!(stmt["op"].as_str(), Some("create_view" | "drop_view")) {
+                &stmt["name"]
+            } else {
+                &stmt["table"]
+            };
+            if let Some(t) = target.as_str()
                 && !t.contains('.')
             {
                 return Err(Error::NoDatabaseSelected);
@@ -783,7 +805,7 @@ impl Txn {
             "rename_table" => {
                 let db = t.split_once('.').ok_or(Error::DatabaseNotFound)?.0;
                 let to = format!("{}.{}", db, name(text(q, "to")?)?);
-                if self.s.tables.contains_key(&to) {
+                if self.s.tables.contains_key(&to) || self.s.views.contains_key(&to) {
                     return Err(Error::TableExists);
                 }
                 Edit::Rename(t.clone(), to)
@@ -1089,7 +1111,7 @@ impl Txn {
                 .map_err(|_| Error::DependencyExists)?;
         }
         self.s
-            .validate_procedures()
+            .validate_definitions()
             .map_err(|_| Error::DependencyExists)?;
         self.put(Change::Audit(json!({"action":op,"table":t})))?;
         Ok(json!(true))

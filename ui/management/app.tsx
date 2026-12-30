@@ -5,9 +5,13 @@ import { VirtualGrid } from "./results";
 import { Security } from "./security";
 import { Header, Footer, Login, Navigator, Splitter } from "./shell";
 import { Workbench, StudioHandle } from "./workbench";
+import { SaveView, ViewDraft } from "./save-view";
+import { DataSearch } from "./data-search";
+import { Startup, StartupPanel, useStartup } from "./startup";
 import { Dashboard } from "./dashboard";
 import { TraceProvider } from "./trace-task";
 import { Sessions } from "./sessions";
+import { OrbitButton, useOrbit } from "./orbit";
 import { Approvals } from "./cascade";
 import { Accounts } from "./accounts";
 import {Visual,visualPage} from "./visual";
@@ -48,7 +52,8 @@ function Monitor({ report }: { report: Data }) {
 function count(n: number, unit: string) {
   return `${n.toLocaleString()} ${unit}${n === 1 ? "" : "s"}`;
 }
-function WriteReport({ report, busy, checkpoint, reclaim, inspect, retainAudit }: {
+function WriteReport({ report, busy, checkpoint, reclaim, inspect, retainAudit, startup }: {
+  startup?: Startup;
   report: Data;
   busy: boolean;
   checkpoint: () => void;
@@ -97,6 +102,7 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect, retainAudit }
       <p>
         Successful autocommit groups since startup. Refresh to sample again.
       </p>
+      {startup && <StartupPanel state={startup} />}
       <dl>
         <div>
           <dt>Committed writes</dt>
@@ -115,7 +121,7 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect, retainAudit }
           <dd>{avg(w.queue_ns / 1e6, w.frames + w.audit_frames)} ms</dd>
         </div>
       </dl>
-      <h3>Time per group</h3>
+      <h3 data-guide="write-timing">Time per group</h3>
       {w.flushes ? (
         stages.map(([label, ns]) => (
           <div className="stage" key={label}>
@@ -131,7 +137,7 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect, retainAudit }
         The bars show each stage’s share of measured processing time. Queue
         delay is measured separately for each committed frame.
       </p>
-      <h3>Group settings</h3>
+      <h3 data-guide="write-groups">Group settings</h3>
       <p>
         Up to {options.max_group} requests ·{" "}
         {options.max_bytes.toLocaleString()} byte target · {options.wait_us} µs
@@ -144,7 +150,7 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect, retainAudit }
       <p>Blob commits · {count(report.blob_directory.barriers, "directory barrier")}.
         {" "}Total wait {avg(report.blob_directory.sync_us,1000)} ms.
         {" "}Longest wait {avg(report.blob_directory.max_sync_us,1000)} ms.</p>
-      <div className="report-heading">
+      <div className="report-heading" data-guide="checkpoints">
         <h3>Checkpoints</h3>
         <button disabled={cleanupBusy}
           onClick={checkpoint}>Create checkpoint</button>
@@ -385,7 +391,7 @@ function WriteReport({ report, busy, checkpoint, reclaim, inspect, retainAudit }
           {" "}{report.history.removed.delivered.toLocaleString()} successful deliveries and
           {" "}{report.history.removed.dead_letters.toLocaleString()} dead letters.</p>
       )}
-      <div className="report-heading">
+      <div className="report-heading" data-guide="snapshots">
         <h3>Snapshots and queue</h3>
         <button disabled={busy} onClick={inspect}>Inspect memory</button>
       </div>
@@ -477,12 +483,16 @@ async function request(path: string, body: Data, token = "",signal?:AbortSignal)
 import { credentials, profileUser } from "./desktop";
 
 function App() {
+  const startup = useStartup();
   const [token, setToken] = useState(""),
     [username, user] = useState(() => document.querySelector<HTMLMetaElement>("meta[name=studio-user]")?.content || "admin"),
     [err, error] = useState(""),
     [busy, loading] = useState(false);
   const [page, show] = useState("Query"),
     [tables, list] = useState<string[]>([]),
+    [views, listViews] = useState<string[]>([]),
+    [canCreateView, allowViews] = useState<boolean>(),
+    [draft, saveView] = useState<ViewDraft>(),
     [table, select] = useState(""),
     [result, set] = useState<any>(null),
     [stats, metrics] = useState<Data>({});
@@ -497,6 +507,8 @@ function App() {
   // uncommitted changes or issuing a read that could abort its transaction.
   const transaction = React.useRef(false);
   const api = async (q: Data, signal?: AbortSignal) => {
+    if (transaction.current && (q.op === "sql_impact" || q.op === "search_values" || q.op === "generate_rows"))
+      throw Error("Commit or roll back the editor transaction first.");
     const command = q.op === "sql" ? q.sql.trim().replace(/;$/, "").trim().toLowerCase() : q.op;
     const opening = command === "begin";
     const wasOpen = transaction.current;
@@ -514,6 +526,7 @@ function App() {
     if (transaction.current) throw Object.assign(new Error("Waiting for the editor transaction to finish."), {code:"TRACE_WAIT"});
     return api(q, signal);
   };
+  const orbit = useOrbit(api, traceApi);
   async function work(f: () => Promise<void>) {
     if (busy) return;
     loading(true);
@@ -540,7 +553,10 @@ function App() {
     });
   }
   async function refresh() {
-    list(await api({ op: "list" }));
+    const catalog = await api({ op: "list", include_views: true });
+    list(Array.isArray(catalog) ? catalog : catalog.tables);
+    listViews(catalog.views ?? []);
+    allowViews(catalog.can_create_view);
     metrics(await api({ op: "stats" }).catch(() => ({})));
   }
 
@@ -570,7 +586,8 @@ function App() {
       if(innerWidth<=740)toggle(false)
       return
     }
-    if (next === "Query") {
+    if (next === "Query" || next === "Search data") {
+      if (next === "Search data" && innerWidth <= 740) toggle(false);
       work(refresh);
       return;
     }
@@ -584,6 +601,18 @@ function App() {
       if (next !== "Monitor") await refresh();
     });
   }
+  useEffect(() => {
+    function searchShortcut(e: KeyboardEvent) {
+      if (token && e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "f" &&
+          !document.querySelector("dialog[open]")) {
+        e.preventDefault();
+        if (page === "Search data") document.querySelector<HTMLInputElement>(".data-search input[type=search]")?.select();
+        else open("Search data");
+      }
+    }
+    window.addEventListener("keydown", searchShortcut, true);
+    return () => window.removeEventListener("keydown", searchShortcut, true);
+  });
   function browseTable(name:string) {
     if (busy || locked) return;
     show("Query");
@@ -608,6 +637,7 @@ function App() {
   if (!token)
     return (
       <Login
+        startup={startup}
         submit={login}
         savedLogin={()=>work(async()=>{
           const reply=await credentials("login");
@@ -620,8 +650,19 @@ function App() {
       />
     );
   const entries = Object.entries((result || {}) as Record<string, Data>);
+  const viewAction = {
+    open: saveView,
+    unavailable: busy || locked ? "Wait for Studio to finish the current operation."
+      : transaction.current ? "Commit or roll back the editor transaction first."
+      : canCreateView === undefined ? "This server does not offer native views."
+      : !canCreateView ? "An administrator can save views."
+      : !tables.length ? "Create a table first." : "",
+  };
   return (
     <TraceProvider api={traceApi} username={username}><div className={"studio"+(dock?" has-dock":"")}>
+      {orbit.view}
+      {draft && <SaveView draft={draft} objects={[...tables, ...views]} first={!views.length} api={api} refresh={refresh}
+        close={() => saveView(undefined)} browse={browseTable} />}
       <Header api={api} tables={tables} selected={table} browse={browseTable}
         dock={dock}
         toggleDock={()=>showDock(!dock)}
@@ -645,6 +686,7 @@ function App() {
             <div className="left" style={{ width }}>
               <Navigator
                 api={traceApi}
+                views={views}
                 diagram={name => {
                   focusDiagram({table:name});
                   open("ER Diagram");
@@ -674,6 +716,8 @@ function App() {
         <article>
           {err && <p role="alert">{err}</p>}
           <Workbench
+            views={views}
+            viewAction={viewAction}
             lock={lock} locked={locked}
             ref={studio}
             api={api}
@@ -686,33 +730,40 @@ function App() {
             select={select}
             cursor={position}
           />
-          <Visual diagramTarget={diagramTarget} page={page} navigate={open} selected={table} tables={tables} api={api} browse={name=>{
+          <Visual viewAction={viewAction} diagramTarget={diagramTarget} page={page} navigate={open} selected={tables.includes(table) ? table : ""} tables={tables} api={api} browse={name=>{
             show("Query");studio.current?.browse(name)
           }} prepare={(sql,params,execute)=>{
             show("Query");studio.current?.prepare(sql,params,execute)
           }}/>
-          {page==="Sessions"&&<section><Sessions api={api}/></section>}
-          {page !== "Query" && page!=="Sessions" && !visualPage(page)&&(
+          {page==="Sessions"&&<section><Sessions api={api} orbit={orbit.open}/></section>}
+          <DataSearch api={api} tables={tables} visible={page === "Search data"} busy={busy || locked}
+            openRow={(sql, params) => {
+              show("Query");
+              studio.current?.prepare(sql, params, true);
+            }}/>
+          {page !== "Query" && page !== "Search data" && page!=="Sessions" && !visualPage(page)&&(
             <section>
               <div className="bar">
                 <h2>{page}</h2>
+                {page === "MCP" && <OrbitButton open={orbit.open}/>}
                 <div className="spacer" />
                 {busy ? (
                   <span>Working…</span>
                 ) : (
-                  <button onClick={() => open(page)}>Refresh</button>
+                  <button data-guide="refresh" onClick={() => open(page)}>Refresh</button>
                 )}
               </div>
               {page === "MCP" && (
                 <>
+                  <p>Open Orbit to follow an MCP login in a separate window. Administrators can inspect masked statements, joins and counts as calls arrive.</p>
                   <p>Streamable HTTP</p>
-                  <code>{location.origin}/mcp</code>
-                  <p>
+                  <code data-guide="mcp-endpoint">{location.origin}/mcp</code>
+                  <p data-guide="mcp-access">
                     Authenticate via /login and send the returned bearer token.
                     Use a scoped database identity. Destructive actions require
                     independent approval.
                   </p>
-                  <h3>Visible tables</h3>
+                  <h3 data-guide="mcp-tables">Visible tables</h3>
                 </>
               )}
               {page === "Activity" && (
@@ -759,7 +810,7 @@ function App() {
                       <option key={o}>{o}</option>
                     ))}
                   </select>
-                  <button disabled={busy}>Filter activity</button>
+                  <button data-guide="audit-filter" disabled={busy}>Filter activity</button>
                 </form>
               )}
               {page === "Users" && result && (
@@ -810,7 +861,7 @@ function App() {
 
               {page === "Procedures" && result && (
                 <>
-                  <p>
+                  <p data-guide="procedure-info">
                     Calls use the caller’s table permissions. Each call commits
                     all steps together.
                   </p>
@@ -829,6 +880,7 @@ function App() {
                           <h3>{key}</h3>
                           <div className="spacer" />
                           <button
+                            data-procedure={key}
                             disabled={busy}
                             onClick={() => {
                               studio.current?.prepare(
@@ -875,6 +927,7 @@ function App() {
               )}
               {page === "Writes" && result && (
                 <WriteReport
+                  startup={startup}
                   report={result}
                   busy={busy}
                   checkpoint={() => action({ op: "checkpoint" })}
@@ -919,7 +972,7 @@ function App() {
             </section>
           )}
         </article>
-        {dock&&<Sessions api={api} close={()=>showDock(false)}/>}
+        {dock&&<Sessions api={api} orbit={orbit.open} close={()=>showDock(false)}/>}
       </main>
       <Footer
         busy={busy}

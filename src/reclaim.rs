@@ -302,6 +302,7 @@ fn protect(
             | "PC15"
             | "PC16"
             | "PC17"
+            | "PC18"
     ) {
         fail!("reclamation requires two PC04 or newer checkpoints")
     }

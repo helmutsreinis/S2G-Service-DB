@@ -3,12 +3,14 @@ import { Database, RefreshCw, Workflow, ListFilter } from "lucide-react";
 import { Api, Catalog, OpenQuery } from "./schema";
 import { Diagram } from "./diagram";
 import { Builder } from "./builder";
+import type { ViewAction } from "./save-view";
 
 export function visualPage(page: string) {
   return page === "ER Diagram" || page === "Query Builder";
 }
 
 export function Visual({
+  viewAction,
   diagramTarget,
   tables,
   page,
@@ -19,6 +21,7 @@ export function Visual({
   prepare,
 }: {
   diagramTarget?: { table: string };
+  viewAction: ViewAction;
   tables: string[];
   page: string;
   api: Api;
@@ -155,6 +158,7 @@ export function Visual({
               }}
             />
             <Builder
+              viewAction={viewAction}
               key={instance}
               active={page === "Query Builder"}
               schema={schema}

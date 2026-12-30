@@ -255,6 +255,7 @@ pub(super) fn read_segment(
             | "PC15"
             | "PC16"
             | "PC17"
+            | "PC18"
     ) {
         file.rewind()?;
         let mut state: State = decode(&mut file, len)?;
@@ -298,15 +299,18 @@ pub(super) fn read_segment(
     } else {
         pages::decode_directory(&pool, || decode(&mut file, size))?
     };
+    if (version == "PC18") == state.views.is_empty() {
+        fail!("view catalog version mismatch")
+    }
     let version = match (version, layout.catalog.as_deref()) {
         (
-            "PC16" | "PC17",
+            "PC16" | "PC17" | "PC18",
             Some(
                 v @ ("PC04" | "PC05" | "PC06" | "PC07" | "PC08" | "PC09" | "PC10" | "PC11" | "PC12"
                 | "PC13" | "PC14" | "PC15"),
             ),
         ) => v,
-        ("PC16" | "PC17", _) | (_, Some(_)) => fail!("split catalog mismatch"),
+        ("PC16" | "PC17" | "PC18", _) | (_, Some(_)) => fail!("split catalog mismatch"),
         (v, None) => v,
     };
     if (version == "PC15") == state.jobs.is_empty()
@@ -505,9 +509,9 @@ impl Checkpoint {
         } else {
             "PC05"
         };
-        let version = if plan.split {
+        let version = if plan.split || !s.views.is_empty() {
             plan.layout.catalog = Some(version.to_owned());
-            "PC17"
+            if s.views.is_empty() { "PC17" } else { "PC18" }
         } else {
             version
         };

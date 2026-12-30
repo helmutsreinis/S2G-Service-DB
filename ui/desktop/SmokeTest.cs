@@ -24,7 +24,9 @@ public partial class MainWindow
             int code = 1;
             try
             {
-                await Exercise();
+                if (Environment.GetEnvironmentVariable("PULSE_STUDIO_TEST_STARTUP") == "1")
+                    await ExerciseStartup();
+                else await Exercise();
                 code = 0;
             }
             catch (Exception ex) { Console.Error.WriteLine(ex); }
@@ -50,9 +52,28 @@ public partial class MainWindow
         throw new TimeoutException("Timed out waiting for " + condition);
     }
 
+    static async Task CheckOrbitWindow()
+    {
+        for (int i = 0; i < 120; i++)
+        {
+            var popup = Application.Current.Windows.OfType<Window>().FirstOrDefault(w => w.Title.StartsWith("MCP Orbit · "));
+            if (popup?.Content is Microsoft.Web.WebView2.Wpf.WebView2 browser && browser.CoreWebView2 != null &&
+                await browser.ExecuteScriptAsync("document.querySelector('.oc-status')?.textContent === 'Listening' && getComputedStyle(document.querySelector('.orbit-view')).display === 'grid'") == "true")
+            {
+                if (browser.CoreWebView2.Settings.IsWebMessageEnabled) throw new Exception("Orbit must not have a desktop bridge.");
+                await browser.ExecuteScriptAsync("document.querySelector('[title=\"Close Orbit\"]').click()");
+                for (int j = 0; j < 50 && popup.IsVisible; j++) await Task.Delay(100);
+                if (popup.IsVisible) throw new Exception("Orbit window did not close.");
+                return;
+            }
+            await Task.Delay(100);
+        }
+        throw new TimeoutException("MCP Orbit did not open with Studio styles and a live session monitor.");
+    }
+
     static async Task SignIn(Workspace tab, string password)
     {
-        await Until(tab, "document.getElementById('password')");
+        await Until(tab, "document.getElementById('password') && document.querySelector('.signin .primary:enabled')");
         await tab.View.ExecuteScriptAsync($"document.querySelector('#password').value='{password}';document.querySelector('form').requestSubmit()");
         await Until(tab, "document.querySelector('nav')");
     }
@@ -149,6 +170,13 @@ public partial class MainWindow
             Edit(null);
         }
         SampleClick(this, new RoutedEventArgs());
+        var oldProfile = JsonSerializer.Deserialize<Connection>("""{"Name":"legacy","Port":0}""");
+        if (oldProfile?.CheckpointMiB != 128 || CheckpointSize.Text != "128")
+            throw new Exception("Legacy profiles must use the automatic checkpoint default.");
+        CheckpointSize.Text = "-1";
+        try { ReadFields(); throw new Exception("Negative checkpoint size accepted."); }
+        catch (ArgumentException) { }
+        CheckpointSize.Text = "64";
         if (LargeScanCache.IsChecked == true) throw new Exception("New profiles should use the default cache.");
         LargeScanCache.IsChecked = true;
         if (AdaptiveCommit.IsChecked == true) throw new Exception("New profiles should use default commit settings.");
@@ -158,6 +186,12 @@ public partial class MainWindow
         if (active == null) throw new Exception(Feedback.Text);
         var first = active!;
         testProfile = first.Profile;
+        if (!catalog.Read().Any(p => p.Id == testProfile.Id && p.CheckpointMiB == 64))
+            throw new Exception("Checkpoint size did not persist.");
+        await Until(first, "document.querySelector('.startup-panel[data-stage=ready]')");
+        await first.View.ExecuteScriptAsync("document.querySelector('.startup-panel .quiet').click()");
+        await Until(first, "document.querySelector('.startup-report[open]')?.textContent.includes('64 MiB')");
+        await first.View.ExecuteScriptAsync("document.querySelector('.startup-report').close()");
         if (!testProfile.LargeScanCache || !catalog.Read().Any(p => p.Id == testProfile.Id && p.LargeScanCache))
             throw new Exception("Local analytics setting did not persist.");
         if (!testProfile.AdaptiveCommit || !catalog.Read().Any(p => p.Id == testProfile.Id && p.AdaptiveCommit))
@@ -168,6 +202,11 @@ public partial class MainWindow
         if (Vault.Read(first.Profile) != password || Vault.Read(first.Profile with {User="other"}) != null)
             throw new Exception("Saved credential scope mismatch.");
         await Until(first, "document.querySelector('.tree [title=\"retail.orders\"]:enabled')");
+        await first.View.ExecuteScriptAsync("document.querySelector('.session-toggle').click()");
+        await Until(first,"document.querySelector('.sessions .orbit-launch')");
+        await first.View.ExecuteScriptAsync("document.querySelector('.sessions .orbit-launch').click()");
+        await CheckOrbitWindow();
+        await first.View.ExecuteScriptAsync("document.querySelector('.session-toggle').click()");
         await first.View.ExecuteScriptAsync("document.querySelector('.tree [title=\"retail.orders\"]').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true}))");
         await Until(first, "document.querySelector('.table-menu')?.textContent.includes('Integration builder')");
         await first.View.ExecuteScriptAsync("[...document.querySelectorAll('.table-menu button')].find(x=>x.textContent.includes('Integration builder')).click()");
@@ -263,8 +302,21 @@ public partial class MainWindow
         var attached = active!;
         await SignIn(attached, password);
         await Until(attached, "document.querySelector('.tree [title=\"retail.orders\"]:enabled')");
+        await attached.View.ExecuteScriptAsync("document.querySelector('.tutorial-library').click()");
+        await Until(attached, "document.querySelectorAll('.guide-library[open] .guide-groups button').length===14");
+        await attached.View.ExecuteScriptAsync("document.querySelector('.guide-groups [aria-current]').click()");
+        await Until(attached, "document.querySelector('.guide-card .primary') && document.querySelector('.guide-ring')?.offsetWidth>0");
+        await attached.View.ExecuteScriptAsync("document.querySelector('.guide-card .primary').click()");
+        await Until(attached, "document.querySelector('.guide-example code')?.textContent.includes('retail.orders')");
+        await Until(attached, "document.querySelectorAll('.guide-jump option').length >= 16 && document.querySelector('.guide-detail summary')");
+        await attached.View.ExecuteScriptAsync("document.querySelector('[aria-label=\"Exit tutorial\"]').click()");
+        await Until(attached, "!document.querySelector('.guide-card')");
         await attached.View.ExecuteScriptAsync("document.querySelector('.tree [title=\"retail.orders\"]').click()");
         await Until(attached, "document.querySelector('.fk-value') && document.querySelector('nav button:enabled')");
+        await attached.View.ExecuteScriptAsync("document.querySelector('[data-guide=save-editor-view]').click()");
+        await Until(attached, "document.querySelector('.view-dialog[open] pre')?.textContent.includes('retail.orders')");
+        await attached.View.ExecuteScriptAsync("document.querySelector('.view-dialog button[aria-label=Close]').click()");
+        await Until(attached, "!document.querySelector('.view-dialog')");
         await attached.View.ExecuteScriptAsync("document.querySelector('.fk-value').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:440,clientY:440}))");
         await Until(attached, "document.querySelector('.fk-menu .delete-text:enabled')");
         await attached.View.ExecuteScriptAsync("document.querySelector('.fk-menu .delete-text').click()");
@@ -452,7 +504,7 @@ public partial class MainWindow
         try { await Server.Maintain("restore", backup, password, restore); throw new Exception("Existing destination accepted."); }
         catch (ArgumentException) { }
         await Open(first.Profile);
-        await Until(active!, "document.querySelector('#use-saved')");
+        await Until(active!, "document.querySelector('#use-saved:enabled')");
         if (shots != null)
         {
             using var file = File.Create(Path.Combine(shots, "saved-login.png"));

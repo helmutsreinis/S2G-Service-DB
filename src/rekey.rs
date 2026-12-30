@@ -105,6 +105,7 @@ impl Txn {
                 }
                 serde_json::to_writer(&mut budget, &patch)
                     .map_err(|_| invalid("cascade update byte budget"))?;
+                self.impact_move(&t, &k, &dest);
                 self.put(Change::Write(t.clone(), k, None))?;
             }
             self.put(Change::Write(t.clone(), dest.clone(), Some(patch)))?;

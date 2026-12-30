@@ -2,15 +2,15 @@
 
 <p align="center">
   <a href="https://github.com/helmutsreinis/S2G-Service-DB/actions/workflows/verification.yml"><img alt="Release checks on main" src="https://github.com/helmutsreinis/S2G-Service-DB/actions/workflows/verification.yml/badge.svg?branch=main"></a>
-  <a href="https://github.com/helmutsreinis/S2G-Service-DB/releases/tag/studio-v0.3.0"><img alt="Studio 0.3.0 for Windows x64" src="https://img.shields.io/badge/Studio-0.3.0%20%C2%B7%20Windows%20x64-087f72"></a>
+  <a href="https://github.com/helmutsreinis/S2G-Service-DB/releases/tag/studio-v0.4.0"><img alt="Studio 0.4.0 for Windows x64" src="https://img.shields.io/badge/Studio-0.4.0%20%C2%B7%20Windows%20x64-087f72"></a>
   <a href="rust-toolchain.toml"><img alt="Rust 1.100.1" src="https://img.shields.io/badge/Rust-1.100.1-a84f23?logo=rust"></a>
-  <a href="docs/pc17.md"><img alt="Checkpoint format PC17" src="https://img.shields.io/badge/Checkpoint-PC17-285e95"></a>
+  <a href="docs/pc17.md"><img alt="Checkpoint format PC18" src="https://img.shields.io/badge/Checkpoint-PC18-285e95"></a>
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/helmutsreinis/S2G-Service-DB/releases/download/studio-v0.3.0/PulseDB-Studio-win-x64.zip">Download signed Studio for Windows x64</a></strong> ·
+  <strong><a href="https://github.com/helmutsreinis/S2G-Service-DB/releases/download/studio-v0.4.0/PulseDB-Studio-win-x64.zip">Download signed Studio for Windows x64</a></strong> ·
   <a href="docs/studio.md#install-the-signed-windows-release">Verify the download</a> ·
-  <a href="https://github.com/helmutsreinis/S2G-Service-DB/releases/tag/studio-v0.3.0">Release notes</a>
+  <a href="https://github.com/helmutsreinis/S2G-Service-DB/releases/tag/studio-v0.4.0">Release notes</a>
 </p>
 
 **PulseDB** stores relational data and JSON documents in one directory. Embed the engine in a Rust application, connect a .NET or Node.js backend over TLS, or open a store in **PulseDB Studio** on Windows.
@@ -22,7 +22,15 @@
 
 ## Studio tour
 
-**New in Studio 0.3.0.** [Integration builder](docs/studio.md#integration-builder) generates EF Core 10 models and C# or Node.js examples from a table, selected cells or a visual query. The [Azure Functions workflow](docs/studio.md#create-a-function-app-or-publish-one-query) can provision a new app and add queries individually to compatible apps.
+**New in Studio 0.4.0** · [MCP Orbit](docs/studio.md#watch-mcp-calls-in-orbit) lets an administrator follow one MCP login in a separate window. See which tables a query joins, where matches are missing and how the result changes between calls. Start `PulseDB Studio.exe` with `--orbit-demo` to compare two queries on a temporary retail sample.
+
+[![Orbit showing a seven-table query with missing payment and address matches](docs/studio/orbit-seven.png)](docs/studio.md#watch-mcp-calls-in-orbit)
+
+Select **Tutorials** or the **?** beside a Studio tool for a [guided walkthrough](docs/studio.md#guided-tutorials). The fourteen guides include 101 steps and 61 expandable explanations. Use the retail sample to practice joins, search for records or create a stored procedure.
+
+Choose [Save as View](docs/studio.md#save-a-query-as-a-view) in SQL Editor or Query Builder to save a SELECT as a live, read-only [native SQL view](docs/operations.md#native-sql-views). Expand **Views** in the navigator to query it again. Upgrade all readers and make a backup before saving the first view.
+
+[Integration builder](docs/studio.md#integration-builder) generates EF Core 10 models and C# or Node.js examples from a table, selected cells or a visual query. The [Azure Functions workflow](docs/studio.md#create-a-function-app-or-publish-one-query) can provision a new app and add queries individually to compatible apps.
 
 [![PulseDB Studio in light mode with the database navigator, SQL editor, orders grid and object inspector](docs/studio/orders-light.png)](docs/studio.md)
 
@@ -98,7 +106,7 @@ Choose **server mode** when several clients need the same data. Choose **embedde
 
 ## Hosting options
 
-Studio 0.3.0 includes [Deploy over SSH](docs/studio.md#deploy-over-ssh) for new Linux systemd and Windows services. Both listeners stay on loopback. Studio gives you an SSH tunnel command after the service passes its health check.
+Studio includes [Deploy over SSH](docs/studio.md#deploy-over-ssh) for new Linux systemd and Windows services. Both listeners stay on loopback. Studio gives you an SSH tunnel command after the service passes its health check.
 
 | Where you want to run PulseDB | How to start | How clients connect |
 | --- | --- | --- |
@@ -144,7 +152,7 @@ See [compound joins and predicate pushdown](docs/optimizer.md#compound-joins-and
 
 See [multi-table plans, partitioned hash joins and index-assisted ordering](docs/optimizer.md#multi-table-plans), [query statistics, compound filters and background index builds](docs/optimizer.md) and [snapshot streaming and parallel TLS reads](docs/streaming.md).
 
-PC17 is the frozen checkpoint ceiling. The [compatibility and recovery guide](docs/pc17.md) covers historical readers, the opt-in Linux ext4 launcher, reproducible cache-loss and guest restart tests, and automated checks. See [verification results and limitations](benchmarks/pc17-stability.md).
+The [compatibility and recovery guide](docs/pc17.md) covers the PC18 view catalog, frozen PC01–PC17 formats, historical readers, the opt-in Linux ext4 launcher, reproducible cache-loss and guest restart tests, and automated checks. See [PC17 verification results and limitations](benchmarks/pc17-stability.md).
 
 If startup reports an invalid WAL header, preserve the entire directory. The [offline recovery guide](docs/pc17.md#offline-recovery-of-a-zero-filled-wal-suffix) explains how to preview a verified prefix with `pulsedb recover SOURCE` and recover into a new directory. Zeroed bytes may have replaced committed writes.
 
@@ -240,7 +248,7 @@ The server supports [automatic checkpoint rotation and disk reclamation](docs/op
 
 Open **Writes** to create a checkpoint and inspect page reuse, index size in entries, cache use, scratch space, snapshots and history limits. Recent row bodies can spill. The directory, pending keys, merge buffers and retained metadata still require memory. Set [history limits](docs/operations.md#history-limits-and-safe-retries) only after upgrading retry clients. [Operating limits](docs/operations.md#row-memory-and-temporary-space) explain import and temporary storage budgets.
 
-**Format upgrade** — This release reads PC01 through PC17. See the [frozen format contract](docs/pc17.md). Starting a background index build, ALTER or validation writes a durable job frame and enables PC15 checkpoints. Upgrade all readers and back up the store first. [Checks, enums, generators and cascading updates](docs/migrations.md#row-rules-and-generated-values) require PC14. Composite primary and unique keys, partial uniqueness, alternate-key references and post-load foreign key binding require PC13. [Schema migrations](docs/migrations.md), named indexes, column defaults and schema edits require PC12. Continuous audit export requires PC11. New stores, audit budgets and tenant webhooks require at least PC10. Upgrade every reader before activating a new format on an older database. In stores without these features, security policies require the Policy WAL record and PC09 checkpoints. Without a security policy, checkpoints, backups and compacted copies use PC08 after saving a delivery policy or enabling ordering. Otherwise they use PC07 after saving an explicit webhook concurrency limit, batching, OAuth or mTLS, PC06 for other managed webhooks, PC05 for procedures without managed hooks and PC04 otherwise. Upgrade every reader and keep a verified backup before saving the first managed hook or procedure. Earlier binaries reject the corresponding WAL changes and manifests. Never remove individual files from a live store.
+**Format upgrade** — This preview reads PC01 through PC18. Stores with views use [PC18 checkpoints](docs/pc17.md#pc18-view-catalog) and require the new view WAL edit. Starting a background index build, ALTER or validation writes a durable job frame and enables PC15 checkpoints. Upgrade all readers and back up the store first. [Checks, enums, generators and cascading updates](docs/migrations.md#row-rules-and-generated-values) require PC14. Composite primary and unique keys, partial uniqueness, alternate-key references and post-load foreign key binding require PC13. [Schema migrations](docs/migrations.md), named indexes, column defaults and schema edits require PC12. Continuous audit export requires PC11. New stores, audit budgets and tenant webhooks require at least PC10. Upgrade every reader before activating a new format on an older database. In stores without these features, security policies require the Policy WAL record and PC09 checkpoints. Without a security policy, checkpoints, backups and compacted copies use PC08 after saving a delivery policy or enabling ordering. Otherwise they use PC07 after saving an explicit webhook concurrency limit, batching, OAuth or mTLS, PC06 for other managed webhooks, PC05 for procedures without managed hooks and PC04 otherwise. Upgrade every reader and keep a verified backup before saving the first managed hook or procedure. Earlier binaries reject the corresponding WAL changes and manifests. Never remove individual files from a live store.
 
 ### Write performance
 
@@ -308,7 +316,7 @@ Use **Traces** to [save reusable tasks and run several traces at once](docs/stud
 Extract **PulseDB-Studio-win-x64.zip** and double-click **PulseDB Studio.exe**. Keep the bundled `pulsedb.exe` beside it. Studio runs in its own WPF window with a native connection manager, independent workspaces and an embedded WebView2 editor. The package includes .NET and the editor assets. Windows needs the Microsoft Edge WebView2 Runtime.
 
 * **Open retail sample** opens the local demo or offers to initialize it under `%LOCALAPPDATA%\PulseDB\Studio\demo.db`. Choose an admin password, then sign in as `admin`. **Create database** also supports an empty database in a new folder.
-* **Local folder** starts a private server with default settings for an existing store. Studio stops it on disconnect or exit. For stores requiring custom settings such as audit export or webhooks, configure and start the server separately.
+* **Local folder** starts a private server for an existing store. The sign-in form opens during recovery. [Startup diagnostics](docs/studio.md#local-workspace-startup) shows replay progress, elapsed time and a breakdown of the server startup. Automatic checkpoints default to 128 MiB of log writes per local profile. Enter `0` for manual checkpoints. Studio stops its managed server on disconnect or exit. For stores requiring custom settings such as audit export or webhooks, configure and start the server separately.
 * **Running server** accepts a local HTTP port or a root HTTPS URL such as `https://db.example.org:8443`. Leave the port override empty for URLs. Public connections require a trusted certificate. Configure the standalone server with `PULSE_STUDIO_ORIGIN=https://db.example.org:8443` (exact origin, no trailing slash, omit default port 443). Use a TLS reverse proxy on the server host, preserve the original Host including any nondefault port and Origin, and forward only /health, /login, /api and /export to the loopback HTTP listener. Restrict access at the proxy. This does not open a public listener or expose MCP. **Test connection** checks readiness before login. Disconnecting leaves that server running. The server only needs the management API.
 * **Local folder → Offline tools** runs the bundled integrity checker with the source admin password. Disconnect the store first. Back up, restore and compact each create a separate timestamped folder and check it before reporting success. Choose a private destination. To restore, select the backup as your source and open the new verified folder as a separate connection.
 * **[Migration Manager](docs/studio.md#migration-manager)** is available under Connections → Local folder for a disconnected store. Review ledger history, [discover EF Core 10 migrations](docs/studio.md#discover-ef-core-10-migrations) or load a native plan, simulate pending SQL on an isolated copy and approve a verified backup and execution.
@@ -326,6 +334,10 @@ Build the server with `--features ui` for the optional browser interface. The fl
 On Windows, after the release build, run `pwsh -File .\scripts\studio.ps1` from the repository root. The first launch asks you to choose a demo admin password and seeds a sample store under `%LOCALAPPDATA%\PulseDB\Studio\demo.db`. Later launches reuse it. Supply `-Store <directory>` to open an existing local store instead. Only one server can own a store. If it is already running, open its printed HTTP address. Use `-NoBrowser` to print the address without opening the browser.
 
 ### Workspace tools
+
+Use **Query → [Search data](docs/studio.md#search-data)** (Ctrl+Shift+F) to find values across readable tables and nested JSON, then open a match by primary key. In the SQL editor, choose **[Preview impact](docs/studio.md#preview-sql-impact)** to review an UPDATE or DELETE and its related rows on a private snapshot. Both tools require a matching server build.
+
+In an editable grid, **[Generate data](docs/studio.md#data-generator)** previews up to 64 synthetic rows with column rules and visible foreign keys. If another session changes your rows, **[Resolve conflicts](docs/studio.md#smart-conflict-resolution)** compares the original, draft and database values. Both workflows leave the final commit to you.
 
 * **Users → New operator** creates a non-admin login without table grants. Use the existing grant controls to assign only the required access. **Effective access** compares the server-reported read, insert, update and delete rights of two logins. **Differences only** hides identical permissions. Tenant rules, column restrictions, expiry and account state still apply.
 * **Compare** pins a result to the SQL tab and checks the original SELECT and parameters against it. Choose manual checks or watch every 3, 10 or 30 seconds. **Use latest** establishes a new baseline. Leaving Compare stops the watch. The baseline stays in memory until removed or the SQL tab closes. Results must come from one qualified table with its complete primary key, fit on a single page, and contain at most 1,000 rows and 1 MiB. Changes mean membership or values in this result changed. A row outside the filter or LIMIT can disappear without being deleted.

@@ -147,7 +147,7 @@ export function Paged({
 
 export function VirtualGrid({
   sql = "",
-  rows: source,
+  rows: loaded,
   grid,
   relations,
   start = 0,
@@ -162,8 +162,8 @@ export function VirtualGrid({
   studio?: boolean;
   browse?: (name: string) => void;
 }) {
-  const edits = useGridEdits(source, grid);
-  const rows = edits.rows;
+  const edits = useGridEdits(loaded, grid);
+  const { rows, source } = edits;
   const ref = useRef<HTMLDivElement>(null);
   const [top, scroll] = useState(0),
     [needle, filter] = useState(""),

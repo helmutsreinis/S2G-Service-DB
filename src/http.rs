@@ -26,6 +26,7 @@ use tower::ServiceExt as _;
 #[derive(Clone)]
 struct Tools {
     session: Handle,
+    orbit: crate::orbit::Recorder,
     tool_router: ToolRouter<Self>,
 }
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -48,14 +49,21 @@ struct Sql {
 }
 impl Tools {
     fn new(session: Handle) -> Self {
+        let orbit = session.lock().map(|s| s.mcp_recorder()).unwrap_or_default();
         Self {
             session,
+            orbit,
             tool_router: Self::tool_router(),
         }
     }
     async fn call(&self, q: V) -> CallToolResult {
+        self.observed_call(q, None).await
+    }
+    async fn observed_call(&self, q: V, sql: Option<Arc<str>>) -> CallToolResult {
+        let activity = self.orbit.begin(&q, sql);
         let reply = response(dispatch(self.session.clone(), q).await);
         let text = reply.to_string();
+        activity.finish(reply.get("ok").filter(|_| text.len() <= 65536));
         if text.len() > 65536 {
             CallToolResult::error(vec![Content::text(
                 json!({"error":"result limit, narrow the projection"}).to_string(),
@@ -91,11 +99,16 @@ impl Tools {
     }
     #[tool(description = "Read only SELECT using qualified table names and @parameter values")]
     async fn execute_readonly_sql(&self, Parameters(p): Parameters<Sql>) -> CallToolResult {
-        match crate::sql::parse(&p.sql, &p.params.unwrap_or_default()) {
-            Ok(q) if q["op"] == "select" || q["op"] == "explain" => self.call(q).await,
-            _ => CallToolResult::error(vec![Content::text(
-                json!({"error":"SELECT only"}).to_string(),
-            )]),
+        match crate::sql::observed_mcp(&p.sql, &p.params.unwrap_or_default()) {
+            Ok((q, sql)) if q["op"] == "select" || q["op"] == "explain" => {
+                self.observed_call(q, sql).await
+            }
+            _ => {
+                self.orbit.begin(&V::Null, None).finish(None);
+                CallToolResult::error(vec![Content::text(
+                    json!({"error":"SELECT only"}).to_string(),
+                )])
+            }
         }
     }
     #[tool(description = "Preview an authorized cascade without changing data")]

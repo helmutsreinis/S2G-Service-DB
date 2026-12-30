@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
 import { azureScreens } from "./azure-smoke.mjs";
+import { searchImpact } from "./search-impact-smoke.mjs";
+import { drafts } from "./drafts-smoke.mjs";
+import { tutorials } from "./tutorials-smoke.mjs";
+import { views } from "./views-smoke.mjs";
+import { orbit } from "./orbit-smoke.mjs";
 import { spawn, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -65,6 +70,12 @@ try {
   browser = await chromium.launch({
     channel: process.env.BROWSER_CHANNEL || "chrome",
   });
+  await orbit(browser, url, password);
+  await tutorials(browser, url, password);
+  await views(browser, url, password);
+  for (const name of ["retail.customer_orders", "retail.completed_orders"])
+    await api({op: "sql", sql: "DROP VIEW " + name});
+  await searchImpact(browser, url, password, api);
   await azureScreens(browser, url, password);
   const page = await browser.newPage({
     viewport: { width: 1440, height: 925 },
@@ -999,6 +1010,7 @@ try {
     throw e;
   }
   assert.deepEqual(errors, []);
+  await drafts(browser, url, password, api);
   console.log("Studio browser checks passed");
 } finally {
   await browser?.close();

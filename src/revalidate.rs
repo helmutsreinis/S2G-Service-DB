@@ -345,7 +345,7 @@ impl Txn {
                 .map_err(|_| Error::DependencyExists)?;
         }
         state
-            .validate_procedures()
+            .validate_definitions()
             .map_err(|_| Error::DependencyExists)?;
         self.s = next;
         self.base = current;
@@ -397,7 +397,7 @@ impl Txn {
             a["seq"] = json!(current.seq + 1);
             state.change(&Change::Audit(a.clone()))?;
             state
-                .validate_procedures()
+                .validate_definitions()
                 .map_err(|_| Error::DependencyExists)?;
             if let Some(policy) = &state.policy {
                 policy
@@ -505,7 +505,7 @@ impl Txn {
                 .map_err(|_| Error::DependencyExists)?;
         }
         state
-            .validate_procedures()
+            .validate_definitions()
             .map_err(|_| Error::DependencyExists)?;
         self.base = current;
         self.s = next;

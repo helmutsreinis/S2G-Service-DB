@@ -5,6 +5,7 @@ import {
   CircleCheck,
   Columns3,
   Download,
+  Eye,
   FileCode2,
   FolderOpen,
   History,
@@ -31,6 +32,9 @@ import { Splitter } from "./shell";
 import { Schema, OpenQuery } from "./schema";
 import { GridConfig } from "./grid-edit";
 import { Plan } from "./plan";
+import { ImpactPreview, parseParams } from "./impact-preview";
+import type { ViewAction } from "./save-view";
+import { TableProperties } from "lucide-react";
 import { Relations, sourceTable } from "./relations";
 import { Baseline, Watch, pin } from "./watch";
 import { GitCompareArrows } from "lucide-react";
@@ -67,6 +71,8 @@ type Tab = {
 };
 type Props = {
   tables: string[];
+  views: string[];
+  viewAction: ViewAction;
   visible: boolean;
   locked: boolean;
   lock: (v: boolean) => void;
@@ -352,6 +358,8 @@ export const Workbench = React.forwardRef<StudioHandle, Props>(
       work,
       refresh,
       tables,
+      views,
+      viewAction,
       visible,
       select,
       cursor,
@@ -361,6 +369,7 @@ export const Workbench = React.forwardRef<StudioHandle, Props>(
     ref,
   ) {
     const busy = loading || locked;
+    const sources = useMemo(() => [...tables, ...views], [tables, views]);
     const [tabs, update] = useState<Tab[]>([catalog]),
       [active, activate] = useState(1);
     const tab = tabs.find((t) => t.id === active)!;
@@ -383,6 +392,7 @@ export const Workbench = React.forwardRef<StudioHandle, Props>(
       [budget, limit] = useState(1024);
     const [running, statement] = useState(""),
       [status, info] = useState("");
+    const [preview, showPreview] = useState<{ sql: string; params: string }>();
     const [height, setHeight] = useState(
         Math.min(300, Math.round(innerHeight * 0.3)),
       ),
@@ -448,7 +458,7 @@ export const Workbench = React.forwardRef<StudioHandle, Props>(
     }, [active, visible]);
     useEffect(() => {
       function shortcut(e: KeyboardEvent) {
-        if (visible && e.altKey && e.key.toLowerCase() === "n" && !busy) {
+        if (visible && e.altKey && e.key.toLowerCase() === "n" && !busy && !preview && !document.querySelector("dialog[open]")) {
           e.preventDefault();
           create();
         }
@@ -461,13 +471,15 @@ export const Workbench = React.forwardRef<StudioHandle, Props>(
       const existing = tabs.find(
         (t) =>
           t.table === name &&
+          (!views.includes(name) || t.sql === tableSql(name)) &&
           t.result &&
           editableTable(t.result.sql) === name &&
           !t.result.error,
       );
-      showInspector(true);
+      showInspector(!views.includes(name));
       if (existing) {
         switchTab(existing);
+        if (views.includes(name)) run(existing, existing.result!.sql);
         return;
       }
       const q = tableSql(name);
@@ -494,9 +506,7 @@ export const Workbench = React.forwardRef<StudioHandle, Props>(
         const start = performance.now();
         let result: Execution;
         try {
-          const values = JSON.parse(t.params);
-          if (!values || typeof values !== "object" || Array.isArray(values))
-            throw Error("Parameters must be a JSON object.");
+          const values = parseParams(t.params);
           const query = {
             op: "sql",
             sql: text.trim(),
@@ -531,7 +541,7 @@ export const Workbench = React.forwardRef<StudioHandle, Props>(
         if (!error) await refresh();
         const table = (!error && sourceTable(text)) || t.table;
         if (table) {
-          const schema = await api({ op: "describe", table }).catch(
+          const schema = views.includes(table) ? undefined : await api({ op: "describe", table }).catch(
             () => undefined,
           );
           patch(t.id, {
@@ -543,9 +553,12 @@ export const Workbench = React.forwardRef<StudioHandle, Props>(
         }
       });
     }
+    function selectedSql() {
+      return editors.current.get(tab.id)?.selection().trim() || tab.sql;
+    }
     function execute(explain = false) {
       if (busy) return;
-      const text = editors.current.get(tab.id)?.selection().trim() || tab.sql;
+      const text = selectedSql();
       run(tab, explain ? "EXPLAIN " + text : text);
     }
     async function cancel() {
@@ -615,6 +628,7 @@ export const Workbench = React.forwardRef<StudioHandle, Props>(
 
     return (
       <div hidden={!visible} className="workbench">
+        {preview && <ImpactPreview api={api} {...preview} close={() => showPreview(undefined)} />}
         <div className="scripts">
           {tabs.map((t) => (
             <div key={t.id} className={t.id === active ? "current" : ""}>
@@ -689,9 +703,30 @@ export const Workbench = React.forwardRef<StudioHandle, Props>(
                 className="quiet"
                 disabled={busy || !tab.sql.trim()}
                 onClick={() => execute(true)}
+                data-guide="explain"
               >
                 <ListTree />
                 Explain
+              </button>
+              <button
+                className="quiet"
+                disabled={busy || !tab.sql.trim()}
+                data-guide="impact"
+                title="Preview an UPDATE or DELETE from the selection or whole editor without committing"
+                onClick={() => showPreview({ sql: selectedSql().trim(), params: tab.params })}
+              >
+                <Eye />
+                Preview impact
+              </button>
+              <button
+                className="quiet"
+                data-guide="save-editor-view"
+                title={viewAction.unavailable || "Save the selected SELECT or the whole editor as a live view"}
+                disabled={!!viewAction.unavailable || !tab.sql.trim()}
+                onClick={() => viewAction.open({ sql: selectedSql().trim(), params: tab.params })}
+              >
+                <TableProperties />
+                Save as View
               </button>
               <div className="divider" />
               <button
@@ -752,7 +787,7 @@ export const Workbench = React.forwardRef<StudioHandle, Props>(
                 onClick={() =>
                   work(async () => {
                     await refresh();
-                    if (tab.table)
+                    if (tab.table && !views.includes(tab.table))
                       patch(tab.id, {
                         schema: await api({ op: "describe", table: tab.table }),
                       });
@@ -765,6 +800,7 @@ export const Workbench = React.forwardRef<StudioHandle, Props>(
               <button
                 className="quiet"
                 aria-pressed={params}
+                data-guide="parameters"
                 onClick={() => showParams(!params)}
               >
                 <Braces />
@@ -836,7 +872,7 @@ export const Workbench = React.forwardRef<StudioHandle, Props>(
                   active={visible && t.id === active}
                   fields={t.id === active ? fields : empty}
                   table={t.table}
-                  tables={tables}
+                  tables={sources}
                   change={(sql) => patch(t.id, { sql })}
                   run={() => execute()}
                   cursor={cursor}
@@ -852,6 +888,7 @@ export const Workbench = React.forwardRef<StudioHandle, Props>(
               />
             )}
             <div className="out-tabs">
+              {views.includes(tab.table) && <span className="view-readonly" title={tab.table}>Read-only view</span>}
               {[
                 ["Results", Table2],
                 ["Messages", Terminal],
@@ -859,6 +896,7 @@ export const Workbench = React.forwardRef<StudioHandle, Props>(
               ].map(([name, Icon]) => (
                 <button
                   key={String(name)}
+                  data-guide={String(name)}
                   className={panel === name ? "active" : ""}
                   disabled={locked}
                   onClick={() => setPanel(String(name))}

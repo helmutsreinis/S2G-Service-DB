@@ -9,6 +9,21 @@ mod load;
 #[path = "prepared.rs"]
 mod prepared;
 pub use automation::AutomaticMaintenance;
+
+/// Opening a store, before accepting sessions. Replay counters include only
+/// verified, applied frames in the active WAL, excluding its file header.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum OpenProgress {
+    Checkpoint,
+    Replay {
+        bytes: u64,
+        total: u64,
+        frames: u64,
+        checkpoint: bool,
+    },
+    Finalize,
+}
 #[path = "audit.rs"]
 mod audit;
 #[path = "drain.rs"]
@@ -18,12 +33,16 @@ pub(crate) mod export;
 #[cfg(test)]
 #[path = "faults.rs"]
 mod faults;
+#[path = "generator.rs"]
+mod generator;
 #[path = "jobs.rs"]
 mod jobs;
 #[path = "revalidate.rs"]
 mod revalidate;
 #[path = "statement.rs"]
 mod statement;
+#[path = "studio.rs"]
+mod studio;
 use crate::commit::{CommitOptions, WriteStats, nanos};
 use crate::{Error, PageOptions, Result, fail, model::*, pages, pool::Pool, storage::*};
 use base64::Engine;
@@ -255,6 +274,7 @@ pub(crate) struct Txn {
     statement: Option<Statement>,
     expires: Option<u64>,
     blob_writer: Option<BlobWriter>,
+    impact: Option<Box<studio::Impact>>,
     pub(crate) pin: Option<crate::snapshots::Pin>,
     apply_ns: u64,
     pub base: Arc<State>,
@@ -342,6 +362,18 @@ impl Database {
     pub fn inspect(path: impl AsRef<Path>) -> Result<Self> {
         Self::inspect_with_pages(path, PageOptions::default())
     }
+
+    /// Observe startup without publishing a partially recovered database.
+    /// Returning an error from the observer stops the open.
+    pub fn open_with_progress(
+        path: impl AsRef<Path>,
+        profile: crate::StorageProfile,
+        mut notify: impl FnMut(OpenProgress) -> Result<()>,
+    ) -> Result<Self> {
+        notify(OpenProgress::Checkpoint)?;
+        let log = Log::access(path.as_ref(), false, false)?;
+        Self::load_log(log, profile, false, Some(&mut notify)).map(|(db, _)| db)
+    }
     pub fn inspect_with_pages(path: impl AsRef<Path>, options: PageOptions) -> Result<Self> {
         Self::inspect_with_limits(path, options, Default::default())
     }
@@ -367,7 +399,7 @@ impl Database {
     }
     fn open_inner(path: &Path, readonly: bool, profile: crate::StorageProfile) -> Result<Self> {
         let log = Log::access(path, false, readonly)?;
-        Self::load_log(log, profile, false).map(|(db, _)| db)
+        Self::load_log(log, profile, false, None).map(|(db, _)| db)
     }
 
     /// Inspect a verified WAL prefix and optionally checkpoint it into a fresh store.
@@ -380,7 +412,7 @@ impl Database {
         profile: crate::StorageProfile,
     ) -> Result<V> {
         let log = Log::access(source, false, true)?;
-        let (db, zeros) = Self::load_log(log, profile, true)?;
+        let (db, zeros) = Self::load_log(log, profile, true, None)?;
         let session = db.login("admin", password)?;
         let (wal, end, cut) = {
             let log = db.0.log.lock().map_err(|_| Error::Unknown)?;
@@ -418,6 +450,7 @@ impl Database {
         mut log: Log,
         profile: crate::StorageProfile,
         recover: bool,
+        progress: Option<&mut dyn FnMut(OpenProgress) -> Result<()>>,
     ) -> Result<(Self, u64)> {
         let path = log.dir.clone();
         let pool = Pool::configured(profile);
@@ -434,11 +467,15 @@ impl Database {
         let apply = |c: Vec<Change>, seq| s.replay_frame(&c, &path, seq);
         let zeros = if recover {
             log.replay_for_recovery(apply)?
+        } else if let Some(notify) = progress {
+            log.replay_with_progress(apply, notify)?;
+            notify(OpenProgress::Finalize)?;
+            0
         } else {
             log.replay(apply)?;
             0
         };
-        s.validate_procedures()?;
+        s.validate_definitions()?;
         if !s.users.contains_key("admin") {
             fail!("bootstrap missing")
         }
@@ -761,7 +798,17 @@ impl Database {
         Ok(seq)
     }
     pub(crate) fn begin(&self, actor: String, db: String, agent: bool) -> Txn {
-        let base = self.snapshot();
+        Txn::reader(self.snapshot(), actor, db, agent, self.0.dir.clone())
+    }
+}
+impl Txn {
+    pub(crate) fn reader(
+        base: Arc<State>,
+        actor: String,
+        db: String,
+        agent: bool,
+        dir: PathBuf,
+    ) -> Self {
         Txn {
             conflict_read: false,
             savepoints: Vec::new(),
@@ -770,10 +817,11 @@ impl Database {
             statement: None,
             expires: None,
             blob_writer: None,
+            impact: None,
             pin: None,
             actor,
             db,
-            dir: self.0.dir.clone(),
+            dir,
             s: base.clone(),
             base,
             changes: vec![],
@@ -781,6 +829,8 @@ impl Database {
             agent,
         }
     }
+}
+impl Database {
     // A caller drains the group under the same ordered lock as explicit
     // transactions and checkpoints. Never report a result based on tentative
     // predecessors until their sync and publication have succeeded.
@@ -1157,6 +1207,7 @@ impl Database {
             statement: w.statement.clone(),
             expires: Some(w.expires),
             blob_writer: None,
+            impact: None,
             pin: None,
             actor: w.actor.clone(),
             db: w.db.clone(),
@@ -1758,6 +1809,8 @@ impl Session {
                     | "plans"
                     | "procedures"
                     | "describe_procedure"
+                    | "views"
+                    | "describe_view"
                     | "databases"
                     | "statistics"
                     | "migrations"
@@ -1805,6 +1858,9 @@ impl Session {
                 op,
                 "approve"
                     | "cascade_preview"
+                    | "sql_impact"
+                    | "generate_rows"
+                    | "search_values"
                     | "cascade_plans"
                     | "install_rules"
                     | "bind_foreign_keys"
@@ -1844,6 +1900,7 @@ impl Session {
             statement: statement.cloned(),
             expires: Some(self.expires.min(current.grant_deadline(&self.actor))),
             blob_writer: None,
+            impact: None,
             pin: None,
             base: current.clone(),
             s: current.clone(),
@@ -1855,6 +1912,11 @@ impl Session {
             apply_ns: 0,
         };
         match op {
+            // These read commands consume a fresh snapshot. In particular the
+            // impact simulation must never reach publish_worker or a session tx.
+            "sql_impact" if !self.agent => make().sql_impact(&q["statement"]),
+            "generate_rows" if !self.agent => make().generate_rows(&q),
+            "search_values" if !self.agent => make().search_values(&q),
             "savepoint" | "rollback_to" | "release_savepoint" => {
                 let key = name(text(&q, "name")?)?;
                 let tx = self.tx.as_mut().ok_or_else(|| invalid("no transaction"))?;
@@ -1955,7 +2017,7 @@ impl Session {
             "kill_query" | "disconnect_session" if u.admin && !self.agent && !u.ai => {
                 self.session_control(&q)
             }
-            "sessions" if u.admin && !self.agent && !u.ai => Ok(self.session_report(&current)),
+            "sessions" if u.admin && !self.agent && !u.ai => Ok(self.session_report(&current, &q)),
             "monitor" if !self.agent && !u.ai && (u.admin || current.monitor(&self.actor)) => {
                 self.db.monitor_stats()
             }
@@ -2040,7 +2102,14 @@ impl Txn {
         if let Change::Write(t, _, Some(patch)) = &mut c {
             let tab = self.s.get(t)?;
             if let Some(col) = &tab.schema.rules.row_version {
-                let next = tab.reserve_version()?;
+                let next = if self.impact.is_some() {
+                    // The simulator must not advance the shared reservation clock.
+                    tab.version_clock
+                        .checked_add(1)
+                        .ok_or_else(|| invalid("rowversion exhausted"))?
+                } else {
+                    tab.reserve_version()?
+                };
                 patch.insert(col.clone(), json!(next));
             }
         }
@@ -2053,6 +2122,9 @@ impl Txn {
         }
         if self.changes.len() >= 200000 {
             fail!("transaction limit")
+        }
+        if self.impact.is_some() && self.changes.len() >= 2000 {
+            fail!("too many changes for a complete preview")
         }
         if let Some(pin) = &self.pin {
             pin.charge(&c)?;
@@ -2106,6 +2178,13 @@ impl Txn {
         self.check_cancel()?;
         let op = text(q, "op")?;
         let admin = self.user().admin;
+        if !self.s.views.is_empty()
+            && !matches!(op, "select" | "explain")
+            && let Some(id) = q["table"].as_str().and_then(|t| table(&self.db, t).ok())
+            && self.s.views.contains_key(&id)
+        {
+            fail!("views are read-only; use SELECT or DESCRIBE VIEW")
+        }
         if q.get("by").is_some() && matches!(op, "update" | "decrement" | "increment" | "delete") {
             return self.indexed_mutation(q, None);
         }
@@ -2140,13 +2219,22 @@ impl Txn {
             | "security_policy" => self.policy_command(q),
             "procedures" | "describe_procedure" | "call" | "create_procedure"
             | "drop_procedure" | "grant_execute" | "revoke_execute" => self.procedure(q),
-            "list" => Ok(json!(
-                self.s
+            "views" | "describe_view" | "create_view" | "drop_view" => self.view_command(q),
+            "list" => {
+                let tables = self
+                    .s
                     .tables
                     .keys()
                     .filter(|t| self.access(t, READ).is_ok())
-                    .collect::<Vec<_>>()
-            )),
+                    .collect::<Vec<_>>();
+                if q["include_views"] == true {
+                    Ok(
+                        json!({"tables":tables, "views":self.visible_views()?, "can_create_view":admin && !self.agent}),
+                    )
+                } else {
+                    Ok(json!(tables))
+                }
+            }
             "describe" => {
                 let t = self.target(q)?;
                 let access = self.access(&t, READ)?;
@@ -2779,6 +2867,15 @@ impl Txn {
         for col in patch.keys() {
             access.write(col)?;
         }
+        if self.impact.is_some()
+            && let Some(id) = update
+        {
+            self.impact_target(&t, &key(id)?)?;
+            let read = base.access(&self.actor, &t, READ)?;
+            for col in patch.keys() {
+                read.read(col)?;
+            }
+        }
         if insert {
             self.generate(&t, &mut patch)?;
         }
@@ -2864,7 +2961,12 @@ impl Txn {
                 schema.validate_cell(c, v)?;
             }
 
-            external(&self.dir, v, &self.s.pool, &mut self.blob_writer)?;
+            if self.impact.is_none() {
+                external(&self.dir, v, &self.s.pool, &mut self.blob_writer)?;
+            } else if v.get("$pulse").is_some() {
+                // Preview keeps proposed values inline, without staging blobs.
+                fail!("reserved field")
+            }
         }
         let get = |c: &str| patch.get(c).or_else(|| old.as_ref()?.get(c));
         schema.rules.check(&self.dir, get)?;

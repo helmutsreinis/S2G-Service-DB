@@ -1373,6 +1373,7 @@ fn history_retains_pending_and_bounds_terminal_bytes_on_replay() -> Result<()> {
             statement: None,
             expires: None,
             blob_writer: None,
+            impact: None,
             pin: None,
             apply_ns: 0,
             base: db.snapshot(),

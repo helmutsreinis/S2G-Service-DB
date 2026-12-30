@@ -20,6 +20,8 @@ internal sealed class Workspace(Connection profile, Server server, bool light) :
     public Connection Profile => profile;
     public Uri Address => server.Address;
     public string? NativeAddress => server.NativeAddress;
+    public bool Ready => server.Ready;
+    public Task Opening => server.Opening;
     public WebView2 View { get; } = new() { DefaultBackgroundColor = System.Drawing.Color.FromArgb(16, 20, 27) };
     public System.Windows.Controls.Button Tab { get; } = new() { Content = profile.Name, ToolTip = profile.Endpoint };
     readonly string nonce = Convert.ToBase64String(RandomNumberGenerator.GetBytes(24));
@@ -48,13 +50,73 @@ internal sealed class Workspace(Connection profile, Server server, bool light) :
         settings.IsStatusBarEnabled = false;
         settings.AreBrowserAcceleratorKeysEnabled = false;
         settings.AreDefaultContextMenusEnabled = false;
-        core.NewWindowRequested += (_, e) => e.Handled = true;
+        core.NewWindowRequested += OpenOrbit;
         core.PermissionRequested += (_, e) => e.State = CoreWebView2PermissionState.Deny;
-        core.NavigationStarting += (_, e) => e.Cancel = e.Uri != Address.AbsoluteUri;
+        core.NavigationStarting += (_, e) => {
+            e.Cancel = e.Uri != Address.AbsoluteUri;
+            if (!e.Cancel) orbit?.Close();
+        };
         core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All,
             CoreWebView2WebResourceRequestSourceKinds.All);
         core.WebResourceRequested += (_, e) => Resource(core, e);
         core.Navigate(Address.AbsoluteUri);
+    }
+
+    Window? orbit;
+    // Orbit is a React portal owned by this exact workspace. No navigation,
+    // credentials bridge or data API is exposed in the secondary WebView.
+    async void OpenOrbit(object? sender, CoreWebView2NewWindowRequestedEventArgs e)
+    {
+        e.Handled = true;
+        const string prefix = "PulseOrbit-";
+        if (sender is not CoreWebView2 core || core.Source != Address.AbsoluteUri ||
+            e.Uri != "about:blank" || !e.Name.StartsWith(prefix, StringComparison.Ordinal) ||
+            !Guid.TryParseExact(e.Name[prefix.Length..], "D", out _) ||
+            Window.GetWindow(View) is not Window parent || orbit != null) return;
+        using var pending = e.GetDeferral();
+        var child = new WebView2 { DefaultBackgroundColor = View.DefaultBackgroundColor };
+        var window = orbit = new Window {
+            Owner = parent, Title = "MCP Orbit · " + profile.Name, Content = child,
+            Width = Math.Min(1450, SystemParameters.WorkArea.Width),
+            Height = Math.Min(920, SystemParameters.WorkArea.Height),
+            MinWidth = 540, MinHeight = 450, WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ShowInTaskbar = parent.ShowInTaskbar
+        };
+        window.Closed += (_, _) => { orbit = null; child.Dispose(); };
+        try
+        {
+            window.Show();
+            var environment = core.Environment;
+            var options = environment.CreateCoreWebView2ControllerOptions();
+            options.ProfileName = profile.Id.ToString("N");
+            options.IsInPrivateModeEnabled = true;
+            await child.EnsureCoreWebView2Async(environment, options);
+            if (orbit != window || View.CoreWebView2 != core || core.Source != Address.AbsoluteUri) return;
+            var popup = child.CoreWebView2;
+            var settings = popup.Settings;
+            settings.AreHostObjectsAllowed = settings.IsWebMessageEnabled = false;
+            settings.AreDevToolsEnabled = settings.IsGeneralAutofillEnabled = false;
+            settings.IsPasswordAutosaveEnabled = settings.IsStatusBarEnabled = false;
+            settings.AreBrowserAcceleratorKeysEnabled = settings.AreDefaultContextMenusEnabled = false;
+            popup.NewWindowRequested += (_, next) => next.Handled = true;
+            popup.PermissionRequested += (_, permission) => permission.State = CoreWebView2PermissionState.Deny;
+            popup.NavigationStarting += (_, navigation) => navigation.Cancel = navigation.Uri != "about:blank";
+            popup.WindowCloseRequested += (_, _) => window.Close();
+            popup.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All,
+                CoreWebView2WebResourceRequestSourceKinds.All);
+            popup.WebResourceRequested += (_, resource) =>
+            {
+                var uri = new Uri(resource.Request.Uri);
+                if (resource.Request.Method == "GET" && uri.PathAndQuery is "/style.css" or "/flash.svg")
+                    Resource(popup, resource);
+                else resource.Response = environment.CreateWebResourceResponse(null, 403, "Blocked", "");
+            };
+            e.NewWindow = popup;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or System.Runtime.InteropServices.COMException)
+        {
+            if (orbit == window) window.Close();
+        }
     }
 
     static readonly HttpClient LoginClient = new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
@@ -101,6 +163,7 @@ internal sealed class Workspace(Connection profile, Server server, bool light) :
                     saved = true;
                     break;
                 case "login":
+                    if (!Ready) { error = "Wait for the local server to finish opening."; break; }
                     // Send the stored secret only to this profile's fixed endpoint.
                     // The WebView receives the same short-lived token as manual login.
                     if (Vault.Read(profile) is not string password) { error = "No saved password. Enter it again."; break; }
@@ -141,6 +204,12 @@ internal sealed class Workspace(Connection profile, Server server, bool light) :
         var url = new Uri(e.Request.Uri);
         var path = url.PathAndQuery;
         bool same = url.Scheme == Address.Scheme && url.Authority == Address.Authority;
+        if (same && path == "/studio-startup" && e.Request.Method == "GET" && server.Startup is { } startup)
+        {
+            e.Response = core.Environment.CreateWebResourceResponse(new MemoryStream(startup.Snapshot()), 200, "OK",
+                "Content-Type: application/json\r\nCache-Control: no-store");
+            return;
+        }
         if (same && path == "/studio-alerts" && e.Request.Method == "POST")
         {
             // Private WebView profiles discard browser storage on exit. Keep only
@@ -171,7 +240,11 @@ internal sealed class Workspace(Connection profile, Server server, bool light) :
             }
             return;
         }
-        if (same && e.Request.Method == "POST" && path is "/login" or "/api" or "/export") return;
+        if (same && e.Request.Method == "POST" && path is "/login" or "/api" or "/export")
+        {
+            if (!Ready) e.Response = core.Environment.CreateWebResourceResponse(null, 503, "Workspace not ready", "");
+            return;
+        }
         var type = path switch
         {
             "/" => "text/html", "/app.js" => "text/javascript", "/style.css" => "text/css",
@@ -187,8 +260,9 @@ internal sealed class Workspace(Connection profile, Server server, bool light) :
         if (path == "/")
         {
             using var reader = new StreamReader(data);
+            var monitor = profile.Local ? "<meta name=\"studio-startup\" content=\"managed\">" : "";
             var html = reader.ReadToEnd().Replace("<html ", light ? "<html data-theme=\"light\" " : "<html ").Replace("{{version}}", Version).Replace("{{nonce}}", nonce)
-                .Replace("</head>", $"<meta name=\"studio-user\" content=\"{WebUtility.HtmlEncode(profile.User)}\"></head>");
+                .Replace("</head>", $"{monitor}<meta name=\"studio-user\" content=\"{WebUtility.HtmlEncode(profile.User)}\"></head>");
             data = new MemoryStream(Encoding.UTF8.GetBytes(html));
         }
         var policy = $"default-src 'self'; style-src 'self' 'nonce-{nonce}'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
@@ -200,8 +274,10 @@ internal sealed class Workspace(Connection profile, Server server, bool light) :
     {
         try
         {
+            orbit?.Close();
             if (View.CoreWebView2 != null)
             {
+                View.CoreWebView2.NewWindowRequested -= OpenOrbit;
                 View.CoreWebView2.WebMessageReceived -= CredentialMessage;
                 // Invalidate the login on attached servers too. Bound the wait if offline.
                 using var limit = new CancellationTokenSource(2000);

@@ -796,6 +796,8 @@ pub struct State {
     pub policy: Option<Arc<crate::security::Catalog>>,
     #[serde(default, skip_serializing_if = "OrdMap::is_empty")]
     pub procedures: OrdMap<String, Arc<crate::procedure::Procedure>>,
+    #[serde(default, skip_serializing_if = "OrdMap::is_empty")]
+    pub views: OrdMap<String, Arc<crate::views::View>>,
     pub hooks: OrdMap<String, V>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub worker_hooks: bool,
@@ -955,6 +957,9 @@ impl State {
                 self.dbs.insert(d.clone());
             }
             Create(t, s) => {
+                if self.views.contains_key(t) {
+                    return Err(Error::TableExists);
+                }
                 self.tables
                     .insert(t.clone(), Arc::new(Table::new(s.clone())));
             }

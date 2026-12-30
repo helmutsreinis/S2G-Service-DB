@@ -394,6 +394,38 @@ async fn retail_server() -> R<()> {
             .await?,
     );
     assert!(rejected.get("error").is_some());
+    // Stateless tool requests share the authenticated login. No literal, bound
+    // parameter, selected value or rejected statement may reach the inspector.
+    let feed = admin.run(json!({"op":"sessions","orbit":true})).await?;
+    let logins = feed["sessions"].as_array().unwrap();
+    assert_eq!(logins.len(), 1);
+    assert_eq!(logins[0]["user"], "agent");
+    let session = &logins[0]["id"];
+    let orbit = json!({"op":"sessions","orbit":true,"session":session});
+    let history = admin.run(orbit.clone()).await?;
+    assert_eq!(history["events"][0]["state"], "failed");
+    assert_eq!(history["events"][0]["sql"], V::Null);
+    assert_eq!(history["events"][1]["rows"], 1);
+    assert!(!history.to_string().contains("AP8="));
+    assert!(!history.to_string().contains("@id"));
+    let statement = "select count(*) as n, count(c.id) as hits from retail.orders o left join retail.customers c on o.customerid = c.id where o.status <> 'secret-string' and c.id is not null";
+    let activity = body(
+        &client
+            .call_tool(args("execute_readonly_sql", json!({"sql":statement})))
+            .await?,
+    );
+    assert!(activity.get("ok").is_some(), "{activity}");
+    let history = admin.run(orbit.clone()).await?;
+    let select = &history["events"][0];
+    assert!(!history.to_string().contains("secret-string"));
+    assert!(select["sql"].as_str().unwrap().ends_with("is not null"));
+    assert_eq!(select["total"], activity["ok"][0]["n"]);
+    assert_eq!(select["sources"][1]["matches"], activity["ok"][0]["hits"]);
+    assert_eq!(select["sources"][1]["on"], json!(["o.customerid", "c.id"]));
+    assert_eq!(select["sources"][1]["left"], true);
+    let mut same = orbit;
+    same["revision"] = history["revision"].clone();
+    assert!(admin.run(same).await?.get("events").is_none());
     let preview = body(
         &client
             .call_tool(args("preview_delete", root.clone()))
@@ -1102,6 +1134,12 @@ fn session_activity_is_local_redacted_and_revocable() -> R<()> {
     let mut admin = db.login("admin", PW)?;
     let mut reader = db.login("reader", PW)?;
     let mut agent = db.login("admin", PW)?.as_agent();
+    for session in [&mut agent, &mut reader] {
+        assert!(matches!(
+            session.run(json!({"op":"sessions","orbit":true,"session":1})),
+            Err(pulsedb::Error::Denied)
+        ));
+    }
     assert!(matches!(
         agent.run(json!({"op":"sessions"})),
         Err(pulsedb::Error::Denied)
