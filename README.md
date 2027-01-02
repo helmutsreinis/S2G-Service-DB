@@ -54,11 +54,29 @@ Choose [Save as View](docs/studio.md#save-a-query-as-a-view) in SQL Editor or Qu
 
 ## PulseDB vs PostgreSQL
 
+### Join reads and updates · January 2027
+
+In a single-client test of an **unreleased PulseDB development build** against PostgreSQL 16.16, PulseDB had the lower median latency on **39 of 41 read workloads** and the lower p95 on all 41. **PostgreSQL was faster on all eight workloads that included a committed update and two reads.** The time spent on the update outweighed PulseDB’s faster reads.
+
+| Selected workload | PulseDB median | PostgreSQL median |
+|---|---:|---:|
+| APPLY with one prefiltered parent | 0.364 ms | **0.330 ms** |
+| Wide text hash join, 245 × 4,096 rows | **0.502 ms** | 2.113 ms |
+| Grouped COUNT, 200 parents | **0.967 ms** | 3.944 ms |
+| APPLY, 4,000 qualifying hits from 10,000 parents | **0.507 ms** | 12.870 ms |
+| Seven linked joins, 10,000 parents | **18.955 ms** | 21.136 ms |
+| First integer join after a flag update, uniform keys | **0.490 ms** | 2.849 ms |
+| Same update and both reads, including commit | 157.22 ms | **6.45 ms** |
+
+The 41 read tests used 120 measured rounds each. The edit tests used 24 rounds each. Both ran over loopback TLS on Windows with synthetic, resident data. The [full comparison](benchmarks/postgresql-joins.md) covers every workload, tail latency, the two PostgreSQL read wins and the effect of an unusually fast cross-join count. [View the timings and SQL](benchmarks/postgresql-joins.csv).
+
+### S2G workflows with EF Core 10
+
 PulseDB delivered higher median throughput in **11 of 15** workloads in the latest [S2G comparison](benchmarks/automation-compiled.md). It loaded a full editor graph at about twice PostgreSQL’s rate. PostgreSQL handled **230.7 personal workflow lists/s** versus **186.7** on PulseDB. Each list materialized 50 workflows and 200 nodes with EF tracking.
 
 ![S2G Windows TLS results showing p95 latency for three reads and throughput for three durable write workloads](docs/automation-comparison.svg)
 
-### Windows TLS results
+#### Windows TLS results
 
 The table shows medians across four runs after warmup. Throughput counts completed operations per second. The p95 is the time by which 95% of requests finished within a run. Lower latency and higher throughput are better.
 
