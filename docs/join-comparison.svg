@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1060" height="548" viewBox="0 0 1060 548" role="img" aria-labelledby="title description">
+<title id="title">Join reads and committed updates</title>
+<desc id="description">Geometric means of case medians in milliseconds, PulseDB then PostgreSQL. Join reads (41 queries) 0.472 and 1.800. Committed UPDATE (Full flush) 3.076 and 3.101. UPDATE + two reads (Full flush) 4.081 and 9.934. Committed UPDATE (Write-through) 0.615 and 0.549. UPDATE + two reads (Write-through) 1.548 and 6.936.</desc>
+<rect width="1060" height="548" rx="18" fill="#101a29"/>
+<g font-family="Segoe UI, Arial, sans-serif">
+<text x="34" y="48" font-size="29" fill="#f3f8ff" font-weight="650" text-anchor="start">Join reads and committed updates</text>
+<text x="35" y="80" font-size="17" fill="#b9c9de" font-weight="400" text-anchor="start">Geometric mean of case medians in milliseconds · lower is better</text>
+<rect x="749" y="35" rx="3" width="16" height="16" fill="#56dfbf"/>
+<text x="773" y="49" font-size="18" fill="#f3f8ff" font-weight="600" text-anchor="start">PulseDB</text>
+<rect x="874" y="35" rx="3" width="16" height="16" fill="#85b9ff"/>
+<text x="898" y="49" font-size="18" fill="#f3f8ff" font-weight="600" text-anchor="start">PostgreSQL</text>
+<path d="M269 126V479" stroke="#334359"/>
+<text x="269" y="115" font-size="15" fill="#b9c9de" font-weight="400" text-anchor="middle">0</text>
+<path d="M405 126V479" stroke="#334359"/>
+<text x="405" y="115" font-size="15" fill="#b9c9de" font-weight="400" text-anchor="middle">2</text>
+<path d="M541 126V479" stroke="#334359"/>
+<text x="541" y="115" font-size="15" fill="#b9c9de" font-weight="400" text-anchor="middle">4</text>
+<path d="M677 126V479" stroke="#334359"/>
+<text x="677" y="115" font-size="15" fill="#b9c9de" font-weight="400" text-anchor="middle">6</text>
+<path d="M813 126V479" stroke="#334359"/>
+<text x="813" y="115" font-size="15" fill="#b9c9de" font-weight="400" text-anchor="middle">8</text>
+<path d="M949 126V479" stroke="#334359"/>
+<text x="949" y="115" font-size="15" fill="#b9c9de" font-weight="400" text-anchor="middle">10 ms</text>
+<text x="35" y="152" font-size="19" fill="#f3f8ff" font-weight="600" text-anchor="start">Join reads</text>
+<text x="35" y="174" font-size="16" fill="#b9c9de" font-weight="400" text-anchor="start">41 queries</text>
+<rect x="269" y="137" width="32.12" height="15" rx="3" fill="#56dfbf"/>
+<text x="311.12" y="150" font-size="17" fill="#56dfbf" font-weight="600" text-anchor="start">0.472</text>
+<rect x="269" y="160" width="122.37" height="15" rx="3" fill="#85b9ff"/>
+<text x="401.37" y="173" font-size="17" fill="#85b9ff" font-weight="600" text-anchor="start">1.800</text>
+<path d="M34 192H1026" stroke="#334359"/>
+<text x="35" y="226" font-size="19" fill="#f3f8ff" font-weight="600" text-anchor="start">Committed UPDATE</text>
+<text x="35" y="248" font-size="16" fill="#b9c9de" font-weight="400" text-anchor="start">Full flush</text>
+<rect x="269" y="211" width="209.15" height="15" rx="3" fill="#56dfbf"/>
+<text x="488.15" y="224" font-size="17" fill="#56dfbf" font-weight="600" text-anchor="start">3.076</text>
+<rect x="269" y="234" width="210.85" height="15" rx="3" fill="#85b9ff"/>
+<text x="489.85" y="247" font-size="17" fill="#85b9ff" font-weight="600" text-anchor="start">3.101</text>
+<text x="35" y="300" font-size="19" fill="#f3f8ff" font-weight="600" text-anchor="start">UPDATE + two reads</text>
+<text x="35" y="322" font-size="16" fill="#b9c9de" font-weight="400" text-anchor="start">Full flush</text>
+<rect x="269" y="285" width="277.47" height="15" rx="3" fill="#56dfbf"/>
+<text x="556.47" y="298" font-size="17" fill="#56dfbf" font-weight="600" text-anchor="start">4.081</text>
+<rect x="269" y="308" width="675.49" height="15" rx="3" fill="#85b9ff"/>
+<text x="954.49" y="321" font-size="17" fill="#85b9ff" font-weight="600" text-anchor="start">9.934</text>
+<path d="M34 340H1026" stroke="#334359"/>
+<text x="35" y="374" font-size="19" fill="#f3f8ff" font-weight="600" text-anchor="start">Committed UPDATE</text>
+<text x="35" y="396" font-size="16" fill="#b9c9de" font-weight="400" text-anchor="start">Write-through</text>
+<rect x="269" y="359" width="41.79" height="15" rx="3" fill="#56dfbf"/>
+<text x="320.79" y="372" font-size="17" fill="#56dfbf" font-weight="600" text-anchor="start">0.615</text>
+<rect x="269" y="382" width="37.33" height="15" rx="3" fill="#85b9ff"/>
+<text x="316.33" y="395" font-size="17" fill="#85b9ff" font-weight="600" text-anchor="start">0.549</text>
+<text x="35" y="448" font-size="19" fill="#f3f8ff" font-weight="600" text-anchor="start">UPDATE + two reads</text>
+<text x="35" y="470" font-size="16" fill="#b9c9de" font-weight="400" text-anchor="start">Write-through</text>
+<rect x="269" y="433" width="105.29" height="15" rx="3" fill="#56dfbf"/>
+<text x="384.29" y="446" font-size="17" fill="#56dfbf" font-weight="600" text-anchor="start">1.548</text>
+<rect x="269" y="456" width="471.66" height="15" rx="3" fill="#85b9ff"/>
+<text x="750.66" y="469" font-size="17" fill="#85b9ff" font-weight="600" text-anchor="start">6.936</text>
+<path d="M34 490H1026" stroke="#334359"/>
+<text x="35" y="524" font-size="16" fill="#b9c9de" font-weight="400" text-anchor="start">Windows · C: drive · single TLS client · 120 rounds per case</text>
+<text x="1026" y="524" font-size="16" fill="#b9c9de" font-weight="400" text-anchor="end">PulseDB development build · PostgreSQL 16.16</text>
+</g>
+</svg>

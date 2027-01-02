@@ -34,6 +34,8 @@ Choose [Save as View](docs/studio.md#save-a-query-as-a-view) in SQL Editor or Qu
 
 [![PulseDB Studio in light mode with the database navigator, SQL editor, orders grid and object inspector](docs/studio/orders-light.png)](docs/studio.md)
 
+The browser screenshots show the server version in the toolbar. The Windows app shows the Studio version.
+
 **Try an order investigation.** Extract the whole ZIP, launch **PulseDB Studio.exe** and choose **Open retail sample**. Set an admin password, sign in and open `retail.orders`. Right-click order **11** and choose **View referencing rows**. The sample has two order items and one payment. Choose **Open filtered** to see just those items, then use **Back** to return to the order.
 
 | Explore the schema | Inspect a single record |
@@ -56,23 +58,28 @@ Choose [Save as View](docs/studio.md#save-a-query-as-a-view) in SQL Editor or Qu
 
 ### Join reads and updates · January 2027
 
-In a single-client test of an **unreleased PulseDB development build** against PostgreSQL 16.16, PulseDB had the lower median latency on **39 of 41 read workloads** and the lower p95 on all 41. **PostgreSQL was faster on all eight workloads that included a committed update and two reads.** The time spent on the update outweighed PulseDB’s faster reads.
+An **unreleased PulseDB development build** had lower median latency than PostgreSQL 16.16 on **41 of 41 join reads** and lower p95 latency on **40 of 41**. PostgreSQL had the lower p95 on the indexed join with 8,193 children. We divided PostgreSQL’s median by PulseDB’s for each query. The geometric mean of those ratios was **3.81×**. Excluding a cross join that counts a million pairs, it was **3.48×**.
 
-| Selected workload | PulseDB median | PostgreSQL median |
-|---|---:|---:|
-| APPLY with one prefiltered parent | 0.364 ms | **0.330 ms** |
-| Wide text hash join, 245 × 4,096 rows | **0.502 ms** | 2.113 ms |
-| Grouped COUNT, 200 parents | **0.967 ms** | 3.944 ms |
-| APPLY, 4,000 qualifying hits from 10,000 parents | **0.507 ms** | 12.870 ms |
-| Seven linked joins, 10,000 parents | **18.955 ms** | 21.136 ms |
-| First integer join after a flag update, uniform keys | **0.490 ms** | 2.849 ms |
-| Same update and both reads, including commit | 157.22 ms | **6.45 ms** |
+[![Median latency on C: for 41 joins and eight update workloads with full flushes or write-through. PulseDB led both update-and-read sequences. PostgreSQL led standalone write-through updates.](docs/join-comparison.svg)](benchmarks/postgresql-joins.md)
 
-The 41 read tests used 120 measured rounds each. The edit tests used 24 rounds each. Both ran over loopback TLS on Windows with synthetic, resident data. The [full comparison](benchmarks/postgresql-joins.md) covers every workload, tail latency, the two PostgreSQL read wins and the effect of an unusually fast cross-join count. [View the timings and SQL](benchmarks/postgresql-joins.csv).
+| Selected read | PulseDB median | PostgreSQL median |
+| --- | ---: | ---: |
+| APPLY with one prefiltered parent | 0.305 ms | 0.315 ms |
+| Indexed join, 123 parents and 8,193 children | 0.312 ms | 0.371 ms |
+| Wide text hash join, 245 × 4,096 rows | 0.386 ms | 1.566 ms |
+| Grouped COUNT, 200 parents | 0.821 ms | 3.706 ms |
+| APPLY, 4,000 qualifying hits from 10,000 parents | 0.492 ms | 12.909 ms |
+| Seven linked joins, 10,000 parents | 19.148 ms | 20.946 ms |
+
+**Committed updates depend on the drive and the write policy.** With both databases on C: using full flushes, the UPDATE took 3.076 ms on PulseDB and 3.101 ms on PostgreSQL. With write-through, PostgreSQL led at 0.549 ms against 0.615 ms. PulseDB completed the **UPDATE plus two reads** faster in all eight cases under both settings.
+
+PulseDB defaults to a full flush. Write-through is optional in the development build and was the PostgreSQL default on this Windows machine. Hardware caches can affect protection against power loss. The [separate D: HDD results](benchmarks/postgresql-joins.md#hdd-results) show how much storage matters.
+
+One client used loopback TLS on Windows with synthetic, resident data. The main C: comparison used 120 rounds per case after six warmups. The chart and update figures use geometric means of case medians. [See every query, p95 and test method](benchmarks/postgresql-joins.md) or [download the timings and SQL](benchmarks/postgresql-joins.csv).
 
 ### S2G workflows with EF Core 10
 
-PulseDB delivered higher median throughput in **11 of 15** workloads in the latest [S2G comparison](benchmarks/automation-compiled.md). It loaded a full editor graph at about twice PostgreSQL’s rate. PostgreSQL handled **230.7 personal workflow lists/s** versus **186.7** on PulseDB. Each list materialized 50 workflows and 200 nodes with EF tracking.
+PulseDB delivered higher median throughput in **11 of 15** workloads in the separate [S2G comparison](benchmarks/automation-compiled.md). It loaded a full editor graph at about twice PostgreSQL’s rate. PostgreSQL handled **230.7 personal workflow lists/s** versus **186.7** on PulseDB. Each list materialized 50 workflows and 200 nodes with EF tracking.
 
 ![S2G Windows TLS results showing p95 latency for three reads and throughput for three durable write workloads](docs/automation-comparison.svg)
 

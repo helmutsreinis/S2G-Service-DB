@@ -2,6 +2,8 @@
 
 ## Current comparisons
 
+[PulseDB vs PostgreSQL on joins](postgresql-joins.md) covers 41 read queries and eight update workloads. It compares full flushes with write-through on each drive and reports the D: HDD results separately. The [timings and SQL](postgresql-joins.csv) include repeat runs and controls.
+
 | Question | Report | What to look for |
 |---|---|---|
 | How does PulseDB compare with PostgreSQL on S2G workflows? | [EF Core 10 over TLS](automation-compiled.md) | All 15 workloads, prepared queries, cold and warm runs, and the cost of the first request. |
